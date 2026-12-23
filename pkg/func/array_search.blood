@@ -1,0 +1,143 @@
+/// List kernels that look for an item: `array_has`, `array_position`, `array_remove`, `array_replace`.
+///
+/// They compare the whole child column with the wanted values in one call and then look at the answers list
+/// by list.
+namespace func
+
+/// Whether each child item equals the wanted value of the list it is in. Two nulls are equal. The lists must
+/// not be a constant unless `needle` is one, because then an item is in several lists: see `eval_array`.
+fn item_matches(l: ListArg, needle: ColArg, n: u64) -> Vec<bool> {
+    assert l.step == 1 || needle.step == 0 || n <= 1
+    let items: view col.Column = l.items
+    let same: Vec<bool> = Vec.filled(items.len, needle.col.len > 0)
+    if needle.col.len == 0 { return same }
+    let wanted: Vec<u32> = Vec.filled(items.len, 0)
+    if needle.step == 1 {
+        for i in 0..n {
+            for k in l.start(i)..l.end(i) { wanted[k] = i.to_u32() }
+        }
+    }
+    items.eq_pairs(col.identity(items.len), needle.col, wanted, mut same)
+    same
+}
+
+/// Whether the list has the item. Null when either is null; null items never match.
+fn array_has(args: [ColArg], n: u64) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let same: Vec<bool> = item_matches(l, args[1], n)
+    let valid: col.Bits = list_all_valid(args, n)
+    let found: col.Bits = col.Bits.filled(n, false)
+    for i in 0..n {
+        if !valid.get(i) { continue }
+        for k in l.start(i)..l.end(i) {
+            if same[k] {
+                found.set(i, true)
+                break
+            }
+        }
+    }
+    col.Column.new(.Boolean, .Some(move valid), .Bool(move found))
+}
+
+/// The position of the first match, from 1, at or after the optional third argument.
+fn array_position(args: [ColArg], n: u64) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let same: Vec<bool> = item_matches(l, args[1], n)
+    let valid: col.Bits = col.Bits.filled(n, false)
+    let out: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n {
+        if l.is_null(i) { continue }
+        let from: i64 = 1
+        if args.len() > 2 {
+            if args[2].is_null(i) { fail expr.SqlError.Execution("array_position expected Int64 for start_from, got NULL") }
+            from = int_arg(args[2])?[i * args[2].step]
+        }
+        if from < 1 || from - 1 > l.len(i).to_i64() { fail expr.SqlError.Execution("start_from out of bounds: $from") }
+        for k in l.start(i) + (from - 1).to_u64()..l.end(i) {
+            if same[k] {
+                out[i] = k - l.start(i) + 1
+                valid.set(i, true)
+                break
+            }
+        }
+    }
+    col.Column.new(.UInt64, .Some(move valid), .U64(move out))
+}
+
+/// The positions of all matches, from 1.
+fn array_positions(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let same: Vec<bool> = item_matches(l, args[1], n)
+    let offsets: Vec<u64> = Vec.with_capacity(n + 1)
+    offsets.push(0)
+    let out: Vec<u64> = []
+    for i in 0..n {
+        if !l.is_null(i) {
+            let a: u64 = l.start(i)
+            for k in a..l.end(i) { if same[k] { out.push(k - a + 1) } }
+        }
+        offsets.push(out.len())
+    }
+    let valid: Option<col.Bits> = .Some(list_all_valid([args[0]], n))
+    list_column(data_type, move offsets, move valid, col.Column.new(.UInt64, .None, .U64(move out)))
+}
+
+/// The most matches to act on in row `i`: `fixed`, or the number in `limit`. `.None` when that is null.
+fn match_limit(limit: Option<ColArg>, fixed: i64, i: u64) -> Option<i64> fails { expr.SqlError } {
+    let .Some(a) = limit else { return .Some(fixed) }
+    if a.is_null(i) { return .None }
+    .Some(int_arg(a)?[i * a.step])
+}
+
+/// The lists without the first matches: at most `fixed`, or as many as `args[2]` says. Null when the element
+/// is null.
+fn array_remove(args: [ColArg], n: u64, data_type: col.DataType, fixed: i64) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let limit: Option<ColArg> = if args.len() > 2 { .Some(args[2]) } else { .None }
+    let same: Vec<bool> = item_matches(l, args[1], n)
+    let valid: col.Bits = list_all_valid(args, n)
+    let out: ListRows = ListRows.new(n, l.items.len)
+    for i in 0..n {
+        if !valid.get(i) {
+            out.end_null()
+            continue
+        }
+        let left: i64 = match_limit(limit, fixed, i)? ?? 0
+        for k in l.start(i)..l.end(i) {
+            if same[k] && left > 0 { left -= 1 } else { out.rows.push(k.to_u32()) }
+        }
+        out.end_list()
+    }
+    out.finish(data_type, l.items)
+}
+
+/// The lists with the first matches of `args[1]` replaced by `args[2]`: at most `fixed`, or as many as
+/// `args[3]` says. A null `args[1]` replaces nulls.
+fn array_replace(args: [ColArg], n: u64, data_type: col.DataType, fixed: i64) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let limit: Option<ColArg> = if args.len() > 3 { .Some(args[3]) } else { .None }
+    let same: Vec<bool> = item_matches(l, args[1], n)
+    let parts: Vec<view col.Column> = [l.items, args[2].col]
+    let all: col.Column = join_columns(array_items_type(data_type), parts)?
+    let base: u64 = l.items.len
+    let out: ListRows = ListRows.new(n, l.items.len)
+    for i in 0..n {
+        let most: Option<i64> = match_limit(limit, fixed, i)?
+        if l.is_null(i) || most.is_none() {
+            out.end_null()
+            continue
+        }
+        let left: i64 = most ?? 0
+        let new: u32 = (base + i * args[2].step).to_u32()
+        for k in l.start(i)..l.end(i) {
+            if same[k] && left > 0 {
+                left -= 1
+                out.rows.push(new)
+            } else {
+                out.rows.push(k.to_u32())
+            }
+        }
+        out.end_list()
+    }
+    out.finish(data_type, all)
+}

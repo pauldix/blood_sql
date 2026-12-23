@@ -1,0 +1,374 @@
+/// Argument and result types of the list functions: the hooks of their definitions.
+namespace func
+
+// ---- building types
+
+fn list_type_of(f: col.Field) -> col.DataType { .List { item: Box.new(f.clone()) } }
+
+fn large_list_type_of(f: col.Field) -> col.DataType { .LargeList { item: Box.new(f.clone()) } }
+
+/// The item field of a list type.
+fn list_item(t: view col.DataType) -> Option<view col.Field> {
+    if t is .Map { .. } { return .None }
+    match t.item() {
+        .Some(f) => .Some(f.view())
+        .None => .None
+    }
+}
+
+/// The types that most list functions take: no views.
+fn is_classic_list(t: col.DataType) -> bool { t is .List { .. } | .LargeList { .. } | .FixedSizeList { .. } }
+
+fn arg_count_error(name: str, wanted: u64, got: u64) -> expr.SqlError {
+    let noun: str = if wanted == 1 { "argument" } else { "arguments" }
+    .Execution("$name function requires $wanted $noun, got $got")
+}
+
+fn unify_error(name: str, args: [col.DataType]) -> expr.SqlError {
+    let types: str = ""
+    for i in 0..args.len() {
+        if i > 0 { types.push(", ") }
+        types.push("${args[i]}")
+    }
+    .Plan("Failed to unify argument types of $name: [$types]")
+}
+
+/// The metadata of a value that may come from any of the fields. The first field to have a key wins, and
+/// fields without a type do not count.
+fn merged_metadata(fields: [view col.Field]) -> Vec<col.Meta> fails { expr.SqlError } {
+    let out: Vec<col.Meta> = []
+    let extension: Option<str> = .None
+    for f in fields {
+        if f.data_type is .Null { continue }
+        let name: Option<str> = .None
+        for m in f.metadata { if m.key == EXTENSION_NAME { name = .Some(m.value.clone()) } }
+        let is_first: bool = extension.is_none() && name.is_some()
+        if name is .Some(n) {
+            if extension is .Some(x) {
+                if x != n {
+                    fail expr.SqlError.Plan("Cannot merge field metadata with differing values of '$EXTENSION_NAME': '$x' and '$n'")
+                }
+            }
+        }
+        if is_first { extension = name.clone() }
+        for m in f.metadata {
+            let of_extension: bool = m.key == EXTENSION_NAME || m.key == EXTENSION_METADATA
+            if of_extension && !is_first { continue }
+            let known: bool = false
+            for o in out { if o.key == m.key { known = true } }
+            if !known { out.push(m.clone()) }
+        }
+    }
+    out.sort_by({ a, b => a.key.cmp(b.key) })
+    out
+}
+
+const EXTENSION_NAME: str = "ARROW:extension:name"
+const EXTENSION_METADATA: str = "ARROW:extension:metadata"
+
+/// `list` with room for `element`: its items are nullable and have the metadata of both.
+fn list_type_with(list: col.DataType, element: col.Field, element_first: bool) -> col.DataType fails { expr.SqlError } {
+    let .Some(item) = list_item(list) else { return list.clone() }
+    if !(list is .List { .. } | .LargeList { .. }) { return list.clone() }
+    let both: Vec<view col.Field> = if element_first { [element, item] } else { [item, element] }
+    let f: col.Field = col.Field {
+        name: item.name.clone()
+        data_type: item.data_type.clone()
+        nullable: item.nullable || element.nullable
+        metadata: merged_metadata(both)?
+    }
+    if list is .List { .. } { list_type_of(f) } else { large_list_type_of(f) }
+}
+
+// ---- result types
+
+fn array_first_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(args[0].clone()) }
+
+fn array_set_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if !(args[0] is .Null) { return .Ok(args[0].clone()) }
+    .Ok(if args[1] is .Null { col.DataType.list_of(.Null) } else { args[1].clone() })
+}
+
+fn array_uint_type(_args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.UInt64) }
+
+fn array_float_type(_args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.Float64) }
+
+fn array_bool_type(_args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.Boolean) }
+
+fn array_text_type(_args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.Utf8) }
+
+fn array_uints_type(_args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(col.DataType.list_of(.UInt64)) }
+
+fn array_list_of_first_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(col.DataType.list_of(args[0].clone())) }
+
+/// The item type of a `List` or `LargeList`.
+fn item_type_for(name: str, t: col.DataType) -> Result<col.DataType, expr.SqlError> {
+    if t is .Null { return .Ok(.Null) }
+    if t is .List { .. } | .LargeList { .. } {
+        if list_item(t) is .Some(f) { return .Ok(f.data_type.clone()) }
+    }
+    .Err(.Plan("$name does not support type $t"))
+}
+
+fn array_element_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { item_type_for("array_element", args[0]) }
+
+fn array_max_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if args[0] is .Null { return .Err(.Plan("array_max does not support type Null")) }
+    item_type_for("array_max", args[0])
+}
+
+fn array_min_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if args[0] is .Null { return .Err(.Plan("array_min does not support type Null")) }
+    item_type_for("array_min", args[0])
+}
+
+fn array_any_value_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if is_classic_list(args[0]) {
+        if list_item(args[0]) is .Some(f) { return .Ok(f.data_type.clone()) }
+    }
+    .Err(.Plan("array_any_value can only accept List, LargeList or FixedSizeList as the argument"))
+}
+
+fn array_flatten_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    let .Some(f) = list_item(args[0]) else { return .Ok(args[0].clone()) }
+    if !is_classic_list(f.data_type) { return .Ok(args[0].clone()) }
+    let .Some(inner) = list_item(f.data_type) else { return .Ok(args[0].clone()) }
+    let large: bool = args[0] is .LargeList { .. } || f.data_type is .LargeList { .. }
+    .Ok(if large { large_list_type_of(inner) } else { list_type_of(inner) })
+}
+
+fn array_repeat_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    let f: col.Field = col.Field.item(args[0].clone())
+    .Ok(if args[0] is .LargeList { .. } { large_list_type_of(f) } else { list_type_of(f) })
+}
+
+fn array_resize_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    .Ok(if args[0] is .Null { col.DataType.list_of(.Int64) } else { args[0].clone() })
+}
+
+fn arrays_zip_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if args.len() == 0 { return .Err(.Execution("arrays_zip requires at least one argument")) }
+    let fields: Vec<col.Field> = []
+    for i in 0..args.len() {
+        let t: view col.DataType = args[i]
+        let item: col.DataType = .Null
+        if !(t is .Null) {
+            if !is_classic_list(t) { return .Err(.Execution("arrays_zip expects array arguments, got $t")) }
+            if list_item(t) is .Some(f) { item = f.data_type.clone() }
+        }
+        fields.push(col.Field.new("${i + 1}", move item, true))
+    }
+    .Ok(col.DataType.list_of(.Struct { fields: move fields }))
+}
+
+fn array_range_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    for t in args { if t is .Null { return .Ok(.Null) } }
+    if args[0] is .Timestamp { tz, .. } { return .Ok(col.DataType.list_of(.Timestamp { unit: .Nanosecond, tz: tz.clone() })) }
+    if args[0] is .Date64 { return .Ok(col.DataType.list_of(.Date32)) }
+    if args.len() > 1 && args[1] is .Date64 { return .Ok(col.DataType.list_of(.Date32)) }
+    .Ok(col.DataType.list_of(args[0].clone()))
+}
+
+fn array_concat_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    let depth: u64 = 0
+    let large: bool = false
+    for t in args {
+        if !(t is .Null) && !is_classic_list(t) { return .Err(.Plan("array_concat does not support type $t")) }
+        depth = std.num.max(depth, list_ndims(t))
+        if t is .LargeList { .. } { large = true }
+    }
+    if depth == 0 { return .Ok(.Null) }
+    let aligned: Vec<col.DataType> = []
+    for t in args {
+        if depth == 1 {
+            // Item names and nullability of flat lists are dropped.
+            aligned.push(innermost_type(t))
+            continue
+        }
+        let a: col.DataType = without_fixed_size(t)
+        for _k in list_ndims(t)..depth { a = wrap_type(move a, large) }
+        aligned.push(move a)
+    }
+    let .Some(common) = expr.resolve_types(aligned) else { return .Err(unify_error("array_concat", args)) }
+    .Ok(if depth == 1 { wrap_type(move common, large) } else { common })
+}
+
+fn wrap_type(move t: col.DataType, large: bool) -> col.DataType {
+    let f: col.Field = col.Field.item(move t)
+    if large { large_list_type_of(f) } else { list_type_of(f) }
+}
+
+/// The type of the innermost items; the type itself if it is no list.
+fn innermost_type(t: col.DataType) -> col.DataType {
+    match list_item(t) {
+        .Some(f) => innermost_type(f.data_type)
+        .None => t.clone()
+    }
+}
+
+/// `FixedSizeList` replaced by `List` at every level.
+fn without_fixed_size(t: col.DataType) -> col.DataType {
+    let .Some(item) = list_item(t) else { return t.clone() }
+    let f: col.Field = item.to_owned()
+    f.data_type = without_fixed_size(item.data_type)
+    let b: Box<col.Field> = Box.new(move f)
+    match t {
+        .LargeList { .. } => .LargeList { item: move b }
+        .ListView { .. } => .ListView { item: move b }
+        .LargeListView { .. } => .LargeListView { item: move b }
+        _ => .List { item: move b }
+    }
+}
+
+// ---- result fields
+
+fn list_field(name: str, move t: col.DataType) -> col.Field { col.Field.new(name, move t, true) }
+
+fn make_array_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let all: Vec<view col.Field> = []
+    for i in 0..a.fields.len() {
+        let f: view col.Field = a.fields[i]
+        all.push(f)
+    }
+    let item: col.Field = col.Field.item(if a.fields.len() == 0 { .Null } else { a.fields[0].data_type.clone() })
+    item.metadata = (try merged_metadata(all))?
+    .Ok(list_field("make_array", list_type_of(item)))
+}
+
+fn push_field(name: str, list: col.Field, element: col.Field, element_first: bool) -> Result<col.Field, expr.SqlError> {
+    if list.data_type is .Null {
+        let item: col.Field = col.Field.item(element.data_type.clone())
+        item.metadata = (try merged_metadata([element]))?
+        return .Ok(list_field(name, list_type_of(item)))
+    }
+    .Ok(list_field(name, (try list_type_with(list.data_type, element, element_first))?))
+}
+
+fn array_append_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    if a.fields.len() != 2 { return .Err(arg_count_error("array_append", 2, a.fields.len())) }
+    push_field("array_append", a.fields[0], a.fields[1], false)
+}
+
+fn array_prepend_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    if a.fields.len() != 2 { return .Err(arg_count_error("array_prepend", 2, a.fields.len())) }
+    push_field("array_prepend", a.fields[1], a.fields[0], true)
+}
+
+/// The first argument's field, name included, which is nullable if any argument is.
+fn array_remove_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let out: col.Field = a.fields[0].clone()
+    for f in a.fields { if f.nullable { out.nullable = true } }
+    .Ok(out)
+}
+
+fn replace_field(name: str, a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let n: u64 = a.fields.len()
+    if n < 3 { return .Err(.Execution("$name expects at least 3 arguments, got $n")) }
+    .Ok(list_field(name, (try list_type_with(a.fields[0].data_type, a.fields[2], false))?))
+}
+
+fn array_replace_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> { replace_field("array_replace", a) }
+
+fn array_replace_n_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> { replace_field("array_replace_n", a) }
+
+fn array_replace_all_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> { replace_field("array_replace_all", a) }
+
+// ---- argument types
+
+fn make_array_coerce(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { unify_all("make_array", args) }
+
+/// The same type for all arguments.
+fn unify_all(name: str, args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    let out: Vec<col.DataType> = []
+    if args.len() == 0 { return .Ok(out) }
+    let .Some(t) = expr.resolve_types(args) else { return .Err(unify_error(name, args)) }
+    for _a in args { out.push(t.clone()) }
+    .Ok(out)
+}
+
+/// The type of an argument of `array_concat`: the result's, or that of its items at the argument's depth.
+fn array_concat_coerce(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    let whole: col.DataType = array_concat_type(args)?
+    let depth: u64 = list_ndims(whole)
+    let out: Vec<col.DataType> = []
+    for a in args {
+        let own: u64 = list_ndims(a)
+        out.push(if own == 0 { whole.clone() } else { peel_lists(whole, depth - own) })
+    }
+    .Ok(out)
+}
+
+fn peel_lists(t: col.DataType, levels: u64) -> col.DataType {
+    if levels == 0 { return t.clone() }
+    match list_item(t) {
+        .Some(f) => peel_lists(f.data_type, levels - 1)
+        .None => t.clone()
+    }
+}
+
+/// The list type with `Float64` in place of the innermost items, and without fixed sizes.
+fn float_lists(t: col.DataType) -> col.DataType {
+    let .Some(item) = list_item(t) else { return .Float64 }
+    let f: col.Field = col.Field.new(item.name, float_lists(item.data_type), item.nullable)
+    match t {
+        .LargeList { .. } => large_list_type_of(f)
+        _ => list_type_of(f)
+    }
+}
+
+/// The argument types of the functions that see lists as vectors: lists of `Float64`, all large if one is.
+fn vector_coerce(name: str, wanted: u64, args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    if args.len() != wanted { return .Err(arg_count_error(name, wanted, args.len())) }
+    let large: bool = false
+    for t in args {
+        if !(t is .Null) && !is_classic_list(t) { return .Err(.Plan("$name does not support type $t")) }
+        if t is .LargeList { .. } { large = true }
+    }
+    let out: Vec<col.DataType> = []
+    for t in args {
+        let c: col.DataType = if t is .Null { col.DataType.list_of(.Float64) } else { float_lists(t) }
+        if large && c is .List { .. } {
+            if list_item(c) is .Some(f) { c = large_list_type_of(f) }
+        }
+        out.push(move c)
+    }
+    .Ok(out)
+}
+
+fn array_add_coerce(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { vector_coerce("array_add", 2, args) }
+
+fn array_subtract_coerce(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { vector_coerce("array_subtract", 2, args) }
+
+fn array_normalize_coerce(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { vector_coerce("array_normalize", 1, args) }
+
+fn array_sum_coerce(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { vector_coerce("array_sum", 1, args) }
+
+fn array_avg_coerce(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { vector_coerce("array_avg", 1, args) }
+
+fn array_product_coerce(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { vector_coerce("array_product", 1, args) }
+
+fn cosine_distance_coerce(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { vector_coerce("cosine_distance", 2, args) }
+
+fn inner_product_coerce(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { vector_coerce("inner_product", 2, args) }
+
+fn array_distance_coerce(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    for t in args {
+        if is_classic_list(t) && list_ndims(t) > 1 {
+            return .Err(.Plan("array_distance only supports one-dimensional arrays, got $t"))
+        }
+    }
+    vector_coerce("array_distance", 2, args)
+}
+
+fn array_scale_coerce(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    if args.len() != 2 { return .Err(arg_count_error("array_scale", 2, args.len())) }
+    if !(args[0] is .Null) && !is_classic_list(args[0]) {
+        return .Err(.Plan("array_scale first argument must be a list type, got ${args[0]}"))
+    }
+    if !expr.is_numeric(args[1]) && !(args[1] is .Null) {
+        return .Err(.Plan("array_scale second argument must be numeric, got ${args[1]}"))
+    }
+    let out: Vec<col.DataType> = vector_coerce("array_scale", 1, args[0..1])?
+    out.push(.Float64)
+    .Ok(out)
+}

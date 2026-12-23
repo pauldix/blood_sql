@@ -1,0 +1,164 @@
+/// Lists as sets: distinct, union, intersect, except, `array_has_all` and `array_has_any`.
+///
+/// All the items of a batch get small numbers, equal items the same one. A list is then a set of numbers, and
+/// a "last seen in list" stamp per number takes the place of a hash set per list.
+namespace func
+
+/// A number for every row, equal for equal rows (nulls are equal, too), and how many numbers there are.
+fn item_codes(c: col.Column) -> (Vec<u32>, u64) {
+    let hashes: Vec<u64> = c.digests()
+    let size: u64 = 16
+    while size < c.len * 2 { size = size * 2 }
+    let table: Vec<u32> = Vec.filled(size, col.NULL_ROW)
+    // The first row with each number.
+    let first: Vec<u32> = []
+    let codes: Vec<u32> = Vec.with_capacity(c.len)
+    for i in 0..c.len {
+        let at: u64 = hashes[i] & (size - 1)
+        loop {
+            let code: u32 = table[at]
+            if code == col.NULL_ROW {
+                code = first.len().to_u32()
+                table[at] = code
+                first.push(i.to_u32())
+                codes.push(code)
+                break
+            }
+            let row: u64 = first[code.to_u64()].to_u64()
+            if hashes[row] == hashes[i] && c.eq_rows(row, c, i) {
+                codes.push(code)
+                break
+            }
+            at = (at + 1) & (size - 1)
+        }
+    }
+    (move codes, first.len())
+}
+
+/// `0.0` in place of `-0.0`, which DataFusion's set functions return.
+fn without_negative_zero(move c: col.Column) -> col.Column {
+    let old: col.ColumnData = std.mem.replace(mut c.data, .Null)
+    c.data = match move old {
+        .F64(v) => {
+            for i in 0..v.len() { v[i] += 0.0 }
+            .F64(v)
+        }
+        .F32(v) => {
+            for i in 0..v.len() { v[i] += 0.0 }
+            .F32(v)
+        }
+        other => other
+    }
+    c
+}
+
+/// The items without repetitions, in order of first appearance.
+fn array_distinct(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let (codes, count): (Vec<u32>, u64) = item_codes(l.items)
+    let seen: Vec<u64> = Vec.filled(count, 0)
+    let out: ListRows = ListRows.new(n, l.items.len)
+    for i in 0..n {
+        if l.is_null(i) {
+            out.end_null()
+            continue
+        }
+        add_unseen(mut out, codes, mut seen, l.start(i), l.end(i), 0, i + 1)
+        out.end_list()
+    }
+    out.finish(data_type, without_negative_zero(l.items.to_owned()))
+}
+
+/// Add the items `from..to`, numbered from `base` in the codes, whose stamp is not `stamp` yet.
+fn add_unseen(mut out: ListRows, codes: [u32], mut seen: [u64], from: u64, to: u64, base: u64, stamp: u64) {
+    for k in from + base..to + base {
+        let code: u64 = codes[k].to_u64()
+        if seen[code] != stamp {
+            seen[code] = stamp
+            out.rows.push(k.to_u32())
+        }
+    }
+}
+
+/// Which set operation `array_set_op` does.
+@derive(Copy, Eq)
+enum ArraySetOp { Union, Intersect, Except }
+
+/// The distinct items of the first list and the second, of both, or of only the first. Null when either list
+/// is null.
+fn array_set_op(op: ArraySetOp, args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let r: ListArg = list_arg(args[1])?
+    let valid: col.Bits = list_all_valid(args, n)
+    // DataFusion does not look at the operation when one side has no item type.
+    if op != .Except && valid.any() {
+        if l.items.data_type is .Null { return array_distinct([args[1]], n, data_type)? }
+        if r.items.data_type is .Null { return array_distinct([args[0]], n, data_type)? }
+    }
+    let base: u64 = l.items.len
+    let parts: Vec<view col.Column> = [l.items, r.items]
+    let all: col.Column = without_negative_zero(join_columns(array_items_type(data_type), parts)?)
+    let (codes, count): (Vec<u32>, u64) = item_codes(all)
+    let seen: Vec<u64> = Vec.filled(count, 0)
+    let out: ListRows = ListRows.new(n, 0)
+    for i in 0..n {
+        if !valid.get(i) {
+            out.end_null()
+            continue
+        }
+        let (l0, l1, r0, r1): (u64, u64, u64, u64) = (l.start(i), l.end(i), r.start(i), r.end(i))
+        let stamp: u64 = 2 * i + 1
+        match op {
+            .Union => {
+                add_unseen(mut out, codes, mut seen, l0, l1, 0, stamp)
+                add_unseen(mut out, codes, mut seen, r0, r1, base, stamp)
+            }
+            .Except => {
+                for k in r0..r1 { seen[codes[base + k].to_u64()] = stamp }
+                add_unseen(mut out, codes, mut seen, l0, l1, 0, stamp)
+            }
+            .Intersect => {
+                // The longer list gives the order.
+                let left_first: bool = l1 - l0 >= r1 - r0
+                let (from, to): (u64, u64) = if left_first { (l0, l1) } else { (base + r0, base + r1) }
+                let (other, end): (u64, u64) = if left_first { (base + r0, base + r1) } else { (l0, l1) }
+                for k in other..end { seen[codes[k].to_u64()] = stamp }
+                for k in from..to {
+                    let code: u64 = codes[k].to_u64()
+                    if seen[code] == stamp {
+                        seen[code] = stamp + 1
+                        out.rows.push(k.to_u32())
+                    }
+                }
+            }
+        }
+        out.end_list()
+    }
+    out.finish(data_type, all)
+}
+
+/// Whether the first list has all, or any, of the items of the second. Nulls match each other.
+fn array_has_many(args: [ColArg], n: u64, need_all: bool) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let r: ListArg = list_arg(args[1])?
+    let valid: col.Bits = list_all_valid(args, n)
+    let base: u64 = l.items.len
+    let parts: Vec<view col.Column> = [l.items, r.items]
+    let item_type: col.DataType = if l.items.data_type is .Null { r.items.data_type.clone() } else { l.items.data_type.clone() }
+    let (codes, count): (Vec<u32>, u64) = item_codes(join_columns(item_type, parts)?)
+    let seen: Vec<u64> = Vec.filled(count, 0)
+    let out: col.Bits = col.Bits.filled(n, false)
+    for i in 0..n {
+        if !valid.get(i) { continue }
+        for k in l.start(i)..l.end(i) { seen[codes[k].to_u64()] = i + 1 }
+        let answer: bool = need_all
+        for k in r.start(i)..r.end(i) {
+            if (seen[codes[base + k].to_u64()] == i + 1) != need_all {
+                answer = !need_all
+                break
+            }
+        }
+        out.set(i, answer)
+    }
+    col.Column.new(.Boolean, .Some(move valid), .Bool(move out))
+}

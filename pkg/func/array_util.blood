@@ -1,0 +1,208 @@
+/// What the list kernels share: uniform access to list arguments, and building lists from child rows.
+///
+/// Most functions here only choose items. They write the chosen row numbers of the child column and the new
+/// offsets into a `ListRows`, and one `take` then builds the result, whatever the item type is.
+namespace func
+
+/// An argument as a column. A constant is a column of one row, so row `i` is at `i * step` with `step` 0.
+@derive(Copy)
+struct ColArg {
+    pub col: view col.Column
+    pub step: u64
+}
+
+@inline
+fn ColArg.is_null(a: ColArg, i: u64) -> bool { a.col.is_null(i * a.step) }
+
+/// A list or map argument.
+@derive(Copy)
+struct ListArg {
+    pub col: view col.Column
+    pub step: u64
+    pub offsets: [u64]
+    pub items: view col.Column
+}
+
+@inline
+fn ListArg.is_null(a: ListArg, i: u64) -> bool { a.col.is_null(i * a.step) }
+
+/// The first item of row `i`.
+@inline
+fn ListArg.start(a: ListArg, i: u64) -> u64 { a.offsets[i * a.step] }
+
+/// The item after the last one of row `i`.
+@inline
+fn ListArg.end(a: ListArg, i: u64) -> u64 { a.offsets[i * a.step + 1] }
+
+@inline
+fn ListArg.len(a: ListArg, i: u64) -> u64 { a.end(i) - a.start(i) }
+
+/// The lists of list data.
+fn as_lists(d: view col.ColumnData) -> Option<view col.ListData> from { d } {
+    match d {
+        .List(l) => .Some(l)
+        _ => .None
+    }
+}
+
+/// The numbers of 64-bit integer data.
+fn as_ints(d: view col.ColumnData) -> Option<[i64]> from { d } {
+    match d {
+        .I64(v) => .Some(v)
+        _ => .None
+    }
+}
+
+/// The numbers of 64-bit float data.
+fn as_floats(d: view col.ColumnData) -> Option<[f64]> from { d } {
+    match d {
+        .F64(v) => .Some(v)
+        _ => .None
+    }
+}
+
+/// The bytes of text or binary data.
+fn as_bytes(d: view col.ColumnData) -> Option<view col.BytesData> from { d } {
+    match d {
+        .Bytes(b) => .Some(b)
+        _ => .None
+    }
+}
+
+/// Read an argument as lists.
+fn list_arg(a: ColArg) -> ListArg fails { expr.SqlError } {
+    let .Some(l) = as_lists(a.col.data) else { fail wrong_layout("a list", a) }
+    ListArg { col: a.col, step: a.step, offsets: l.offsets, items: l.items.view() }
+}
+
+/// Read an argument as 64-bit integers.
+fn int_arg(a: ColArg) -> [i64] fails { expr.SqlError } {
+    let .Some(v) = as_ints(a.col.data) else { fail wrong_layout("Int64", a) }
+    v
+}
+
+/// Read an argument as text or binary.
+fn bytes_arg(a: ColArg) -> view col.BytesData fails { expr.SqlError } {
+    let .Some(b) = as_bytes(a.col.data) else { fail wrong_layout("text", a) }
+    b
+}
+
+fn wrong_layout(wanted: str, a: ColArg) -> expr.SqlError {
+    .Internal("expected $wanted, got ${a.col.data_type}")
+}
+
+/// A list column under construction: which child rows each list has.
+struct ListRows {
+    pub rows: Vec<u32>
+    pub offsets: Vec<u64>
+    pub valid: col.Bits
+}
+
+fn ListRows.new(lists: u64, items: u64) -> ListRows {
+    let offsets: Vec<u64> = Vec.with_capacity(lists + 1)
+    offsets.push(0)
+    ListRows { rows: Vec.with_capacity(items), offsets: move offsets, valid: col.Bits.filled(0, false) }
+}
+
+/// Add child rows `from..to` to the current list.
+@inline
+fn ListRows.add_range(mut b: ListRows, from: u64, to: u64) {
+    for k in from..to { b.rows.push(k.to_u32()) }
+}
+
+/// End the current list.
+@inline
+fn ListRows.end_list(mut b: ListRows) {
+    b.offsets.push(b.rows.len())
+    b.valid.push(true)
+}
+
+/// Make the current list, which must be empty, null.
+@inline
+fn ListRows.end_null(mut b: ListRows) {
+    b.offsets.push(b.rows.len())
+    b.valid.push(false)
+}
+
+/// The finished lists of type `data_type`, taking the items from `items`. `NULL_ROW` gives a null item.
+fn ListRows.finish(move b: ListRows, data_type: col.DataType, items: col.Column) -> col.Column {
+    let ListRows { rows, offsets, valid } = move b
+    list_column(data_type, move offsets, .Some(move valid), items.take_or_null(rows))
+}
+
+/// A list column from its parts. The items get the type that `data_type` gives them.
+fn list_column(data_type: col.DataType, move offsets: Vec<u64>, move valid: Option<col.Bits>, move items: col.Column) -> col.Column {
+    let kid: col.Column = match data_type.item() {
+        .Some(f) => retype(move items, f.view().data_type)
+        .None => items
+    }
+    col.Column.new(data_type.clone(), move valid, .List(col.ListData { offsets: move offsets, items: Box.new(move kid) }))
+}
+
+/// Give a column a type of the same layout. Only names and nullability of nested fields may change, or the
+/// width of the offsets. A column of nulls of no type becomes nulls of the type.
+fn retype(move c: col.Column, data_type: col.DataType) -> col.Column {
+    if c.data_type == data_type { return c }
+    if c.data_type is .Null { return col.Column.new_null(data_type.clone(), c.len) }
+    assert c.data.layout() == data_type.layout()
+    let old: col.ColumnData = std.mem.replace(mut c.data, .Null)
+    c.data = match move old {
+        .List(l) => {
+            let col.ListData { offsets, items } = move l
+            let kid: col.Column = items.take()
+            if data_type.item() is .Some(f) { kid = retype(move kid, f.view().data_type) }
+            .List(col.ListData { offsets, items: Box.new(move kid) })
+        }
+        .Struct(children) => {
+            let kids: Vec<col.Column> = []
+            if data_type is .Struct { fields } {
+                let k: u64 = 0
+                for x in move children {
+                    kids.push(retype(move x, fields[k].data_type))
+                    k += 1
+                }
+            }
+            .Struct(move kids)
+        }
+        other => other
+    }
+    c.data_type = data_type.clone()
+    c
+}
+
+/// `parts` one after the other, as a column of type `data_type`.
+fn join_columns(data_type: col.DataType, parts: [view col.Column]) -> col.Column fails { expr.SqlError } {
+    let untyped: bool = false
+    for p in parts { if p.data_type is .Null && !(data_type is .Null) { untyped = true } }
+    if untyped {
+        let out: col.Builder = col.Builder.new(data_type.clone(), 0)
+        for p in parts {
+            if p.data_type is .Null { out.push_nulls(p.len) } else { list_try(try out.append(p, 0, p.len))? }
+        }
+        return out.finish()
+    }
+    list_try(try col.concat(data_type, parts))?
+}
+
+/// Turn a failure of package `col` into an engine error.
+fn list_try<T>(move r: Result<T, col.Error>) -> T fails { expr.SqlError } {
+    match move r {
+        .Ok(x) => x
+        .Err(e) => { fail expr.SqlError.from_col(e) }
+    }
+}
+
+/// The bits of `n` rows, 1 where no argument is null.
+fn list_all_valid(args: [ColArg], n: u64) -> col.Bits {
+    let out: col.Bits = col.Bits.filled(n, true)
+    for a in args {
+        if a.col.nulls is .Some(b) {
+            if a.step == 1 {
+                out = out.and(b)
+            } else if !b.get(0) {
+                out = col.Bits.filled(n, false)
+            }
+        }
+    }
+    out
+}

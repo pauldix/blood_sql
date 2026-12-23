@@ -1,0 +1,365 @@
+/// Helpers for testing the nested functions: types and values as text, and calls through the registry.
+///
+/// `call("array_append", ["[i64] | [1, 2]", "i64 | 3"])` gives `[1, 2, 3]`. An argument is a type, then a value
+/// per row. With one row, the call is repeated with columns in place of constants, which must not matter.
+namespace func
+
+struct TextReader { s: Vec<u8>, at: u64 }
+
+fn TextReader.new(s: str) -> TextReader { TextReader { s: std.bytes.of_str(s), at: 0 } }
+
+fn TextReader.peek(r: TextReader) -> u8 { if r.at < r.s.len() { r.s[r.at] } else { 0 } }
+
+fn TextReader.skip_spaces(mut r: TextReader) { while r.peek() == 32 { r.at += 1 } }
+
+fn TextReader.eat(mut r: TextReader, c: u8) -> bool {
+    r.skip_spaces()
+    if r.peek() != c { return false }
+    r.at += 1
+    true
+}
+
+/// Everything up to one of `, : ] } >` or `|`.
+fn TextReader.word(mut r: TextReader) -> str {
+    r.skip_spaces()
+    let from: u64 = r.at
+    if r.peek() == 39 {
+        r.at += 1
+        while r.peek() != 39 { r.at += 1 }
+        r.at += 1
+        return col.text_of(r.s[from + 1..r.at - 1])
+    }
+    while r.at < r.s.len() {
+        let c: u8 = r.peek()
+        if c == 44 || c == 58 || c == 93 || c == 125 || c == 62 || c == 124 { break }
+        r.at += 1
+    }
+    let to: u64 = r.at
+    while to > from && r.s[to - 1] == 32 { to -= 1 }
+    col.text_of(r.s[from..to])
+}
+
+fn TextReader.list_item(mut r: TextReader) -> Box<col.Field> {
+    let t: col.DataType = r.data_type()
+    assert r.eat(93)
+    Box.new(col.Field.item(move t))
+}
+
+fn TextReader.data_type(mut r: TextReader) -> col.DataType {
+    if r.eat(91) { return .List { item: r.list_item() } }
+    if r.eat(123) {
+        let fields: Vec<col.Field> = []
+        while !r.eat(125) {
+            let name: str = r.word()
+            assert r.eat(58)
+            fields.push(col.Field.new(name, r.data_type(), true))
+            let _ = r.eat(44)
+        }
+        return .Struct { fields: move fields }
+    }
+    let c: u8 = r.peek()
+    if c == 76 {
+        r.at += 2
+        return .LargeList { item: r.list_item() }
+    }
+    if c == 86 {
+        r.at += 2
+        return .ListView { item: r.list_item() }
+    }
+    if c == 70 {
+        let size: u64 = (r.s[r.at + 1] - 48).to_u64()
+        r.at += 3
+        return .FixedSizeList { item: r.list_item(), size }
+    }
+    if c == 77 {
+        r.at += 2
+        let k: col.DataType = r.data_type()
+        assert r.eat(44)
+        let v: col.DataType = r.data_type()
+        assert r.eat(62)
+        return col.DataType.map_of(move k, move v)
+    }
+    let w: str = r.word()
+    if w == "i64" { return .Int64 }
+    if w == "i32" { return .Int32 }
+    if w == "u64" { return .UInt64 }
+    if w == "f64" { return .Float64 }
+    if w == "f32" { return .Float32 }
+    if w == "bool" { return .Boolean }
+    if w == "utf8" { return .Utf8 }
+    if w == "view" { return .Utf8View }
+    if w == "large" { return .LargeUtf8 }
+    if w == "date" { return .Date32 }
+    if w == "ns" { return .Timestamp { unit: .Nanosecond, tz: .None } }
+    if w == "mdn" { return .Interval { unit: .MonthDayNano } }
+    if w == "null" { return .Null }
+    assert false
+    .Null
+}
+
+fn TextReader.value(mut r: TextReader, t: col.DataType) -> col.Value fails { col.Error } {
+    r.skip_spaces()
+    if t is .Map { .. } {
+        let .Some(e) = t.item() else { return .Null }
+        if r.eat(123) {
+            let b: col.Builder = col.Builder.new(e.view().data_type.clone(), 0)
+            let .Struct { fields } = e.view().data_type else { return .Null }
+            while !r.eat(125) {
+                let k: col.Scalar = col.Scalar.new(fields[0].data_type.clone(), r.value(fields[0].data_type)?)
+                assert r.eat(58)
+                let v: col.Scalar = col.Scalar.new(fields[1].data_type.clone(), r.value(fields[1].data_type)?)
+                b.push_value(.Struct([move k, move v]))?
+                let _ = r.eat(44)
+            }
+            return .List(Box.new(b.finish()))
+        }
+    } else if list_item(t) is .Some(f) {
+        if r.eat(91) {
+            let b: col.Builder = col.Builder.new(f.data_type.clone(), 0)
+            while !r.eat(93) {
+                b.push_value(r.value(f.data_type)?)?
+                let _ = r.eat(44)
+            }
+            return .List(Box.new(b.finish()))
+        }
+    } else if t is .Struct { fields } {
+        if r.eat(123) {
+            let out: Vec<col.Scalar> = []
+            for f in fields {
+                out.push(col.Scalar.new(f.data_type.clone(), r.value(f.data_type)?))
+                let _ = r.eat(44)
+            }
+            assert r.eat(125)
+            return .Struct(move out)
+        }
+    }
+    let quoted: bool = r.peek() == 39
+    let w: str = r.word()
+    if w == "NULL" && !quoted { return .Null }
+    if t.is_text() { return .Str(move w) }
+    if t is .Boolean { return .Bool(w == "true") }
+    if expr.is_float(t) { return .Float(std.num.parse_f64(w) ?? 0.0) }
+    if t is .UInt64 { return .UInt((std.num.parse_i64(w) ?? 0).to_u64()) }
+    if t is .Date32 { return .Int((cal.parse_date32(w) ?? 0).to_i64()) }
+    if t is .Timestamp { .. } { return .Int(cal.parse_timestamp_nanos(w) ?? 0) }
+    if t is .Interval { .. } {
+        // `months/days/nanoseconds`
+        let p: Vec<i64> = [std.num.parse_i64(x) ?? 0 for x in w.split("/")]
+        return .MonthDayNano(col.MonthDayNano { months: p[0].to_i32(), days: p[1].to_i32(), nanos: p[2] })
+    }
+    .Int(std.num.parse_i64(w) ?? 0)
+}
+
+/// An argument's type and one value per row.
+fn read_arg(text: str) -> (col.DataType, Vec<col.Scalar>) fails { col.Error } {
+    let r: TextReader = TextReader.new(text)
+    let t: col.DataType = r.data_type()
+    let rows: Vec<col.Scalar> = []
+    while r.eat(124) { rows.push(col.Scalar.new(t.clone(), r.value(t)?)) }
+    (move t, move rows)
+}
+
+/// The rows as a column.
+fn read_column(text: str) -> col.Column fails { col.Error } {
+    let (t, rows): (col.DataType, Vec<col.Scalar>) = read_arg(text)?
+    let b: col.Builder = col.Builder.new(move t, rows.len())
+    for r in rows { b.push_scalar(r)? }
+    b.finish()
+}
+
+/// Row `i` the way DataFusion prints it.
+fn show_row(c: view col.Column, i: u64) -> str {
+    if c.is_null(i) { return "NULL" }
+    if as_lists(c.data) is .Some(l) {
+        let is_map: bool = c.data_type is .Map { .. }
+        let s: str = if is_map { "{" } else { "[" }
+        for k in l.offsets[i]..l.offsets[i + 1] {
+            if k > l.offsets[i] { s.push(", ") }
+            if is_map {
+                if l.items.view().data is .Struct(kv) { s.push("${show_row(kv[0], k)}: ${show_row(kv[1], k)}") }
+            } else {
+                s.push(show_row(l.items.view(), k))
+            }
+        }
+        s.push(if is_map { "}" } else { "]" })
+        return s
+    }
+    match c.value(i) {
+        .Bool(x) => "$x"
+        .Int(x) => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            if c.data_type is .Date32 {
+                let _ = cal.push_date32(mut b, x.to_i32())
+                return b.to_str() ?? ""
+            }
+            if c.data_type is .Timestamp { .. } {
+                let _ = cal.push_timestamp(mut b, x, 1_000_000_000, .None)
+                return b.to_str() ?? ""
+            }
+            "$x"
+        }
+        .UInt(x) => "$x"
+        .Float(x) => "$x"
+        .Str(x) => x.clone()
+        .Struct(vs) => {
+            let s: str = "{"
+            if c.data_type is .Struct { fields } {
+                if c.data is .Struct(kids) {
+                    for k in 0..fields.len() {
+                        if k > 0 { s.push(", ") }
+                        s.push("${fields[k].name}: ${show_row(kids[k], i)}")
+                    }
+                }
+            }
+            s.push("}")
+            s
+        }
+        _ => "?"
+    }
+}
+
+/// The result field of a call, from argument fields that need no coercion.
+/// (A result of a function pointer counts as borrowed from its arguments, hence the clones.)
+fn call_field(d: expr.ScalarDef, fields: Vec<col.Field>, move scalars: Vec<Option<col.Scalar>>) -> col.Field fails { expr.SqlError } {
+    let types: Vec<col.DataType> = [f.data_type.clone() for f in fields]
+    if d.coerce_types is .Some(f) {
+        match f(types) {
+            .Ok(ts) => { assert ts == types }
+            .Err(e) => { fail e.clone() }
+        }
+    }
+    if d.return_field is .Some(f) {
+        let a: expr.ReturnArgs = expr.ReturnArgs { fields: fields.clone(), scalars: move scalars }
+        match f(a) {
+            .Ok(x) => return x.clone()
+            .Err(e) => { fail e.clone() }
+        }
+    }
+    let .Some(f) = d.return_type else { fail expr.SqlError.Internal("no result type") }
+    match f(types) {
+        .Ok(t) => col.Field.new(d.name, t.clone(), true)
+        .Err(e) => { fail e.clone() }
+    }
+}
+
+/// Evaluate with constants where `is_column` is false. Every argument has one value, or as many as `n`.
+fn call_with(d: expr.ScalarDef, args: [(col.DataType, Vec<col.Scalar>)], is_column: [bool], n: u64) -> col.Column fails { expr.SqlError } {
+    let columns: Vec<col.Column> = []
+    let fields: Vec<col.Field> = []
+    let scalars: Vec<Option<col.Scalar>> = []
+    let data: Vec<col.Datum> = []
+    for k in 0..args.len() {
+        fields.push(col.Field.new("a$k", args[k].0.clone(), true))
+        if is_column[k] {
+            let b: col.Builder = col.Builder.new(args[k].0.clone(), n)
+            for i in 0..n { list_try(try b.push_scalar(args[k].1[i % args[k].1.len()]))? }
+            data.push(.Input(columns.len()))
+            columns.push(b.finish())
+            scalars.push(.None)
+        } else {
+            data.push(.Scalar(args[k].1[0].clone()))
+            scalars.push(.Some(args[k].1[0].clone()))
+        }
+    }
+    let field: col.Field = call_field(d, fields, move scalars)?
+    let config: expr.PlanConfig = expr.PlanConfig {}
+    let a: EvalArgs = EvalArgs {
+        args: [x.arg(columns) for x in data], rows: n, arg_fields: fields, return_field: field, config
+    }
+    match eval_scalar(d, a)? {
+        .Scalar(s) => {
+            assert s.data_type == field.data_type
+            list_try(try s.to_column(n))?
+        }
+        .Column(c) => {
+            assert c.len == n
+            assert c.data_type == field.data_type
+            c
+        }
+        .Input(i) => columns[i].clone()
+    }
+}
+
+/// Call a function by name; see the top of the file.
+fn call(name: str, args: [str]) -> str {
+    let e: expr.SqlError = expr.SqlError.Internal("")
+    try { return call_checked(name, args)? } catch { x => { e = x } }
+    "$e"
+}
+
+fn call_checked(name: str, texts: [str]) -> str fails { expr.SqlError } {
+    let r: expr.Registry = registry()
+    let .Some(f) = r.scalar(name) else { fail expr.SqlError.Internal("no function $name") }
+    let d: view expr.ScalarDef = r.scalar_def(f)
+    let args: Vec<(col.DataType, Vec<col.Scalar>)> = []
+    let n: u64 = 1
+    for t in texts {
+        let a: (col.DataType, Vec<col.Scalar>) = list_try(try read_arg(t))?
+        n = std.num.max(n, a.1.len())
+        args.push(move a)
+    }
+    let shown: str = ""
+    if n > 1 || args.len() == 0 {
+        let many: Vec<bool> = [a.1.len() > 1 for a in args]
+        let c: col.Column = call_with(d, args, many, n)?
+        for i in 0..n {
+            if i > 0 { shown.push(" | ") }
+            shown.push(show_row(c, i))
+        }
+        return shown
+    }
+    let none: Vec<bool> = Vec.filled(args.len(), false)
+    let one: col.Column = call_with(d, args, none, 1)?
+    shown = show_row(one, 0)
+    // Every mix of columns and constants.
+    for mask in 1u64..1u64 << args.len() {
+        let some: Vec<bool> = [(mask >> k) & 1 == 1 for k in 0..args.len()]
+        let c: col.Column = call_with(d, args, some, 3)?
+        for i in 0u64..3 {
+            let s: str = show_row(c, i)
+            if s != shown { return "$shown as constants, but $s with columns $mask" }
+        }
+    }
+    shown
+}
+
+/// The result type for these argument types.
+fn call_type(name: str, args: [str]) -> str {
+    let e: expr.SqlError = expr.SqlError.Internal("")
+    let r: expr.Registry = registry()
+    let .Some(f) = r.scalar(name) else { return "no function $name" }
+    let d: view expr.ScalarDef = r.scalar_def(f)
+    let fields: Vec<col.Field> = []
+    for a in args {
+        let t: TextReader = TextReader.new(a)
+        fields.push(col.Field.new("a", t.data_type(), true))
+    }
+    let scalars: Vec<Option<col.Scalar>> = []
+    for _a in args { scalars.push(.None) }
+    try { return "${call_field(d, fields, move scalars)?.data_type}" } catch { x => { e = x } }
+    "$e"
+}
+
+/// What `coerce_types` makes of these types.
+fn call_coerce(name: str, args: [str]) -> str {
+    let r: expr.Registry = registry()
+    let .Some(f) = r.scalar(name) else { return "no function $name" }
+    let d: view expr.ScalarDef = r.scalar_def(f)
+    let .Some(hook) = d.coerce_types else { return "no hook" }
+    let types: Vec<col.DataType> = []
+    for a in args {
+        let t: TextReader = TextReader.new(a)
+        types.push(t.data_type())
+    }
+    match hook(types) {
+        .Ok(ts) => {
+            let s: str = ""
+            for i in 0..ts.len() {
+                if i > 0 { s.push("; ") }
+                s.push("${ts[i]}")
+            }
+            s
+        }
+        .Err(e) => "$e"
+    }
+}

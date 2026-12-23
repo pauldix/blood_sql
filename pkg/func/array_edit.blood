@@ -1,0 +1,342 @@
+/// List kernels that choose, add, drop or replace items: element, slice, append, concat, remove and so on.
+namespace func
+
+/// The items as they are, for lists of a type without items of its own.
+fn array_items_type(data_type: col.DataType) -> col.DataType {
+    match data_type.item() {
+        .Some(f) => f.view().data_type.clone()
+        .None => .Null
+    }
+}
+
+/// `index` must fit the offsets of the list type, as it does in Arrow.
+fn array_check_index(name: str, data_type: col.DataType, index: i64) fails { expr.SqlError } {
+    let wide: bool = data_type is .LargeList { .. } | .LargeListView { .. }
+    if !wide && (index > 2147483647 || index < -2147483648) {
+        fail expr.SqlError.Execution("$name got invalid index: $index")
+    }
+}
+
+/// `array[index]`, counting from 1, or from the end for negative numbers.
+fn array_element(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let index: [i64] = int_arg(args[1])?
+    let valid: col.Bits = list_all_valid(args, n)
+    let rows: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let row: u32 = col.NULL_ROW
+        if valid.get(i) {
+            let x: i64 = index[i * args[1].step]
+            array_check_index("array_element", l.col.data_type, x)?
+            let len: i64 = l.len(i).to_i64()
+            let k: i64 = if x < 0 { x + len } else { x - 1 }
+            if k >= 0 && k < len { row = (l.start(i) + k.to_u64()).to_u32() }
+        }
+        rows.push(row)
+    }
+    retype(l.items.take_or_null(rows), data_type)
+}
+
+/// The zero-based first and last item that `array_slice` selects from a list of `len` items.
+fn slice_bounds(len: i64, from: i64, to: i64) -> Option<(i64, i64)> {
+    let first: i64 = if from >= 0 { std.num.max(from - 1, 0) } else if from < -len { 0 } else { from + len }
+    let last: i64 = if to < 0 { to + len } else { std.num.min(to - 1, len - 1) }
+    if first >= len || last < 0 { .None } else { .Some((first, last)) }
+}
+
+/// `array[from:to:stride]`
+fn array_slice(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let from: [i64] = int_arg(args[1])?
+    let to: [i64] = int_arg(args[2])?
+    let valid: col.Bits = list_all_valid(args, n)
+    let out: ListRows = ListRows.new(n, 0)
+    for i in 0..n {
+        if !valid.get(i) {
+            out.end_null()
+            continue
+        }
+        let (a, b): (i64, i64) = (from[i * args[1].step], to[i * args[2].step])
+        let len: i64 = l.len(i).to_i64()
+        if len > 0 {
+            array_check_index("array_slice", data_type, a)?
+            array_check_index("array_slice", data_type, b)?
+            let stride: i64 = 1
+            if args.len() > 3 { stride = int_arg(args[3])?[i * args[3].step] }
+            if slice_bounds(len, a, b) is .Some(range) {
+                if stride == 0 { fail expr.SqlError.Execution("array_slice got invalid stride: 0, it cannot be 0") }
+                add_slice(mut out, l.start(i), range.0, range.1, stride)
+            }
+        }
+        out.end_list()
+    }
+    out.finish(data_type, l.items)
+}
+
+priv fn add_slice(mut out: ListRows, base: u64, first: i64, last: i64, stride: i64) {
+    if stride == 1 {
+        if first <= last { out.add_range(base + first.to_u64(), base + last.to_u64() + 1) }
+        return
+    }
+    if (first < last && stride < 0) || (first > last && stride > 0) { return }
+    // Strides longer than the list select one item, whatever their size.
+    let span: i64 = std.num.max(last - first, first - last) + 1
+    let step: i64 = std.num.max(std.num.min(stride, span), -span)
+    let k: i64 = first
+    while (step > 0 && k <= last) || (step < 0 && k >= last) {
+        out.rows.push((base + k.to_u64()).to_u32())
+        k += step
+    }
+}
+
+/// The lists without their first (`front`) or last item.
+fn array_pop(args: [ColArg], n: u64, data_type: col.DataType, front: bool) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let out: ListRows = ListRows.new(n, l.items.len)
+    for i in 0..n {
+        if l.is_null(i) {
+            out.end_null()
+            continue
+        }
+        let (a, b): (u64, u64) = (l.start(i), l.end(i))
+        if a < b {
+            if front { out.add_range(a + 1, b) } else { out.add_range(a, b - 1) }
+        }
+        out.end_list()
+    }
+    out.finish(data_type, l.items)
+}
+
+/// The first item that is not null.
+fn array_any_value(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let rows: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let row: u32 = col.NULL_ROW
+        if !l.is_null(i) {
+            for k in l.start(i)..l.end(i) {
+                if l.items.is_valid(k) {
+                    row = k.to_u32()
+                    break
+                }
+            }
+        }
+        rows.push(row)
+    }
+    retype(l.items.take_or_null(rows), data_type)
+}
+
+/// The items from last to first.
+fn array_reverse(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let out: ListRows = ListRows.new(n, l.items.len)
+    for i in 0..n {
+        if l.is_null(i) {
+            out.end_null()
+            continue
+        }
+        let (a, b): (u64, u64) = (l.start(i), l.end(i))
+        for k in 0..b - a { out.rows.push((b - 1 - k).to_u32()) }
+        out.end_list()
+    }
+    out.finish(data_type, l.items)
+}
+
+/// The items that are not null.
+fn array_compact(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let out: ListRows = ListRows.new(n, l.items.len)
+    for i in 0..n {
+        if l.is_null(i) {
+            out.end_null()
+            continue
+        }
+        for k in l.start(i)..l.end(i) { if l.items.is_valid(k) { out.rows.push(k.to_u32()) } }
+        out.end_list()
+    }
+    out.finish(data_type, l.items)
+}
+
+/// One level of nesting less. Lists that are not nested stay as they are.
+fn array_flatten(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    if !(as_lists(l.items.data) is .Some(_)) || l.items.data_type is .Map { .. } {
+        return retype(list_expand(args[0], n), data_type)
+    }
+    let inner: ListArg = list_arg(ColArg { col: l.items, step: 1 })?
+    let offsets: Vec<u64> = Vec.with_capacity(n + 1)
+    let out: ListRows = ListRows.new(n, inner.items.len)
+    if args[0].step == 1 {
+        // Only the outer offsets change.
+        for i in 0..=n { offsets.push(inner.offsets[l.offsets[i]]) }
+        return list_column(data_type, move offsets, l.col.nulls.clone(), inner.items.to_owned())
+    }
+    for i in 0..n {
+        if l.is_null(i) {
+            out.end_null()
+            continue
+        }
+        out.add_range(inner.offsets[l.start(i)], inner.offsets[l.end(i)])
+        out.end_list()
+    }
+    out.finish(data_type, inner.items)
+}
+
+/// The argument with `n` rows.
+fn list_expand(a: ColArg, n: u64) -> col.Column {
+    if a.step == 1 { return a.col.to_owned() }
+    let rows: Vec<u32> = Vec.filled(n, 0)
+    a.col.take(rows)
+}
+
+/// Lists with one more item at the end or at the front. A null list counts as empty.
+fn array_push(list: ColArg, element: ColArg, n: u64, data_type: col.DataType, front: bool) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(list)?
+    let parts: Vec<view col.Column> = [l.items, element.col]
+    let all: col.Column = join_columns(array_items_type(data_type), parts)?
+    let base: u64 = l.items.len
+    let out: ListRows = ListRows.new(n, l.items.len + n)
+    for i in 0..n {
+        let new: u32 = (base + i * element.step).to_u32()
+        if front { out.rows.push(new) }
+        if !l.is_null(i) { out.add_range(l.start(i), l.end(i)) }
+        if !front { out.rows.push(new) }
+        out.end_list()
+    }
+    out.finish(data_type, all)
+}
+
+/// The items of several lists in one. Null lists count as empty, but the result is null when all are null.
+/// An argument with fewer dimensions than the result is an item of it.
+fn array_concat(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let depth: u64 = list_ndims(data_type)
+    let wrapped: Vec<col.Column> = []
+    for a in args {
+        let missing: u64 = depth - std.num.min(list_ndims(a.col.data_type), depth)
+        let c: col.Column = if missing > 0 { wrap_rows(a.col.to_owned()) } else { col.Column.new_null(.Null, 0) }
+        for _k in 1..std.num.max(missing, 1) { c = wrap_rows(move c) }
+        wrapped.push(move c)
+    }
+    concat_lists(args, wrapped, n, data_type)?
+}
+
+/// `array_concat`, with the arguments that had to be nested deeper in `wrapped`.
+fn concat_lists(args: [ColArg], wrapped: [col.Column], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    // Kept in a vector because a `ListArg` borrows from the `ColArg` it is made from.
+    let used: Vec<ColArg> = []
+    for k in 0..args.len() {
+        let a: ColArg = wrapped_or(wrapped[k], args[k])
+        used.push(a)
+    }
+    let lists: Vec<ListArg> = []
+    for k in 0..args.len() {
+        let l: ListArg = list_arg(used[k])?
+        lists.push(l)
+    }
+    let parts: Vec<view col.Column> = []
+    let bases: Vec<u64> = []
+    let total: u64 = 0
+    for l in lists {
+        let items: view col.Column = l.items
+        parts.push(items)
+        bases.push(total)
+        total += l.items.len
+    }
+    let all: col.Column = join_columns(array_items_type(data_type), parts)?
+    let out: ListRows = ListRows.new(n, total)
+    for i in 0..n {
+        let any: bool = false
+        for k in 0..lists.len() {
+            let l: ListArg = lists[k]
+            if l.is_null(i) { continue }
+            any = true
+            out.add_range(bases[k] + l.start(i), bases[k] + l.end(i))
+        }
+        if any { out.end_list() } else { out.end_null() }
+    }
+    out.finish(data_type, all)
+}
+
+/// The argument with its column replaced by `c`, unless `c` is a placeholder without a type.
+fn wrapped_or(c: view col.Column, a: ColArg) -> ColArg from { c, a } {
+    if c.data_type is .Null { a } else { ColArg { col: c, step: a.step } }
+}
+
+/// Every row as a list of that one row. Null rows give null lists.
+fn wrap_rows(move c: col.Column) -> col.Column {
+    let offsets: Vec<u64> = Vec.with_capacity(c.len + 1)
+    offsets.push(0)
+    let (rows, valid): (Vec<u32>, Option<col.Bits>) = ([], c.nulls.clone())
+    for i in 0..c.len {
+        if !c.is_null(i) { rows.push(i.to_u32()) }
+        offsets.push(rows.len())
+    }
+    let items: col.Column = if rows.len() == c.len { c } else { c.take(rows) }
+    let t: col.DataType = col.DataType.list_of(items.data_type.clone())
+    list_column(t, move offsets, move valid, move items)
+}
+
+/// How deeply lists are nested in the type.
+fn list_ndims(data_type: col.DataType) -> u64 {
+    if data_type is .Map { .. } { return 0 }
+    match data_type.item() {
+        .Some(f) => 1 + list_ndims(f.view().data_type)
+        .None => 0
+    }
+}
+
+/// `element` repeated `count` times.
+fn array_repeat(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let counts: [i64] = int_arg(args[1])?
+    let total: u64 = 0
+    for i in 0..n {
+        if args[1].is_null(i) { continue }
+        total += std.num.max(counts[i * args[1].step], 0).to_u64()
+        if total > 2147483647 { fail expr.SqlError.Execution("array_repeat: requested length exceeds maximum array size") }
+    }
+    let out: ListRows = ListRows.new(n, total)
+    for i in 0..n {
+        if args[1].is_null(i) {
+            out.end_null()
+            continue
+        }
+        let row: u32 = (i * args[0].step).to_u32()
+        for _k in 0..std.num.max(counts[i * args[1].step], 0) { out.rows.push(row) }
+        out.end_list()
+    }
+    out.finish(data_type, args[0].col)
+}
+
+/// The lists cut or padded to a length. New items are null, or the third argument.
+fn array_resize(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(args[0])?
+    let sizes: [i64] = int_arg(args[1])?
+    let base: u64 = l.items.len
+    let total: u64 = 0
+    for i in 0..n {
+        if l.is_null(i) || args[1].is_null(i) { continue }
+        let size: i64 = sizes[i * args[1].step]
+        if size < 0 { fail expr.SqlError.Execution("array_resize: size must not be negative, got $size") }
+        total += size.to_u64()
+        if total > 2147483647 {
+            fail expr.SqlError.Execution("array_resize: resulting array of $total elements exceeds the maximum array size")
+        }
+    }
+    let out: ListRows = ListRows.new(n, total)
+    for i in 0..n {
+        if l.is_null(i) || args[1].is_null(i) {
+            out.end_null()
+            continue
+        }
+        let size: u64 = sizes[i * args[1].step].to_u64()
+        let len: u64 = l.len(i)
+        out.add_range(l.start(i), l.start(i) + std.num.min(size, len))
+        let fill: u32 = if args.len() > 2 { (base + i * args[2].step).to_u32() } else { col.NULL_ROW }
+        for _k in len..std.num.max(size, len) { out.rows.push(fill) }
+        out.end_list()
+    }
+    if args.len() < 3 { return out.finish(data_type, l.items) }
+    let parts: Vec<view col.Column> = [l.items, args[2].col]
+    let all: col.Column = join_columns(array_items_type(data_type), parts)?
+    out.finish(data_type, all)
+}

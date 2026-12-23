@@ -1,0 +1,256 @@
+/// Lists of numbers as vectors: sums, products, distances and element-wise arithmetic, all on `Float64`.
+namespace func
+
+/// Lists of floats.
+@derive(Copy)
+struct VectorArg {
+    pub lists: ListArg
+    pub values: [f64]
+}
+
+fn vector_arg(a: ColArg) -> VectorArg fails { expr.SqlError } {
+    let l: ListArg = list_arg(a)?
+    let .Some(v) = as_floats(l.items.data) else { fail wrong_layout("a list of Float64", a) }
+    VectorArg { lists: l, values: v }
+}
+
+/// Row `i`, whatever its nulls.
+@inline
+fn VectorArg.row(a: VectorArg, i: u64) -> [f64] { a.values[a.lists.start(i)..a.lists.end(i)] }
+
+/// Whether row `i` is a list without null items.
+fn VectorArg.is_full(a: VectorArg, i: u64) -> bool {
+    if a.lists.is_null(i) { return false }
+    if a.lists.items.nulls is .Some(b) {
+        for k in a.lists.start(i)..a.lists.end(i) { if !b.get(k) { return false } }
+    }
+    true
+}
+
+fn float_column(move values: Vec<f64>, move valid: col.Bits) -> col.Column {
+    col.Column.new(.Float64, .Some(move valid), .F64(move values))
+}
+
+/// What `array_reduce` does with the items.
+@derive(Copy, Eq)
+enum ArrayReduce { Sum, Avg, Product }
+
+/// The sum, mean or product of the items that are not null, or null when there are none.
+fn array_reduce(op: ArrayReduce, args: [ColArg], n: u64) -> col.Column fails { expr.SqlError } {
+    let v: VectorArg = vector_arg(args[0])?
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let valid: col.Bits = col.Bits.filled(n, false)
+    for i in 0..n {
+        if v.lists.is_null(i) { continue }
+        let count: u64 = 0
+        let acc: f64 = if op == .Product { 1.0 } else { 0.0 }
+        for k in v.lists.start(i)..v.lists.end(i) {
+            if v.lists.items.is_null(k) { continue }
+            count += 1
+            if op == .Product { acc *= v.values[k] } else { acc += v.values[k] }
+        }
+        if count > 0 {
+            valid.set(i, true)
+            out[i] = if op == .Avg { acc / count.to_f64() } else { acc }
+        }
+    }
+    float_column(move out, move valid)
+}
+
+/// The sums or differences of two lists' items. A null item gives a null item.
+fn array_add(name: str, args: [ColArg], n: u64, data_type: col.DataType, subtract: bool) -> col.Column fails { expr.SqlError } {
+    let a: VectorArg = vector_arg(args[0])?
+    let b: VectorArg = vector_arg(args[1])?
+    let valid: col.Bits = list_all_valid(args, n)
+    let offsets: Vec<u64> = Vec.filled(n + 1, 0)
+    let total: u64 = 0
+    for i in 0..n {
+        if valid.get(i) {
+            let (x, y): (u64, u64) = (a.lists.len(i), b.lists.len(i))
+            if x != y {
+                fail expr.SqlError.Execution("$name requires both list inputs to have the same length per row, got $x and $y at row $i")
+            }
+            total += x
+        }
+        offsets[i + 1] = total
+    }
+    let values: Vec<f64> = Vec.filled(total, 0.0)
+    let item_valid: col.Bits = col.Bits.filled(total, true)
+    let has_nulls: bool = a.lists.items.nulls.is_some() || b.lists.items.nulls.is_some()
+    for i in 0..n {
+        if !valid.get(i) { continue }
+        let (x, y): ([f64], [f64]) = (a.row(i), b.row(i))
+        let out: [f64] = values.slice_mut(offsets[i], offsets[i + 1])
+        if subtract {
+            for k in 0..x.len() { out[k] = x[k] - y[k] }
+        } else {
+            for k in 0..x.len() { out[k] = x[k] + y[k] }
+        }
+        if has_nulls {
+            for k in 0..x.len() {
+                if a.lists.items.is_null(a.lists.start(i) + k) || b.lists.items.is_null(b.lists.start(i) + k) {
+                    item_valid.set(offsets[i] + k, false)
+                }
+            }
+        }
+    }
+    list_column(data_type, move offsets, .Some(move valid), float_column(move values, move item_valid))
+}
+
+/// Every item times the second argument.
+fn array_scale(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let a: VectorArg = vector_arg(args[0])?
+    let .Some(factors) = as_floats(args[1].col.data) else { fail wrong_layout("Float64", args[1]) }
+    let valid: col.Bits = list_all_valid(args, n)
+    let offsets: Vec<u64> = Vec.with_capacity(n + 1)
+    offsets.push(0)
+    let values: Vec<f64> = []
+    let item_valid: col.Bits = col.Bits.filled(0, true)
+    for i in 0..n {
+        if valid.get(i) {
+            let f: f64 = factors[i * args[1].step]
+            for k in a.lists.start(i)..a.lists.end(i) {
+                values.push(a.values[k] * f)
+                item_valid.push(a.lists.items.is_valid(k))
+            }
+        }
+        offsets.push(values.len())
+    }
+    list_column(data_type, move offsets, .Some(move valid), float_column(move values, move item_valid))
+}
+
+// Squares of very large or small numbers leave the range of f64. Such vectors are first multiplied by a power
+// of two that brings the largest item near 1.
+
+const SMALLEST_NORMAL: f64 = 2.2250738585072014e-308
+
+/// Whether a sum of `len` squares may have lost its precision.
+fn needs_norm_scale(sum: f64, len: u64) -> bool {
+    !(sum >= 1024.0 * len.to_f64() * SMALLEST_NORMAL && sum < std.f64.INFINITY)
+}
+
+/// The power of two to multiply the items by. `.None` when they are all zero or one is not finite.
+fn norm_scale(values: [f64]) -> Option<f64> {
+    let max: f64 = 0.0
+    for v in values {
+        let a: f64 = v.abs()
+        if a > max { max = a }
+    }
+    if max == 0.0 || !(max < std.f64.INFINITY) { return .None }
+    let exponent: i64 = std.num.max((max.to_bits() >> 52).to_i64() - 1023, -1022)
+    // `2^-exponent`; for the smallest exponents it is itself subnormal.
+    if exponent <= 1022 {
+        return .Some(std.f64.from_bits((1023 - exponent).to_u64() << 52))
+    }
+    .Some(std.f64.from_bits(1u64 << 51))
+}
+
+fn squares(values: [f64], scale: f64) -> f64 {
+    let sum: f64 = 0.0
+    for v in values {
+        let x: f64 = v * scale
+        sum += x * x
+    }
+    sum
+}
+
+/// The vectors divided by their length. Null for a vector of length zero or with a null item.
+fn array_normalize(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let a: VectorArg = vector_arg(args[0])?
+    let offsets: Vec<u64> = Vec.with_capacity(n + 1)
+    offsets.push(0)
+    let values: Vec<f64> = []
+    let valid: col.Bits = col.Bits.filled(n, false)
+    for i in 0..n {
+        if a.is_full(i) {
+            let x: [f64] = a.row(i)
+            let sum: f64 = squares(x, 1.0)
+            let scale: f64 = 1.0
+            if needs_norm_scale(sum, x.len()) {
+                scale = norm_scale(x) ?? 1.0
+                sum = squares(x, scale)
+            }
+            // An empty vector stays empty.
+            if x.len() == 0 || sum != 0.0 {
+                valid.set(i, true)
+                let length: f64 = sum.sqrt()
+                for v in x { values.push(v * scale / length) }
+            }
+        }
+        offsets.push(values.len())
+    }
+    let items: col.Column = col.Column.new(.Float64, .None, .F64(move values))
+    list_column(data_type, move offsets, .Some(move valid), move items)
+}
+
+/// What `vector_pair` computes.
+@derive(Copy, Eq)
+enum VectorPair { InnerProduct, Cosine, Distance }
+
+/// One number per pair of vectors. Null when a vector is null or has a null item.
+fn vector_pair(op: VectorPair, args: [ColArg], n: u64) -> col.Column fails { expr.SqlError } {
+    let a: VectorArg = vector_arg(args[0])?
+    let b: VectorArg = vector_arg(args[1])?
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let valid: col.Bits = col.Bits.filled(n, false)
+    for i in 0..n {
+        if a.lists.is_null(i) || b.lists.is_null(i) { continue }
+        let (x, y): ([f64], [f64]) = (a.row(i), b.row(i))
+        // `array_distance` looks at the items first, the others at the lengths.
+        let full: bool = a.is_full(i) && b.is_full(i)
+        if x.len() != y.len() && (full || op != .Distance) {
+            let (p, q): (u64, u64) = (x.len(), y.len())
+            fail match op {
+                .Distance => expr.SqlError.Execution("Both arrays must have the same length")
+                .Cosine => expr.SqlError.Execution("cosine_distance requires both list inputs to have the same length, got $p and $q")
+                .InnerProduct => expr.SqlError.Execution("inner_product requires both list inputs to have the same length, got $p and $q")
+            }
+        }
+        if !full { continue }
+        let r: Option<f64> = match op {
+            .InnerProduct => .Some(dot(x, y, 1.0, 1.0))
+            .Cosine => cosine_distance(x, y)
+            .Distance => .Some(euclidean_distance(x, y))
+        }
+        if r is .Some(d) {
+            out[i] = d
+            valid.set(i, true)
+        }
+    }
+    float_column(move out, move valid)
+}
+
+fn dot(x: [f64], y: [f64], sx: f64, sy: f64) -> f64 {
+    let sum: f64 = 0.0
+    for k in 0..x.len() { sum += (x[k] * sx) * (y[k] * sy) }
+    sum
+}
+
+fn cosine_distance(x: [f64], y: [f64]) -> Option<f64> {
+    let (d, xx, yy): (f64, f64, f64) = (dot(x, y, 1.0, 1.0), squares(x, 1.0), squares(y, 1.0))
+    let overflow: bool = !(d.abs() < std.f64.INFINITY)
+    let sx: Option<f64> = if overflow || needs_norm_scale(xx, x.len()) { norm_scale(x) } else { .None }
+    let sy: Option<f64> = if overflow || needs_norm_scale(yy, y.len()) { norm_scale(y) } else { .None }
+    if sx.is_some() || sy.is_some() {
+        let (p, q): (f64, f64) = (sx ?? 1.0, sy ?? 1.0)
+        d = dot(x, y, p, q)
+        xx = squares(x, p)
+        yy = squares(y, q)
+    }
+    if xx == 0.0 || yy == 0.0 { return .None }
+    .Some(clamp(1.0 - clamp(d / (xx.sqrt() * yy.sqrt()), -1.0, 1.0), 0.0, 2.0))
+}
+
+/// `x` within the bounds. NaN stays NaN.
+fn clamp(x: f64, low: f64, high: f64) -> f64 { if x < low { low } else if x > high { high } else { x } }
+
+fn euclidean_distance(x: [f64], y: [f64]) -> f64 {
+    let diffs: Vec<f64> = Vec.filled(x.len(), 0.0)
+    for k in 0..x.len() { diffs[k] = x[k] - y[k] }
+    let sum: f64 = squares(diffs, 1.0)
+    if !needs_norm_scale(sum, x.len()) { return sum.sqrt() }
+    match norm_scale(diffs) {
+        .Some(scale) => squares(diffs, scale).sqrt() / scale
+        .None => sum.sqrt()
+    }
+}
