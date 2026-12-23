@@ -1,108 +1,18 @@
-/// `UnnestExec`: lists to rows, structs to columns.
+/// `UnnestExec`: lists to rows, structs to columns. The kernel is `func.unnest_columns`.
 namespace exec
 
-/// The offsets of a list column.
-priv fn list_data(d: view col.ColumnData) -> Option<view col.ListData> from { d } {
-    match d {
-        .List(l) => .Some(l)
-        _ => .None
-    }
-}
-
-priv fn list_error(c: col.Column) -> expr.SqlError { .Execution("Invalid unnest datatype ${c.data_type}") }
-
-/// The output rows of a chunk. Lists are unnested a level at a time, deepest first; lists of one level go side
-/// by side, the shorter ones filled up with nulls.
+/// The output rows of a chunk.
 pub fn unnest_chunk(c: Chunk, spec: phys.Unnest, schema: col.Schema) -> col.Batch fails { expr.SqlError } {
-    let max: u64 = 0
-    for (_, depth) in spec.lists { max = std.num.max(max, depth) }
-    let n: u64 = c.len
-    let current: Vec<col.Column> = []
-    let done: Vec<col.Column> = [col.Column.new_null(.Null, 0) for _ in spec.lists]
-    let level: u64 = max
-    while level > 0 {
-        // The lists to unnest now.
-        let which: Vec<u64> = [k for k in 0..spec.lists.len() if spec.lists[k].1 >= level]
-        let columns: Vec<view col.Column> = []
-        for k in which {
-            let x: view col.Column = if spec.lists[k].1 > level { done[k] } else if level == max { c.col(spec.lists[k].0) } else { current[spec.lists[k].0] }
-            columns.push(x)
-        }
-        let lens: Vec<u64> = Vec.filled(n, 0u64)
-        for k in 0..columns.len() {
-            let x: view col.Column = columns[k]
-            if x.data_type is .Null {
-                if spec.preserve_nulls { for r in 0..n { lens[r] = std.num.max(lens[r], 1) } }
-                continue
-            }
-            let .Some(l) = list_data(x.data) else { fail list_error(x) }
-            for r in 0..n {
-                let len: u64 = if x.is_null(r) { if spec.preserve_nulls { 1 } else { 0 } } else { l.offsets[r + 1] - l.offsets[r] }
-                if len > lens[r] { lens[r] = len }
-            }
-        }
-        let repeat: Vec<u32> = []
-        for r in 0..n { for _ in 0..lens[r] { repeat.push(r.to_u32()) } }
-        if repeat.len() == 0 { return col.Batch { columns: [], len: 0 } }
-        let made: Vec<col.Column> = []
-        for k in 0..columns.len() {
-            let x: view col.Column = columns[k]
-            if x.data_type is .Null {
-                made.push(col.Column.new_null(.Null, repeat.len()))
-                continue
-            }
-            let .Some(l) = list_data(x.data) else { fail list_error(x) }
-            let at: Vec<u32> = Vec.with_capacity(repeat.len())
-            for r in 0..n {
-                let len: u64 = if x.is_null(r) { 0 } else { l.offsets[r + 1] - l.offsets[r] }
-                for j in 0..lens[r] { at.push(if j < len { (l.offsets[r] + j).to_u32() } else { col.NULL_ROW }) }
-            }
-            made.push(l.items.view().take_or_null(at))
-        }
-        // The other columns, and those that a lower level still needs, repeat.
-        let next: Vec<col.Column> = []
-        for i in 0..c.width() {
-            let mine: Vec<u64> = [k for k in 0..spec.lists.len() if spec.lists[k].0 == i]
-            let lower = false
-            for k in mine { if spec.lists[k].1 < level { lower = true } }
-            if mine.len() > 0 && !lower {
-                next.push(col.Column.new_null(.Null, 0))
-            } else {
-                next.push(if level == max { c.col(i).take(repeat) } else { current[i].take(repeat) })
-            }
-        }
-        let at: u64 = 0
-        for m in move made {
-            done[which[at]] = m
-            at += 1
-        }
-        current = move next
-        n = repeat.len()
-        level -= 1
-    }
-    let wide: Vec<col.Column> = []
+    let columns: Vec<view col.Column> = []
     for i in 0..c.width() {
-        let any = false
-        for k in 0..spec.lists.len() {
-            if spec.lists[k].0 != i { continue }
-            any = true
-            wide.push(std.mem.replace(mut done[k], col.Column.new_null(.Null, 0)))
-        }
-        if any { continue }
-        let x: col.Column = if max == 0 { c.col(i).to_owned() } else {
-            std.mem.replace(mut current[i], col.Column.new_null(.Null, 0))
-        }
-        if !spec.structs.contains(i) {
-            wide.push(x)
-            continue
-        }
-        let col.Column { nulls, data, data_type, .. } = move x
-        let .Struct(fields) = move data else { fail expr.SqlError.Internal("expecting column $i from input plan to be a struct, got $data_type") }
-        for f in move fields {
-            f.nulls = col.union_nulls(nulls, f.nulls)
-            wide.push(f)
-        }
+        let x: view col.Column = c.col(i)
+        columns.push(x)
     }
-    for i in 0..wide.len() { if i < schema.fields.len() { wide[i].data_type = schema.fields[i].data_type.clone() } }
-    col.Batch { columns: wide, len: n }
+    let nulls: func.UnnestNulls = if spec.preserve_nulls { .Preserve } else { .Drop }
+    let .Some(out) = func.unnest_columns(columns, c.len, spec.lists, spec.structs, nulls)? else {
+        return col.Batch { columns: [], len: 0 }
+    }
+    let n: u64 = if out.len() > 0 { out[0].len } else { 0 }
+    for i in 0..out.len() { if i < schema.fields.len() { out[i].data_type = schema.fields[i].data_type.clone() } }
+    col.Batch { columns: move out, len: n }
 }

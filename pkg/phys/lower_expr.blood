@@ -8,6 +8,8 @@ namespace phys
 pub struct Lowering {
     pub cx: view PlanContext
     pub subqueries: Vec<PhysicalPlan> = []
+    /// Parameters of the enclosing lambdas, outermost first.
+    lambda_params: Vec<str> = []
 }
 
 /// Lower one expression over rows with this schema.
@@ -97,7 +99,33 @@ pub fn Lowering.expr(mut l: Lowering, e: expr.Expr, s: expr.DFSchema) -> PhysExp
         }
         .Placeholder { id, .. } =>
             { fail expr.SqlError.Execution("Placeholder '$id' was not provided a value for execution.") }
-        .HigherOrderFn(_) | .Lambda { .. } | .LambdaVar { .. } => { fail expr.SqlError.NotImplemented("higher-order functions") }
+        .HigherOrderFn(f) => {
+            let args = l.exprs(e.args, s)?
+            l.lambda_call(f, move args)?
+        }
+        .Lambda { params } => {
+            let outer: u64 = l.lambda_params.len()
+            for p in params { l.lambda_params.push(p.clone()) }
+            let body = l.expr(e.args[0], s)?
+            l.lambda_params.truncate(outer)
+            let t = body.data_type.clone()
+            let nullable = body.nullable
+            PhysExpr { kind: .Lambda { params: params.clone() }, args: [body], data_type: t, nullable }
+        }
+        .LambdaVar { name, field } => {
+            let .Some(f) = field else { fail expr.SqlError.Plan("Lambda variable $name has no type") }
+            // The innermost parameter of that name.
+            let k: u64 = l.lambda_params.len()
+            while k > 0 && l.lambda_params[k - 1] != name { k -= 1 }
+            if k == 0 { fail expr.SqlError.Internal("lambda variable $name is outside of its lambda") }
+            let depth: u64 = l.lambda_params.len() - k
+            let x: view col.Field = f.view()
+            PhysExpr {
+                kind: .LambdaVar { name: name.clone(), index: s.schema.fields.len() + k - 1, depth }
+                data_type: x.data_type.clone()
+                nullable: x.nullable
+            }
+        }
         _ => { fail expr.SqlError.NotImplemented("Physical plan does not support logical expression $e") }
     }
 }
@@ -161,4 +189,27 @@ pub fn Lowering.call(l: Lowering, f: expr.FuncRef, move args: Vec<PhysExpr>) -> 
     let t = field.data_type.clone()
     let nullable = field.nullable
     PhysExpr { kind: .ScalarFn { func: f.clone(), code: FnCode { family: d.family, code: d.code }, field: Box.new(field), arg_fields }, args, data_type: t, nullable }
+}
+
+/// A call of a function with lambdas.
+priv fn Lowering.lambda_call(l: Lowering, f: expr.FuncRef, move args: Vec<PhysExpr>) -> PhysExpr fails { expr.SqlError } {
+    let d: view expr.HigherOrderDef = l.cx.registry.higher_order_def(f)
+    let items: Vec<expr.ValueOrLambda> = []
+    for a in args {
+        if a.kind is .Lambda { .. } {
+            items.push(.Lambda(.Some(col.Field.new("", a.data_type.clone(), a.nullable))))
+        } else {
+            items.push(.Value(arg_field(a)))
+        }
+    }
+    let h = d.return_field
+    let field: col.Field = h(items).clone()?
+    let t = field.data_type.clone()
+    let nullable = field.nullable
+    PhysExpr {
+        kind: .HigherOrderFn { func: f.clone(), code: FnCode { family: d.family, code: d.code }, field: Box.new(field) }
+        args
+        data_type: t
+        nullable
+    }
 }

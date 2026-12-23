@@ -1,0 +1,93 @@
+/// Functions with lambdas, `UNNEST` and table functions, through the physical planner.
+namespace exec
+
+test "lambdas read columns and the parameters of enclosing lambdas" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_lambdas()? }
+}
+
+test "UNNEST and generate_series as plan nodes" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_unnest_and_series()? }
+}
+
+priv fn column_ref(name: str) -> expr.Expr { expr.Expr.column(expr.Column { relation: .None, name: name.clone() }) }
+
+priv fn param(name: str) -> expr.Expr {
+    expr.Expr { kind: .LambdaVar { name: name.clone(), field: .Some(Box.new(col.Field.new(name, .Int64, true))) } }
+}
+
+priv fn lambda(name: str, move body: expr.Expr) -> expr.Expr { expr.Expr { kind: .Lambda { params: [name.clone()] }, args: [body] } }
+
+priv fn higher(r: expr.Registry, name: str, move list: expr.Expr, move f: expr.Expr) -> expr.Expr {
+    expr.Expr { kind: .HigherOrderFn(r.higher_order_fn(name) ?? expr.FuncRef { id: 0, name: "" }), args: [list, f] }
+}
+
+priv fn pair_of(r: expr.Registry, move a: expr.Expr, move b: expr.Expr) -> expr.Expr {
+    expr.Expr.call(r.scalar("make_array") ?? expr.FuncRef { id: 0, name: "" }, [a, b])
+}
+
+/// The column that `e` gives over the rows (1, 10), (2, 20), (null, 30) of `k` and `v`.
+priv fn project_text(move e: expr.Expr) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let tables = phys.Tables { items: [] }
+    let rows: Vec<Vec<expr.Expr>> = [
+        [expr.Expr.int(1), expr.Expr.int(10)], [expr.Expr.int(2), expr.Expr.int(20)], [expr.Expr.null(.Int64), expr.Expr.int(30)],
+    ]
+    let kv = expr.DFSchema.from_schema(schema_of(["k", "v"], .Int64), .None)
+    let input = expr.LogicalPlan { node: .Values { rows }, own_schema: kv.clone() }
+    let f = e.to_field(kv, registry)?
+    let s = expr.DFSchema.from_schema(col.Schema { fields: [f] }, .None)
+    let p = phys.plan(expr.LogicalPlan { node: .Projection { exprs: [e] }, inputs: [input], own_schema: s },
+        phys.PlanContext { registry, config, options, tables })?
+    let out = run_test(p, MemTable { schema: schema_of([], .Int64), partitions: [] })?
+    let show = col.Formatter.new(col.FormatOptions.new())
+    let texts: Vec<str> = [show.text(out.columns[0], i) for i in 0..out.len]
+    std.text.join(texts, " ")
+}
+
+priv fn check_lambdas() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let r = func.registry()
+    let kv = pair_of(r, column_ref("k"), column_ref("v"))
+    let sum = expr.Expr.binary(param("x"), .Plus, column_ref("v"))
+    assert project_text(higher(r, "list_transform", kv.clone(), lambda("x", sum)))? == "[11, 20] [22, 40] [NULL, 60]"
+    // The inner lambda reads `k` and hides nothing.
+    let above = expr.Expr.binary(expr.Expr.binary(param("y"), .Plus, column_ref("k")), .Gt, expr.Expr.int(21))
+    let inner = higher(r, "any_match", pair_of(r, param("x"), column_ref("v")), lambda("y", above))
+    assert project_text(higher(r, "array_transform", kv.clone(), lambda("x", inner)))? == "[false, false] [true, true] [NULL, NULL]"
+    // The inner lambda reads the outer parameter.
+    let same = expr.Expr.binary(param("y"), .Eq, param("x"))
+    let kept = higher(r, "array_filter", kv.clone(), lambda("y", same))
+    assert project_text(higher(r, "array_transform", kv.clone(), lambda("x", kept)))? == "[[1], [10]] [[2], [20]] [[], [30]]"
+    // An inner parameter hides an outer one of the same name.
+    let hidden = higher(r, "array_first", pair_of(r, param("x"), column_ref("v")), lambda("x", expr.Expr.binary(param("x"), .Gt, expr.Expr.int(5))))
+    assert project_text(higher(r, "array_transform", kv.clone(), lambda("x", hidden)))? == "[10, 10] [20, 20] [30, 30]"
+    // Constants only.
+    let one = pair_of(r, expr.Expr.int(1), expr.Expr.int(9))
+    let big = lambda("x", expr.Expr.binary(param("x"), .Gt, expr.Expr.int(5)))
+    assert project_text(higher(r, "array_filter", one, big))? == "[9] [9] [9]"
+}
+
+priv fn check_unnest_and_series() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let r = func.registry()
+    let none = MemTable { schema: schema_of([], .Int64), partitions: [] }
+    let f = r.table("generate_series") ?? expr.FuncRef { id: 0, name: "" }
+    let args: Vec<col.Scalar> = [col.Scalar { data_type: .Int64, value: .Int(x) } for x in [1i64, 9, 3]]
+    let series = phys.PhysicalPlan.new(
+        .Scan(.Function { func: f, args, projection: .Some([0]), fetch: .None }), [], schema_of(["value"], .Int64),
+    )
+    assert values_of(run_test(series.clone(), none)?.columns[0]) == [.Some(1), .Some(4), .Some(7)]
+    let list = col.Schema { fields: [col.Field.new("l", col.DataType.list_of(.Int64), true)] }
+    let item = phys.PhysExpr.lit(int_list([5, 6]))
+    let lists = phys.PhysicalPlan.new(.Projection([phys.NamedExpr { expr: item, name: "l" }]), [series], list)
+    let u = phys.PhysicalPlan.new(.Unnest(phys.Unnest { lists: [(0, 1)], structs: [] }), [lists], schema_of(["l"], .Int64))
+    assert values_of(run_test(u, none)?.columns[0]) == [.Some(5), .Some(6), .Some(5), .Some(6), .Some(5), .Some(6)]
+}
+
+priv fn int_list(v: [i64]) -> col.Scalar {
+    let items: Vec<i64> = [x for x in v]
+    let n: u64 = items.len()
+    let c = col.Column.new(col.DataType.list_of(.Int64), .None,
+        .List(col.ListData { offsets: [0, n], items: Box.new(col.Column.new(.Int64, .None, .I64(items))) }))
+    c.scalar(0)
+}
