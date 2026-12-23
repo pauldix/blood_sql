@@ -1,0 +1,264 @@
+/// The session's options: `datafusion.*`, their values, and `SET`, `RESET` and `SHOW`.
+namespace engine
+
+/// One option as `SHOW` lists it. A missing value is shown as `NULL`.
+pub struct ConfigEntry { pub key: str, pub value: Option<str>, pub description: str }
+
+/// All options of a session. Values are kept as the texts that `SHOW` prints.
+pub struct Config {
+    /// Parallel to `SESSION_OPTIONS`.
+    priv values: Vec<Option<str>>
+    priv index: Map<str, u64>
+    /// `datafusion.runtime.*`
+    pub runtime: RuntimeConfig
+    /// What `target_partitions = 0` means.
+    priv cpus: u64
+}
+
+const DYNAMIC_FILTERS: [str; 4] = [
+    "optimizer.enable_dynamic_filter_pushdown"
+    "optimizer.enable_topk_dynamic_filter_pushdown"
+    "optimizer.enable_join_dynamic_filter_pushdown"
+    "optimizer.enable_aggregate_dynamic_filter_pushdown"
+]
+
+/// The defaults, on a machine with `cpus` processors.
+pub fn Config.new(cpus: u64) -> Config {
+    let c = Config { values: Vec.with_capacity(SESSION_OPTIONS.len()), index: Map.new(), runtime: RuntimeConfig.new(), cpus }
+    for i in 0..SESSION_OPTIONS.len() {
+        c.index.insert(SESSION_OPTIONS[i].key.clone(), i)
+        c.values.push(c.default_of(i))
+    }
+    c
+}
+
+priv fn Config.default_of(c: Config, i: u64) -> Option<str> {
+    if SESSION_OPTIONS[i].kind is .Parallelism { return .Some("${c.cpus}") }
+    SESSION_OPTIONS[i].default.clone()
+}
+
+/// The struct that DataFusion keeps the options of `group` in.
+priv fn group_struct(group: str) -> Option<str> {
+    for g in SESSION_GROUPS { if g.0 == group { return .Some(g.1.clone()) } }
+    .None
+}
+
+/// Where a key without `datafusion.` leads: an option and the rest of the key after it, or a whole group.
+enum Target { Option { index: u64, rest: str }, Group(str) }
+
+priv fn Config.locate(c: Config, key: str) -> Target fails { expr.SqlError } {
+    let group: str = ""
+    let struct_name: str = "ConfigOptions"
+    let rest: str = key.clone()
+    while true {
+        let dot = (try rest.find(".")).ok() ?? rest.len()
+        let head: str = rest[0..dot].clone()
+        let tail: str = if dot < rest.len() { rest[dot + 1..].clone() } else { "" }
+        let path = if group.is_empty() { head.clone() } else { "$group.$head" }
+        if group_struct(path) is .Some(name) {
+            if tail.is_empty() { return .Group(path) }
+            group = path
+            struct_name = name.clone()
+            rest = tail
+            continue
+        }
+        if c.index.lookup(path) is .Some(i) { return .Option { index: i, rest: tail } }
+        fail expr.SqlError.Configuration("Config value \"$head\" not found on $struct_name")
+    }
+    .Group(group)
+}
+
+/// How an option of this kind refuses a key that goes on after it, `.None` where that is ignored.
+priv fn nested_message(spec: view OptionSpec, resetting: bool) -> Option<str> {
+    let scalar: str = match spec.kind {
+        .NonZero => "batch_size is a scalar ConfigNonZeroUsize"
+        .MinTwo => "max_buffered_batches_per_output_file is a scalar ConfigMinTwoUsize"
+        .Percent => "default_filter_selectivity is a scalar ConfigFilterSelectivity"
+        .TimeZone => "is a scalar Option<ConfigTimeZone>"
+        .ParquetCompression => "parquet.compression is a scalar Option<DFParquetCompression>"
+        .ParquetEncoding => "parquet.encoding is a scalar Option<DFParquetEncoding>"
+        .ParquetStatistics => "parquet.statistics_enabled is a scalar Option<DFParquetStatistics>"
+        .Int96Unit => "parquet.coerce_int96 is a scalar Option<DFTimeUnit>"
+        _ => {
+            if !resetting { return .None }
+            match spec.kind {
+                .Str | .LowerStr => "is a scalar String"
+                .Bool => "is a scalar bool"
+                .Usize | .Parallelism => "is a scalar usize"
+                .U64 => "is a scalar u64"
+                .U32 => "is a scalar u32"
+                .I32 => "is a scalar i32"
+                .F64 => "is a scalar f64"
+                .RowGroupAssignment => "is a scalar RowGroupRangeAssignment"
+                _ => { return .None }
+            }
+        }
+    }
+    .Some("Config field $scalar and does not have nested field")
+}
+
+/// `SET key = value`.
+pub fn Config.set(mut c: Config, key: str, value: str) fails { expr.SqlError } {
+    if key.starts_with("datafusion.runtime.") {
+        c.runtime.set(key, value)?
+        return
+    }
+    let .Some(dot) = (try key.find(".")).ok() else {
+        fail expr.SqlError.Configuration("could not find config namespace for key \"$key\"")
+    }
+    let prefix: str = key[0..dot].clone()
+    if prefix != "datafusion" { fail expr.SqlError.Configuration("Could not find config namespace \"$prefix\"") }
+    let inner: str = key[dot + 1..].clone()
+    if inner == DYNAMIC_FILTERS[0] {
+        if value != "true" && value != "false" {
+            fail expr.SqlError.Configuration("Failed to parse '$value' as bool: provided string was not `true` or `false`")
+        }
+        for k in DYNAMIC_FILTERS { c.put(k, value) }
+        return
+    }
+    try { c.set_inner(inner, value)? } catch { e => { fail e.clone().context("Error setting config $key") } }
+}
+
+priv fn Config.put(mut c: Config, inner: str, value: str) {
+    if c.index.lookup(inner) is .Some(i) { c.values[i] = .Some(value.clone()) }
+}
+
+priv fn Config.set_inner(mut c: Config, inner: str, value: str) fails { expr.SqlError } {
+    match c.locate(inner)? {
+        .Group(g) => { fail expr.SqlError.Configuration("Config value \"\" not found on ${group_struct(g) ?? ""}") }
+        .Option { index, rest } => {
+            let spec: view OptionSpec = SESSION_OPTIONS[index]
+            if !rest.is_empty() && nested_message(spec, false) is .Some(m) {
+                fail expr.SqlError.Configuration("$m \"$rest\"")
+            }
+            let v = parse_option(spec.kind, value)?
+            if spec.kind is .Parallelism && v == "0" { v = "${c.cpus}" }
+            c.values[index] = .Some(v)
+        }
+    }
+}
+
+/// `RESET key`: back to the default. A key that names a group resets all of it.
+pub fn Config.reset(mut c: Config, key: str) fails { expr.SqlError } {
+    if key.starts_with("datafusion.runtime.") {
+        c.runtime.reset(key)?
+        return
+    }
+    let .Some(dot) = (try key.find(".")).ok() else {
+        fail expr.SqlError.Configuration("could not find config namespace for key \"$key\"")
+    }
+    let prefix: str = key[0..dot].clone()
+    if prefix != "datafusion" { fail expr.SqlError.Configuration("Could not find config namespace \"$prefix\"") }
+    let inner: str = key[dot + 1..].clone()
+    let .Some(d) = (try inner.find(".")).ok() else {
+        fail expr.SqlError.Configuration("could not find config field for key \"$key\"")
+    }
+    if d + 1 == inner.len() { fail expr.SqlError.Configuration("could not find config field for key \"$key\"") }
+    if inner == DYNAMIC_FILTERS[0] {
+        for i in 0..3 { c.put(DYNAMIC_FILTERS[i], "true") }
+        return
+    }
+    match c.locate(inner)? {
+        .Group(g) => {
+            for i in 0..SESSION_OPTIONS.len() {
+                if SESSION_OPTIONS[i].key.starts_with("$g.") { c.values[i] = c.default_of(i) }
+            }
+        }
+        .Option { index, rest } => {
+            if !rest.is_empty() && nested_message(SESSION_OPTIONS[index], true) is .Some(m) {
+                fail expr.SqlError.Configuration("$m \"$rest\"")
+            }
+            c.values[index] = c.default_of(index)
+        }
+    }
+}
+
+/// Every option, in DataFusion's order, the runtime options last.
+pub fn Config.entries(c: Config) -> Vec<ConfigEntry> {
+    let out: Vec<ConfigEntry> = Vec.with_capacity(c.values.len())
+    for i in 0..SESSION_OPTIONS.len() {
+        let spec: view OptionSpec = SESSION_OPTIONS[i]
+        out.push(ConfigEntry { key: "datafusion.${spec.key}", value: c.values[i].clone(), description: spec.description.clone() })
+    }
+    out.append_move(c.runtime.entries())
+    out
+}
+
+/// The rows of `SHOW name` or, without a name, `SHOW ALL`: sorted by key.
+pub fn Config.show(c: Config, name: Option<str>) -> Vec<ConfigEntry> fails { expr.SqlError } {
+    let all = c.entries()
+    let .Some(n) = name else {
+        all.sort_by { a, b => std.text.cmp(a.key, b.key) }
+        return all
+    }
+    let key = if n == "timezone" || n == "time.zone" { "datafusion.execution.time_zone" } else { n.clone() }
+    let out: Vec<ConfigEntry> = []
+    for e in move all { if e.key == key { out.push(e) } }
+    if out.is_empty() && !key.starts_with("datafusion.runtime.") {
+        fail expr.SqlError.Plan("'$key' is not a variable which can be viewed with 'SHOW'")
+    }
+    out
+}
+
+/// The value of an option, by its key without `datafusion.`. Traps for a key that does not exist.
+pub fn Config.get(c: Config, key: str) -> Option<str> {
+    let .Some(i) = c.index.lookup(key) else {
+        assert false
+        return .None
+    }
+    c.values[i].clone()
+}
+
+/// The text of an option, empty when unset.
+pub fn Config.text(c: Config, key: str) -> str { c.get(key) ?? "" }
+
+/// Whether a boolean option is true.
+pub fn Config.flag(c: Config, key: str) -> bool { c.text(key) == "true" }
+
+/// The value of a numeric option, 0 when unset.
+pub fn Config.num(c: Config, key: str) -> u64 { std.num.parse_u64(c.text(key)) ?? 0 }
+
+/// The value of a floating point option.
+pub fn Config.float(c: Config, key: str) -> f64 { std.num.parse_f64(c.text(key)) ?? 0.0 }
+
+/// What the planner reads. `now_nanos` is `now()` for the statement.
+pub fn Config.plan_config(c: Config, now_nanos: i64) -> expr.PlanConfig {
+    expr.PlanConfig {
+        default_catalog: c.text("catalog.default_catalog")
+        default_schema: c.text("catalog.default_schema")
+        information_schema: c.flag("catalog.information_schema")
+        parse_float_as_decimal: c.flag("sql_parser.parse_float_as_decimal")
+        enable_ident_normalization: c.flag("sql_parser.enable_ident_normalization")
+        support_varchar_with_length: c.flag("sql_parser.support_varchar_with_length")
+        map_string_types_to_utf8view: c.flag("sql_parser.map_string_types_to_utf8view")
+        default_null_ordering: c.text("sql_parser.default_null_ordering")
+        enable_subquery_sort_elimination: c.flag("sql_parser.enable_subquery_sort_elimination")
+        batch_size: c.num("execution.batch_size")
+        target_partitions: c.num("execution.target_partitions")
+        time_zone: c.get("execution.time_zone")
+        enable_recursive_ctes: c.flag("execution.enable_recursive_ctes")
+        enable_ansi_mode: c.flag("execution.enable_ansi_mode")
+        enable_distinct_aggregation_soft_limit: c.flag("optimizer.enable_distinct_aggregation_soft_limit")
+        filter_null_join_keys: c.flag("optimizer.filter_null_join_keys")
+        enable_row_number_to_aggregate: c.flag("optimizer.enable_row_number_to_aggregate")
+        enable_physical_uncorrelated_scalar_subquery: c.flag("optimizer.enable_physical_uncorrelated_scalar_subquery")
+        skip_failed_rules: c.flag("optimizer.skip_failed_rules")
+        max_passes: c.num("optimizer.max_passes")
+        prefer_existing_union: c.flag("optimizer.prefer_existing_union")
+        expand_views_at_output: c.flag("optimizer.expand_views_at_output")
+        enable_leaf_expression_pushdown: c.flag("optimizer.enable_leaf_expression_pushdown")
+        enable_unions_to_filter: c.flag("optimizer.enable_unions_to_filter")
+        single_distinct_prefer_native: c.flag("optimizer.single_distinct_prefer_native")
+        explain_format: explain_format(c.text("explain.format"))
+        explain_show_schema: c.flag("explain.show_schema")
+        now_nanos
+    }
+}
+
+/// The format that `datafusion.explain.format` names.
+pub fn explain_format(name: str) -> expr.ExplainFormat {
+    if name == "tree" { return .Tree }
+    if name == "pgjson" { return .PgJson }
+    if name == "graphviz" { return .Graphviz }
+    .Indent
+}

@@ -1,0 +1,341 @@
+/// Typed option values: how a text is checked and in which form it is kept and shown.
+namespace engine
+
+/// What values an option takes. `parse_option` has the rules of each kind.
+@derive(Copy, Eq)
+pub enum OptionKind {
+    Str
+    Bool
+    Usize
+    U64
+    U32
+    I32
+    F64
+    /// One ASCII character, or its number.
+    Byte
+    /// A number from 1.
+    NonZero
+    /// A number from 2.
+    MinTwo
+    /// 0 to 100.
+    Percent
+    /// A number; 0 means the number of processors.
+    Parallelism
+    /// Text that is kept in lower case.
+    LowerStr
+    TimeZone
+    Dialect
+    SpillCompression
+    ExplainFormat
+    AnalyzeLevel
+    AnalyzeCategories
+    DurationFormat
+    RowGroupBytes
+    ParquetCompression
+    ParquetEncoding
+    ParquetStatistics
+    ParquetWriterVersion
+    RowGroupAssignment
+    Int96Unit
+    ArrowCompression
+    FileCompression
+    QuoteStyle
+}
+
+/// The definition of one option.
+pub struct OptionSpec {
+    pub key: str
+    pub kind: OptionKind
+    /// Whether the option can be unset.
+    pub optional: bool
+    pub default: Option<str>
+    pub description: str
+}
+
+priv fn config_error(move message: str) -> expr.SqlError { .Configuration(move message) }
+
+/// Rust's message for a text that is not an integer in `min..=max`, or the value.
+priv fn parse_rust_int(s: str, min: i64, max: u64) -> Result<i64, str> {
+    let b: [u8] = s
+    if b.len() == 0 { return .Err("cannot parse integer from empty string") }
+    let i: u64 = 0
+    let negative = false
+    if b[0] == '+' || (b[0] == '-' && min < 0) {
+        negative = b[0] == '-'
+        i = 1
+    }
+    if i == b.len() { return .Err("invalid digit found in string") }
+    let v: u64 = 0
+    let limit: u64 = if negative { (0 - (min + 1)).to_u64() + 1 } else { max }
+    let over = false
+    while i < b.len() {
+        if !std.text.is_ascii_digit(b[i]) { return .Err("invalid digit found in string") }
+        let d = (b[i] - '0').to_u64()
+        if !over {
+            if v > (limit - d) / 10 { over = true } else { v = v * 10 + d }
+        }
+        i += 1
+    }
+    if over {
+        return .Err(if negative { "number too small to fit in target type" } else { "number too large to fit in target type" })
+    }
+    .Ok(if negative { 0 - v.to_i64() } else { v.to_i64() })
+}
+
+priv fn parse_failure(value: str, type_name: str, move why: str) -> expr.SqlError {
+    expr.SqlError.External(move why).context("Error parsing '$value' as $type_name")
+}
+
+priv fn int_text(value: str, type_name: str, min: i64, max: u64) -> str fails { expr.SqlError } {
+    match parse_rust_int(value, min, max) {
+        .Ok(n) => if n < 0 && min >= 0 { "${n.to_u64()}" } else { "$n" }
+        .Err(why) => { fail parse_failure(value, type_name, why.clone()) }
+    }
+}
+
+/// The text Rust prints for a float: the shortest digits, never with an exponent, and no `.0`.
+pub fn float_text(f: f64) -> str {
+    let s = "$f"
+    if s.ends_with(".0") { return s[0..s.len() - 2].clone() }
+    s
+}
+
+priv fn pick(value: str, names: [str]) -> Option<str> {
+    let v = std.text.lower(value)
+    for n in names { if v == n { return .Some(n.clone()) } }
+    .None
+}
+
+/// Check `value` for an option of this kind and give the form in which it is kept and shown.
+pub fn parse_option(kind: OptionKind, value: str) -> str fails { expr.SqlError } {
+    match kind {
+        .Str => value.clone()
+        .LowerStr => std.text.lower(value)
+        .Bool => {
+            let v = std.text.lower(value)
+            if v != "true" && v != "false" {
+                fail parse_failure(v, "bool", "provided string was not `true` or `false`")
+            }
+            v
+        }
+        .Usize => int_text(value, "usize", 0, std.u64.MAX)?
+        .U64 => int_text(value, "u64", 0, std.u64.MAX)?
+        .U32 => int_text(value, "u32", 0, 4294967295)?
+        .I32 => int_text(value, "i32", -2147483648, 2147483647)?
+        .F64 => {
+            if value.is_empty() { fail parse_failure(value, "f64", "cannot parse float from empty string") }
+            float_text(std.num.parse_f64(value) catch { _ => { fail parse_failure(value, "f64", "invalid float literal") } })
+        }
+        .Byte => parse_byte(value)?
+        .NonZero => {
+            let s = int_text(value, "usize", 0, std.u64.MAX)?
+            if s == "0" { fail config_error("value must be greater than 0") }
+            s
+        }
+        .MinTwo => {
+            let s = int_text(value, "usize", 0, std.u64.MAX)?
+            if s == "0" || s == "1" { fail config_error("value must be at least 2") }
+            s
+        }
+        .Percent => {
+            let s = int_text(value, "i64", std.i64.MIN, 9223372036854775807)?
+            let n = std.num.parse_i64(s) ?? -1
+            if n < 0 || n > 100 { fail config_error("value must be between 0 and 100, got $s") }
+            s
+        }
+        .Parallelism => int_text(value, "usize", 0, std.u64.MAX)?
+        .TimeZone => {
+            if !is_time_zone(value) {
+                fail config_error("Invalid time zone: $value. Valid values are UTC offsets such as +08:00 or IANA time zone names such as Asia/Taipei")
+            }
+            value.clone()
+        }
+        .Dialect => parse_dialect(value)?
+        .SpillCompression => {
+            if value.is_empty() { return "uncompressed" }
+            if pick(value, ["zstd", "lz4_frame", "uncompressed"]) is .Some(v) { return v.clone() }
+            fail config_error("Invalid Spill file compression type: ${std.text.lower(value)}. Expected one of: zstd, lz4_frame, uncompressed")
+        }
+        .ExplainFormat => {
+            if pick(value, ["indent", "tree", "pgjson", "graphviz"]) is .Some(v) { return v.clone() }
+            fail config_error("Invalid explain format. Expected 'indent', 'tree', 'pgjson' or 'graphviz'. Got '$value'")
+        }
+        .AnalyzeLevel => {
+            if pick(value.trim(), ["summary", "dev"]) is .Some(v) { return v.clone() }
+            fail config_error("Invalid explain analyze level. Expected 'summary' or 'dev'. Got '${std.text.lower(value.trim())}'")
+        }
+        .AnalyzeCategories => parse_categories(value)?
+        .DurationFormat => {
+            if pick(value, ["pretty", "iso8601"]) is .Some(v) { return v.clone() }
+            fail config_error("Invalid duration format: $value. Valid values are pretty or iso8601")
+        }
+        .RowGroupBytes => {
+            match parse_rust_int(value, 0, std.u64.MAX) {
+                .Ok(n) => {
+                    if n == 0 { fail config_error("max_row_group_bytes must be greater than 0") }
+                    "${n.to_u64()}"
+                }
+                .Err(_) => { fail config_error("Invalid max_row_group_bytes: '$value'. Expected a positive integer.") }
+            }
+        }
+        .ParquetCompression => parse_parquet_compression(value)?
+        .ParquetEncoding => {
+            let names: Vec<str> = [
+                "plain", "plain_dictionary", "rle", "bit_packed", "delta_binary_packed", "delta_length_byte_array"
+                "delta_byte_array", "rle_dictionary", "byte_stream_split", "alp"
+            ]
+            if pick(value, names) is .Some(v) { return v.clone() }
+            fail config_error("Unknown or unsupported parquet encoding: $value. Valid values are: plain, plain_dictionary, rle, bit_packed, delta_binary_packed, delta_length_byte_array, delta_byte_array, rle_dictionary, byte_stream_split, and alp.")
+        }
+        .ParquetStatistics => {
+            if pick(value, ["none", "chunk", "page"]) is .Some(v) { return v.clone() }
+            fail config_error("Invalid parquet statistics setting: ${std.text.lower(value)}. Expected one of: none, chunk, page")
+        }
+        .ParquetWriterVersion => {
+            if pick(value, ["1.0", "2.0"]) is .Some(v) { return v.clone() }
+            fail config_error("Invalid parquet writer version: ${std.text.lower(value)}. Expected one of: 1.0, 2.0")
+        }
+        .RowGroupAssignment => {
+            if pick(value, ["start_offset", "midpoint"]) is .Some(v) { return v.clone() }
+            fail config_error("Invalid parquet row group range assignment: ${std.text.lower(value)}. Expected one of: start_offset, midpoint")
+        }
+        .Int96Unit => {
+            if pick(value, ["ns", "us", "ms", "s"]) is .Some(v) { return v.clone() }
+            fail config_error("Invalid parquet coerce_int96 setting: ${std.text.lower(value)}. Expected one of: ns, us, ms, s")
+        }
+        .ArrowCompression => {
+            let v = std.text.ascii_lower_str(value.replace("'", ""))
+            if v.is_empty() { return "uncompressed" }
+            if pick(v, ["uncompressed", "lz4_frame", "zstd"]) is .Some(n) { return n.clone() }
+            fail config_error("Invalid Arrow IPC compression type: $v. Expected one of: uncompressed, lz4_frame, zstd")
+        }
+        .FileCompression => {
+            let v = std.text.upper(value)
+            if v == "GZIP" || v == "GZ" { return "GZIP" }
+            if v == "BZIP2" || v == "BZ2" { return "BZIP2" }
+            if v == "XZ" { return "XZ" }
+            if v == "ZST" || v == "ZSTD" { return "ZSTD" }
+            if v == "" || v == "UNCOMPRESSED" { return "" }
+            fail expr.SqlError.NotImplemented("Unsupported file compression type $v")
+        }
+        .QuoteStyle => {
+            let v = std.text.lower(value)
+            if v == "always" { return "Always" }
+            if v == "necessary" { return "Necessary" }
+            if v == "non_numeric" || v == "nonnumeric" { return "NonNumeric" }
+            if v == "never" { return "Never" }
+            fail expr.SqlError.NotImplemented("Unsupported CSV quote style $value")
+        }
+    }
+}
+
+priv fn parse_byte(value: str) -> str fails { expr.SqlError } {
+    if value.is_empty() { fail config_error("Input string for  key is empty") }
+    if parse_rust_int(value, 0, 255) is .Ok(n) { return "$n" }
+    let b: [u8] = value
+    if b.len() > 1 { fail config_error("Error parsing $value as u8. Non-ASCII string provided") }
+    "${b[0]}"
+}
+
+const DIALECTS: [str; 14] = [
+    "Generic", "MySQL", "PostgreSQL", "Hive", "SQLite", "Snowflake", "Redshift", "MsSQL", "ClickHouse", "BigQuery"
+    "Ansi", "DuckDB", "Databricks", "Spark"
+]
+
+priv fn parse_dialect(value: str) -> str fails { expr.SqlError } {
+    let v = std.text.ascii_lower_str(value)
+    if v == "postgres" { return "postgresql" }
+    if v == "sparksql" { return "spark" }
+    let all: str = ""
+    for d in DIALECTS {
+        if std.text.ascii_lower_str(d) == v { return v }
+        if !all.is_empty() { all.push(", ") }
+        all.push(d)
+    }
+    fail config_error("Invalid Dialect: $value. Expected one of: $all")
+}
+
+priv fn parse_categories(value: str) -> str fails { expr.SqlError } {
+    let v = std.text.lower(value.trim())
+    if v == "all" || v == "none" { return v }
+    let out: str = ""
+    let last: str = ""
+    for part in v.split(",") {
+        let p = part.trim()
+        if p != "rows" && p != "bytes" && p != "timing" && p != "uncategorized" {
+            fail config_error("Invalid metric category '$p'. Expected 'rows', 'bytes', 'timing', or 'uncategorized'.")
+        }
+        if p == last { continue }
+        if !out.is_empty() { out.push(",") }
+        out.push(p)
+        last = p
+    }
+    out
+}
+
+priv fn parse_parquet_compression(value: str) -> str fails { expr.SqlError } {
+    let setting = std.text.lower(value.replace("'", ""))
+    let codec = setting.clone()
+    let level: Option<u64> = .None
+    if (try setting.find("(")).ok() is .Some(at) {
+        codec = setting[0..at].clone()
+        let rest: view str = setting[at + 1..]
+        let digits: str = if rest.ends_with(")") { rest[0..rest.len() - 1].clone() } else { "" }
+        match parse_rust_int(digits, 0, 4294967295) {
+            .Ok(n) => { level = .Some(n.to_u64()) }
+            .Err(_) => {
+                fail config_error("Could not parse compression string. Got codec: $codec and unknown level from $setting")
+            }
+        }
+    }
+    let plain: Vec<str> = ["uncompressed", "snappy", "lz4", "lz4_raw"]
+    if plain.contains(codec) {
+        if level.is_some() { fail config_error("Compression $codec does not support specifying a level") }
+        return codec
+    }
+    let max: u64 = 0
+    if codec == "gzip" { max = 9 }
+    else if codec == "brotli" { max = 11 }
+    else if codec == "zstd" { max = 22 }
+    else {
+        fail config_error("Unknown or unsupported parquet compression: $value. Valid values are: uncompressed, snappy, gzip(level), brotli(level), lz4, zstd(level), and lz4_raw.")
+    }
+    let .Some(n) = level else {
+        fail config_error("$codec compression requires specifying a level such as $codec(4)")
+    }
+    if n > max {
+        fail config_error("Invalid compression level $n for $codec. Expected a level between 0 and $max")
+    }
+    "$codec($n)"
+}
+
+/// Whether Arrow would accept the text as a time zone: `+hh`, `+hhmm`, `+hh:mm`, or a zone name.
+pub fn is_time_zone(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 { return false }
+    if b[0] == '+' || b[0] == '-' {
+        let digits: Vec<u8> = []
+        for i in 1..b.len() {
+            if b[i] == ':' && i == 3 && b.len() == 6 { continue }
+            if !std.text.is_ascii_digit(b[i]) { return false }
+            digits.push(b[i] - '0')
+        }
+        if digits.len() != 2 && digits.len() != 4 { return false }
+        if digits[0] * 10 + digits[1] > 23 { return false }
+        return digits.len() == 2 || digits[2] < 6
+    }
+    is_zone_name(s)
+}
+
+/// Whether the text has the shape of an IANA name. Digits only occur in `Etc/GMT+5`, `GMT0` and `EST5EDT`.
+priv fn is_zone_name(s: str) -> bool {
+    let b: [u8] = s
+    if !std.text.is_ascii_upper(b[0]) { return false }
+    let digits = false
+    for c in b {
+        if std.text.is_ascii_digit(c) { digits = true }
+        else if !std.text.is_ascii_alpha(c) && c != '/' && c != '_' && c != '-' && c != '+' { return false }
+    }
+    if !digits { return b.len() >= 2 }
+    s.starts_with("Etc/GMT") || s == "GMT0" || s == "GMT+0" || s == "GMT-0" || s == "EST5EDT" || s == "CST6CDT" || s == "MST7MDT" || s == "PST8PDT"
+}

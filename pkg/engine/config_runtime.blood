@@ -1,0 +1,222 @@
+/// `datafusion.runtime.*`: memory limits, spilling and caches.
+namespace engine
+
+const GIB: u64 = 1073741824
+const MIB: u64 = 1048576
+
+/// How memory under a limit is shared out between operators.
+@derive(Copy, Eq)
+pub enum MemoryPool { Greedy, Fair }
+
+/// The runtime options. Sizes are in bytes.
+pub struct RuntimeConfig {
+    /// `.None` for no limit.
+    pub memory_limit: Option<u64>
+    pub memory_pool: MemoryPool
+    pub max_temp_directory_size: u64
+    /// 0 for no limit.
+    pub max_spill_merge_fan_in: u64
+    pub temp_directory: Option<str>
+    pub metadata_cache_limit: u64
+    pub list_files_cache_limit: u64
+    pub list_files_cache_ttl_secs: Option<u64>
+    pub file_statistics_cache_limit: u64
+}
+
+/// The defaults.
+pub fn RuntimeConfig.new() -> RuntimeConfig {
+    RuntimeConfig {
+        memory_limit: .None
+        memory_pool: .Greedy
+        max_temp_directory_size: 100 * GIB
+        max_spill_merge_fan_in: 0
+        temp_directory: .None
+        metadata_cache_limit: 50 * MIB
+        list_files_cache_limit: MIB
+        list_files_cache_ttl_secs: .None
+        file_statistics_cache_limit: 20 * MIB
+    }
+}
+
+priv fn runtime_key(key: str) -> str { key["datafusion.runtime.".len()..].clone() }
+
+/// `SET datafusion.runtime.x = value`; `key` is the whole key.
+pub fn RuntimeConfig.set(mut r: RuntimeConfig, key: str, value: str) fails { expr.SqlError } {
+    let k = runtime_key(key)
+    if k == "memory_limit" { r.memory_limit = .Some(byte_size_option(key, value)?) }
+    else if k == "memory_pool" {
+        if r.memory_limit.is_none() {
+            fail expr.SqlError.Plan("Cannot set '$key' without a memory limit. Set 'datafusion.runtime.memory_limit' first")
+        }
+        let v = std.text.ascii_lower_str(value)
+        if v == "fair" { r.memory_pool = .Fair }
+        else if v == "greedy" { r.memory_pool = .Greedy }
+        else { fail expr.SqlError.Plan("Invalid value '$value' for '$key'. Expected 'greedy' or 'fair'") }
+    }
+    else if k == "max_temp_directory_size" { r.max_temp_directory_size = byte_size_option(key, value)? }
+    else if k == "temp_directory" { r.temp_directory = .Some(value.clone()) }
+    else if k == "metadata_cache_limit" { r.metadata_cache_limit = byte_size_option(key, value)? }
+    else if k == "list_files_cache_limit" { r.list_files_cache_limit = byte_size_option(key, value)? }
+    else if k == "list_files_cache_ttl" { r.list_files_cache_ttl_secs = .Some(parse_duration(key, value)?) }
+    else if k == "file_statistics_cache_limit" { r.file_statistics_cache_limit = byte_size_option(key, value)? }
+    else if k == "max_spill_merge_fan_in" {
+        match parse_rust_int(value, 0, std.u64.MAX) {
+            .Ok(n) => { r.max_spill_merge_fan_in = n.to_u64() }
+            .Err(why) => {
+                fail expr.SqlError.Plan("Failed to parse non-negative integer from '$key', value '$value': $why")
+            }
+        }
+    }
+    else { fail expr.SqlError.Plan("Unknown runtime configuration: $key") }
+}
+
+/// `RESET datafusion.runtime.x`; `key` is the whole key.
+pub fn RuntimeConfig.reset(mut r: RuntimeConfig, key: str) fails { expr.SqlError } {
+    let k = runtime_key(key)
+    let d = RuntimeConfig.new()
+    if k == "memory_limit" {
+        r.memory_limit = .None
+        r.memory_pool = .Greedy
+    }
+    else if k == "memory_pool" { r.memory_pool = .Greedy }
+    else if k == "max_temp_directory_size" { r.max_temp_directory_size = d.max_temp_directory_size }
+    else if k == "temp_directory" { r.temp_directory = .None }
+    else if k == "metadata_cache_limit" { r.metadata_cache_limit = d.metadata_cache_limit }
+    else if k == "list_files_cache_limit" { r.list_files_cache_limit = d.list_files_cache_limit }
+    else if k == "list_files_cache_ttl" { r.list_files_cache_ttl_secs = .None }
+    else if k == "file_statistics_cache_limit" { r.file_statistics_cache_limit = d.file_statistics_cache_limit }
+    else if k == "max_spill_merge_fan_in" { r.max_spill_merge_fan_in = d.max_spill_merge_fan_in }
+    else { fail expr.SqlError.Plan("Unknown runtime configuration: $key") }
+}
+
+const SIZE_FORMS: str = "Accepts a plain byte count such as '1025', or a number with the suffix K (kilobytes), M (megabytes) or G (gigabytes). Example: '2G' for 2 gigabytes."
+
+priv fn runtime_entry(key: str, move value: Option<str>, description: str) -> ConfigEntry {
+    ConfigEntry { key: "datafusion.runtime.$key", value: move value, description: description.clone() }
+}
+
+/// The runtime options with their values.
+pub fn RuntimeConfig.entries(r: RuntimeConfig) -> Vec<ConfigEntry> {
+    let limit: str = match r.memory_limit { .Some(n) => format_byte_size(n), .None => "unlimited" }
+    let pool: str = if r.memory_limit.is_none() { "unbounded" } else if r.memory_pool is .Fair { "fair" } else { "greedy" }
+    let ttl: Option<str> = match r.list_files_cache_ttl_secs { .Some(s) => .Some("${s / 60}m${s % 60}s"), .None => .None }
+    [
+        runtime_entry("memory_limit", .Some(limit), "Maximum memory limit for query execution. $SIZE_FORMS")
+        runtime_entry("memory_pool", .Some(pool), "The name of the memory pool, such as 'unbounded' when there is no memory limit. SET accepts 'greedy' or 'fair' and requires a memory limit. 'greedy' grants memory first come, first served. 'fair' divides memory evenly between the operators that can spill.")
+        runtime_entry("max_temp_directory_size", .Some(format_byte_size(r.max_temp_directory_size)), "Maximum temporary file directory size. $SIZE_FORMS")
+        runtime_entry("max_spill_merge_fan_in", .Some("${r.max_spill_merge_fan_in}"), "Maximum number of spill files opened by one external merge pass. Use 0 for unlimited. Values below 2 still use 2 so a merge can make progress.")
+        runtime_entry("temp_directory", r.temp_directory.clone(), "The path to the temporary file directory.")
+        runtime_entry("metadata_cache_limit", .Some(format_byte_size(r.metadata_cache_limit)), "Maximum memory to use for file metadata cache such as Parquet metadata. $SIZE_FORMS")
+        runtime_entry("list_files_cache_limit", .Some(format_byte_size(r.list_files_cache_limit)), "Maximum memory to use for list files cache. $SIZE_FORMS")
+        runtime_entry("list_files_cache_ttl", move ttl, "TTL (time-to-live) of the entries in the list file cache. Supports units m (minutes), and s (seconds). Example: '2m' for 2 minutes.")
+        runtime_entry("file_statistics_cache_limit", .Some(format_byte_size(r.file_statistics_cache_limit)), "Maximum memory to use for file statistics cache. $SIZE_FORMS")
+    ]
+}
+
+priv fn byte_size_option(key: str, value: str) -> u64 fails { expr.SqlError } {
+    match parse_byte_size(value) {
+        .Ok(n) => n
+        .Err(why) => { fail expr.SqlError.Plan("Invalid value '$value' for '$key': invalid byte size: $why") }
+    }
+}
+
+/// Bytes from texts like `1025`, `512K` or `1.5G`, or why the text is not one.
+pub fn parse_byte_size(input: str) -> Result<u64, str> {
+    if input.trim().is_empty() { return .Err("empty input") }
+    let b: [u8] = input
+    let last = b[b.len() - 1]
+    let shift: u64 = 0
+    let number: str = input.clone()
+    if !std.text.is_ascii_digit(last) && last != '.' {
+        if last == 'G' { shift = 30 }
+        else if last == 'M' { shift = 20 }
+        else if last == 'K' { shift = 10 }
+        else {
+            let from = input.floor_char_boundary(b.len() - 1)
+            return .Err("unsupported unit '${input[from..].clone()}', expected K, M or G")
+        }
+        number = input[0..b.len() - 1].clone()
+    }
+    if number.starts_with("-") { return .Err("the value must not be negative") }
+    let whole: str = number.clone()
+    let fraction: Option<str> = .None
+    if (try number.find(".")).ok() is .Some(dot) {
+        whole = number[0..dot].clone()
+        fraction = .Some(number[dot + 1..].clone())
+    }
+    let ok = all_digits(whole)
+    if fraction is .Some(f) && !all_digits(f) { ok = false }
+    if !ok { return .Err("expected digits with an optional fraction and unit, such as '1025' or '1.5G'") }
+    if shift == 0 && fraction.is_some() { return .Err("a fraction needs a unit, expected K, M or G") }
+    let .Some(n) = (try std.num.parse_u64(whole)).ok() else { return .Err("the value is too large") }
+    if n > std.u64.MAX >> shift { return .Err("the value is too large") }
+    // Halve the remaining fraction bit by bit: `shift` bits are all the result can hold.
+    let digits: Vec<u8> = []
+    if fraction is .Some(f) {
+        let fb: [u8] = f
+        for c in fb { digits.push(c - '0') }
+    }
+    let part: u64 = 0
+    for k in 0..shift {
+        let carry: u8 = 0
+        for j in 0..digits.len() {
+            let i = digits.len() - 1 - j
+            let d = digits[i] * 2 + carry
+            digits[i] = d % 10
+            carry = d / 10
+        }
+        part = part * 2 + carry.to_u64()
+    }
+    .Ok((n << shift) + part)
+}
+
+priv fn all_digits(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !std.text.is_ascii_digit(c) { return false } }
+    b.len() > 0
+}
+
+/// The byte count with the largest unit that divides it.
+pub fn format_byte_size(n: u64) -> str {
+    if n == 0 { return "0" }
+    if n % GIB == 0 { return "${n / GIB}G" }
+    if n % MIB == 0 { return "${n / MIB}M" }
+    if n % 1024 == 0 { return "${n / 1024}K" }
+    "$n"
+}
+
+/// Seconds from texts like `2m`, `30s` or `1m30s`.
+priv fn parse_duration(key: str, text: str) -> u64 fails { expr.SqlError } {
+    if text.trim().is_empty() { fail expr.SqlError.Plan("Duration should not be empty or blank for '$key'") }
+    let minutes: Option<u64> = .None
+    let seconds: Option<u64> = .None
+    let at: u64 = 0
+    while at < text.len() {
+        let b: [u8] = text
+        let end = at
+        while end < b.len() && b[end] != 'm' && b[end] != 's' { end += 1 }
+        end = std.num.min(end + 1, b.len())
+        let piece: str = text[at..end].clone()
+        at = end
+        let cut = piece.floor_char_boundary(piece.len() - 1)
+        let .Some(n) = (try std.num.parse_u64(piece[0..cut])).ok() else {
+            fail expr.SqlError.Plan("Failed to parse number from duration '$piece' for '$key'")
+        }
+        let unit: str = piece[cut..].clone()
+        if unit == "m" && minutes.is_none() && seconds.is_none() { minutes = .Some(n) }
+        else if unit == "s" && seconds.is_none() { seconds = .Some(n) }
+        else {
+            fail expr.SqlError.Plan("Invalid duration unit: '$unit'. The unit must be either 'm' (minutes), or 's' (seconds), and be in the correct order for '$key'")
+        }
+    }
+    let m = minutes ?? 0
+    let s = seconds ?? 0
+    if m > std.u64.MAX / 60 {
+        fail expr.SqlError.Plan("Duration has overflowed allowed maximum limit due to 'mins * 60' when setting '$key'")
+    }
+    if s > std.u64.MAX - m * 60 {
+        fail expr.SqlError.Plan("Duration has overflowed allowed maximum limit due to 'mins * 60 + secs' when setting '$key'")
+    }
+    if m * 60 + s == 0 { fail expr.SqlError.Plan("Duration must be greater than 0 seconds for '$key'") }
+    m * 60 + s
+}
