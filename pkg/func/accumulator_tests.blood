@@ -1,0 +1,246 @@
+namespace func
+
+priv fn test_result_field(d: expr.AggregateDef, args: [col.Field]) -> col.Field fails { expr.SqlError } {
+    if d.return_field is .Some(h) {
+        match h(args) {
+            .Ok(f) => { return f.clone() }
+            .Err(e) => { fail e.clone() }
+        }
+    }
+    let types: Vec<col.DataType> = [f.data_type.clone() for f in args]
+    let .Some(h) = d.return_type else { fail expr.SqlError.Internal("${d.name} has no result type") }
+    match h(types) {
+        .Ok(t) => col.Field.new(d.name, t.clone(), d.nullable)
+        .Err(e) => { fail e.clone() }
+    }
+}
+
+/// An accumulator for a function of one argument, with the result type that its definition gives.
+priv fn test_acc(name: str, t: col.DataType) -> Accumulator fails { expr.SqlError } {
+    let r = registry()
+    let .Some(f) = r.aggregate(name) else { fail expr.SqlError.Internal("no $name") }
+    let d: view expr.AggregateDef = r.aggregate_def(f)
+    let fields: Vec<col.Field> = [col.Field.new("x", t.clone(), true)]
+    let out: col.Field = test_result_field(d, fields)?
+    Accumulator.new(AggSpec { code: d.code, name: name.clone(), arg_fields: move fields, return_field: move out })?
+}
+
+/// A column of integers, or of a type stored as such, with nulls where `x` is -999.
+priv fn test_ints(t: col.DataType, xs: [i64]) -> col.Column fails { col.Error } {
+    let b = col.Builder.new(t.clone(), xs.len())
+    for x in xs { if x == -999 { b.push_null() } else { b.push_value(test_int_value(t, x))? } }
+    b.finish()
+}
+
+priv fn test_int_value(t: col.DataType, x: i64) -> col.Value {
+    match t.layout() {
+        .I128 => .I128(col.I128.from_i64(x))
+        .I256 => .I256(col.I256.from_i64(x))
+        .U8 | .U16 | .U32 | .U64 => .UInt(x.to_u64())
+        .F16 | .F32 | .F64 => .Float(x.to_f64())
+        .Bool => .Bool(x != 0)
+        .DayTime => .DayTime(col.DayTime { days: x.to_i32(), millis: 0 })
+        .MonthDayNano => .MonthDayNano(col.MonthDayNano { months: 0, days: x.to_i32(), nanos: 0 })
+        .Bytes => .Str("v$x")
+        _ => .Int(x)
+    }
+}
+
+/// `f` over one group, then over three with ids 0, 1, 2, 0, 1, .., then the same through partial states: the
+/// results as text, which must agree.
+priv fn test_run(name: str, c: col.Column) -> str fails { expr.SqlError } {
+    let args: Vec<col.Arg> = [.Column(c)]
+    let ids: Vec<u32> = [(i % 3).to_u32() for i in 0..c.len]
+    let one = test_acc(name, c.data_type)?
+    one.update(AggInput { args, to: c.len, groups: .One }, 1)?
+    one.seal()?
+    let all = test_acc(name, c.data_type)?
+    all.update(AggInput { args, to: c.len, groups: .Ids(ids) }, 3)?
+    all.seal()?
+    // Halves in two accumulators, merged into a third.
+    let half: u64 = c.len / 2
+    let a = test_acc(name, c.data_type)?
+    a.update(AggInput { args, to: half, groups: .Ids(ids) }, 3)?
+    a.seal()?
+    let b = test_acc(name, c.data_type)?
+    b.update(AggInput { args, from: half, to: c.len, groups: .Ids(ids) }, 3)?
+    b.seal()?
+    let m = test_acc(name, c.data_type)?
+    let to: Vec<u32> = [0, 1, 2]
+    for s in [a.state(0, 3)?, b.state(0, 3)?] {
+        let cols: Vec<view col.Column> = []
+        for i in 0..s.len() {
+            let v: view col.Column = s[i]
+            cols.push(v)
+        }
+        m.merge(cols, .Ids(to), 3)?
+    }
+    m.seal()?
+    let direct: str = test_show(all.evaluate(0, 3)?)
+    let merged: str = test_show(m.evaluate(0, 3)?)
+    if direct != merged { return "direct $direct, merged $merged" }
+    "${test_show(one.evaluate(0, 1)?)}; $direct"
+}
+
+priv fn test_float(x: f64) -> str {
+    let s: str = "$x"
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
+}
+
+/// The rows of a column, separated by spaces.
+priv fn test_show(c: col.Column) -> str {
+    let s: str = ""
+    for i in 0..c.len {
+        if i > 0 { s.push(" ") }
+        if c.is_null(i) {
+            s.push("null")
+            continue
+        }
+        match c.data {
+            .I8(v) => s.push("${v[i]}")
+            .I16(v) => s.push("${v[i]}")
+            .I32(v) => s.push("${v[i]}")
+            .I64(v) => s.push("${v[i]}")
+            .U8(v) => s.push("${v[i]}")
+            .U16(v) => s.push("${v[i]}")
+            .U32(v) => s.push("${v[i]}")
+            .U64(v) => s.push("${v[i]}")
+            .F16(v) => s.push(test_float(v[i].to_f64()))
+            .F32(v) => s.push(test_float(v[i].to_f64()))
+            .F64(v) => s.push(test_float(v[i]))
+            .I128(v) => s.push("${v[i]}")
+            .I256(v) => s.push("${v[i]}")
+            .DayTime(v) => s.push("${v[i].days}d")
+            .MonthDayNano(v) => s.push("${v[i].days}d")
+            .Bool(v) => s.push("${v.get(i)}")
+            .Bytes(v) => s.push(std.text.from_utf8_slice(v.row(i)) ?? "?")
+            _ => s.push("?")
+        }
+    }
+    s
+}
+
+const NUMS: [i64; 8] = [5, -3, 7, -999, 4, -999, 9, -999]
+
+test "sum, min, max, avg and count of integers" {
+    let c = test_ints(.Int64, NUMS)?
+    assert test_run("sum", c)? == "22; 14 1 7"
+    assert test_run("min", c)? == "-3; 5 -3 7"
+    assert test_run("max", c)? == "9; 9 4 7"
+    assert test_run("count", c)? == "5; 2 2 1"
+    assert test_run("avg", c)? == "4.4; 7 0.5 7"
+}
+
+test "a group without values gives null, and a count of 0" {
+    let c = test_ints(.Int64, [1, 2, -999, 3, 4, -999])?
+    assert test_run("sum", c)? == "10; 4 6 null"
+    assert test_run("max", c)? == "4; 3 4 null"
+    assert test_run("avg", c)? == "2.5; 2 3 null"
+    assert test_run("count", c)? == "4; 2 2 0"
+}
+
+test "min and max of every layout" {
+    let types: Vec<col.DataType> = [
+        .Int8, .Int16, .Int32, .Float16, .Float32, .Float64, .Date32, .Decimal32 { precision: 9, scale: 2 },
+        .Decimal64 { precision: 18, scale: 2 }, .Decimal128 { precision: 38, scale: 2 }, .Decimal256 { precision: 76, scale: 2 },
+        .Timestamp { unit: .Nanosecond, tz: .None },
+    ]
+    for t in types {
+        let c = test_ints(t, NUMS)?
+        assert test_run("min", c)? == "-3; 5 -3 7"
+        assert test_run("max", c)? == "9; 9 4 7"
+    }
+    let days = test_ints(.Interval { unit: .DayTime }, NUMS)?
+    assert test_run("max", days)? == "9d; 9d 4d 7d"
+    assert test_run("sum", days)? == "22d; 14d 1d 7d"
+    let u = test_ints(.UInt8, [5, 3, 7, -999, 4, -999, 9, -999])?
+    assert test_run("min", u)? == "3; 5 3 7"
+    let b = test_ints(.Boolean, [0, 1, 1, 1, -999, 0])?
+    assert test_run("min", b)? == "false; false true false"
+    assert test_run("max", b)? == "true; true true true"
+    let s = test_ints(.Utf8View, NUMS)?
+    assert test_run("min", s)? == "v-3; v5 v-3 v7"
+    assert test_run("max", s)? == "v9; v9 v4 v7"
+}
+
+test "decimal sums and averages" {
+    let c = test_ints(.Decimal128 { precision: 10, scale: 2 }, NUMS)?
+    assert test_run("sum", c)? == "22; 14 1 7"
+    // The scale grows by 4.
+    assert test_run("avg", c)? == "44000; 70000 5000 70000"
+    for t in [col.DataType.Decimal32 { precision: 4, scale: 2 }, .Decimal64 { precision: 5, scale: 2 }, .Decimal64 { precision: 18, scale: 2 }, .Decimal128 { precision: 30, scale: 2 }, .Decimal256 { precision: 50, scale: 2 }] {
+        assert test_run("avg", test_ints(t, NUMS)?)? == "44000; 70000 5000 70000"
+    }
+    let thirds = test_ints(.Decimal128 { precision: 10, scale: 0 }, [1, 0, 0, 1, 0, 0, 0, 0, 0])?
+    assert test_run("avg", thirds)? == "2222; 6667 0 0"
+}
+
+test "text with shared prefixes and long values" {
+    let b = col.Builder.new(.Utf8, 6)
+    for x in ["abcdefgh2", "abcdefgh1", "", "abcdefgh", "abcdefgh10", "b"] { b.push_str(x)? }
+    let c = b.finish()
+    assert test_run("min", c)? == "; abcdefgh abcdefgh1 "
+    assert test_run("max", c)? == "b; abcdefgh2 abcdefgh10 b"
+}
+
+test "a filter, a row range and groups that come later" {
+    let c = test_ints(.Int64, [1, 2, 3, 4, 5, 6])?
+    let args: Vec<col.Arg> = [.Column(c)]
+    let keep: col.Bits = col.Bits.from_bools([true, false, true, true, false, true])
+    let kept: view col.Bits = keep
+    let a = test_acc("sum", .Int64)?
+    a.update(AggInput { args, from: 1, to: 6, groups: .One, filter: .Some(kept) }, 1)?
+    assert test_show(a.evaluate(0, 1)?) == "13"
+    let g = test_acc("sum", .Int64)?
+    let ids: Vec<u32> = [0, 0, 0, 1, 1, 2]
+    g.update(AggInput { args, to: 3, groups: .Ids(ids) }, 1)?
+    g.update(AggInput { args, from: 3, to: 6, groups: .Ids(ids), filter: .Some(kept) }, 3)?
+    assert test_show(g.evaluate(0, 3)?) == "6 4 6"
+    assert test_show(g.evaluate(1, 2)?) == "4"
+    g.drop_first(2)
+    assert g.len() == 1 && test_show(g.evaluate(0, 1)?) == "6"
+}
+
+test "no rows at all" {
+    let a = test_acc("sum", .Int64)?
+    a.resize(1)
+    a.seal()?
+    assert test_show(a.evaluate(0, 1)?) == "null"
+    let n = test_acc("count", .Int64)?
+    n.resize(1)
+    assert test_show(n.evaluate(0, 1)?) == "0"
+}
+
+test "count of a constant" {
+    let one: col.Scalar = col.Scalar { data_type: .Int64, value: .Int(1) }
+    let args: Vec<col.Arg> = [.Scalar(one)]
+    let a = test_acc("count", .Int64)?
+    a.update(AggInput { args, to: 7, groups: .One }, 1)?
+    assert test_show(a.evaluate(0, 1)?) == "7"
+}
+
+test "taking rows out again" {
+    let c = test_ints(.Int64, [1, 2, -999, 4])?
+    let args: Vec<col.Arg> = [.Column(c)]
+    let a = test_acc("avg", .Int64)?
+    assert a.can_retract()
+    a.update(AggInput { args, to: 4, groups: .One }, 1)?
+    a.retract(AggInput { args, to: 1, groups: .One })?
+    assert test_show(a.evaluate(0, 1)?) == "3"
+    a.retract(AggInput { args, from: 1, to: 4, groups: .One })?
+    assert test_show(a.evaluate(0, 1)?) == "null"
+}
+
+test "min and max order floats as total_cmp does" {
+    let nan: f64 = 0.0 / 0.0
+    let v: Vec<f64> = [1.5, nan.abs(), -2.5]
+    let c = col.Column.new(.Float64, .None, .F64(move v))
+    let args: Vec<col.Arg> = [.Column(c)]
+    let hi = test_acc("max", .Float64)?
+    hi.update(AggInput { args, to: 3, groups: .One }, 1)?
+    let top = hi.evaluate(0, 1)?
+    assert top.data is .F64(x) && x[0].is_nan()
+    let lo = test_acc("min", .Float64)?
+    lo.update(AggInput { args, to: 3, groups: .One }, 1)?
+    assert test_show(lo.evaluate(0, 1)?) == "-2.5"
+}

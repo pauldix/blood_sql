@@ -1,0 +1,201 @@
+/// Definitions of `count`, `sum`, `min`, `max` and `avg`.
+namespace func
+
+priv fn register_agg_basic(mut r: expr.Registry) {
+    r.add_aggregate(expr.AggregateDef {
+        name: "count"
+        signature: expr.Signature.one_of([.VariadicAny, .Nullary], .Immutable)
+        family: expr.FAMILY_AGGREGATE
+        code: AGG_COUNT
+        return_type: .Some(agg_type_int64)
+        nullable: false
+        state_fields: .Some(agg_count_state)
+        default_value: .Some(agg_zero_int64)
+        order_sensitivity: .Insensitive
+        reversed: .Identical
+        doc: .Some(agg_doc(
+            "Returns the number of non-null values in the specified column. To include null values in the total count, use `count(*)`."
+            "count(expression)"
+        ))
+    })
+    r.add_aggregate(expr.AggregateDef {
+        name: "sum"
+        signature: agg_sum_signature()
+        family: expr.FAMILY_AGGREGATE
+        code: AGG_SUM
+        return_type: .Some(agg_sum_type)
+        state_fields: .Some(agg_sum_state)
+        order_sensitivity: .Insensitive
+        reversed: .Identical
+        doc: .Some(agg_doc("Returns the sum of all values in the specified column.", "sum(expression)"))
+    })
+    r.add_aggregate(expr.AggregateDef {
+        name: "min"
+        signature: expr.Signature.user_defined(.Immutable)
+        family: expr.FAMILY_AGGREGATE
+        code: AGG_MIN
+        return_field: .Some(agg_min_field)
+        coerce_types: .Some(agg_extreme_types)
+        order_sensitivity: .Insensitive
+        reversed: .Identical
+        is_descending: .Some(false)
+        distinct_handling: .Insensitive
+        doc: .Some(agg_doc("Returns the minimum value in the specified column.", "min(expression)"))
+    })
+    r.add_aggregate(expr.AggregateDef {
+        name: "max"
+        signature: expr.Signature.user_defined(.Immutable)
+        family: expr.FAMILY_AGGREGATE
+        code: AGG_MAX
+        return_field: .Some(agg_max_field)
+        coerce_types: .Some(agg_extreme_types)
+        order_sensitivity: .Insensitive
+        reversed: .Identical
+        is_descending: .Some(true)
+        distinct_handling: .Insensitive
+        doc: .Some(agg_doc("Returns the maximum value in the specified column.", "max(expression)"))
+    })
+    r.add_aggregate(expr.AggregateDef {
+        name: "avg"
+        aliases: ["mean"]
+        signature: agg_avg_signature()
+        family: expr.FAMILY_AGGREGATE
+        code: AGG_AVG
+        return_type: .Some(agg_avg_result)
+        state_fields: .Some(agg_avg_state_fields)
+        order_sensitivity: .Insensitive
+        reversed: .Identical
+        doc: .Some(agg_doc("Returns the average of numeric values in the specified column.", "avg(expression)"))
+    })
+}
+
+/// Documentation of a function with one argument, `expression`.
+priv fn agg_doc(description: str, syntax: str) -> expr.Documentation {
+    expr.Documentation {
+        section: "General Functions"
+        description: description.clone()
+        syntax: syntax.clone()
+        arguments: [("expression", "The expression to operate on. Can be a constant, column, or function, and any combination of operators.")]
+    }
+}
+
+priv fn agg_type_int64(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.Int64) }
+
+priv fn agg_zero_int64(t: col.DataType) -> col.Scalar { col.Scalar { data_type: .Int64, value: .Int(0) } }
+
+/// The name of a state column: `sum(t.a)[sum]`.
+priv fn agg_state_name(name: str, state: str) -> str { "$name[$state]" }
+
+/// The state column of a `DISTINCT` call: a list with each value once.
+priv fn agg_distinct_state(name: str, state: str, move item: col.DataType) -> Vec<col.Field> {
+    let out: Vec<col.Field> = []
+    out.push(col.Field.new(agg_state_name(name, state), col.DataType.list_of(move item), false))
+    out
+}
+
+priv fn agg_count_state(name: str, args: [col.Field], distinct: bool, order: [col.Field]) -> Result<Vec<col.Field>, expr.SqlError> {
+    if distinct {
+        let t: col.DataType = match args[0].data_type {
+            .Dictionary { value, .. } => value.view().to_owned()
+            _ => args[0].data_type.clone()
+        }
+        return .Ok(agg_distinct_state(name, "count distinct", move t))
+    }
+    let out: Vec<col.Field> = []
+    out.push(col.Field.new(agg_state_name(name, "count"), .Int64, false))
+    .Ok(move out)
+}
+
+/// One rule with one argument, as `sum` and `avg` have several of.
+priv fn agg_rule(move c: expr.Coercion) -> expr.TypeSignature {
+    let rules: Vec<expr.Coercion> = []
+    rules.push(move c)
+    .Coercible(move rules)
+}
+
+priv fn agg_sum_signature() -> expr.Signature {
+    expr.Signature.one_of([
+        agg_rule(expr.Coercion.exact(.Decimal)),
+        agg_rule(expr.Coercion.implicit(.Native(.UInt64), [.Native(.UInt8), .Native(.UInt16), .Native(.UInt32)], .UInt64)),
+        agg_rule(expr.Coercion.implicit(.Native(.Int64), [.Native(.Int8), .Native(.Int16), .Native(.Int32)], .Int64)),
+        agg_rule(expr.Coercion.implicit(.Native(.Float64), [.Float], .Float64)),
+        agg_rule(expr.Coercion.exact(.Duration)),
+        agg_rule(expr.Coercion.exact(.Interval)),
+    ], .Immutable)
+}
+
+/// Ten more digits, as far as the type has room.
+priv fn agg_sum_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    let t: view col.DataType = args[0]
+    match t {
+        .Int64 | .UInt64 | .Float64 | .Duration { .. } | .Interval { .. } => .Ok(t.to_owned())
+        .Decimal32 { precision, scale } => .Ok(.Decimal32 { precision: std.num.min(precision + 10, 9), scale })
+        .Decimal64 { precision, scale } => .Ok(.Decimal64 { precision: std.num.min(precision + 10, 18), scale })
+        .Decimal128 { precision, scale } => .Ok(.Decimal128 { precision: std.num.min(precision + 10, 38), scale })
+        .Decimal256 { precision, scale } => .Ok(.Decimal256 { precision: std.num.min(precision + 10, 76), scale })
+        _ => .Err(.Execution("[return_type] SUM not supported for $t"))
+    }
+}
+
+priv fn agg_sum_state(name: str, args: [col.Field], distinct: bool, order: [col.Field]) -> Result<Vec<col.Field>, expr.SqlError> {
+    let types: Vec<col.DataType> = [args[0].data_type.clone()]
+    let t: col.DataType = agg_sum_type(types)?
+    if distinct { return .Ok(agg_distinct_state(name, "sum distinct", move t)) }
+    let out: Vec<col.Field> = []
+    out.push(col.Field.new(agg_state_name(name, "sum"), move t, true))
+    .Ok(move out)
+}
+
+/// The argument's field under the function's name, metadata included.
+priv fn agg_extreme_field(name: str, args: [col.Field]) -> Result<col.Field, expr.SqlError> {
+    .Ok(col.Field { name: name.clone(), data_type: args[0].data_type.clone(), nullable: true, metadata: args[0].metadata.clone() })
+}
+
+priv fn agg_min_field(args: [col.Field]) -> Result<col.Field, expr.SqlError> { agg_extreme_field("min", args) }
+priv fn agg_max_field(args: [col.Field]) -> Result<col.Field, expr.SqlError> { agg_extreme_field("max", args) }
+
+/// `min` and `max` take anything, and read through dictionaries and run-end encoding.
+priv fn agg_extreme_types(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    if args.len() != 1 {
+        return .Err(.Execution("min/max was called with ${args.len()} arguments. It requires only 1."))
+    }
+    match args[0] {
+        .Dictionary { value, .. } => {
+            let inner: Vec<col.DataType> = [value.view().to_owned()]
+            agg_extreme_types(inner)
+        }
+        .RunEndEncoded { values, .. } => {
+            let inner: Vec<col.DataType> = [values.view().data_type.clone()]
+            agg_extreme_types(inner)
+        }
+        _ => .Ok([args[0].clone()])
+    }
+}
+
+priv fn agg_avg_signature() -> expr.Signature {
+    expr.Signature.one_of([
+        agg_rule(expr.Coercion.exact(.Decimal)),
+        agg_rule(expr.Coercion.exact(.Duration)),
+        agg_rule(expr.Coercion.implicit(.Native(.Float64), [.Integer, .Float], .Float64)),
+    ], .Immutable)
+}
+
+priv fn agg_avg_result(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(agg_avg_type(args[0])) }
+
+priv fn agg_avg_state_fields(name: str, args: [col.Field], distinct: bool, order: [col.Field]) -> Result<Vec<col.Field>, expr.SqlError> {
+    let t: view col.DataType = args[0].data_type
+    if distinct {
+        let item: col.DataType = match t {
+            .Decimal32 { scale, .. } => .Decimal32 { precision: 9, scale }
+            .Decimal64 { scale, .. } => .Decimal64 { precision: 18, scale }
+            .Decimal128 { scale, .. } => .Decimal128 { precision: 38, scale }
+            .Decimal256 { scale, .. } => .Decimal256 { precision: 76, scale }
+            _ => agg_avg_type(t)
+        }
+        return .Ok(agg_distinct_state(name, "avg distinct", move item))
+    }
+    let out: Vec<col.Field> = []
+    out.push(col.Field.new(agg_state_name(name, "count"), .UInt64, true))
+    out.push(col.Field.new(agg_state_name(name, "sum"), agg_avg_sum_type(t), true))
+    .Ok(move out)
+}

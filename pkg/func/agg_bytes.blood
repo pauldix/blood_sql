@@ -1,0 +1,140 @@
+/// `min` and `max` of text and binary.
+namespace func
+
+/// The value of one group: `arena[at..at + len]`, with room for `cap` bytes.
+@derive(Copy)
+struct AggSpan {
+    /// The first 8 bytes, big endian, padded with zeros. Decides most comparisons without reading the arena.
+    head: u64
+    at: u64
+    len: u32
+    cap: u32
+}
+
+/// The best value of each group so far.
+struct AggBytes {
+    max: bool
+    spans: Vec<AggSpan> = []
+    seen: Vec<bool> = []
+    arena: Vec<u8> = []
+    /// Bytes of the arena that no span uses.
+    waste: u64 = 0
+}
+
+/// The first 8 bytes as a big endian number, padded with zeros.
+@inline
+@overflow(wrap)
+priv fn agg_head(b: [u8], at: u64, len: u64) -> u64 {
+    if at + 8 <= b.len() {
+        let x: u64 = std.bytes.load_u64_le(b, at).swap_bytes()
+        return if len >= 8 { x } else if len == 0 { 0 } else { x & (std.u64.MAX << (64 - len * 8)) }
+    }
+    let x: u64 = 0
+    for i in 0u64..8 { x = (x << 8) | (if i < len { b[at + i].to_u64() } else { 0 }) }
+    x
+}
+
+/// Whether value `a` of `x` comes before `b` of `y`.
+@inline
+priv fn agg_bytes_less(x: [u8], ah: u64, a: u64, alen: u64, y: [u8], bh: u64, b: u64, blen: u64) -> bool {
+    if ah != bh { return ah < bh }
+    std.slice.cmp(x[a..a + alen], y[b..b + blen]) is .Less
+}
+
+/// Fold rows in: row `i` of `r` is row `from + i` of `d`.
+@overflow(wrap)
+priv fn agg_bytes_update(mut p: AggBytes, d: col.BytesData, from: u64, r: AggRows, n: u64) {
+    agg_grow(mut p.spans, n, AggSpan { head: 0, at: 0, len: 0, cap: 0 })
+    agg_grow(mut p.seen, n, false)
+    let bytes: [u8] = d.bytes
+    let offsets: [u64] = d.offsets
+    let best: Option<u64> = .None
+    let best_head: u64 = 0
+    for i in 0..r.len {
+        if r.mask is .Some(ws) { if (ws[i >> 6] >> (i & 63)) & 1 == 0 { continue } }
+        let at: u64 = offsets[from + i]
+        let len: u64 = offsets[from + i + 1] - at
+        let head: u64 = agg_head(bytes, at, len)
+        match r.ids {
+            .Some(ids) => agg_bytes_offer(mut p, ids[i].to_u64(), bytes, head, at, len)
+            .None => {
+                // With one group, find the batch's best row first and copy only that.
+                let better: bool = if best is .Some(b) {
+                    let bat: u64 = offsets[b]
+                    let blen: u64 = offsets[b + 1] - bat
+                    if p.max { agg_bytes_less(bytes, best_head, bat, blen, bytes, head, at, len) } else { agg_bytes_less(bytes, head, at, len, bytes, best_head, bat, blen) }
+                } else { true }
+                if better {
+                    best = .Some(from + i)
+                    best_head = head
+                }
+            }
+        }
+    }
+    if best is .Some(b) { agg_bytes_offer(mut p, 0, bytes, best_head, offsets[b], offsets[b + 1] - offsets[b]) }
+}
+
+/// Make a value the group's own if it is better.
+@inline
+@overflow(wrap)
+priv fn agg_bytes_offer(mut p: AggBytes, g: u64, src: [u8], head: u64, at: u64, len: u64) {
+    if p.seen[g] {
+        let s: AggSpan = p.spans[g]
+        let better: bool = if p.max {
+            agg_bytes_less(p.arena, s.head, s.at, s.len.to_u64(), src, head, at, len)
+        } else {
+            agg_bytes_less(src, head, at, len, p.arena, s.head, s.at, s.len.to_u64())
+        }
+        if !better { return }
+    }
+    p.seen[g] = true
+    let s: AggSpan = p.spans[g]
+    if len <= s.cap.to_u64() {
+        let _ = std.slice.copy_bytes(mut p.arena.slice_mut(s.at, s.at + len), src[at..at + len])
+        p.spans[g] = AggSpan { head, at: s.at, len: len.to_u32(), cap: s.cap }
+        return
+    }
+    p.waste += s.cap.to_u64()
+    p.spans[g] = AggSpan { head, at: p.arena.len(), len: len.to_u32(), cap: len.to_u32() }
+    p.arena.push_bytes(src[at..at + len])
+    if p.waste > 65536 && p.waste > p.arena.len() / 2 { agg_bytes_compact(mut p) }
+}
+
+/// Copy the live values to a new arena.
+priv fn agg_bytes_compact(mut p: AggBytes) {
+    let arena: Vec<u8> = Vec.with_capacity(p.arena.len() - p.waste)
+    for g in 0..p.spans.len() {
+        let s: AggSpan = p.spans[g]
+        let at: u64 = arena.len()
+        arena.push_bytes(p.arena.view_of()[s.at..s.at + s.len.to_u64()])
+        p.spans[g] = AggSpan { head: s.head, at, len: s.len, cap: s.len }
+    }
+    p.arena = move arena
+    p.waste = 0
+}
+
+/// The values of groups `from..to`.
+priv fn agg_bytes_column(p: AggBytes, t: col.DataType, from: u64, to: u64) -> col.Column {
+    let offsets: Vec<u64> = Vec.with_capacity(to - from + 1)
+    let bytes: Vec<u8> = []
+    let ok: Vec<bool> = Vec.with_capacity(to - from)
+    offsets.push(0)
+    for g in from..to {
+        let has: bool = g < p.seen.len() && p.seen[g]
+        if has {
+            let s: AggSpan = p.spans[g]
+            bytes.push_bytes(p.arena.view_of()[s.at..s.at + s.len.to_u64()])
+        }
+        ok.push(has)
+        offsets.push(bytes.len())
+    }
+    col.Column.new(t.clone(), .Some(col.Bits.from_bools(ok)), .Bytes(col.BytesData { offsets, bytes }))
+}
+
+priv fn agg_bytes_drop(mut p: AggBytes, n: u64) {
+    agg_drop(mut p.spans, n)
+    agg_drop(mut p.seen, n)
+    agg_bytes_compact(mut p)
+}
+
+priv fn agg_bytes_size(p: AggBytes) -> u64 { p.spans.cap() * 24 + p.seen.cap() + p.arena.cap() }

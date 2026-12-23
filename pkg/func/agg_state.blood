@@ -1,0 +1,289 @@
+/// The building blocks of accumulators: which rows count, which groups have a value, and typed state vectors.
+namespace func
+
+/// Where the bits of an `AggMask` are.
+enum AggMask {
+    /// Every row counts.
+    All
+    /// The bitmap itself, from this word on.
+    At(u64, view col.Bits)
+    Own(Vec<u64>)
+}
+
+/// The mask for `AggRows`.
+priv fn agg_mask_words(m: view AggMask) -> Option<[u64]> from { m } {
+    match m {
+        .All => .None
+        .At(w, b) => .Some(b.words[w..])
+        .Own(v) => .Some(v.view_of())
+    }
+}
+
+/// Look into an option.
+priv fn agg_some<T>(o: view Option<T>) -> Option<view T> from { o } {
+    match o {
+        .Some(x) => .Some(x)
+        .None => .None
+    }
+}
+
+/// The rows `from..to` that `filter` keeps and where none of `cols` is null.
+@overflow(wrap)
+priv fn agg_mask(cols: [view col.Column], filter: Option<view col.Bits>, from: u64, to: u64) -> AggMask from { cols, filter } {
+    let sources: Vec<view col.Bits> = []
+    if filter is .Some(f) { let b: view col.Bits = f; sources.push(b) }
+    for i in 0..cols.len() { if agg_some(cols[i].nulls) is .Some(x) { let b: view col.Bits = x; sources.push(b) } }
+    if sources.len() == 0 { return .All }
+    let len: u64 = to - from
+    if sources.len() == 1 && from & 63 == 0 {
+        let b: view col.Bits = sources[0]
+        return if agg_all_ones(b.words[from >> 6..], len) { .All } else { .At(from >> 6, b) }
+    }
+    let first: col.Bits = sources[0].slice(from, len)
+    let words: Vec<u64> = std.mem.take(mut first.words)
+    for k in 1..sources.len() {
+        let part: col.Bits = sources[k].slice(from, len)
+        for w in 0..words.len() { words[w] &= part.words[w] }
+    }
+    if agg_all_ones(words, len) { .All } else { .Own(move words) }
+}
+
+/// Whether the first `len` bits are all 1.
+@overflow(wrap)
+priv fn agg_all_ones(ws: [u64], len: u64) -> bool {
+    for w in 0..len >> 6 { if ws[w] != std.u64.MAX { return false } }
+    let used: u64 = len & 63
+    used == 0 || ws[len >> 6] & ((1u64 << used) - 1) == (1u64 << used) - 1
+}
+
+/// How many rows count.
+@overflow(wrap)
+priv fn agg_count_rows(r: AggRows) -> u64 {
+    let .Some(ws) = r.mask else { return r.len }
+    let n: u64 = 0
+    for w in 0..(r.len + 63) >> 6 { n += agg_mask_word(ws, w, r.len).popcount() }
+    n
+}
+
+/// Which groups have had a row that counts. While every row has counted, that is every group, and nothing is
+/// written per row.
+struct AggSeen {
+    /// Without `flags`, the groups below this have a value.
+    dense: u64 = 0
+    /// In use once some row did not count.
+    sparse: bool = false
+    flags: Vec<bool> = []
+}
+
+/// Note the rows of one batch, after which there are `n` groups.
+@overflow(wrap)
+priv fn agg_seen_mark(mut s: AggSeen, r: AggRows, n: u64) {
+    if !s.sparse {
+        if r.mask.is_none() {
+            if r.len > 0 { s.dense = n }
+            return
+        }
+        s.sparse = true
+        s.flags = Vec.filled(s.dense, true)
+    }
+    agg_grow(mut s.flags, n, false)
+    let .Some(ids) = r.ids else {
+        if agg_count_rows(r) > 0 { s.flags[0] = true }
+        return
+    }
+    match r.mask {
+        .None => { for i in 0..r.len { s.flags[ids[i].to_u64()] = true } }
+        .Some(ws) => {
+            for w in 0..(r.len + 63) >> 6 {
+                let m: u64 = agg_mask_word(ws, w, r.len)
+                while m != 0 {
+                    s.flags[ids[w * 64 + m.trailing_zeros()].to_u64()] = true
+                    m &= m - 1
+                }
+            }
+        }
+    }
+}
+
+/// The null bitmap of groups `from..to`.
+priv fn agg_seen_nulls(s: AggSeen, from: u64, to: u64) -> Option<col.Bits> {
+    if !s.sparse {
+        if to <= s.dense { return .None }
+        let b: col.Bits = col.Bits.filled(0, true)
+        let set: u64 = if s.dense > from { s.dense - from } else { 0 }
+        b.append_filled(true, set)
+        b.append_filled(false, to - from - set)
+        return .Some(move b)
+    }
+    let have: u64 = std.num.min(to, s.flags.len())
+    let b: col.Bits = if from < have { col.Bits.from_bools(s.flags.view_of()[from..have]) } else { col.Bits.filled(0, true) }
+    let short: u64 = to - from - b.len
+    b.append_filled(false, short)
+    .Some(move b)
+}
+
+/// Forget the first `n` groups.
+priv fn agg_seen_drop(mut s: AggSeen, n: u64) {
+    s.dense = if s.dense > n { s.dense - n } else { 0 }
+    agg_drop(mut s.flags, n)
+}
+
+/// Make room for `n` groups.
+priv fn agg_grow<T: std.Copy + std.Storable>(mut v: Vec<T>, n: u64, x: T) {
+    while v.len() < n { v.push(x.clone()) }
+}
+
+/// Remove the first `n` items, or all if there are fewer.
+priv fn agg_drop<T: std.Copy + std.Storable>(mut v: Vec<T>, n: u64) {
+    if n >= v.len() {
+        v.clear()
+    } else {
+        let rest: Vec<T> = col.copy_vec(v.view_of()[n..])
+        v = move rest
+    }
+}
+
+/// Groups `from..to` of a state vector, which may be shorter.
+priv fn agg_range<T: std.Copy + std.Storable>(v: Vec<T>, from: u64, to: u64, zero: T) -> Vec<T> {
+    let have: u64 = std.num.min(to, v.len())
+    let out: Vec<T> = if from < have { col.copy_vec(v.view_of()[from..have]) } else { [] }
+    agg_grow(mut out, to - from, zero)
+    out
+}
+
+/// One value per group, folded by one operation: `sum`, `min`, `max` and the bit functions.
+struct AggPrim<S> {
+    op: AggOp
+    init: S
+    vals: Vec<S> = []
+    seen: AggSeen = AggSeen {}
+}
+
+priv fn agg_prim_new<S: AggNum + std.Copy + std.Storable>(op: AggOp) -> AggPrim<S> {
+    let init: S = match op {
+        .Min => AggNum.highest()
+        .Max => AggNum.lowest()
+        .And => AggNum.highest()
+        _ => AggNum.zero()
+    }
+    AggPrim { op, init }
+}
+
+/// Fold a batch in. `xs` has `r.len` values.
+priv fn agg_prim_update<S: AggNum + std.Copy + std.Storable>(mut p: AggPrim<S>, xs: [S], r: AggRows, n: u64) {
+    agg_grow(mut p.vals, n, p.init)
+    agg_seen_mark(mut p.seen, r, n)
+    if r.len == 0 { return }
+    let .Some(ids) = r.ids else {
+        let s: S = p.vals[0].clone()
+        p.vals[0] = match p.op {
+            .Add => agg_fold_one(.Add, s, xs, r.mask)
+            .Sub => agg_fold_one(.Sub, s, xs, r.mask)
+            .Min => agg_fold_one(.Min, s, xs, r.mask)
+            .Max => agg_fold_one(.Max, s, xs, r.mask)
+            .And => agg_fold_one(.And, s, xs, r.mask)
+            .Or => agg_fold_one(.Or, s, xs, r.mask)
+            .Xor => agg_fold_one(.Xor, s, xs, r.mask)
+        }
+        return
+    }
+    let st: [S] = p.vals.slice_mut(0, n)
+    match p.op {
+        .Add => agg_fold_ids(.Add, mut st, ids, xs, r.mask)
+        .Sub => agg_fold_ids(.Sub, mut st, ids, xs, r.mask)
+        .Min => agg_fold_ids(.Min, mut st, ids, xs, r.mask)
+        .Max => agg_fold_ids(.Max, mut st, ids, xs, r.mask)
+        .And => agg_fold_ids(.And, mut st, ids, xs, r.mask)
+        .Or => agg_fold_ids(.Or, mut st, ids, xs, r.mask)
+        .Xor => agg_fold_ids(.Xor, mut st, ids, xs, r.mask)
+    }
+}
+
+/// `agg_prim_update` for a sum of floats, which has its own loop when there is one group.
+priv fn agg_prim_update_f64(mut p: AggPrim<f64>, xs: [f64], r: AggRows, n: u64) {
+    if r.ids.is_some() {
+        agg_prim_update(mut p, xs, r, n)
+        return
+    }
+    agg_grow(mut p.vals, n, 0.0)
+    agg_seen_mark(mut p.seen, r, n)
+    p.vals[0] = p.vals[0] + agg_sum_f64(xs, r.mask)
+}
+
+priv fn agg_prim_drop<S: std.Copy + std.Storable>(mut p: AggPrim<S>, n: u64) {
+    agg_drop(mut p.vals, n)
+    agg_seen_drop(mut p.seen, n)
+}
+
+priv fn agg_prim_size<S: std.Copy + std.Storable>(p: AggPrim<S>) -> u64 {
+    p.vals.cap() * std.mem.size_of<S>() + p.seen.flags.cap()
+}
+
+/// A sum and the number of values in it.
+@derive(Copy)
+struct AggSumCount<S> { sum: S, count: u64 }
+
+/// Fold a batch into sums and counts, or take it out again when `op` is `Sub`.
+@inline(always)
+@overflow(wrap)
+priv fn agg_sums_ids<S: AggNum + std.Copy + std.Storable>(op: AggOp, mut st: [AggSumCount<S>], ids: [u32], xs: [S], mask: Option<[u64]>) {
+    let one: u64 = if op is .Sub { std.u64.MAX } else { 1 }
+    let n: u64 = xs.len()
+    let g: [u32] = ids[0..n]
+    match mask {
+        .None => {
+            for i in 0..n {
+                let k: u64 = g[i].to_u64()
+                st[k] = AggSumCount { sum: agg_step(op, st[k].sum, xs[i]), count: st[k].count + one }
+            }
+        }
+        .Some(ws) => {
+            for w in 0..(n + 63) >> 6 {
+                let m: u64 = agg_mask_word(ws, w, n)
+                while m != 0 {
+                    let i: u64 = w * 64 + m.trailing_zeros()
+                    let k: u64 = g[i].to_u64()
+                    st[k] = AggSumCount { sum: agg_step(op, st[k].sum, xs[i]), count: st[k].count + one }
+                    m &= m - 1
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn agg_sums_update<S: AggNum + std.Copy + std.Storable>(retract: bool, mut v: Vec<AggSumCount<S>>, xs: [S], r: AggRows, n: u64) {
+    agg_grow(mut v, n, AggSumCount { sum: AggNum.zero(), count: 0 })
+    if r.len == 0 { return }
+    if r.ids is .Some(ids) {
+        let st: [AggSumCount<S>] = v.slice_mut(0, n)
+        if retract { agg_sums_ids(.Sub, mut st, ids, xs, r.mask) } else { agg_sums_ids(.Add, mut st, ids, xs, r.mask) }
+        return
+    }
+    let s: S = agg_fold_one(.Add, AggNum.zero(), xs, r.mask)
+    agg_sums_add_one(retract, mut v, s, agg_count_rows(r))
+}
+
+/// Add the sum of `count` values to group 0, or take it out.
+@inline
+@overflow(wrap)
+priv fn agg_sums_add_one<S: AggNum + std.Copy + std.Storable>(retract: bool, mut v: Vec<AggSumCount<S>>, s: S, count: u64) {
+    if count == 0 { return }
+    let old: AggSumCount<S> = v[0]
+    v[0] = if retract {
+        AggSumCount { sum: AggNum.sub(old.sum, s), count: old.count - count }
+    } else {
+        AggSumCount { sum: AggNum.add(old.sum, s), count: old.count + count }
+    }
+}
+
+/// Add partial sums and counts.
+@overflow(wrap)
+priv fn agg_sums_merge<S: AggNum + std.Copy + std.Storable>(mut v: Vec<AggSumCount<S>>, counts: [u64], sums: [S], r: AggRows, n: u64) {
+    agg_grow(mut v, n, AggSumCount { sum: AggNum.zero(), count: 0 })
+    for i in 0..r.len {
+        if r.mask is .Some(ws) { if (ws[i >> 6] >> (i & 63)) & 1 == 0 { continue } }
+        let k: u64 = if r.ids is .Some(ids) { ids[i].to_u64() } else { 0 }
+        v[k] = AggSumCount { sum: AggNum.add(v[k].sum, sums[i]), count: v[k].count + counts[i] }
+    }
+}

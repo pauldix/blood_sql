@@ -1,0 +1,474 @@
+/// The arithmetic of aggregates, and the loops that fold a batch into flat state vectors.
+namespace func
+
+/// A type that states are made of.
+trait AggNum {
+    fn zero() -> Self from {};
+    /// The start of a `min` and of a `max`.
+    fn highest() -> Self from {};
+    fn lowest() -> Self from {};
+    /// Wraps for integers.
+    fn add(a: Self, b: Self) -> Self;
+    fn sub(a: Self, b: Self) -> Self;
+    fn less(a: Self, b: Self) -> bool;
+    fn band(a: Self, b: Self) -> Self;
+    fn bor(a: Self, b: Self) -> Self;
+    fn bxor(a: Self, b: Self) -> Self;
+}
+
+/// How a value changes a state. The loops take it as a constant, so that it is decided at compile time.
+@derive(Copy, Eq)
+enum AggOp { Add, Sub, Min, Max, And, Or, Xor }
+
+@inline(always)
+priv fn agg_step<S: AggNum + std.Copy>(op: AggOp, s: S, x: S) -> S {
+    match op {
+        .Add => AggNum.add(s, x)
+        .Sub => AggNum.sub(s, x)
+        .Min => if AggNum.less(x, s) { x.clone() } else { s.clone() }
+        .Max => if AggNum.less(s, x) { x.clone() } else { s.clone() }
+        .And => AggNum.band(s, x)
+        .Or => AggNum.bor(s, x)
+        .Xor => AggNum.bxor(s, x)
+    }
+}
+
+/// The rows of a batch that an aggregate reads: rows `0..len` of slices that were cut to them.
+struct AggRows {
+    len: u64
+    /// The group of each row; `.None` when there is only group 0.
+    ids: Option<[u32]>
+    /// Bit `i` is 1 when row `i` counts; bits past `len` are undefined. `.None` when all rows do.
+    mask: Option<[u64]>
+}
+
+/// Word `w` of a mask over `len` rows.
+@inline(always)
+@overflow(wrap)
+priv fn agg_mask_word(ws: [u64], w: u64, len: u64) -> u64 {
+    let left: u64 = len - w * 64
+    if left >= 64 { ws[w] } else { ws[w] & ((1u64 << left) - 1) }
+}
+
+/// Fold all values into one state.
+@inline(always)
+@overflow(wrap)
+priv fn agg_fold_dense<S: AggNum + std.Copy>(op: AggOp, init: S, xs: [S]) -> S {
+    let s: S = init.clone()
+    for i in 0..xs.len() { s = agg_step(op, s, xs[i]) }
+    s
+}
+
+/// Fold the values whose bit in `m` is 1 into one state.
+@inline(always)
+@overflow(wrap)
+priv fn agg_fold_word<S: AggNum + std.Copy>(op: AggOp, init: S, xs: [S], m: u64) -> S {
+    let s: S = init.clone()
+    for j in 0..xs.len() {
+        let t: S = agg_step(op, s, xs[j])
+        s = if (m >> j) & 1 == 1 { t } else { s }
+    }
+    s
+}
+
+/// Fold the rows that count into one state.
+@inline(always)
+@overflow(wrap)
+priv fn agg_fold_one<S: AggNum + std.Copy>(op: AggOp, init: S, xs: [S], mask: Option<[u64]>) -> S {
+    match mask {
+        .None => agg_fold_dense(op, init, xs)
+        .Some(ws) => {
+            let s: S = init.clone()
+            let n: u64 = xs.len()
+            for w in 0..(n + 63) / 64 {
+                let m: u64 = agg_mask_word(ws, w, n)
+                if m == 0 { continue }
+                let from: u64 = w * 64
+                let part: [S] = if n - from >= 64 { xs[from..from + 64] } else { xs[from..n] }
+                s = if m == std.u64.MAX { agg_fold_dense(op, s, part) } else { agg_fold_word(op, s, part, m) }
+            }
+            s
+        }
+    }
+}
+
+/// Fold each row that counts into the state of its group.
+@inline(always)
+@overflow(wrap)
+priv fn agg_fold_ids<S: AggNum + std.Copy>(op: AggOp, mut st: [S], ids: [u32], xs: [S], mask: Option<[u64]>) {
+    let n: u64 = xs.len()
+    let g: [u32] = ids[0..n]
+    match mask {
+        .None => {
+            for i in 0..n {
+                let k: u64 = g[i].to_u64()
+                st[k] = agg_step(op, st[k], xs[i])
+            }
+        }
+        .Some(ws) => {
+            for w in 0..(n + 63) / 64 {
+                let m: u64 = agg_mask_word(ws, w, n)
+                while m != 0 {
+                    let i: u64 = w * 64 + m.trailing_zeros()
+                    let k: u64 = g[i].to_u64()
+                    st[k] = agg_step(op, st[k], xs[i])
+                    m &= m - 1
+                }
+            }
+        }
+    }
+}
+
+/// Convert a slice: aggregates whose state has another type than the column do this first. It vectorizes.
+@inline(always)
+priv fn agg_map<T: std.Copy, S: std.Copy + std.Storable>(xs: [T], zero: S, f: T -> S) -> Vec<S> {
+    let v: Vec<S> = Vec.filled(xs.len(), zero.clone())
+    let out: [S] = v.slice_mut(0, xs.len())
+    for i in 0..xs.len() { out[i] = f(xs[i]) }
+    v
+}
+
+/// The sum of floats in 8 lanes, which the compiler can turn into vector instructions. (It must not do so by
+/// itself, because the order of additions changes the result.)
+@inline(always)
+@overflow(wrap)
+priv fn agg_sum_f64(xs: [f64], mask: Option<[u64]>) -> f64 {
+    let lanes: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let n: u64 = xs.len()
+    let tail: f64 = 0.0
+    match mask {
+        .None => {
+            for c in 0..n / 8 {
+                let p: [f64] = xs[c * 8..c * 8 + 8]
+                for j in 0u64..8 { lanes[j] = lanes[j] + p[j] }
+            }
+            for i in n / 8 * 8..n { tail = tail + xs[i] }
+        }
+        .Some(ws) => {
+            for w in 0..(n + 63) / 64 {
+                let m: u64 = agg_mask_word(ws, w, n)
+                if m == 0 { continue }
+                let from: u64 = w * 64
+                if n - from < 64 {
+                    while m != 0 {
+                        tail = tail + xs[from + m.trailing_zeros()]
+                        m &= m - 1
+                    }
+                    continue
+                }
+                let part: [f64] = xs[from..from + 64]
+                for c in 0u64..8 {
+                    let p: [f64] = part[c * 8..c * 8 + 8]
+                    for j in 0u64..8 {
+                        let x: f64 = p[j]
+                        lanes[j] = lanes[j] + (if (m >> (c * 8 + j)) & 1 == 1 { x } else { 0.0 })
+                    }
+                }
+            }
+        }
+    }
+    for j in 0u64..8 { tail = tail + lanes[j] }
+    tail
+}
+
+impl AggNum for i8 {
+    @inline(always)
+    fn zero() -> Self { 0 }
+    @inline(always)
+    fn highest() -> Self { std.i8.MAX }
+    @inline(always)
+    fn lowest() -> Self { std.i8.MIN }
+    @inline(always)
+    @overflow(wrap)
+    fn add(a: Self, b: Self) -> Self { a + b }
+    @inline(always)
+    @overflow(wrap)
+    fn sub(a: Self, b: Self) -> Self { a - b }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a & b }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a | b }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a ^ b }
+}
+
+impl AggNum for i16 {
+    @inline(always)
+    fn zero() -> Self { 0 }
+    @inline(always)
+    fn highest() -> Self { std.i16.MAX }
+    @inline(always)
+    fn lowest() -> Self { std.i16.MIN }
+    @inline(always)
+    @overflow(wrap)
+    fn add(a: Self, b: Self) -> Self { a + b }
+    @inline(always)
+    @overflow(wrap)
+    fn sub(a: Self, b: Self) -> Self { a - b }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a & b }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a | b }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a ^ b }
+}
+
+impl AggNum for i32 {
+    @inline(always)
+    fn zero() -> Self { 0 }
+    @inline(always)
+    fn highest() -> Self { std.i32.MAX }
+    @inline(always)
+    fn lowest() -> Self { std.i32.MIN }
+    @inline(always)
+    @overflow(wrap)
+    fn add(a: Self, b: Self) -> Self { a + b }
+    @inline(always)
+    @overflow(wrap)
+    fn sub(a: Self, b: Self) -> Self { a - b }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a & b }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a | b }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a ^ b }
+}
+
+impl AggNum for i64 {
+    @inline(always)
+    fn zero() -> Self { 0 }
+    @inline(always)
+    fn highest() -> Self { std.i64.MAX }
+    @inline(always)
+    fn lowest() -> Self { std.i64.MIN }
+    @inline(always)
+    @overflow(wrap)
+    fn add(a: Self, b: Self) -> Self { a + b }
+    @inline(always)
+    @overflow(wrap)
+    fn sub(a: Self, b: Self) -> Self { a - b }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a & b }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a | b }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a ^ b }
+}
+
+impl AggNum for u8 {
+    @inline(always)
+    fn zero() -> Self { 0 }
+    @inline(always)
+    fn highest() -> Self { std.u8.MAX }
+    @inline(always)
+    fn lowest() -> Self { 0 }
+    @inline(always)
+    @overflow(wrap)
+    fn add(a: Self, b: Self) -> Self { a + b }
+    @inline(always)
+    @overflow(wrap)
+    fn sub(a: Self, b: Self) -> Self { a - b }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a & b }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a | b }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a ^ b }
+}
+
+impl AggNum for u16 {
+    @inline(always)
+    fn zero() -> Self { 0 }
+    @inline(always)
+    fn highest() -> Self { std.u16.MAX }
+    @inline(always)
+    fn lowest() -> Self { 0 }
+    @inline(always)
+    @overflow(wrap)
+    fn add(a: Self, b: Self) -> Self { a + b }
+    @inline(always)
+    @overflow(wrap)
+    fn sub(a: Self, b: Self) -> Self { a - b }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a & b }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a | b }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a ^ b }
+}
+
+impl AggNum for u32 {
+    @inline(always)
+    fn zero() -> Self { 0 }
+    @inline(always)
+    fn highest() -> Self { std.u32.MAX }
+    @inline(always)
+    fn lowest() -> Self { 0 }
+    @inline(always)
+    @overflow(wrap)
+    fn add(a: Self, b: Self) -> Self { a + b }
+    @inline(always)
+    @overflow(wrap)
+    fn sub(a: Self, b: Self) -> Self { a - b }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a & b }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a | b }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a ^ b }
+}
+
+impl AggNum for u64 {
+    @inline(always)
+    fn zero() -> Self { 0 }
+    @inline(always)
+    fn highest() -> Self { std.u64.MAX }
+    @inline(always)
+    fn lowest() -> Self { 0 }
+    @inline(always)
+    @overflow(wrap)
+    fn add(a: Self, b: Self) -> Self { a + b }
+    @inline(always)
+    @overflow(wrap)
+    fn sub(a: Self, b: Self) -> Self { a - b }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a & b }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a | b }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a ^ b }
+}
+
+impl AggNum for f64 {
+    @inline(always)
+    fn zero() -> Self { 0.0 }
+    @inline(always)
+    fn highest() -> Self { 0.0 }
+    @inline(always)
+    fn lowest() -> Self { 0.0 }
+    @inline(always)
+    fn add(a: Self, b: Self) -> Self { a + b }
+    @inline(always)
+    fn sub(a: Self, b: Self) -> Self { a - b }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a }
+}
+
+impl AggNum for col.I128 {
+    @inline(always)
+    fn zero() -> Self { col.I128.ZERO }
+    @inline(always)
+    fn highest() -> Self { col.I128.MAX }
+    @inline(always)
+    fn lowest() -> Self { col.I128.MIN }
+    @inline(always)
+    fn add(a: Self, b: Self) -> Self { a.wrapping_add(b) }
+    @inline(always)
+    fn sub(a: Self, b: Self) -> Self { a.wrapping_sub(b) }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a }
+}
+
+impl AggNum for col.I256 {
+    @inline(always)
+    fn zero() -> Self { col.I256.ZERO }
+    @inline(always)
+    fn highest() -> Self { col.I256.MAX }
+    @inline(always)
+    fn lowest() -> Self { col.I256.MIN }
+    @inline(always)
+    fn add(a: Self, b: Self) -> Self { a.wrapping_add(b) }
+    @inline(always)
+    fn sub(a: Self, b: Self) -> Self { a.wrapping_sub(b) }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a }
+}
+
+impl AggNum for col.DayTime {
+    @inline(always)
+    fn zero() -> Self { col.DayTime { days: 0, millis: 0 } }
+    @inline(always)
+    fn highest() -> Self { col.DayTime { days: std.i32.MAX, millis: std.i32.MAX } }
+    @inline(always)
+    fn lowest() -> Self { col.DayTime { days: std.i32.MIN, millis: std.i32.MIN } }
+    @inline(always)
+    @overflow(wrap)
+    fn add(a: Self, b: Self) -> Self { col.DayTime { days: a.days + b.days, millis: a.millis + b.millis } }
+    @inline(always)
+    @overflow(wrap)
+    fn sub(a: Self, b: Self) -> Self { col.DayTime { days: a.days - b.days, millis: a.millis - b.millis } }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a }
+}
+
+impl AggNum for col.MonthDayNano {
+    @inline(always)
+    fn zero() -> Self { col.MonthDayNano { months: 0, days: 0, nanos: 0 } }
+    @inline(always)
+    fn highest() -> Self { col.MonthDayNano { months: std.i32.MAX, days: std.i32.MAX, nanos: std.i64.MAX } }
+    @inline(always)
+    fn lowest() -> Self { col.MonthDayNano { months: std.i32.MIN, days: std.i32.MIN, nanos: std.i64.MIN } }
+    @inline(always)
+    @overflow(wrap)
+    fn add(a: Self, b: Self) -> Self { col.MonthDayNano { months: a.months + b.months, days: a.days + b.days, nanos: a.nanos + b.nanos } }
+    @inline(always)
+    @overflow(wrap)
+    fn sub(a: Self, b: Self) -> Self { col.MonthDayNano { months: a.months - b.months, days: a.days - b.days, nanos: a.nanos - b.nanos } }
+    @inline(always)
+    fn less(a: Self, b: Self) -> bool { a < b }
+    @inline(always)
+    fn band(a: Self, b: Self) -> Self { a }
+    @inline(always)
+    fn bor(a: Self, b: Self) -> Self { a }
+    @inline(always)
+    fn bxor(a: Self, b: Self) -> Self { a }
+}
+
+/// An integer that orders as `total_cmp` does: negative NaN, numbers with -0.0 below 0.0, positive NaN. It
+/// is its own inverse on the bits. `min` and `max` keep their states in this form.
+@inline(always)
+priv fn agg_key_64(bits: i64) -> i64 { bits ^ ((bits >> 63).to_u64() >> 1).to_i64() }
+@inline(always)
+priv fn agg_key_32(bits: i32) -> i32 { bits ^ ((bits >> 31).to_u32() >> 1).to_i32() }
+@inline(always)
+priv fn agg_key_16(bits: i16) -> i16 { bits ^ ((bits >> 15).to_u16() >> 1).to_i16() }

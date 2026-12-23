@@ -1,0 +1,589 @@
+/// `Accumulator`: the state of one aggregate call for every group. `docs/aggregates.md` explains the protocol.
+namespace func
+
+/// Which group each row belongs to.
+pub enum GroupIds {
+    /// All rows belong to group 0: an aggregate without `GROUP BY`. This has loops of its own.
+    One
+    /// The group of row `i` is item `i`.
+    Ids([u32])
+}
+
+/// Rows `from..to` of the argument columns of one call.
+pub struct AggInput {
+    /// The function's arguments, then its `ORDER BY` keys. Constants may be scalars.
+    pub args: [col.Arg]
+    pub from: u64 = 0
+    pub to: u64
+    pub groups: GroupIds
+    /// `FILTER (WHERE ..)`: a row counts if its bit is 1. Get it from the boolean column with `true_rows`.
+    pub filter: Option<view col.Bits> = .None
+}
+
+/// What one aggregate call computes.
+pub struct AggSpec {
+    /// `AggregateDef.code`.
+    pub code: u32
+    /// The call's name, as error messages and state columns show it.
+    pub name: str
+    /// The fields of the arguments, without the `ORDER BY` keys.
+    pub arg_fields: Vec<col.Field>
+    pub return_field: col.Field
+    pub distinct: bool = false
+    pub ignore_nulls: bool = false
+    /// The fields and directions of the `ORDER BY` keys.
+    pub order_fields: Vec<col.Field> = []
+    pub order: Vec<col.SortOptions> = []
+    /// The rows of each group already arrive in the order of the keys.
+    pub input_ordered: bool = false
+    /// The arguments that are constants, by position, for functions with parameters, as
+    /// `approx_percentile_cont(x, 0.5)`. May be shorter than the arguments.
+    pub constants: Vec<Option<col.Scalar>> = []
+}
+
+/// The state of one aggregate call for groups `0..groups`.
+pub struct Accumulator {
+    priv spec: AggSpec
+    priv state: AggState
+    priv groups: u64 = 0
+}
+
+/// One variant per layout of the state, and one per function where that needs its own.
+enum AggState {
+    /// `min` and `max` of nothing but nulls.
+    Null
+    Count(Vec<i64>)
+    /// Booleans as 0 and 1.
+    Bool(AggPrim<u8>)
+    I8(AggPrim<i8>)
+    /// Also `min` and `max` of `Float16`, by `agg_key_16`; the same goes for the next two.
+    I16(AggPrim<i16>)
+    I32(AggPrim<i32>)
+    I64(AggPrim<i64>)
+    U8(AggPrim<u8>)
+    U16(AggPrim<u16>)
+    U32(AggPrim<u32>)
+    U64(AggPrim<u64>)
+    F64(AggPrim<f64>)
+    I128(AggPrim<col.I128>)
+    I256(AggPrim<col.I256>)
+    DayTime(AggPrim<col.DayTime>)
+    MonthDayNano(AggPrim<col.MonthDayNano>)
+    /// `min` and `max` of text and binary.
+    Bytes(AggBytes)
+    AvgF64(Vec<AggSumCount<f64>>)
+    /// `avg` of durations, and of decimals whose sum type is `Decimal64`.
+    AvgI64(Vec<AggSumCount<i64>>)
+    AvgI128(Vec<AggSumCount<col.I128>>)
+    AvgI256(Vec<AggSumCount<col.I256>>)
+}
+
+/// An accumulator without groups. Fails for argument types that the function does not support.
+pub fn Accumulator.new(move spec: AggSpec) -> Accumulator fails { expr.SqlError } {
+    let state = agg_new_state(spec)?
+    Accumulator { spec: move spec, state: move state }
+}
+
+priv fn agg_new_state(s: AggSpec) -> AggState fails { expr.SqlError } {
+    match s.code {
+        AGG_COUNT => .Count([])
+        AGG_SUM => agg_new_sum(s)?
+        AGG_AVG => agg_new_avg(s)?
+        AGG_MIN => agg_new_extreme(s, .Min)?
+        AGG_MAX => agg_new_extreme(s, .Max)?
+        _ => { fail expr.SqlError.NotImplemented("aggregate function ${s.name}") }
+    }
+}
+
+priv fn agg_new_sum(s: AggSpec) -> AggState fails { expr.SqlError } {
+    let t: view col.DataType = s.return_field.data_type
+    match t {
+        .Int64 | .Duration { .. } | .Decimal64 { .. } => .I64(agg_prim_new(.Add))
+        .UInt64 => .U64(agg_prim_new(.Add))
+        .Float64 => .F64(agg_prim_new(.Add))
+        .Decimal32 { .. } => .I32(agg_prim_new(.Add))
+        .Decimal128 { .. } => .I128(agg_prim_new(.Add))
+        .Decimal256 { .. } => .I256(agg_prim_new(.Add))
+        .Interval { unit } => match unit {
+            .YearMonth => .I32(agg_prim_new(.Add))
+            .DayTime => .DayTime(agg_prim_new(.Add))
+            .MonthDayNano => .MonthDayNano(agg_prim_new(.Add))
+        }
+        _ => { fail expr.SqlError.NotImplemented("Sum not supported for ${s.name}: $t") }
+    }
+}
+
+priv fn agg_new_extreme(s: AggSpec, op: AggOp) -> AggState fails { expr.SqlError } {
+    let t: view col.DataType = s.return_field.data_type
+    match t.layout() {
+        .Null => .Null
+        .Bool => .Bool(agg_prim_new(op))
+        .I8 => .I8(agg_prim_new(op))
+        .I16 | .F16 => .I16(agg_prim_new(op))
+        .I32 | .F32 => .I32(agg_prim_new(op))
+        .I64 | .F64 => .I64(agg_prim_new(op))
+        .U8 => .U8(agg_prim_new(op))
+        .U16 => .U16(agg_prim_new(op))
+        .U32 => .U32(agg_prim_new(op))
+        .U64 => .U64(agg_prim_new(op))
+        .I128 => .I128(agg_prim_new(op))
+        .I256 => .I256(agg_prim_new(op))
+        .DayTime => .DayTime(agg_prim_new(op))
+        .MonthDayNano => .MonthDayNano(agg_prim_new(op))
+        .Bytes => .Bytes(AggBytes { max: op is .Max })
+        _ => { fail expr.SqlError.NotImplemented("${s.name} of $t") }
+    }
+}
+
+priv fn agg_new_avg(s: AggSpec) -> AggState fails { expr.SqlError } {
+    let t: view col.DataType = s.arg_fields[0].data_type
+    let r: view col.DataType = s.return_field.data_type
+    if agg_decimal(t).is_some() && agg_decimal(r).is_some() {
+        return match agg_avg_sum_type(t).layout() {
+            .I64 => .AvgI64([])
+            .I128 => .AvgI128([])
+            _ => .AvgI256([])
+        }
+    }
+    if t is .Duration { .. } && r is .Duration { .. } { return .AvgI64([]) }
+    if r is .Float64 && t is .Float64 | .Int64 | .UInt64 | .Int32 { return .AvgF64([]) }
+    fail expr.SqlError.Execution("AvgAccumulator for ($t --> $r)")
+}
+
+/// The number of groups.
+pub fn Accumulator.len(a: Accumulator) -> u64 { a.groups }
+
+/// Add a batch. Afterwards there are `n_groups` groups. Every new group must have a row in the batch, even
+/// if the filter drops that row; use `resize` for groups without any.
+pub fn Accumulator.update(mut a: Accumulator, b: AggInput, n_groups: u64) fails { expr.SqlError } {
+    if n_groups > a.groups { a.groups = n_groups }
+    let n: u64 = a.groups
+    let given: u64 = std.num.min(b.args.len(), a.spec.arg_fields.len() + a.spec.order.len())
+    // `count(*)` and `count(1)` need no column.
+    if a.spec.code == AGG_COUNT && !a.spec.distinct {
+        for x in b.args {
+            if x is .Scalar(s) {
+                if s.value is .Null {
+                    a.resize(n)
+                    return
+                }
+            }
+        }
+        let cols: Vec<view col.Column> = agg_columns(b.args)
+        let m: AggMask = agg_mask(cols, b.filter, b.from, b.to)
+        let r: AggRows = agg_rows(b, m)
+        let st: AggState = std.mem.replace(mut a.state, .Null)
+        a.state = match move st {
+            .Count(v) => {
+                agg_count_update(mut v, r, n)
+                .Count(move v)
+            }
+            other => other
+        }
+        return
+    }
+    let made: Vec<col.Column> = agg_expand(b.args[0..given], b.to)?
+    let cols: Vec<view col.Column> = agg_all_columns(b.args[0..given], made)
+    let m: AggMask = agg_mask(cols, b.filter, b.from, b.to)
+    let r: AggRows = agg_rows(b, m)
+    let st: AggState = std.mem.replace(mut a.state, .Null)
+    let ok: bool = true
+    a.state = agg_state_update(move st, cols, b.from, b.to, r, n, mut ok)
+    if !ok { fail agg_wrong_type(a.spec, cols[0].data_type) }
+}
+
+priv fn agg_wrong_type(s: AggSpec, t: col.DataType) -> expr.SqlError {
+    .Internal("${s.name} got an argument of type $t")
+}
+
+/// The rows of `b`, as the loops want them.
+priv fn agg_rows(b: AggInput, m: view AggMask) -> AggRows from { b, m } {
+    let ids: Option<[u32]> = match b.groups {
+        .One => .None
+        .Ids(g) => .Some(g[b.from..b.to])
+    }
+    AggRows { len: b.to - b.from, ids, mask: agg_mask_words(m) }
+}
+
+/// The arguments that are columns.
+priv fn agg_columns(args: [col.Arg]) -> Vec<view col.Column> from { args } {
+    let out: Vec<view col.Column> = []
+    for i in 0..args.len() { if args[i] is .Column(x) { let c: view col.Column = x; out.push(c) } }
+    out
+}
+
+/// Columns for the arguments that are scalars, in order.
+priv fn agg_expand(args: [col.Arg], rows: u64) -> Vec<col.Column> fails { expr.SqlError } {
+    let out: Vec<col.Column> = []
+    for a in args {
+        if a is .Scalar(s) {
+            let b = col.Builder.new(s.data_type.clone(), rows)
+            for _ in 0..rows { b.push_scalar(s) catch { e => { fail expr.SqlError.from_col(e) } } }
+            out.push(b.finish())
+        }
+    }
+    out
+}
+
+/// All arguments as columns: their own, or the next one that `agg_expand` made.
+priv fn agg_all_columns(args: [col.Arg], made: [col.Column]) -> Vec<view col.Column> from { args, made } {
+    let out: Vec<view col.Column> = []
+    let next: u64 = 0
+    for i in 0..args.len() {
+        match args[i] {
+            .Column(x) => {
+                let c: view col.Column = x
+                out.push(c)
+            }
+            .Scalar(_) => {
+                let c: view col.Column = made[next]
+                out.push(c)
+                next += 1
+            }
+        }
+    }
+    out
+}
+
+/// Add rows to any state but a count. Clears `ok` when a column has the wrong layout.
+priv fn agg_state_update(move st: AggState, cols: [view col.Column], from: u64, to: u64, r: AggRows, n: u64, mut ok: bool) -> AggState {
+    let d: view col.ColumnData = cols[0].data
+    match move st {
+        .I8(p) => {
+            if d is .I8(v) { agg_prim_update(mut p, v[from..to], r, n) } else { ok = false }
+            .I8(move p)
+        }
+        .I16(p) => {
+            match d {
+                .I16(v) => agg_prim_update(mut p, v[from..to], r, n)
+                .F16(v) => agg_prim_update(mut p, agg_map(v[from..to], 0i16, { x => agg_key_16(x.to_bits().to_i16()) }), r, n)
+                _ => { ok = false }
+            }
+            .I16(move p)
+        }
+        .I32(p) => {
+            match d {
+                .I32(v) => agg_prim_update(mut p, v[from..to], r, n)
+                .F32(v) => agg_prim_update(mut p, agg_map(v[from..to], 0i32, { x => agg_key_32(x.to_bits().to_i32()) }), r, n)
+                _ => { ok = false }
+            }
+            .I32(move p)
+        }
+        .I64(p) => {
+            match d {
+                .I64(v) => agg_prim_update(mut p, v[from..to], r, n)
+                .F64(v) => agg_prim_update(mut p, agg_map(v[from..to], 0i64, { x => agg_key_64(x.to_bits().to_i64()) }), r, n)
+                _ => { ok = false }
+            }
+            .I64(move p)
+        }
+        .U8(p) => {
+            if d is .U8(v) { agg_prim_update(mut p, v[from..to], r, n) } else { ok = false }
+            .U8(move p)
+        }
+        .U16(p) => {
+            if d is .U16(v) { agg_prim_update(mut p, v[from..to], r, n) } else { ok = false }
+            .U16(move p)
+        }
+        .U32(p) => {
+            if d is .U32(v) { agg_prim_update(mut p, v[from..to], r, n) } else { ok = false }
+            .U32(move p)
+        }
+        .U64(p) => {
+            if d is .U64(v) { agg_prim_update(mut p, v[from..to], r, n) } else { ok = false }
+            .U64(move p)
+        }
+        .F64(p) => {
+            if d is .F64(v) { agg_prim_update_f64(mut p, v[from..to], r, n) } else { ok = false }
+            .F64(move p)
+        }
+        .I128(p) => {
+            if d is .I128(v) { agg_prim_update(mut p, v[from..to], r, n) } else { ok = false }
+            .I128(move p)
+        }
+        .I256(p) => {
+            if d is .I256(v) { agg_prim_update(mut p, v[from..to], r, n) } else { ok = false }
+            .I256(move p)
+        }
+        .DayTime(p) => {
+            if d is .DayTime(v) { agg_prim_update(mut p, v[from..to], r, n) } else { ok = false }
+            .DayTime(move p)
+        }
+        .MonthDayNano(p) => {
+            if d is .MonthDayNano(v) { agg_prim_update(mut p, v[from..to], r, n) } else { ok = false }
+            .MonthDayNano(move p)
+        }
+        .Bool(p) => {
+            if d is .Bool(v) { agg_prim_update(mut p, agg_bits_to_bytes(v, from, to), r, n) } else { ok = false }
+            .Bool(move p)
+        }
+        .Bytes(p) => {
+            if d is .Bytes(v) { agg_bytes_update(mut p, v, from, r, n) } else { ok = false }
+            .Bytes(move p)
+        }
+        other => agg_avg_state_update(false, move other, d, from, to, r, n, mut ok)
+    }
+}
+
+/// Add rows to one of the averages, or take them out again.
+priv fn agg_avg_state_update(retract: bool, move st: AggState, d: col.ColumnData, from: u64, to: u64, r: AggRows, n: u64, mut ok: bool) -> AggState {
+    match move st {
+        .AvgF64(s) => {
+            match d {
+                .F64(v) => agg_avg_update_f64(retract, mut s, v[from..to], r, n)
+                .I64(v) => agg_avg_update_f64(retract, mut s, agg_map(v[from..to], 0.0f64, { x => x.to_f64() }), r, n)
+                .U64(v) => agg_avg_update_f64(retract, mut s, agg_map(v[from..to], 0.0f64, { x => x.to_f64() }), r, n)
+                .I32(v) => agg_avg_update_f64(retract, mut s, agg_map(v[from..to], 0.0f64, { x => x.to_f64() }), r, n)
+                _ => { ok = false }
+            }
+            .AvgF64(move s)
+        }
+        .AvgI64(s) => {
+            match d {
+                .I64(v) => agg_sums_update(retract, mut s, v[from..to], r, n)
+                .I32(v) => agg_sums_update(retract, mut s, agg_map(v[from..to], 0i64, { x => x.to_i64() }), r, n)
+                _ => { ok = false }
+            }
+            .AvgI64(move s)
+        }
+        .AvgI128(s) => {
+            match d {
+                .I128(v) => agg_sums_update(retract, mut s, v[from..to], r, n)
+                .I64(v) => agg_sums_update(retract, mut s, agg_map(v[from..to], col.I128.ZERO, { x => col.I128.from_i64(x) }), r, n)
+                .I32(v) => agg_sums_update(retract, mut s, agg_map(v[from..to], col.I128.ZERO, { x => col.I128.from_i64(x.to_i64()) }), r, n)
+                _ => { ok = false }
+            }
+            .AvgI128(move s)
+        }
+        .AvgI256(s) => {
+            match d {
+                .I256(v) => agg_sums_update(retract, mut s, v[from..to], r, n)
+                .I128(v) => agg_sums_update(retract, mut s, agg_map(v[from..to], col.I256.ZERO, { x => col.I256.from_i128(x) }), r, n)
+                _ => { ok = false }
+            }
+            .AvgI256(move s)
+        }
+        other => other
+    }
+}
+
+/// Add partial results: `states` has the columns that `state` made. Row `i` belongs to group `ids[i]`.
+pub fn Accumulator.merge(mut a: Accumulator, states: [view col.Column], groups: GroupIds, n_groups: u64) fails { expr.SqlError } {
+    if n_groups > a.groups { a.groups = n_groups }
+    let n: u64 = a.groups
+    let rows: u64 = states[0].len
+    let m: AggMask = agg_mask(states[0..1], .None, 0, rows)
+    let ids: Option<[u32]> = match groups {
+        .One => .None
+        .Ids(g) => .Some(g)
+    }
+    let r: AggRows = AggRows { len: rows, ids, mask: agg_mask_words(m) }
+    let ok: bool = true
+    let st: AggState = std.mem.replace(mut a.state, .Null)
+    a.state = match move st {
+        .Count(v) => {
+            if states[0].data is .I64(x) { agg_count_merge(mut v, x, r, n) } else { ok = false }
+            .Count(move v)
+        }
+        .AvgF64(s) => {
+            if states[0].data is .U64(c) && states[1].data is .F64(x) { agg_sums_merge(mut s, c, x, r, n) } else { ok = false }
+            .AvgF64(move s)
+        }
+        .AvgI64(s) => {
+            if states[0].data is .U64(c) && states[1].data is .I64(x) { agg_sums_merge(mut s, c, x, r, n) } else { ok = false }
+            .AvgI64(move s)
+        }
+        .AvgI128(s) => {
+            if states[0].data is .U64(c) && states[1].data is .I128(x) { agg_sums_merge(mut s, c, x, r, n) } else { ok = false }
+            .AvgI128(move s)
+        }
+        .AvgI256(s) => {
+            if states[0].data is .U64(c) && states[1].data is .I256(x) { agg_sums_merge(mut s, c, x, r, n) } else { ok = false }
+            .AvgI256(move s)
+        }
+        .Null => .Null
+        other => agg_state_update(move other, states, 0, rows, r, n, mut ok)
+    }
+    if !ok { fail agg_wrong_type(a.spec, states[0].data_type) }
+}
+
+/// Add groups without rows, so that there are at least `n_groups`.
+pub fn Accumulator.resize(mut a: Accumulator, n_groups: u64) {
+    if n_groups > a.groups { a.groups = n_groups }
+}
+
+/// Do the work that needs all rows, such as sorting. Call this after the last `update` or `merge` and before
+/// `evaluate` or `state`. More updates may follow, and then another `seal`.
+pub fn Accumulator.seal(mut a: Accumulator) fails { expr.SqlError } {}
+
+/// The results of groups `from..to`. The state stays as it was, so several threads can each make a part.
+pub fn Accumulator.evaluate(a: Accumulator, from: u64, to: u64) -> col.Column fails { expr.SqlError } {
+    let t: view col.DataType = a.spec.return_field.data_type
+    match a.state {
+        .Null => col.Column.new_null(t.to_owned(), to - from)
+        .Count(v) => col.Column.new(t.to_owned(), .None, .I64(agg_range(v, from, to, 0)))
+        .AvgF64(v) => agg_avg_float(v, from, to)
+        .AvgI64(v) => {
+            if agg_decimal(t).is_some() { return agg_avg_decimal_i64(v, a.spec, from, to)? }
+            agg_avg_duration(v, t, from, to)
+        }
+        .AvgI128(v) => agg_avg_decimal_i128(v, a.spec, from, to)?
+        .AvgI256(v) => agg_avg_decimal_i256(v, a.spec, from, to)?
+        _ => agg_prim_column(a.state, t, from, to)
+    }
+}
+
+/// The values of a `sum`, `min` or `max`, which are both state and result.
+priv fn agg_prim_column(st: AggState, t: col.DataType, from: u64, to: u64) -> col.Column {
+    match st {
+        .Bool(p) => {
+            let v: Vec<u8> = agg_range(p.vals, from, to, 0)
+            let b: Vec<bool> = [x != 0 for x in v]
+            col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), .Bool(col.Bits.from_bools(b)))
+        }
+        .I8(p) => col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), .I8(agg_range(p.vals, from, to, 0)))
+        .I16(p) => {
+            let v: Vec<i16> = agg_range(p.vals, from, to, 0)
+            let d: col.ColumnData = if t is .Float16 {
+                .F16(agg_map(v, 0.0, { x => std.f16.from_bits(agg_key_16(x).to_u16()) }))
+            } else { .I16(move v) }
+            col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), move d)
+        }
+        .I32(p) => {
+            let v: Vec<i32> = agg_range(p.vals, from, to, 0)
+            let d: col.ColumnData = if t is .Float32 {
+                .F32(agg_map(v, 0.0, { x => std.f32.from_bits(agg_key_32(x).to_u32()) }))
+            } else { .I32(move v) }
+            col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), move d)
+        }
+        .I64(p) => {
+            let v: Vec<i64> = agg_range(p.vals, from, to, 0)
+            let d: col.ColumnData = if t is .Float64 {
+                .F64(agg_map(v, 0.0, { x => std.f64.from_bits(agg_key_64(x).to_u64()) }))
+            } else { .I64(move v) }
+            col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), move d)
+        }
+        .U8(p) => col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), .U8(agg_range(p.vals, from, to, 0)))
+        .U16(p) => col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), .U16(agg_range(p.vals, from, to, 0)))
+        .U32(p) => col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), .U32(agg_range(p.vals, from, to, 0)))
+        .U64(p) => col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), .U64(agg_range(p.vals, from, to, 0)))
+        .F64(p) => col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), .F64(agg_range(p.vals, from, to, 0.0)))
+        .I128(p) => col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), .I128(agg_range(p.vals, from, to, col.I128.ZERO)))
+        .I256(p) => col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), .I256(agg_range(p.vals, from, to, col.I256.ZERO)))
+        .DayTime(p) => col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), .DayTime(agg_range(p.vals, from, to, AggNum.zero())))
+        .MonthDayNano(p) => col.Column.new(t.clone(), agg_seen_nulls(p.seen, from, to), .MonthDayNano(agg_range(p.vals, from, to, AggNum.zero())))
+        .Bytes(p) => agg_bytes_column(p, t, from, to)
+        _ => col.Column.new_null(t.clone(), to - from)
+    }
+}
+
+/// The partial results of groups `from..to`, with the types that the definition's `state_fields` gives.
+pub fn Accumulator.state(a: Accumulator, from: u64, to: u64) -> Vec<col.Column> fails { expr.SqlError } {
+    match a.state {
+        .AvgF64(v) => agg_avg_state(v, .Float64, from, to) { move s => .F64(move s) }
+        .AvgI64(v) => {
+            let t: view col.DataType = a.spec.arg_fields[0].data_type
+            agg_avg_state(v, agg_avg_sum_type(t), from, to) { move s => .I64(move s) }
+        }
+        .AvgI128(v) => agg_avg_state(v, agg_avg_sum_type(a.spec.arg_fields[0].data_type), from, to) { move s => .I128(move s) }
+        .AvgI256(v) => agg_avg_state(v, agg_avg_sum_type(a.spec.arg_fields[0].data_type), from, to) { move s => .I256(move s) }
+        _ => {
+            let out: Vec<col.Column> = []
+            out.push(a.evaluate(from, to)?)
+            out
+        }
+    }
+}
+
+/// Forget groups `0..n`; group `n` becomes group 0. For input that is sorted by a group key, whose groups
+/// can be put out before the input ends.
+pub fn Accumulator.drop_first(mut a: Accumulator, n: u64) {
+    a.groups = if a.groups > n { a.groups - n } else { 0 }
+    let st: AggState = std.mem.replace(mut a.state, .Null)
+    a.state = match move st {
+        .Null => .Null
+        .Count(v) => { agg_drop(mut v, n); .Count(move v) }
+        .Bool(p) => { agg_prim_drop(mut p, n); .Bool(move p) }
+        .I8(p) => { agg_prim_drop(mut p, n); .I8(move p) }
+        .I16(p) => { agg_prim_drop(mut p, n); .I16(move p) }
+        .I32(p) => { agg_prim_drop(mut p, n); .I32(move p) }
+        .I64(p) => { agg_prim_drop(mut p, n); .I64(move p) }
+        .U8(p) => { agg_prim_drop(mut p, n); .U8(move p) }
+        .U16(p) => { agg_prim_drop(mut p, n); .U16(move p) }
+        .U32(p) => { agg_prim_drop(mut p, n); .U32(move p) }
+        .U64(p) => { agg_prim_drop(mut p, n); .U64(move p) }
+        .F64(p) => { agg_prim_drop(mut p, n); .F64(move p) }
+        .I128(p) => { agg_prim_drop(mut p, n); .I128(move p) }
+        .I256(p) => { agg_prim_drop(mut p, n); .I256(move p) }
+        .DayTime(p) => { agg_prim_drop(mut p, n); .DayTime(move p) }
+        .MonthDayNano(p) => { agg_prim_drop(mut p, n); .MonthDayNano(move p) }
+        .Bytes(p) => { agg_bytes_drop(mut p, n); .Bytes(move p) }
+        .AvgF64(v) => { agg_drop(mut v, n); .AvgF64(move v) }
+        .AvgI64(v) => { agg_drop(mut v, n); .AvgI64(move v) }
+        .AvgI128(v) => { agg_drop(mut v, n); .AvgI128(move v) }
+        .AvgI256(v) => { agg_drop(mut v, n); .AvgI256(move v) }
+    }
+}
+
+/// Forget all groups, but keep the memory.
+pub fn Accumulator.clear(mut a: Accumulator) { a.drop_first(a.groups) }
+
+/// Whether `retract` works.
+pub fn Accumulator.can_retract(a: Accumulator) -> bool {
+    a.state is .Count(_) | .AvgF64(_) | .AvgI64(_) | .AvgI128(_) | .AvgI256(_)
+}
+
+/// Take out rows that were added before, for sliding windows. Only if `can_retract`.
+pub fn Accumulator.retract(mut a: Accumulator, b: AggInput) fails { expr.SqlError } {
+    let made: Vec<col.Column> = agg_expand(b.args, b.to)?
+    let cols: Vec<view col.Column> = agg_all_columns(b.args, made)
+    let m: AggMask = agg_mask(cols, b.filter, b.from, b.to)
+    let r: AggRows = agg_rows(b, m)
+    let ok: bool = true
+    let st: AggState = std.mem.replace(mut a.state, .Null)
+    a.state = match move st {
+        .Count(v) => {
+            agg_count_retract(mut v, r)
+            .Count(move v)
+        }
+        other => agg_avg_state_update(true, move other, cols[0].data, b.from, b.to, r, a.groups, mut ok)
+    }
+    if !ok { fail agg_wrong_type(a.spec, cols[0].data_type) }
+}
+
+/// The memory in use, in bytes.
+pub fn Accumulator.size(a: Accumulator) -> u64 {
+    let fixed: u64 = std.mem.size_of<Accumulator>()
+    fixed + (match a.state {
+        .Null => 0
+        .Count(v) => v.cap() * 8
+        .Bool(p) => agg_prim_size(p)
+        .I8(p) => agg_prim_size(p)
+        .I16(p) => agg_prim_size(p)
+        .I32(p) => agg_prim_size(p)
+        .I64(p) => agg_prim_size(p)
+        .U8(p) => agg_prim_size(p)
+        .U16(p) => agg_prim_size(p)
+        .U32(p) => agg_prim_size(p)
+        .U64(p) => agg_prim_size(p)
+        .F64(p) => agg_prim_size(p)
+        .I128(p) => agg_prim_size(p)
+        .I256(p) => agg_prim_size(p)
+        .DayTime(p) => agg_prim_size(p)
+        .MonthDayNano(p) => agg_prim_size(p)
+        .Bytes(p) => agg_bytes_size(p)
+        .AvgF64(v) => v.cap() * 16
+        .AvgI64(v) => v.cap() * 16
+        .AvgI128(v) => v.cap() * 24
+        .AvgI256(v) => v.cap() * 40
+    })
+}
+
+/// 0 or 1 for each of the bits `from..to`.
+@overflow(wrap)
+priv fn agg_bits_to_bytes(b: col.Bits, from: u64, to: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled(to - from, 0)
+    let out: [u8] = v.slice_mut(0, to - from)
+    for i in 0..out.len() { out[i] = ((b.words[(from + i) >> 6] >> ((from + i) & 63)) & 1).to_u8() }
+    v
+}
