@@ -38,7 +38,7 @@ Tabs, line breaks and backslashes in a cell are written `\t`, `\n`, `\r`, `\\`.
 | `kind` | `statement`, `query`, `error` (any record that expects an error), `explain`, `file` |
 | `status` | `pass`, `fail`, `skipped` |
 | `ms` | time taken |
-| `reason` | why it did not pass |
+| `reason` | why it did not pass; `loose` for a pass that shows nothing (see below) |
 | `detail` | the first difference, the error, or the end of the log after a crash |
 
 A record that did not run is never counted as passed:
@@ -50,7 +50,10 @@ A record that did not run is never counted as passed:
 - A `file` row is a failure of the file as a whole: it does not parse, a matrix setting is refused,
   a setting is left changed, or the process died after its last record. It exists only when
   that happened.
-- `passed%` is of all records, including skipped ones, rounded down.
+- A pass is `loose` if the record would also pass with `--engine stub`, whose only answer is an error:
+  its pattern accepts any error. Such records have their own column and are in no other number of the
+  summary, but `--compare` still reports one that stops passing.
+- `passed%` is of all records except the loose ones, including skipped ones, rounded down.
 
 ### Working tree
 
@@ -66,8 +69,7 @@ The `tpch` files need TPC-H data at scale factor 0.1 as `.tbl` files in `test_fi
 
 The default engine is `blood`: package `engine`, through `pkg/slt/blood_engine.blood`.
 `pkg/slt/test_context.blood` sets up the session of each file, and `pkg/slt/cells.blood` turns
-columns into cells. `--engine stub` refuses every text, which shows what passes for the wrong reason:
-an error record whose pattern is loose accepts any error.
+columns into cells. `--engine stub` refuses every text.
 
 `Engine` in `pkg/slt/engine.blood` has two operations: run a SQL text, and list all settings.
 A layer that implements it is one session. `run_child` in `pkg/slt/main.blood` provides it; it knows

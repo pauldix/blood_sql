@@ -7,12 +7,12 @@ Newest first.
 
 SQL is not parsed or planned yet, so every text fails with `SQL planning` as not implemented.
 
-| Kind | Passed | Total |
-|---|---|---|
-| statement | 0 | 14539 |
-| query | 0 | 16040 |
-| error | 165 | 1913 |
-| explain | 0 | 2749 |
+| Kind | Passed | Total | Loose |
+|---|---|---|---|
+| statement | 0 | 14539 | 0 |
+| query | 0 | 16040 | 0 |
+| error | 0 | 1748 | 165 |
+| explain | 0 | 2749 | 0 |
 
-The 165 are not real passes: the pattern of those records accepts any error.
-Take them off when reading later numbers for `error`, or compare with a run of `--engine stub`.
+Loose records pass with any engine, because their pattern accepts any error.
+They are in neither of the other columns; see [slt.md](slt.md).

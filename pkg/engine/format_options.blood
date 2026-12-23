@@ -1,0 +1,210 @@
+/// The options of a file format: `OPTIONS ('format.delimiter' ';')` of `CREATE EXTERNAL TABLE` and `COPY`.
+namespace engine
+
+/// The formats that files can have.
+@derive(Copy, Eq)
+pub enum FileKind { Parquet, Csv, Json, Arrow }
+
+/// Options of one format, as texts in the form that `SHOW` would print.
+pub struct FormatOptions {
+    pub kind: FileKind
+    /// Parallel to the format's option table.
+    priv values: Vec<Option<str>>
+    /// Parquet: key and value pairs for the file's footer.
+    pub metadata: Vec<(str, str)> = []
+    /// Parquet: column path, option, value.
+    pub columns: Vec<(str, str, str)> = []
+    /// Parquet: `crypto.*` as written.
+    pub crypto: Vec<(str, str)> = []
+}
+
+/// The format called `name` in any case, by its file extension.
+pub fn FileKind.named(name: str) -> Option<FileKind> {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "parquet" { return .Some(.Parquet) }
+    if lower == "csv" { return .Some(.Csv) }
+    if lower == "json" || lower == "ndjson" { return .Some(.Json) }
+    if lower == "arrow" { return .Some(.Arrow) }
+    .None
+}
+
+/// `parquet`, `csv`, `json` or `arrow`.
+pub fn FileKind.extension(k: FileKind) -> str {
+    match k { .Parquet => "parquet", .Csv => "csv", .Json => "json", .Arrow => "arrow" }
+}
+
+priv fn FileKind.len(k: FileKind) -> u64 {
+    match k {
+        .Parquet => PARQUET_OPTIONS.len()
+        .Csv => CSV_OPTIONS.len()
+        .Json => JSON_OPTIONS.len()
+        .Arrow => ARROW_OPTIONS.len()
+    }
+}
+
+priv fn FileKind.spec(k: FileKind, i: u64) -> OptionSpec {
+    match k {
+        .Parquet => PARQUET_OPTIONS[i].clone()
+        .Csv => CSV_OPTIONS[i].clone()
+        .Json => JSON_OPTIONS[i].clone()
+        .Arrow => ARROW_OPTIONS[i].clone()
+    }
+}
+
+/// The name that errors give the options.
+priv fn FileKind.struct_name(k: FileKind) -> str {
+    match k { .Parquet => "ParquetOptions", .Csv => "CsvOptions", .Json => "JsonOptions", .Arrow => "ArrowOptions" }
+}
+
+priv fn FileKind.find(k: FileKind, key: str) -> Option<u64> {
+    for i in 0..k.len() { if k.spec(i).key == key { return .Some(i) } }
+    .None
+}
+
+/// The defaults. Those of Parquet are the session's `datafusion.execution.parquet.*`.
+pub fn FormatOptions.new(kind: FileKind, c: Config) -> FormatOptions {
+    let values: Vec<Option<str>> = []
+    for i in 0..kind.len() {
+        let spec = kind.spec(i)
+        values.push(if kind is .Parquet { c.get("execution.parquet.${spec.key}") } else { spec.default })
+    }
+    FormatOptions { kind, values }
+}
+
+/// Apply options as written. Those with the prefix `execution` are for others.
+pub fn FormatOptions.apply(mut o: FormatOptions, options: [(str, str)]) fails { expr.SqlError } {
+    for kv in options { o.set(kv.0, kv.1)? }
+}
+
+/// Set one option: `format.delimiter`.
+pub fn FormatOptions.set(mut o: FormatOptions, key: str, value: str) fails { expr.SqlError } {
+    let .Some(dot) = (try key.find(".")).ok() else {
+        fail expr.SqlError.Configuration("could not find config namespace for key \"$key\"")
+    }
+    let prefix: str = key[0..dot].clone()
+    if prefix == "execution" { return }
+    if prefix != "format" { fail expr.SqlError.Configuration("Could not find config namespace \"$prefix\"") }
+    let name: str = key[dot + 1..].clone()
+    if o.kind is .Parquet && o.set_parquet_special(name, value)? { return }
+    let end = (try name.find(".")).ok() ?? name.len()
+    let head: str = name[0..end].clone()
+    let .Some(i) = o.kind.find(head) else {
+        fail expr.SqlError.Configuration("Config value \"$head\" not found on ${o.kind.struct_name()}")
+    }
+    o.values[i] = .Some(parse_option(o.kind.spec(i).kind, value)?)
+}
+
+/// Footer metadata, encryption and options of single columns. False if the key is none of these.
+priv fn FormatOptions.set_parquet_special(mut o: FormatOptions, key: str, value: str) -> bool fails { expr.SqlError } {
+    if key.starts_with("metadata::") {
+        let name: str = key[10..].clone()
+        if name.is_empty() {
+            fail expr.SqlError.Configuration("Invalid metadata key provided, missing key in metadata::<key>")
+        }
+        if name.contains("::") {
+            fail expr.SqlError.Configuration("Invalid metadata key provided, found too many '::' in \"$key\"")
+        }
+        o.metadata.retain { m => m.0 != name }
+        o.metadata.push((name, value.clone()))
+        return true
+    }
+    if key.starts_with("crypto.") {
+        o.crypto.push((key[7..].clone(), value.clone()))
+        return true
+    }
+    let .Some(at) = (try key.find("::")).ok() else { return false }
+    let name: str = key[0..at].clone()
+    let column: str = key[at + 2..].clone()
+    let kind: Option<OptionKind> = .None
+    for s in PARQUET_COLUMN_OPTIONS { if s.key == name { kind = .Some(s.kind) } }
+    let .Some(k) = kind else {
+        fail expr.SqlError.Configuration("Config value \"$name\" not found on ParquetColumnOptions")
+    }
+    o.columns.push((column, name, parse_option(k, value)?))
+    true
+}
+
+/// The value of an option, named without `format.`.
+pub fn FormatOptions.get(o: FormatOptions, key: str) -> Option<str> {
+    let .Some(i) = o.kind.find(key) else { return .None }
+    o.values[i].clone()
+}
+
+/// A boolean option, or what it is when not set.
+pub fn FormatOptions.flag(o: FormatOptions, key: str, unset: bool) -> bool {
+    let .Some(v) = o.get(key) else { return unset }
+    v == "true"
+}
+
+/// A number, if set.
+pub fn FormatOptions.num(o: FormatOptions, key: str) -> Option<u64> {
+    let .Some(v) = o.get(key) else { return .None }
+    (try std.num.parse_u64(v)).ok()
+}
+
+priv fn FormatOptions.byte(o: FormatOptions, key: str) -> Option<u8> {
+    let .Some(n) = o.num(key) else { return .None }
+    .Some(n.to_u8())
+}
+
+/// The compression of a whole CSV or JSON file.
+pub fn FormatOptions.compression(o: FormatOptions) -> phys.Compression {
+    let name = std.text.ascii_lower_str(o.get("compression") ?? "")
+    if name.starts_with("gz") { return .Gzip }
+    if name.starts_with("bz") { return .Bzip2 }
+    if name == "xz" { return .Xz }
+    if name.starts_with("zst") { return .Zstd }
+    .None
+}
+
+/// The extension of files of this format and compression: `csv.gz`.
+pub fn FormatOptions.extension(o: FormatOptions) -> str {
+    let e = o.kind.extension()
+    if !(o.kind is .Csv | .Json) { return e }
+    match o.compression() {
+        .None => e
+        .Gzip => "$e.gz"
+        .Bzip2 => "$e.bz2"
+        .Xz => "$e.xz"
+        .Zstd => "$e.zst"
+    }
+}
+
+/// What a scan has to know about the files.
+pub fn FormatOptions.scan_format(o: FormatOptions, c: Config) -> phys.FileFormat {
+    match o.kind {
+        .Parquet => .Parquet(phys.ParquetScan {
+            pushdown_filters: o.flag("pushdown_filters", false)
+            pruning: o.flag("pruning", true)
+            enable_page_index: o.flag("enable_page_index", true)
+            bloom_filter_on_read: o.flag("bloom_filter_on_read", true)
+            binary_as_string: o.flag("binary_as_string", false)
+            coerce_int96: int96_unit(o.get("coerce_int96") ?? "")
+        })
+        .Csv => .Csv(phys.CsvScan {
+            has_header: o.flag("has_header", c.flag("catalog.has_header"))
+            delimiter: o.byte("delimiter") ?? ','
+            quote: o.byte("quote") ?? '"'
+            terminator: o.byte("terminator")
+            escape: o.byte("escape")
+            comment: o.byte("comment")
+            newlines_in_values: o.flag("newlines_in_values", c.flag("catalog.newlines_in_values"))
+            truncated_rows: o.flag("truncated_rows", false)
+            null_regex: o.get("null_regex")
+            compression: o.compression()
+        })
+        .Json => .Json(phys.JsonScan {
+            newline_delimited: o.flag("newline_delimited", true)
+            compression: o.compression()
+        })
+        .Arrow => .Arrow { stream: false }
+    }
+}
+
+priv fn int96_unit(name: str) -> Option<col.TimeUnit> {
+    if name == "ns" { return .Some(.Nanosecond) }
+    if name == "us" { return .Some(.Microsecond) }
+    if name == "ms" { return .Some(.Millisecond) }
+    if name == "s" { return .Some(.Second) }
+    .None
+}

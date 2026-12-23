@@ -73,10 +73,10 @@ for name in scripted runs; do
     ' "$out/$name.want" "$out/$name.tsv" || failed=1
 done
 
-# The totals must be the rows of the results file.
+# The totals must be the rows of the results file, with loose passes counted apart.
 for name in scripted runs; do
-    awk -F'\t' 'NR > 1 { n[$6]++; t++ } END { print n["pass"] + 0, n["fail"] + 0, n["skipped"] + 0, t }' "$out/$name.tsv" > "$out/$name.sum"
-    awk '$1 == "all" { print $2, $3, $4, $5 }' "$out/$name.log" | cmp -s - "$out/$name.sum" || fail "$name: the summary does not add up"
+    awk -F'\t' 'NR > 1 { k = ($8 == "loose") ? "loose" : $6; n[k]++; if (k != "loose") t++ } END { print n["pass"] + 0, n["fail"] + 0, n["skipped"] + 0, t + 0, n["loose"] + 0 }' "$out/$name.tsv" > "$out/$name.sum"
+    awk '$1 == "all" { print $2, $3, $4, $5, $7 }' "$out/$name.log" | cmp -s - "$out/$name.sum" || fail "$name: the summary does not add up"
 done
 
 # A comparison with the same results is quiet; with a record turned from fail to pass and one
