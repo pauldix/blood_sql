@@ -1,0 +1,317 @@
+/// Logical plans as text, in the form `EXPLAIN` shows.
+namespace expr
+
+impl std.Show for LogicalPlan {
+    fn show(p: Self, mut s: str) { s.push(p.display_indent(false)) }
+}
+
+/// One line per node, indented by two spaces per level. Plans of subqueries come before the inputs of the
+/// node whose expressions contain them. `with_schema` adds the output columns to each line.
+pub fn LogicalPlan.display_indent(p: LogicalPlan, with_schema: bool) -> str {
+    let s: str = ""
+    push_plan(p, 0, with_schema, mut s)
+    s
+}
+
+priv fn push_plan(p: LogicalPlan, depth: u64, with_schema: bool, mut s: str) {
+    push_indent(depth, mut s)
+    s.push(p.line())
+    if with_schema { s.push(" ${show_schema(p.schema().schema)}") }
+    p.each_expr { e => push_subqueries(e, depth + 1, with_schema, mut s) }
+    for q in p.inputs { push_plan(q, depth + 1, with_schema, mut s) }
+}
+
+priv fn push_indent(depth: u64, mut s: str) {
+    if depth > 0 { s.push("\n") }
+    for i in 0..depth { s.push("  ") }
+}
+
+priv fn push_subqueries(e: Expr, depth: u64, with_schema: bool, mut s: str) {
+    if e.subquery() is .Some(q) {
+        push_indent(depth, mut s)
+        s.push("Subquery:")
+        if with_schema { s.push(" ${show_schema(q.plan.schema().schema)}") }
+        push_plan(q.plan, depth + 1, with_schema, mut s)
+    }
+    for a in e.args { push_subqueries(a, depth, with_schema, mut s) }
+}
+
+/// `[id:Int32, name:Utf8;N]`, where `N` marks a nullable column.
+pub fn show_schema(sc: col.Schema) -> str {
+    let s: str = "["
+    for i in 0..sc.fields.len() {
+        if i > 0 { s.push(", ") }
+        let f = sc.fields[i]
+        s.push("${f.name}:${f.data_type}")
+        if f.nullable { s.push(";N") }
+    }
+    s.push("]")
+    s
+}
+
+priv fn show_pairs(on: [(Expr, Expr)]) -> str { std.text.join(["${p.0} = ${p.1}" for p in on], ", ") }
+
+/// Whether the constant is a whole number, and which.
+pub fn Expr.as_int(e: Expr) -> Option<i64> {
+    if e.kind is .Literal(l) {
+        match l.value.value {
+            .Int(n) => return .Some(n)
+            .UInt(n) => if n <= 9_223_372_036_854_775_807 { return .Some(n.to_i64()) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// The number of rows that a `LIMIT` skips, if it is constant. A missing or null `OFFSET` is 0.
+pub fn literal_skip(e: Option<Expr>) -> Option<u64> {
+    match e {
+        .None => .Some(0)
+        .Some(x) => {
+            if x.is_null_literal() { return .Some(0) }
+            if x.kind is .Literal(l) && l.value.data_type is .Int64 && x.as_int() is .Some(n) && n >= 0 { return .Some(n.to_u64()) }
+            .None
+        }
+    }
+}
+
+/// The constant row count of a `LIMIT`: `.Some(.None)` for no limit, `.None` when it is not constant.
+pub fn literal_fetch(e: Option<Expr>) -> Option<Option<u64>> {
+    match e {
+        .None => .Some(.None)
+        .Some(x) => {
+            if x.is_null_literal() { return .Some(.None) }
+            if x.kind is .Literal(l) && l.value.data_type is .Int64 && x.as_int() is .Some(n) && n >= 0 { return .Some(.Some(n.to_u64())) }
+            .None
+        }
+    }
+}
+
+priv fn show_optional(e: Option<Expr>) -> str {
+    match e { .Some(x) => "$x", .None => "None" }
+}
+
+/// The node without its inputs, on one line.
+pub fn LogicalPlan.line(p: LogicalPlan) -> str {
+    match p.node {
+        .Projection { exprs } => if exprs.len() == 0 { "Projection:" } else { "Projection: ${show_exprs(exprs)}" }
+        .Filter { predicate } => "Filter: $predicate"
+        .Window { exprs } => "WindowAggr: windowExpr=[[${show_exprs(exprs)}]]"
+        .Aggregate { group, aggr } => "Aggregate: groupBy=[[${show_exprs(group)}]], aggr=[[${show_exprs(aggr)}]]"
+        .Sort { exprs, fetch } => match fetch {
+            .Some(n) => "Sort: ${show_sorts(exprs)}, fetch=$n"
+            .None => "Sort: ${show_sorts(exprs)}"
+        }
+        .Join(j) => j.line()
+        .AsOfJoin { on, match_left, match_op, match_right, using } => {
+            let how: str = if using { "Using" } else { "On" }
+            let head: str = "AsOf Join: match=[$match_left ${match_op.sql()} $match_right], constraint=$how"
+            if on.len() == 0 { head } else { "$head, on=[${show_pairs(on)}]" }
+        }
+        .Repartition(x) => "Repartition: $x"
+        .Union => "Union"
+        .TableScan(t) => t.line()
+        .EmptyRelation { one_row } => if one_row { "EmptyRelation: rows=1" } else { "EmptyRelation: rows=0" }
+        .Subquery { .. } => "Subquery:"
+        .SubqueryAlias { alias } => "SubqueryAlias: $alias"
+        .Limit { skip, fetch } => {
+            let a: str = match literal_skip(skip) { .Some(n) => "$n", .None => show_optional(skip) }
+            let b: str = match literal_fetch(fetch) {
+                .Some(.Some(n)) => "$n"
+                .Some(.None) => "None"
+                .None => show_optional(fetch)
+            }
+            "Limit: skip=$a, fetch=$b"
+        }
+        .Statement(x) => x.line()
+        .Values { rows } => {
+            let s: str = "Values: "
+            for i in 0..std.num.min(rows.len(), 5) {
+                if i > 0 { s.push(", ") }
+                s.push("(${show_exprs(rows[i])})")
+            }
+            if rows.len() > 5 { s.push("...") }
+            s
+        }
+        .Explain { .. } => "Explain"
+        .Analyze { .. } => "Analyze"
+        .Distinct => "Distinct:"
+        .DistinctOn { on, select, sort } => {
+            let order: str = match sort { .Some(o) => show_sorts(o), .None => "" }
+            "DistinctOn: on_expr=[[${show_exprs(on)}]], select_expr=[[${show_exprs(select)}]], sort_expr=[[$order]]"
+        }
+        .Dml(d) => {
+            let s: str = "Dml: op=[${d.op.name()}] table=[${d.table}]"
+            if d.op is .MergeInto(m) { s.push(" $m") }
+            s
+        }
+        .Ddl(d) => d.line()
+        .Copy(c) => {
+            let opts: Vec<str> = ["${o.0} ${o.1}" for o in c.options]
+            "CopyTo: format=${c.format} output_url=${c.output_url} options: (${std.text.join(opts, ", ")})"
+        }
+        .Show(k) => match k {
+            .Describe(_) => "DescribeTable"
+            .Columns { describe, .. } => if describe { "DescribeTable" } else { "ShowColumns" }
+            .Tables => "ShowTables"
+            .CreateTable(_) => "ShowCreateTable"
+            .Variables { .. } => "ShowVariables"
+            .Functions { .. } => "ShowFunctions"
+        }
+        .Unnest(u) => {
+            let lists: Vec<str> = []
+            for l in u.list_columns { lists.push("${p.inputs[0].schema().column(l.input_index)}|depth=${l.depth}") }
+            let structs: Vec<str> = []
+            for i in u.struct_columns { structs.push("${p.inputs[0].schema().column(i)}") }
+            "Unnest: lists[${std.text.join(lists, ", ")}] structs[${std.text.join(structs, ", ")}]"
+        }
+        .RecursiveQuery { distinct, .. } => "RecursiveQuery: is_distinct=$distinct"
+        .MaterializedCte { name, .. } => "MaterializedCte: name=$name"
+        .MaterializedCteScan { name, projection, .. } => {
+            if projection is .None { return "MaterializedCteScan: name=$name" }
+            "MaterializedCteScan: name=$name projection=[${std.text.join(p.schema().field_names(), ", ")}]"
+        }
+    }
+}
+
+priv fn Join.line(j: Join) -> str {
+    let cross = j.filter.is_none() && j.on.len() == 0 && j.join_type is .Inner
+    let s: str = if cross { "Cross Join:" } else { "${j.join_type} Join:" }
+    if j.using { s.push(" Using") }
+    if j.using || j.on.len() > 0 || j.filter.is_some() { s.push(" ") }
+    s.push(show_pairs(j.on))
+    if j.filter is .Some(f) { s.push(" Filter: $f") }
+    if j.null_aware {
+        s.push(" null_aware")
+        if j.null_aware_value_keys > 1 { s.push("(value_keys=${j.null_aware_value_keys})") }
+    }
+    s
+}
+
+priv fn TableScan.line(t: TableScan) -> str {
+    let s: str = "TableScan: ${t.name}"
+    if t.projection is .Some(ix) {
+        s.push(" projection=[${std.text.join([t.source.schema.fields[i].name.clone() for i in ix], ", ")}]")
+    }
+    t.push_filters(.Exact, ", full_filters=[", mut s)
+    t.push_filters(.Inexact, ", partial_filters=[", mut s)
+    t.push_filters(.Unsupported, ", unsupported_filters=[", mut s)
+    if t.fetch is .Some(n) { s.push(", fetch=$n") }
+    if t.skip is .Some(n) { s.push(", skip=$n") }
+    s
+}
+
+priv fn TableScan.push_filters(t: TableScan, want: FilterPushdown, label: str, mut s: str) {
+    let n: u64 = 0
+    for f in t.filters {
+        if t.source.supports_filter(f) == want {
+            s.push(if n == 0 { label } else { ", " })
+            s.push("$f")
+            n += 1
+        }
+    }
+    if n > 0 { s.push("]") }
+}
+
+impl std.Show for Partitioning {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .RoundRobin(n) => s.push("RoundRobinBatch partition_count=$n")
+            .Hash { exprs, n } => s.push("Hash(${show_exprs(exprs)}) partition_count=$n")
+            .DistributeBy(es) => s.push("DistributeBy(${show_exprs(es)})")
+            .Range { order, splits } => {
+                let points: Vec<str> = []
+                for p in splits { points.push("(${std.text.join([scalar_text(l.value) for l in p], ", ")})") }
+                s.push("Range([${show_sorts(order)}], [${std.text.join(points, ", ")}], ${splits.len() + 1})")
+            }
+        }
+    }
+}
+
+/// `Insert Into`, `Delete`, ..
+pub fn WriteOp.name(o: WriteOp) -> str {
+    match o {
+        .InsertAppend => "Insert Into"
+        .InsertOverwrite => "Insert Overwrite"
+        .InsertReplace => "Replace Into"
+        .Delete => "Delete"
+        .Update => "Update"
+        .Ctas => "Ctas"
+        .Truncate => "Truncate"
+        .MergeInto(_) => "MergeInto"
+    }
+}
+
+impl std.Show for MergeInto {
+    fn show(m: Self, mut s: str) {
+        s.push("on=[${m.on}] clauses=[")
+        for i in 0..m.clauses.len() {
+            if i > 0 { s.push(", ") }
+            let c = m.clauses[i]
+            s.push("WHEN ")
+            s.push(match c.kind {
+                .Matched => "MATCHED"
+                .NotMatched => "NOT MATCHED"
+                .NotMatchedByTarget => "NOT MATCHED BY TARGET"
+                .NotMatchedBySource => "NOT MATCHED BY SOURCE"
+            })
+            if c.predicate is .Some(p) { s.push(" AND $p") }
+            s.push(" THEN ")
+            match c.action {
+                .Update(set) => s.push("UPDATE SET ${std.text.join(["${quote_identifier(a.0)} = ${a.1}" for a in set], ", ")}")
+                .Insert { columns, values } => {
+                    s.push("INSERT")
+                    if columns.len() > 0 { s.push(" (${std.text.join([quote_identifier(n) for n in columns], ", ")})") }
+                    s.push(" VALUES (${show_exprs(values)})")
+                }
+                .Delete => s.push("DELETE")
+            }
+        }
+        s.push("]")
+    }
+}
+
+priv fn Statement.line(x: Statement) -> str {
+    match x {
+        .TransactionStart { read_only, isolation } => "TransactionStart: ${if read_only { "ReadOnly" } else { "ReadWrite" }} $isolation"
+        .TransactionEnd { commit, chain } => "TransactionEnd: ${if commit { "Commit" } else { "Rollback" }} chain:=$chain"
+        .SetVariable { name, value } => "SetVariable: set ${quoted(name)} to ${quoted(value)}"
+        .ResetVariable(name) => "ResetVariable: reset ${quoted(name)}"
+        .Prepare { name, fields } => "Prepare: ${quoted(name)} [${std.text.join([type_and_metadata(f) for f in fields], ", ")}]"
+        .Execute { name, params } => "Execute: $name params=[${show_exprs(params)}]"
+        .Deallocate(name) => "Deallocate: $name"
+    }
+}
+
+priv fn with_constraints(line: str, cs: [Constraint]) -> str {
+    if cs.len() == 0 { return line.clone() }
+    "$line constraints=[${std.text.join(["$c" for c in cs], ", ")}]"
+}
+
+priv fn DdlStatement.line(d: DdlStatement) -> str {
+    match d {
+        .CreateExternalTable(t) => with_constraints("CreateExternalTable: ${t.name.debug()}", t.constraints)
+        .CreateMemoryTable { name, constraints, .. } => with_constraints("CreateMemoryTable: ${name.debug()}", constraints)
+        .CreateView { name, .. } => "CreateView: ${name.debug()}"
+        .CreateCatalogSchema { name, .. } => "CreateCatalogSchema: ${quoted(name)}"
+        .CreateCatalog { name, .. } => "CreateCatalog: ${quoted(name)}"
+        .CreateExternalCatalog { name, .. } => "CreateExternalCatalog: ${quoted(name)}"
+        .CreateIndex { name, .. } => match name {
+            .Some(n) => "CreateIndex: Some(${quoted(n)})"
+            .None => "CreateIndex: None"
+        }
+        .DropTable { name, if_exists } => "DropTable: ${name.debug()} if not exist:=$if_exists"
+        .DropView { name, if_exists } => "DropView: ${name.debug()} if not exist:=$if_exists"
+        .DropCatalogSchema { name, if_exists, cascade } => {
+            let n: str = if name.len() > 1 {
+                "Full { schema: ${quoted(name[1])}, catalog: ${quoted(name[0])} }"
+            } else {
+                "Bare { schema: ${quoted(name[0])} }"
+            }
+            "DropCatalogSchema: $n if not exist:=$if_exists cascade:=$cascade"
+        }
+        .DropCatalog { name, if_exists, .. } => "DropCatalog: ${quoted(name)} if not exist:=$if_exists"
+        .CreateFunction(f) => "CreateFunction: name ${quoted(f.name)}"
+        .DropFunction { name, .. } => "DropFunction: name ${quoted(name)}"
+    }
+}

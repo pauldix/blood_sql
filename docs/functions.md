@@ -65,7 +65,8 @@ Rules:
 - Calls of immutable functions whose arguments are constants are evaluated by the optimizer through
   `eval_scalar`, with `rows` 1 and scalar arguments. Failures there are ignored and come back at run time.
 - Fail with `expr.SqlError` variants. The text must match DataFusion's, without the prefix.
-- `schema_name` is only for functions that override it (`get_field`, `array_element`, `array_slice`).
+- Output column names of the functions that override `schema_name` (`get_field`, `array_element`,
+  `array_slice`, `timezone`) are in `pkg/expr/display.blood`.
 
 Evaluation gets `col.Arg` values. If every argument is a `Scalar`, return a `Scalar`.
 A null argument is a typed null: use `return_field.data_type` for the type of a null result.

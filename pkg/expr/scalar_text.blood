@@ -1,0 +1,292 @@
+/// Constants as text: `scalar_text` is DataFusion's `Display` of a `ScalarValue`, `scalar_debug` its
+/// `Debug`, which plans show.
+namespace expr
+
+/// Append `x` with `scale` digits after the point.
+priv fn push_decimal(mut s: str, x: col.I256, scale: i8) {
+    let b = std.bytes.Bytes.new()
+    x.push_decimal(mut b, scale)
+    s.push(try { b.to_str()? } catch { std.Malformed { .. } => "" })
+}
+
+/// `1`, `NULL`, `2020-01-01`, `[1, 2]`: no type and no quotes.
+pub fn scalar_text(v: col.Scalar) -> str {
+    let s: str = ""
+    push_scalar_text(v, mut s)
+    s
+}
+
+/// `Int64(1)`, `Utf8("a")`, `Decimal128(1.50,10,2)`, `NULL`.
+pub fn scalar_debug(v: col.Scalar) -> str {
+    let s: str = ""
+    push_scalar_debug(v, mut s)
+    s
+}
+
+/// See `scalar_text`.
+pub fn push_scalar_text(v: col.Scalar, mut s: str) {
+    match v.value {
+        .Null => s.push("NULL")
+        .Bool(b) => s.push(if b { "true" } else { "false" })
+        .Int(n) => {
+            match v.data_type {
+                .Date32 => push_date(mut s, n)
+                .Date64 => push_date(mut s, floor_div(n, 86_400_000))
+                .Decimal32 { scale, .. } => push_decimal(mut s, col.I256.from_i64(n), scale)
+                .Decimal64 { scale, .. } => push_decimal(mut s, col.I256.from_i64(n), scale)
+                _ => std.text.push_i64(mut s, n)
+            }
+        }
+        .UInt(n) => std.text.push_u64(mut s, n)
+        .Float(f) => push_float(f, v.data_type is .Float32, mut s)
+        .I128(n) => {
+            if v.data_type is .Decimal128 { scale, .. } { push_decimal(mut s, col.I256.from_i128(n), scale) }
+        }
+        .I256(n) => if v.data_type is .Decimal256 { scale, .. } { push_decimal(mut s, n, scale) }
+        .DayTime(d) => s.push("IntervalDayTime { days: ${d.days}, milliseconds: ${d.millis} }")
+        .MonthDayNano(d) => s.push("IntervalMonthDayNano { months: ${d.months}, days: ${d.days}, nanoseconds: ${d.nanos} }")
+        .Str(t) => s.push(t)
+        .Bytes(b) => {
+            for i in 0..std.num.min(b.len(), 10) { push_hex(mut s, b[i]) }
+            if b.len() > 10 { s.push("...") }
+        }
+        .List(items) => {
+            if v.data_type is .Map { .. } {
+                s.push("[")
+                push_map(items.view(), false, mut s)
+                s.push("]")
+            } else {
+                s.push(list_text(items.view()))
+            }
+        }
+        .Struct(vs) => {
+            s.push("{")
+            push_struct(v.data_type, vs, mut s)
+            s.push("}")
+        }
+        .Union { type_id, value } => {
+            std.text.push_i64(mut s, type_id.to_i64())
+            s.push(":")
+            push_scalar_text(value.view(), mut s)
+        }
+    }
+}
+
+priv fn push_struct(t: col.DataType, vs: [col.Scalar], mut s: str) {
+    let .Struct { fields } = t else { return }
+    for i in 0..vs.len() {
+        if i > 0 { s.push(",") }
+        s.push(fields[i].name)
+        s.push(":")
+        if vs[i].data_type is .Struct { .. } { push_scalar_text(vs[i], mut s) } else { s.push(cell_text(vs[i])) }
+    }
+}
+
+/// `{key:value,..}` from the entries of a map.
+priv fn push_map(entries: col.Column, quoted: bool, mut s: str) {
+    s.push("{")
+    if entries.data is .Struct(kv) {
+        for i in 0..entries.len {
+            if i > 0 { s.push(",") }
+            let k = cell_text(scalar_at(kv[0], i))
+            let v = cell_text(scalar_at(kv[1], i))
+            if quoted {
+                s.push("\"$k\":\"$v\"")
+            } else {
+                s.push("$k:$v")
+            }
+        }
+    }
+    s.push("}")
+}
+
+priv fn push_hex(mut s: str, b: u8) {
+    let digits = "0123456789ABCDEF"
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 15).to_u64()
+    s.push(digits[hi..hi + 1])
+    s.push(digits[lo..lo + 1])
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// As Rust prints a float with `{}`: the shortest digits that read back the same, never an exponent.
+pub fn push_float(f: f64, single: bool, mut s: str) {
+    if f.is_nan() {
+        s.push("NaN")
+    } else if f.is_infinite() {
+        s.push(if f > 0.0 { "inf" } else { "-inf" })
+    } else {
+        s.push(plain_digits(if single { "${f.to_f32()}" } else { "$f" }))
+    }
+}
+
+/// Rewrite `1.5e-7` or `2.0` without exponent and without a zero fraction.
+priv fn plain_digits(t: str) -> str {
+    let mant: str = t.clone()
+    let exp: i64 = 0
+    let at = (try t.find("e")).ok()
+    if at.is_none() { at = (try t.find("E")).ok() }
+    if at is .Some(i) {
+        mant = t[0..i].clone()
+        let e: str = t[i + 1..].clone()
+        exp = (std.num.parse_i64(if e.starts_with("+") { e[1..].clone() } else { e }) ?? 0)
+    }
+    let neg = mant.starts_with("-")
+    if neg { mant = mant[1..].clone() }
+    let int_part: str = mant.clone()
+    let frac: str = ""
+    let dot = (try mant.find(".")).ok()
+    if dot is .Some(i) {
+        int_part = mant[0..i].clone()
+        frac = mant[i + 1..].clone()
+    }
+    let digits: str = "$int_part$frac"
+    let point: i64 = int_part.len().to_i64() + exp
+    let out: str = if neg { "-" } else { "" }
+    if point <= 0 {
+        out.push("0.")
+        for i in 0..(0 - point).to_u64() { out.push("0") }
+        out.push(digits)
+    } else if point.to_u64() >= digits.len() {
+        out.push(digits)
+        for i in 0..(point.to_u64() - digits.len()) { out.push("0") }
+    } else {
+        out.push(digits[0..point.to_u64()])
+        out.push(".")
+        out.push(digits[point.to_u64()..])
+    }
+    if out.contains(".") {
+        let n = out.len()
+        let b: [u8] = out
+        while n > 0 && b[n - 1] == '0' { n -= 1 }
+        if n > 0 && b[n - 1] == '.' { n -= 1 }
+        return out[0..n].clone()
+    }
+    out
+}
+
+/// See `scalar_debug`.
+pub fn push_scalar_debug(v: col.Scalar, mut s: str) {
+    let null = v.value is .Null
+    match v.data_type {
+        .Null => { s.push("NULL") }
+        .Decimal32 { precision, scale } => push_decimal_debug("Decimal32", v, precision, scale, mut s)
+        .Decimal64 { precision, scale } => push_decimal_debug("Decimal64", v, precision, scale, mut s)
+        .Decimal128 { precision, scale } => push_decimal_debug("Decimal128", v, precision, scale, mut s)
+        .Decimal256 { precision, scale } => push_decimal_debug("Decimal256", v, precision, scale, mut s)
+        .Boolean | .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => wrap("${v.data_type}(", v, ")", mut s)
+        .Float16 | .Float32 | .Float64 => wrap("${v.data_type}(", v, ")", mut s)
+        .Timestamp { unit, tz } => {
+            let zone: str = match tz { .Some(z) => "Some(\"$z\")", .None => "None" }
+            wrap("Timestamp${unit_name(unit)}(", v, ", $zone)", mut s)
+        }
+        .Utf8 | .Utf8View | .LargeUtf8 => {
+            if null { wrap("${v.data_type}(", v, ")", mut s) } else { wrap("${v.data_type}(\"", v, "\")", mut s) }
+        }
+        .Binary | .BinaryView | .LargeBinary => push_binary_debug("${v.data_type}(", v, mut s)
+        .FixedSizeBinary { size } => push_binary_debug("FixedSizeBinary($size, ", v, mut s)
+        .FixedSizeList { .. } => wrap("FixedSizeList(", v, ")", mut s)
+        .List { .. } => wrap("List(", v, ")", mut s)
+        .LargeList { .. } => wrap("LargeList(", v, ")", mut s)
+        .ListView { .. } => wrap("ListView(", v, ")", mut s)
+        .LargeListView { .. } => wrap("LargeListView(", v, ")", mut s)
+        .Struct { fields } => {
+            s.push("Struct({")
+            if v.value is .Struct(vs) {
+                for i in 0..vs.len() {
+                    if i > 0 { s.push(",") }
+                    s.push("${fields[i].name}:${cell_text(vs[i])}")
+                }
+            } else {
+                for i in 0..fields.len() {
+                    if i > 0 { s.push(",") }
+                    s.push("${fields[i].name}:")
+                }
+            }
+            s.push("})")
+        }
+        .Map { .. } => {
+            s.push("Map([")
+            if v.value is .List(items) { push_map(items.view(), true, mut s) } else { s.push("NULL") }
+            s.push("])")
+        }
+        .Date32 => wrap("Date32(\"", v, "\")", mut s)
+        .Date64 => wrap("Date64(\"", v, "\")", mut s)
+        .Time32 { unit } => wrap("Time32${unit_name(unit)}(\"", v, "\")", mut s)
+        .Time64 { unit } => wrap("Time64${unit_name(unit)}(\"", v, "\")", mut s)
+        .Interval { unit } => wrap("Interval$unit(\"", v, "\")", mut s)
+        .Duration { unit } => wrap("Duration${unit_name(unit)}(\"", v, "\")", mut s)
+        .Union { .. } => {
+            if null { s.push("Union(NULL)") } else { wrap("Union ", v, "", mut s) }
+        }
+        .Dictionary { key, value } => {
+            s.push("Dictionary(${key.view()}, ")
+            push_scalar_debug(col.Scalar { data_type: unbox(value).to_owned(), value: v.value.clone() }, mut s)
+            s.push(")")
+        }
+        .RunEndEncoded { run_ends, values } => {
+            s.push("RunEndEncoded(${field_debug(run_ends.view())}, ${field_debug(values.view())}, ")
+            push_scalar_debug(col.Scalar { data_type: unbox(values).data_type.clone(), value: v.value.clone() }, mut s)
+            s.push(")")
+        }
+    }
+}
+
+priv fn wrap(open: str, v: col.Scalar, close: str, mut s: str) {
+    s.push(open)
+    push_scalar_text(v, mut s)
+    s.push(close)
+}
+
+priv fn push_decimal_debug(name: str, v: col.Scalar, precision: u8, scale: i8, mut s: str) {
+    wrap("$name(", v, ",$precision,$scale)", mut s)
+}
+
+priv fn push_binary_debug(open: str, v: col.Scalar, mut s: str) {
+    s.push(open)
+    if v.value is .Bytes(b) {
+        s.push("\"")
+        for i in 0..b.len() {
+            if i > 0 { s.push(",") }
+            std.text.push_u64(mut s, b[i].to_u64())
+        }
+        s.push("\")")
+    } else {
+        s.push("NULL)")
+    }
+}
+
+/// `Second`, `Millisecond`, ..
+pub fn unit_name(u: col.TimeUnit) -> str {
+    match u {
+        .Second => "Second"
+        .Millisecond => "Millisecond"
+        .Microsecond => "Microsecond"
+        .Nanosecond => "Nanosecond"
+    }
+}
+
+/// Rust's `Debug` of an Arrow field, `Field { "a": nullable Int64 }`.
+pub fn field_debug(f: col.Field) -> str {
+    let s: str = "Field { \"${f.name}\": "
+    if f.nullable { s.push("nullable ") }
+    s.push("${f.data_type}")
+    if f.metadata.len() > 0 { s.push(", metadata: ${metadata_debug(f.metadata)}") }
+    s.push(" }")
+    s
+}
+
+/// `{"key": "value"}`
+pub fn metadata_debug(ms: [col.Meta]) -> str {
+    let s: str = "{"
+    for i in 0..ms.len() {
+        if i > 0 { s.push(", ") }
+        s.push("\"${ms[i].key}\": \"${ms[i].value}\"")
+    }
+    s.push("}")
+    s
+}

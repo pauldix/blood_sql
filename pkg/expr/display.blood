@@ -1,0 +1,395 @@
+/// Expressions as text: `"$e"` for plans, `schema_name` for output column names, `human_display` for the
+/// tree format.
+namespace expr
+
+/// The prefix of a column that belongs to an enclosing query.
+pub const OUTER_REFERENCE_PREFIX: str = "outer_ref"
+/// The name that plans give `unnest`.
+pub const UNNEST_PREFIX: str = "UNNEST"
+
+/// Which of DataFusion's three renderings to write.
+@derive(Copy, Eq)
+priv enum Style { Plan, Name, Human }
+
+impl std.Show for Expr {
+    fn show(e: Self, mut s: str) { push_expr(e, .Plan, mut s) }
+}
+
+impl std.Show for SortExpr {
+    fn show(x: Self, mut s: str) { push_sort(x.expr, SortOrder { asc: x.asc, nulls_first: x.nulls_first }, mut s) }
+}
+
+impl std.Show for NullTreatment {
+    fn show(n: Self, mut s: str) { s.push(if n is .IgnoreNulls { "IGNORE NULLS" } else { "RESPECT NULLS" }) }
+}
+
+/// The name of the output column that the expression makes.
+pub fn Expr.schema_name(e: Expr) -> str {
+    let s: str = ""
+    push_expr(e, .Name, mut s)
+    s
+}
+
+/// The short form that `EXPLAIN FORMAT TREE` shows.
+pub fn Expr.human_display(e: Expr) -> str {
+    let s: str = ""
+    push_expr(e, .Human, mut s)
+    s
+}
+
+/// The relation and name of the output column.
+pub fn Expr.qualified_name(e: Expr) -> Column {
+    match e.kind {
+        .Column(c) => c.clone()
+        .Alias(a) => Column { relation: a.relation.clone(), name: a.name.clone() }
+        _ => Column { relation: .None, name: e.schema_name() }
+    }
+}
+
+/// The name of the column in a batch: without the relation.
+pub fn Expr.physical_name(e: Expr) -> str {
+    match e.kind {
+        .Column(c) => c.name.clone()
+        .Alias(a) => a.name.clone()
+        _ => e.schema_name()
+    }
+}
+
+/// `a, b, c`
+pub fn show_exprs(es: [Expr]) -> str {
+    let s: str = ""
+    push_list(es, .Plan, ", ", mut s)
+    s
+}
+
+/// `a ASC NULLS LAST, b DESC NULLS FIRST`
+pub fn show_sorts(es: [SortExpr]) -> str {
+    let s: str = ""
+    for i in 0..es.len() {
+        if i > 0 { s.push(", ") }
+        s.push("${es[i]}")
+    }
+    s
+}
+
+/// The output names, separated by `, `.
+pub fn schema_names(es: [Expr]) -> str {
+    let s: str = ""
+    push_list(es, .Name, ", ", mut s)
+    s
+}
+
+priv fn push_list(es: [Expr], st: Style, sep: str, mut s: str) {
+    for i in 0..es.len() {
+        if i > 0 { s.push(sep) }
+        push_expr(es[i], st, mut s)
+    }
+}
+
+priv fn push_sort(e: Expr, o: SortOrder, mut s: str) {
+    push_expr(e, .Plan, mut s)
+    s.push(if o.asc { " ASC" } else { " DESC" })
+    s.push(if o.nulls_first { " NULLS FIRST" } else { " NULLS LAST" })
+}
+
+priv fn push_sorts_text(es: [Expr], order: [SortOrder], mut s: str) {
+    for i in 0..order.len() {
+        if i > 0 { s.push(", ") }
+        push_sort(es[i], order[i], mut s)
+    }
+}
+
+/// The type, with the field's metadata if it has any.
+pub fn type_and_metadata(f: col.Field) -> str {
+    if f.metadata.len() == 0 { return "${f.data_type}" }
+    "${f.data_type}<${metadata_debug(f.metadata)}>"
+}
+
+priv fn suffix(e: Expr, st: Style, text: str, mut s: str) {
+    push_expr(e.args[0], st, mut s)
+    s.push(text)
+}
+
+priv fn push_expr(e: Expr, st: Style, mut s: str) {
+    match e.kind {
+        .Alias(a) => {
+            match st {
+                .Plan => {
+                    push_expr(e.args[0], st, mut s)
+                    s.push(" AS ")
+                }
+                .Name => if a.relation is .Some(r) { s.push("$r.") }
+                .Human => {}
+            }
+            s.push(a.name)
+        }
+        .Column(c) => s.push("$c")
+        .OuterRef { column, .. } => s.push("${OUTER_REFERENCE_PREFIX}($column)")
+        .ScalarVariable { names, .. } => s.push(std.text.join(names, "."))
+        .Literal(l) => {
+            if st is .Human {
+                push_scalar_text(l.value, mut s)
+            } else {
+                push_scalar_debug(l.value, mut s)
+                if l.metadata.len() > 0 { s.push(" ${field_metadata_debug(l.metadata)}") }
+            }
+        }
+        .Binary(op) => {
+            let p = op.precedence()
+            push_operand(e.args[0], p, st, mut s)
+            s.push(" ${op.sql()} ")
+            push_operand(e.args[1], p, st, mut s)
+        }
+        .Like { negated, case_insensitive, escape } => {
+            push_expr(e.args[0], st, mut s)
+            if negated { s.push(" NOT") }
+            s.push(if case_insensitive { " ILIKE " } else { " LIKE " })
+            push_expr(e.args[1], st, mut s)
+            push_escape(escape, st, mut s)
+        }
+        .SimilarTo { negated, escape } => {
+            push_expr(e.args[0], st, mut s)
+            s.push(if negated { " NOT SIMILAR TO " } else { " SIMILAR TO " })
+            push_expr(e.args[1], st, mut s)
+            push_escape(escape, st, mut s)
+        }
+        .Not => {
+            s.push("NOT ")
+            push_expr(e.args[0], st, mut s)
+        }
+        .Negative => {
+            s.push("(- ")
+            push_expr(e.args[0], st, mut s)
+            s.push(")")
+        }
+        .IsNull => suffix(e, st, " IS NULL", mut s)
+        .IsNotNull => suffix(e, st, " IS NOT NULL", mut s)
+        .IsTrue => suffix(e, st, " IS TRUE", mut s)
+        .IsFalse => suffix(e, st, " IS FALSE", mut s)
+        .IsUnknown => suffix(e, st, " IS UNKNOWN", mut s)
+        .IsNotTrue => suffix(e, st, " IS NOT TRUE", mut s)
+        .IsNotFalse => suffix(e, st, " IS NOT FALSE", mut s)
+        .IsNotUnknown => suffix(e, st, " IS NOT UNKNOWN", mut s)
+        .Between { negated } => {
+            push_expr(e.args[0], st, mut s)
+            s.push(if negated { " NOT BETWEEN " } else { " BETWEEN " })
+            push_expr(e.args[1], st, mut s)
+            s.push(" AND ")
+            push_expr(e.args[2], st, mut s)
+        }
+        .Case { has_base, has_else } => {
+            s.push("CASE ")
+            let i: u64 = 0
+            if has_base {
+                push_expr(e.args[0], st, mut s)
+                s.push(" ")
+                i = 1
+            }
+            while i + 1 < e.args.len() {
+                s.push("WHEN ")
+                push_expr(e.args[i], st, mut s)
+                s.push(" THEN ")
+                push_expr(e.args[i + 1], st, mut s)
+                s.push(" ")
+                i += 2
+            }
+            if has_else {
+                s.push("ELSE ")
+                push_expr(e.args[e.args.len() - 1], st, mut s)
+                s.push(" ")
+            }
+            s.push("END")
+        }
+        .Cast(f) => push_cast("CAST(", e.args[0], f.view(), st, mut s)
+        .TryCast(f) => push_cast("TRY_CAST(", e.args[0], f.view(), st, mut s)
+        .ScalarFn(f) => push_scalar_fn(f.name, e.args, st, mut s)
+        .HigherOrderFn(f) => push_call(f.name, false, e.args, st, mut s)
+        .AggregateFn(i) => push_aggregate(i, e.args, st, mut s)
+        .WindowFn(w) => push_window(w.view(), e.args, st, mut s)
+        .InList { negated } => {
+            push_expr(e.args[0], st, mut s)
+            s.push(if negated { " NOT IN " } else { " IN " })
+            if st is .Plan { s.push("([") }
+            push_list(e.args[1..], st, ", ", mut s)
+            if st is .Plan { s.push("])") }
+        }
+        .Exists { negated, .. } => {
+            s.push(if negated { "NOT EXISTS" } else { "EXISTS" })
+            if !(st is .Name) { s.push(" (<subquery>)") }
+        }
+        .InSubquery { negated, .. } => {
+            if st is .Name {
+                s.push(if negated { "NOT IN" } else { "IN" })
+            } else {
+                push_expr(e.args[0], .Plan, mut s)
+                s.push(if negated { " NOT IN (<subquery>)" } else { " IN (<subquery>)" })
+            }
+        }
+        .SetComparison { op, all, .. } => {
+            push_expr(e.args[0], if st is .Name { .Name } else { .Plan }, mut s)
+            s.push(" ${op.sql()} ")
+            s.push(if all { "ALL" } else { "ANY" })
+            if !(st is .Name) { s.push(" (<subquery>)") }
+        }
+        .ScalarSubquery(q) => {
+            if st is .Name { s.push(q.view().plan.schema().field(0).name) } else { s.push("(<subquery>)") }
+        }
+        .Rollup => push_paren("ROLLUP (", e.args, st, mut s)
+        .Cube => push_paren(if st is .Plan { "CUBE (" } else { "ROLLUP (" }, e.args, st, mut s)
+        .GroupingSets { sizes } => {
+            s.push("GROUPING SETS (")
+            let from: u64 = 0
+            for i in 0..sizes.len() {
+                if i > 0 && st is .Plan { s.push(", ") }
+                push_paren("(", e.args[from..from + sizes[i]], st, mut s)
+                from += sizes[i]
+            }
+            s.push(")")
+        }
+        .Placeholder { id, .. } => s.push(id)
+        .Unnest { outer } => {
+            s.push(if outer && !(st is .Plan) { "UNNEST_OUTER(" } else { "UNNEST(" })
+            push_expr(e.args[0], st, mut s)
+            s.push(")")
+        }
+        .Lambda { params } => {
+            s.push("(${std.text.join(params, ", ")}) -> ")
+            push_expr(e.args[0], if st is .Human { .Name } else { st }, mut s)
+        }
+        .LambdaVar { name, .. } => s.push(name)
+    }
+}
+
+priv fn push_paren(open: str, es: [Expr], st: Style, mut s: str) {
+    s.push(open)
+    push_list(es, st, ", ", mut s)
+    s.push(")")
+}
+
+/// Only plans show where operators nest.
+priv fn push_operand(e: Expr, outer: u8, st: Style, mut s: str) {
+    if st is .Plan && e.kind is .Binary(op) && op.precedence() < outer {
+        s.push("(")
+        push_expr(e, st, mut s)
+        s.push(")")
+    } else {
+        push_expr(e, st, mut s)
+    }
+}
+
+priv fn push_escape(escape: str, st: Style, mut s: str) {
+    if escape == "" { return }
+    s.push(if st is .Plan { " ESCAPE '$escape'" } else { " CHAR '$escape'" })
+}
+
+/// Names leave casts out.
+priv fn push_cast(open: str, e: Expr, f: col.Field, st: Style, mut s: str) {
+    if !(st is .Plan) {
+        push_expr(e, st, mut s)
+        return
+    }
+    s.push(open)
+    push_expr(e, st, mut s)
+    s.push(" AS ${type_and_metadata(f)})")
+}
+
+/// Rust's `Debug` of `FieldMetadata`.
+priv fn field_metadata_debug(ms: [col.Meta]) -> str { "FieldMetadata { inner: ${metadata_debug(ms)} }" }
+
+priv fn push_call(name: str, distinct: bool, args: [Expr], st: Style, mut s: str) {
+    s.push(name)
+    s.push(if distinct { "(DISTINCT " } else { "(" })
+    if st is .Name { push_list(args, .Name, ",", mut s) } else { push_list(args, .Plan, ", ", mut s) }
+    s.push(")")
+}
+
+/// A few functions have an operator syntax, and name their column after it.
+priv fn push_scalar_fn(name: str, args: [Expr], st: Style, mut s: str) {
+    if st is .Name {
+        if name == "get_field" && args.len() >= 2 {
+            push_expr(args[0], st, mut s)
+            for a in args[1..] {
+                s.push("[")
+                if a.kind is .Literal(l) { push_scalar_text(l.value, mut s) } else { push_expr(a, st, mut s) }
+                s.push("]")
+            }
+            return
+        }
+        if name == "array_element" && args.len() == 2 {
+            s.push("${args[0].schema_name()}[${args[1].schema_name()}]")
+            return
+        }
+        if name == "array_slice" && args.len() > 0 {
+            push_expr(args[0], st, mut s)
+            s.push("[")
+            push_list(args[1..], st, ":", mut s)
+            s.push("]")
+            return
+        }
+        if name == "timezone" && args.len() == 2 {
+            push_expr(args[1], st, mut s)
+            s.push(" AT TIME ZONE ")
+            if args[0].kind is .Literal(l) && l.value.value is .Str(z) { s.push("'$z'") } else { push_expr(args[0], st, mut s) }
+            return
+        }
+    }
+    push_call(name, false, args, st, mut s)
+}
+
+priv fn push_aggregate(i: AggregateInfo, all: [Expr], st: Style, mut s: str) {
+    let args: [Expr] = all[0..i.n_args]
+    let from: u64 = i.n_args + (if i.has_filter { 1 } else { 0 })
+    if st is .Human {
+        s.push(i.func.name)
+        s.push(if i.distinct { "(DISTINCT " } else { "(" })
+        push_list(args, .Human, ", ", mut s)
+        s.push(")")
+    } else if st is .Name && i.within_group && i.order.len() > 0 && args.len() > 0 {
+        push_call(i.func.name, i.distinct, args[1..], st, mut s)
+    } else {
+        push_call(i.func.name, i.distinct, args, st, mut s)
+    }
+    if i.null_treatment is .Some(n) { s.push(" $n") }
+    if i.has_filter { push_filter(all[i.n_args], mut s) }
+    if i.order.len() > 0 {
+        s.push(if st is .Name && i.within_group { " WITHIN GROUP [" } else { " ORDER BY [" })
+        push_sorts_text(all[from..], i.order, mut s)
+        s.push("]")
+    }
+}
+
+priv fn push_window(w: WindowInfo, all: [Expr], st: Style, mut s: str) {
+    let args: [Expr] = all[0..w.n_args]
+    let name = st is .Name
+    if name && w.is_aggregate {
+        s.push(w.func.name)
+        s.push(if w.distinct { "(DISTINCT " } else { "(" })
+        push_list(args, .Name, ", ", mut s)
+        s.push(")")
+    } else {
+        push_call(w.func.name, w.distinct, args, st, mut s)
+    }
+    if w.null_treatment is .Some(n) {
+        if name || w.is_aggregate { s.push(" ") }
+        s.push("$n")
+    }
+    if w.has_filter { push_filter(all[all.len() - 1], mut s) }
+    let to: u64 = w.n_args + w.n_partition
+    if w.n_partition > 0 {
+        s.push(" PARTITION BY [")
+        push_list(all[w.n_args..to], if name { .Name } else { .Plan }, ", ", mut s)
+        s.push("]")
+    }
+    if w.order.len() > 0 {
+        s.push(" ORDER BY [")
+        push_sorts_text(all[to..], w.order, mut s)
+        s.push("]")
+    }
+    s.push(" ${w.frame}")
+}
+
+priv fn push_filter(e: Expr, mut s: str) {
+    s.push(" FILTER (WHERE ")
+    push_expr(e, .Plan, mut s)
+    s.push(")")
+}

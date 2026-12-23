@@ -1,0 +1,286 @@
+/// Visiting and rewriting the expressions, inputs and subqueries of plans.
+///
+/// Payloads of enums cannot change in place, so `map_exprs` takes the node apart and builds it again.
+/// Schemas are not recomputed: call `recompute_schema` after a rewrite that changes output columns.
+namespace expr
+
+/// Call `f` with each expression of the node itself, not of its inputs, in DataFusion's order.
+pub fn LogicalPlan.each_expr(p: LogicalPlan, f: Expr -> ()) { p.node.each_expr(f) }
+
+/// See `LogicalPlan.each_expr`.
+pub fn PlanNode.each_expr(n: PlanNode, f: Expr -> ()) {
+    match n {
+        .Projection { exprs } => for e in exprs { f(e) }
+        .Filter { predicate } => f(predicate)
+        .Window { exprs } => for e in exprs { f(e) }
+        .Aggregate { group, aggr } => {
+            for e in group { f(e) }
+            for e in aggr { f(e) }
+        }
+        .Sort { exprs, .. } => for e in exprs { f(e.expr) }
+        .Join(j) => {
+            for e in j.on { f(e.0); f(e.1) }
+            if j.filter is .Some(e) { f(e) }
+        }
+        .AsOfJoin { on, match_left, match_right, .. } => {
+            for e in on { f(e.0); f(e.1) }
+            f(match_left)
+            f(match_right)
+        }
+        .Repartition(x) => match x {
+            .Hash { exprs, .. } => for e in exprs { f(e) }
+            .DistributeBy(exprs) => for e in exprs { f(e) }
+            .Range { order, .. } => for e in order { f(e.expr) }
+            .RoundRobin(_) => {}
+        }
+        .TableScan(t) => for e in t.filters { f(e) }
+        .Limit { skip, fetch } => {
+            if skip is .Some(e) { f(e) }
+            if fetch is .Some(e) { f(e) }
+        }
+        .Values { rows } => for r in rows { for e in r { f(e) } }
+        .DistinctOn { on, select, sort } => {
+            for e in on { f(e) }
+            for e in select { f(e) }
+            if sort is .Some(o) { for e in o { f(e.expr) } }
+        }
+        .Statement(x) => if x is .Execute { params, .. } { for e in params { f(e) } }
+        .Dml(d) => if d.op is .MergeInto(m) {
+            f(m.on)
+            for c in m.clauses {
+                if c.predicate is .Some(e) { f(e) }
+                match c.action {
+                    .Update(set) => for a in set { f(a.1) }
+                    .Insert { values, .. } => for e in values { f(e) }
+                    .Delete => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The expressions of the node.
+pub fn LogicalPlan.exprs(p: LogicalPlan) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    p.each_expr { e => out.push(e.clone()) }
+    out
+}
+
+/// Rewrite each expression of the node itself.
+pub fn LogicalPlan.map_exprs<E>(mut p: LogicalPlan, f: (mut Expr) -> () fails E) fails E {
+    p.node = map_node<E>(p.take_node(), f)?
+}
+
+priv fn map_list<E>(mut es: Vec<Expr>, f: (mut Expr) -> () fails E) fails E {
+    for i in 0..es.len() { f(mut es[i])? }
+}
+
+priv fn map_option<E>(mut e: Option<Expr>, f: (mut Expr) -> () fails E) fails E {
+    if std.mem.replace(mut e, .None) is .Some(x) {
+        let y: Expr = x
+        f(mut y)?
+        e = .Some(y)
+    }
+}
+
+priv fn map_sorts<E>(mut es: Vec<SortExpr>, f: (mut Expr) -> () fails E) fails E {
+    for i in 0..es.len() { f(mut es[i].expr)? }
+}
+
+priv fn map_pairs<E>(mut es: Vec<(Expr, Expr)>, f: (mut Expr) -> () fails E) fails E {
+    for i in 0..es.len() {
+        f(mut es[i].0)?
+        f(mut es[i].1)?
+    }
+}
+
+priv fn map_node<E>(move n: PlanNode, f: (mut Expr) -> () fails E) -> PlanNode fails E {
+    match move n {
+        .Projection { exprs } => {
+            map_list<E>(mut exprs, f)?
+            .Projection { exprs }
+        }
+        .Filter { predicate } => {
+            f(mut predicate)?
+            .Filter { predicate }
+        }
+        .Window { exprs } => {
+            map_list<E>(mut exprs, f)?
+            .Window { exprs }
+        }
+        .Aggregate { group, aggr } => {
+            map_list<E>(mut group, f)?
+            map_list<E>(mut aggr, f)?
+            .Aggregate { group, aggr }
+        }
+        .Sort { exprs, fetch } => {
+            map_sorts<E>(mut exprs, f)?
+            .Sort { exprs, fetch }
+        }
+        .Join(j) => {
+            map_pairs<E>(mut j.on, f)?
+            map_option<E>(mut j.filter, f)?
+            .Join(j)
+        }
+        .AsOfJoin { on, match_left, match_op, match_right, using } => {
+            map_pairs<E>(mut on, f)?
+            f(mut match_left)?
+            f(mut match_right)?
+            .AsOfJoin { on, match_left, match_op, match_right, using }
+        }
+        .Repartition(x) => match move x {
+            .Hash { exprs, n } => {
+                map_list<E>(mut exprs, f)?
+                .Repartition(.Hash { exprs, n })
+            }
+            .DistributeBy(exprs) => {
+                map_list<E>(mut exprs, f)?
+                .Repartition(.DistributeBy(exprs))
+            }
+            .Range { order, splits } => {
+                map_sorts<E>(mut order, f)?
+                .Repartition(.Range { order, splits })
+            }
+            other => .Repartition(other)
+        }
+        .TableScan(t) => {
+            map_list<E>(mut t.filters, f)?
+            .TableScan(t)
+        }
+        .Limit { skip, fetch } => {
+            map_option<E>(mut skip, f)?
+            map_option<E>(mut fetch, f)?
+            .Limit { skip, fetch }
+        }
+        .Values { rows } => {
+            for i in 0..rows.len() { map_list<E>(mut rows[i], f)? }
+            .Values { rows }
+        }
+        .DistinctOn { on, select, sort } => {
+            map_list<E>(mut on, f)?
+            map_list<E>(mut select, f)?
+            let order: Option<Vec<SortExpr>> = .None
+            if sort is .Some(o) {
+                let list: Vec<SortExpr> = o
+                map_sorts<E>(mut list, f)?
+                order = .Some(list)
+            }
+            .DistinctOn { on, select, sort: order }
+        }
+        .Statement(x) => match move x {
+            .Execute { name, params } => {
+                map_list<E>(mut params, f)?
+                .Statement(.Execute { name, params })
+            }
+            other => .Statement(other)
+        }
+        .Dml(d) => {
+            d.op = match move d.op {
+                .MergeInto(m) => {
+                    f(mut m.on)?
+                    for i in 0..m.clauses.len() {
+                        map_option<E>(mut m.clauses[i].predicate, f)?
+                        let action = std.mem.replace(mut m.clauses[i].action, .Delete)
+                        m.clauses[i].action = map_action<E>(action, f)?
+                    }
+                    .MergeInto(m)
+                }
+                other => other
+            }
+            .Dml(d)
+        }
+        other => other
+    }
+}
+
+priv fn map_action<E>(move a: MergeAction, f: (mut Expr) -> () fails E) -> MergeAction fails E {
+    match move a {
+        .Update(set) => {
+            for i in 0..set.len() { f(mut set[i].1)? }
+            .Update(set)
+        }
+        .Insert { columns, values } => {
+            map_list<E>(mut values, f)?
+            .Insert { columns, values }
+        }
+        .Delete => .Delete
+    }
+}
+
+/// Whether any expression of the node holds a subquery.
+pub fn LogicalPlan.has_subquery(p: LogicalPlan) -> bool {
+    let found = false
+    p.each_expr { e => if !found { found = e.any { x => x.subquery().is_some() } } }
+    found
+}
+
+/// Take the plans out of the node's subquery expressions, outermost and leftmost first. Put them back with
+/// `put_subqueries` before anything else looks at the plan.
+///
+/// Rewrites need this because a closure may not capture the callback of the function around it.
+pub fn LogicalPlan.take_subqueries(mut p: LogicalPlan) -> Vec<Subquery> {
+    let out: Vec<Subquery> = []
+    if !p.has_subquery() { return out }
+    p.map_exprs<SqlError> { mut e => take_from(mut e, mut out) }
+    out
+}
+
+priv fn take_from(mut e: Expr, mut out: Vec<Subquery>) {
+    if e.take_subquery() is .Some(q) { out.push(q) }
+    for i in 0..e.args.len() { take_from(mut e.args[i], mut out) }
+}
+
+/// Undo `take_subqueries`.
+pub fn LogicalPlan.put_subqueries(mut p: LogicalPlan, move qs: Vec<Subquery>) {
+    if qs.len() == 0 { return }
+    let rest: Vec<Subquery> = qs
+    rest.reverse()
+    p.map_exprs<SqlError> { mut e => put_into(mut e, mut rest) }
+}
+
+priv fn put_into(mut e: Expr, mut rest: Vec<Subquery>) {
+    if e.subquery().is_some() { if (try rest.pop()).ok() is .Some(q) { e.set_subquery(q) } }
+    for i in 0..e.args.len() { put_into(mut e.args[i], mut rest) }
+}
+
+/// Rewrite the plan bottom up: inputs, then the node. Leaves plans in subqueries alone.
+pub fn LogicalPlan.rewrite_up<E>(mut p: LogicalPlan, f: (mut LogicalPlan) -> () fails E) fails E {
+    for i in 0..p.inputs.len() { p.inputs[i].rewrite_up<E>(f)? }
+    f(mut p)?
+}
+
+/// Rewrite the plan top down; `f` says whether to go on to the inputs.
+pub fn LogicalPlan.rewrite_down<E>(mut p: LogicalPlan, f: (mut LogicalPlan) -> bool fails E) fails E {
+    if f(mut p)? { for i in 0..p.inputs.len() { p.inputs[i].rewrite_down<E>(f)? } }
+}
+
+/// Like `rewrite_up`, and plans in subqueries first.
+pub fn LogicalPlan.rewrite_up_all<E>(mut p: LogicalPlan, f: (mut LogicalPlan) -> () fails E) fails E {
+    let qs = p.take_subqueries()
+    for i in 0..qs.len() { qs[i].plan.rewrite_up_all<E>(f)? }
+    p.put_subqueries(qs)
+    for i in 0..p.inputs.len() { p.inputs[i].rewrite_up_all<E>(f)? }
+    f(mut p)?
+}
+
+/// Like `rewrite_down`, and plans in subqueries before the inputs.
+pub fn LogicalPlan.rewrite_down_all<E>(mut p: LogicalPlan, f: (mut LogicalPlan) -> bool fails E) fails E {
+    if !f(mut p)? { return }
+    let qs = p.take_subqueries()
+    for i in 0..qs.len() { qs[i].plan.rewrite_down_all<E>(f)? }
+    p.put_subqueries(qs)
+    for i in 0..p.inputs.len() { p.inputs[i].rewrite_down_all<E>(f)? }
+}
+
+/// Call `f` with the node and all nodes below it, without subqueries. Stops going down where `f` is false.
+pub fn LogicalPlan.visit(p: LogicalPlan, f: LogicalPlan -> bool) {
+    if f(p) { for q in p.inputs { q.visit(f) } }
+}
+
+/// Whether `f` holds for some node, without subqueries.
+pub fn LogicalPlan.any(p: LogicalPlan, f: LogicalPlan -> bool) -> bool {
+    if f(p) { return true }
+    for q in p.inputs { if q.any(f) { return true } }
+    false
+}
