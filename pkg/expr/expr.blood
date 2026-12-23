@@ -1,0 +1,364 @@
+/// Logical expressions.
+///
+/// An `Expr` is a kind plus a flat list of child expressions, so that any walk or rewrite is a loop over
+/// `args`. The comment on each kind gives the layout of its `args`; `parts.blood` has accessors for the
+/// kinds with more than one group of children. Only the subquery kinds hold a plan, inside the kind.
+///
+/// `"$e"` prints an expression as `EXPLAIN` does; `e.schema_name()` gives the output column name.
+namespace expr
+
+@derive(Eq, Hash)
+pub struct Expr {
+    pub kind: ExprKind
+    pub args: Vec<Expr> = []
+}
+
+@derive(Eq, Hash)
+pub enum ExprKind {
+    /// `args`: [e]
+    Alias(AliasInfo)
+    Column(Column)
+    /// `@@a.b`
+    ScalarVariable { field: col.Field, names: Vec<str> }
+    Literal(Literal)
+    /// `args`: [left, right]
+    Binary(Operator)
+    /// `args`: [e, pattern]. `escape` is one character, or empty.
+    Like { negated: bool, case_insensitive: bool, escape: str }
+    /// `args`: [e, pattern]
+    SimilarTo { negated: bool, escape: str }
+    /// `args`: [e], as for all the kinds up to `Negative`.
+    Not
+    IsNotNull
+    IsNull
+    IsTrue
+    IsFalse
+    IsUnknown
+    IsNotTrue
+    IsNotFalse
+    IsNotUnknown
+    Negative
+    /// `args`: [e, low, high]
+    Between { negated: bool }
+    /// `args`: [base?, when, then, when, then, .., else?]
+    Case { has_base: bool, has_else: bool }
+    /// `args`: [e]. The field's name is empty; it is nullable unless the SQL said otherwise.
+    Cast(Box<col.Field>)
+    TryCast(Box<col.Field>)
+    /// `args`: the arguments.
+    ScalarFn(FuncRef)
+    /// `args`: [arguments.., filter?, order by..]
+    AggregateFn(AggregateInfo)
+    /// `args`: [arguments.., partition by.., order by.., filter?]
+    WindowFn(Box<WindowInfo>)
+    /// `args`: [e, items..]
+    InList { negated: bool }
+    Exists { subquery: Box<Subquery>, negated: bool }
+    /// `args`: [e]
+    InSubquery { subquery: Box<Subquery>, negated: bool }
+    /// `e op ANY (subquery)` or `ALL`. `args`: [e]
+    SetComparison { subquery: Box<Subquery>, op: Operator, all: bool }
+    ScalarSubquery(Box<Subquery>)
+    /// `args`: the expressions.
+    Rollup
+    Cube
+    /// `args`: all sets, one after the other; `sizes` has the length of each.
+    GroupingSets { sizes: Vec<u64> }
+    /// `$1`; the field is filled in when its type is known.
+    Placeholder { id: str, field: Option<Box<col.Field>> }
+    /// A column of an enclosing query.
+    OuterRef { field: Box<col.Field>, column: Column }
+    /// `args`: [e]
+    Unnest { outer: bool }
+    /// `args`: the arguments; those that are functions have the kind `Lambda`.
+    HigherOrderFn(FuncRef)
+    /// `args`: [body]
+    Lambda { params: Vec<str> }
+    LambdaVar { name: str, field: Option<Box<col.Field>> }
+}
+
+/// The name an expression gets.
+pub struct AliasInfo {
+    pub relation: Option<TableRef> = .None
+    pub name: str
+    /// Not compared.
+    pub metadata: Vec<col.Meta> = []
+}
+
+impl std.Eq for AliasInfo {
+    fn eq(a: Self, b: Self) -> bool { a.name == b.name && a.relation == b.relation && a.metadata == b.metadata }
+}
+
+impl std.Hash for AliasInfo {
+    fn hash(a: Self) -> u64 { a.name.hash() }
+}
+
+/// A constant, with the metadata of the field it came from.
+pub struct Literal {
+    pub value: col.Scalar
+    pub metadata: Vec<col.Meta> = []
+}
+
+/// A function: its position in the registry's list for its sort of function, and its canonical name.
+@derive(Eq, Hash)
+pub struct FuncRef { pub id: u32, pub name: str }
+
+/// Direction of one sort key.
+@derive(Copy, Eq, Hash)
+pub struct SortOrder { pub asc: bool, pub nulls_first: bool }
+
+/// An expression to sort by.
+@derive(Eq, Hash)
+pub struct SortExpr { pub expr: Expr, pub asc: bool, pub nulls_first: bool }
+
+/// `IGNORE NULLS` or `RESPECT NULLS`.
+@derive(Copy, Eq, Hash)
+pub enum NullTreatment { IgnoreNulls, RespectNulls }
+
+/// Everything about an aggregate call except its expressions.
+@derive(Eq, Hash)
+pub struct AggregateInfo {
+    pub func: FuncRef
+    pub distinct: bool = false
+    pub null_treatment: Option<NullTreatment> = .None
+    pub n_args: u64
+    pub has_filter: bool = false
+    /// One per `ORDER BY` expression.
+    pub order: Vec<SortOrder> = []
+}
+
+/// Everything about a window function call except its expressions.
+@derive(Eq, Hash)
+pub struct WindowInfo {
+    pub func: FuncRef
+    /// Whether `func` is an aggregate function, so that its id is in the aggregate list.
+    pub is_aggregate: bool
+    pub distinct: bool = false
+    pub null_treatment: Option<NullTreatment> = .None
+    pub frame: WindowFrame
+    pub n_args: u64
+    pub n_partition: u64 = 0
+    pub order: Vec<SortOrder> = []
+    pub has_filter: bool = false
+}
+
+/// A plan used inside an expression, and the outer columns it reads.
+@derive(Eq, Hash)
+pub struct Subquery {
+    pub plan: LogicalPlan
+    pub outer_refs: Vec<Expr> = []
+}
+
+/// `ROWS BETWEEN .. AND ..`
+@derive(Eq, Hash)
+pub struct WindowFrame {
+    pub units: FrameUnits
+    pub start: FrameBound
+    pub end: FrameBound
+    /// Whether results can be produced before the partition ends.
+    pub causal: bool
+}
+
+@derive(Copy, Eq, Hash)
+pub enum FrameUnits { Rows, Range, Groups }
+
+/// One end of a frame. A null value means unbounded.
+@derive(Eq, Hash)
+pub enum FrameBound { Preceding(Literal), CurrentRow, Following(Literal) }
+
+// ---- constructors
+
+/// A leaf expression.
+pub fn Expr.leaf(move kind: ExprKind) -> Expr { Expr { kind: move kind } }
+
+/// A column reference.
+pub fn Expr.column(move c: Column) -> Expr { Expr { kind: .Column(move c) } }
+
+/// A constant.
+pub fn Expr.literal(move value: col.Scalar) -> Expr {
+    Expr { kind: .Literal(Literal { value: move value }) }
+}
+
+/// An `Int64` constant.
+pub fn Expr.int(n: i64) -> Expr { Expr.literal(col.Scalar { data_type: .Int64, value: .Int(n) }) }
+
+/// A `Utf8` constant.
+pub fn Expr.text(s: str) -> Expr { Expr.literal(col.Scalar { data_type: .Utf8, value: .Str(s.clone()) }) }
+
+/// A `Boolean` constant.
+pub fn Expr.bool(b: bool) -> Expr { Expr.literal(col.Scalar { data_type: .Boolean, value: .Bool(b) }) }
+
+/// The null constant of a type.
+pub fn Expr.null(move t: col.DataType) -> Expr { Expr.literal(col.Scalar { data_type: move t, value: .Null }) }
+
+/// `l op r`
+pub fn Expr.binary(move l: Expr, op: Operator, move r: Expr) -> Expr {
+    let args: Vec<Expr> = Vec.with_capacity(2)
+    args.push(move l)
+    args.push(move r)
+    Expr { kind: .Binary(op), args }
+}
+
+/// `l AND r`
+pub fn Expr.and(move l: Expr, move r: Expr) -> Expr { Expr.binary(move l, .And, move r) }
+
+/// `l OR r`
+pub fn Expr.or(move l: Expr, move r: Expr) -> Expr { Expr.binary(move l, .Or, move r) }
+
+/// `l = r`
+pub fn Expr.equals(move l: Expr, move r: Expr) -> Expr { Expr.binary(move l, .Eq, move r) }
+
+/// An expression of a kind with one child: `Not`, `IsNull`, `Negative` and so on.
+pub fn Expr.unary(move kind: ExprKind, move e: Expr) -> Expr {
+    let args: Vec<Expr> = Vec.with_capacity(1)
+    args.push(move e)
+    Expr { kind: move kind, args }
+}
+
+/// `e AS name`
+pub fn Expr.alias(move e: Expr, name: str) -> Expr {
+    Expr.unary(.Alias(AliasInfo { name: name.clone() }), move e)
+}
+
+/// `e AS relation.name`
+pub fn Expr.alias_qualified(move e: Expr, relation: Option<TableRef>, name: str) -> Expr {
+    Expr.unary(.Alias(AliasInfo { relation: relation.clone(), name: name.clone() }), move e)
+}
+
+/// `CAST(e AS t)`
+pub fn Expr.cast(move e: Expr, move t: col.DataType) -> Expr {
+    Expr.unary(.Cast(Box.new(col.Field.new("", move t, true))), move e)
+}
+
+/// `TRY_CAST(e AS t)`
+pub fn Expr.try_cast(move e: Expr, move t: col.DataType) -> Expr {
+    Expr.unary(.TryCast(Box.new(col.Field.new("", move t, true))), move e)
+}
+
+/// A scalar function call.
+pub fn Expr.call(move func: FuncRef, move args: Vec<Expr>) -> Expr { Expr { kind: .ScalarFn(move func), args: move args } }
+
+/// `e ASC NULLS LAST` and the other three.
+pub fn SortExpr.new(move expr: Expr, asc: bool, nulls_first: bool) -> SortExpr {
+    SortExpr { expr: move expr, asc, nulls_first }
+}
+
+// ---- walking
+
+/// Call `f` on every expression of the tree, parents first. Children are skipped when `f` answers false.
+/// Plans inside subqueries are not entered.
+pub fn Expr.visit(e: Expr, f: Expr -> bool) {
+    if !f(e) { return }
+    for a in e.args { a.visit(f) }
+}
+
+/// Whether `f` holds for some expression of the tree.
+pub fn Expr.any(e: Expr, f: Expr -> bool) -> bool {
+    if f(e) { return true }
+    for a in e.args { if a.any(f) { return true } }
+    false
+}
+
+/// Rewrite the tree in place, children first. Write `e.rewrite_up<SqlError>({ mut x => .. })`, followed by
+/// `?` only if the closure can fail.
+pub fn Expr.rewrite_up<E>(mut e: Expr, f: (mut Expr) -> () fails E) fails E {
+    for a in mut e.args { a.rewrite_up<E>(f)? }
+    f(mut e)?
+}
+
+/// Rewrite the tree in place, parents first. The children are those that `f` left; they are skipped when
+/// `f` answers false.
+pub fn Expr.rewrite_down<E>(mut e: Expr, f: (mut Expr) -> bool fails E) fails E {
+    if f(mut e)? {
+        for a in mut e.args { a.rewrite_down<E>(f)? }
+    }
+}
+
+/// Take the expression out, leaving a null constant.
+pub fn Expr.take(mut e: Expr) -> Expr {
+    std.mem.replace(mut e, Expr.null(.Null))
+}
+
+/// Child `i`, leaving a null constant in its place.
+pub fn Expr.take_arg(mut e: Expr, i: u64) -> Expr { e.args[i].take() }
+
+/// The columns the tree refers to, each once, in order of appearance. Outer references are not columns.
+pub fn Expr.column_refs(e: Expr) -> Vec<Column> {
+    let out: Vec<Column> = []
+    e.push_column_refs(mut out)
+    out
+}
+
+/// Add the columns the tree refers to that `out` does not have.
+pub fn Expr.push_column_refs(e: Expr, mut out: Vec<Column>) {
+    if e.kind is .Column(c) {
+        if !out.contains(c) { out.push(c.clone()) }
+    }
+    for a in e.args { a.push_column_refs(mut out) }
+}
+
+/// Whether some node is a column of an enclosing query.
+pub fn Expr.contains_outer(e: Expr) -> bool { e.any { x => x.kind is .OuterRef { .. } } }
+
+/// The subquery of the kinds that have one.
+pub fn Expr.subquery(e: view Expr) -> Option<view Subquery> from { e } { e.kind.subquery() }
+
+/// See `Expr.subquery`.
+pub fn ExprKind.subquery(k: view ExprKind) -> Option<view Subquery> from { k } {
+    match k {
+        .Exists { subquery, .. } => .Some(unbox(subquery))
+        .InSubquery { subquery, .. } => .Some(unbox(subquery))
+        .SetComparison { subquery, .. } => .Some(unbox(subquery))
+        .ScalarSubquery(subquery) => .Some(unbox(subquery))
+        _ => .None
+    }
+}
+
+/// The boxed value. Unlike `b.view()`, the result may leave the `match` arm that bound `b`. To return a
+/// view into an enum's payload at all, the `match` must be on a parameter of type `view TheEnum`.
+@inline
+pub fn unbox<T>(b: view Box<T>) -> view T from { b } { b.view() }
+
+/// Take the subquery out of the kinds that have one, leaving an empty plan there. Put it back with
+/// `set_subquery`.
+pub fn Expr.take_subquery(mut e: Expr) -> Option<Subquery> {
+    let k = std.mem.replace(mut e.kind, .Not)
+    let hole = fn_hole()
+    match move k {
+        .Exists { subquery, negated } => {
+            e.kind = .Exists { subquery: move hole, negated }
+            .Some(subquery.take())
+        }
+        .InSubquery { subquery, negated } => {
+            e.kind = .InSubquery { subquery: move hole, negated }
+            .Some(subquery.take())
+        }
+        .SetComparison { subquery, op, all } => {
+            e.kind = .SetComparison { subquery: move hole, op, all }
+            .Some(subquery.take())
+        }
+        .ScalarSubquery(subquery) => {
+            e.kind = .ScalarSubquery(move hole)
+            .Some(subquery.take())
+        }
+        other => {
+            e.kind = other
+            .None
+        }
+    }
+}
+
+priv fn fn_hole() -> Box<Subquery> { Box.new(Subquery { plan: LogicalPlan.empty(false) }) }
+
+/// Put a subquery into an expression whose kind has one.
+pub fn Expr.set_subquery(mut e: Expr, move q: Subquery) {
+    let b = Box.new(move q)
+    let k = std.mem.replace(mut e.kind, .Not)
+    e.kind = match move k {
+        .Exists { negated, .. } => .Exists { subquery: move b, negated }
+        .InSubquery { negated, .. } => .InSubquery { subquery: move b, negated }
+        .SetComparison { op, all, .. } => .SetComparison { subquery: move b, op, all }
+        .ScalarSubquery(_) => .ScalarSubquery(move b)
+        other => other
+    }
+}

@@ -1,0 +1,234 @@
+/// The error type of the whole engine.
+///
+/// `"$e"` prints an error exactly as DataFusion does, prefix included. Fail with
+/// `fail SqlError.Plan("..")`; the text must not repeat the prefix.
+namespace expr
+
+/// DataFusion's error categories. Each has a fixed prefix; see `SqlError.prefix`.
+@derive(Eq)
+pub enum SqlError {
+    /// "Arrow error: ". Put Arrow's own prefix in the text, as in `Cast error: ..`; see `arrow_error`.
+    Arrow(str)
+    /// "Parquet error: "
+    Parquet(str)
+    /// "Object Store error: "
+    ObjectStore(str)
+    /// "IO error: "
+    Io(str)
+    /// "SQL error: ". The text is `ParserError("..")` or `TokenizerError("..")`.
+    Sql(str)
+    /// "This feature is not implemented: "
+    NotImplemented(str)
+    /// "Internal error: ", and a paragraph asking for a bug report.
+    Internal(str)
+    /// "Error during planning: "
+    Plan(str)
+    /// "Invalid or Unsupported Configuration: "
+    Configuration(str)
+    /// "Schema error: "
+    Schema(SchemaError)
+    /// "Execution error: "
+    Execution(str)
+    /// "Resources exhausted: "
+    ResourcesExhausted(str)
+    /// "External error: "
+    External(str)
+    /// The description, "caused by", then the inner error. No prefix.
+    Context { description: str, source: SqlError }
+    /// Several errors; only the first is shown.
+    Collection(Vec<SqlError>)
+    /// "FFI error: "
+    Ffi(str)
+}
+
+/// A problem with names in a schema.
+@derive(Eq)
+pub enum SchemaError {
+    AmbiguousReference(Column)
+    DuplicateQualifiedField { qualifier: TableRef, name: str }
+    DuplicateUnqualifiedField(str)
+    FieldNotFound { field: Column, valid_fields: Vec<Column> }
+}
+
+const MAX_LISTED_VALID_FIELDS: u64 = 20
+
+/// The text before the message.
+pub fn SqlError.prefix(e: SqlError) -> str {
+    match e {
+        .Arrow(_) => "Arrow error: "
+        .Parquet(_) => "Parquet error: "
+        .ObjectStore(_) => "Object Store error: "
+        .Io(_) => "IO error: "
+        .Sql(_) => "SQL error: "
+        .NotImplemented(_) => "This feature is not implemented: "
+        .Internal(_) => "Internal error: "
+        .Plan(_) => "Error during planning: "
+        .Configuration(_) => "Invalid or Unsupported Configuration: "
+        .Schema(_) => "Schema error: "
+        .Execution(_) => "Execution error: "
+        .ResourcesExhausted(_) => "Resources exhausted: "
+        .External(_) => "External error: "
+        .Context { .. } => ""
+        .Collection(es) => if es.len() == 0 { "" } else { es[0].prefix() }
+        .Ffi(_) => "FFI error: "
+    }
+}
+
+/// The error without its category prefix.
+pub fn SqlError.message(e: SqlError) -> str {
+    match e {
+        .Internal(m) => "$m.\nThis issue was likely caused by a bug in DataFusion's code. Please help us to resolve this by filing a bug report in our issue tracker: https://github.com/apache/datafusion/issues"
+        .Schema(s) => "$s"
+        .Context { description, source } => "$description\ncaused by\n$source"
+        .Collection(es) => if es.len() == 0 { "" } else { es[0].message() }
+        .Arrow(m) | .Parquet(m) | .ObjectStore(m) | .Io(m) | .Sql(m) | .NotImplemented(m) | .Plan(m) => m.clone()
+        .Configuration(m) | .Execution(m) | .ResourcesExhausted(m) | .External(m) | .Ffi(m) => m.clone()
+    }
+}
+
+/// Wrap the error with a description of what was being done.
+pub fn SqlError.context(move e: SqlError, move description: str) -> SqlError {
+    .Context { description: move description, source: move e }
+}
+
+/// The innermost error: contexts are removed.
+pub fn SqlError.root(e: view SqlError) -> view SqlError from { e } {
+    match e {
+        .Context { source, .. } => source.root()
+        _ => e
+    }
+}
+
+impl std.Show for SqlError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.prefix())
+        s.push(e.message())
+    }
+}
+
+impl std.Show for SchemaError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .AmbiguousReference(c) => {
+                if c.relation.is_some() {
+                    s.push("Schema contains qualified field name ${c.quoted_flat_name()} and unqualified field name ${quote_identifier(c.name)} which would be ambiguous")
+                } else {
+                    s.push("Ambiguous reference to unqualified field ${c.quoted_flat_name()}")
+                }
+            }
+            .DuplicateQualifiedField { qualifier, name } =>
+                s.push("Schema contains duplicate qualified field name ${qualifier.quoted()}.${quote_identifier(name)}")
+            .DuplicateUnqualifiedField(name) =>
+                s.push("Schema contains duplicate unqualified field name ${quote_identifier(name)}")
+            .FieldNotFound { field, valid_fields } => show_not_found(field, valid_fields, mut s)
+        }
+    }
+}
+
+priv fn show_not_found(field: Column, valid: [Column], mut s: str) {
+    s.push("No field named ${field.quoted_flat_name()}")
+    if closest_field(field, valid) is .Some(i) {
+        s.push(". Did you mean '${valid[i].quoted_flat_name()}'?")
+    } else {
+        s.push(".")
+    }
+    if case_only_match(field, valid) is .Some(i) {
+        s.push("\nColumn names are case sensitive. You can use double quotes to refer to the ${valid[i].quoted_flat_name()} column or disable the datafusion.sql_parser.enable_ident_normalization configuration.")
+    }
+    if valid.len() == 0 { return }
+    s.push("\nValid fields are ")
+    let n = std.num.min(valid.len(), MAX_LISTED_VALID_FIELDS)
+    for i in 0..n {
+        if i > 0 { s.push(", ") }
+        s.push(valid[i].quoted_flat_name())
+    }
+    if valid.len() > n {
+        let more: u64 = valid.len() - n
+        s.push(" and $more other")
+        if more != 1 { s.push("s") }
+    }
+    s.push(".")
+}
+
+/// A field whose name differs from the wanted one only by case.
+priv fn case_only_match(field: Column, valid: [Column]) -> Option<u64> {
+    let flat = field.flat_name()
+    let lower = std.text.lower(field.name)
+    let flat_lower = std.text.lower(flat)
+    for i in 0..valid.len() {
+        let v: view Column = valid[i]
+        if std.text.lower(v.name) == lower && v.name != field.name { return .Some(i) }
+        let vf = v.flat_name()
+        if std.text.lower(vf) == flat_lower && vf != flat { return .Some(i) }
+    }
+    .None
+}
+
+/// The valid field with the smallest edit distance, if at most half of the name differs.
+priv fn closest_field(field: Column, valid: [Column]) -> Option<u64> {
+    let targets: Vec<str> = [std.text.lower(field.name), std.text.lower(field.flat_name())]
+    let best: Option<u64> = .None
+    let best_distance: u64 = 0
+    let best_len: u64 = 0
+    for i in 0..valid.len() {
+        let names: Vec<str> = [std.text.lower(valid[i].name), std.text.lower(valid[i].flat_name())]
+        for t in targets {
+            for n in names {
+                let d = levenshtein(t, n)
+                let len = std.num.max(char_count(t), char_count(n))
+                if len == 0 || d * 2 > len { continue }
+                if best.is_none() || d < best_distance || (d == best_distance && len > best_len) {
+                    best = .Some(i)
+                    best_distance = d
+                    best_len = len
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += 1 }
+    n
+}
+
+/// The Levenshtein distance in characters.
+pub fn levenshtein(a: str, b: str) -> u64 {
+    let bs: Vec<std.text.Char> = []
+    for c in b.chars() { bs.push(c) }
+    let row: Vec<u64> = []
+    for j in 0..=bs.len() { row.push(j) }
+    let i: u64 = 0
+    for c in a.chars() {
+        let diag: u64 = row[0]
+        i += 1
+        row[0] = i
+        for j in 0..bs.len() {
+            let cost: u64 = if bs[j] == c { 0 } else { 1 }
+            let next = std.num.min(std.num.min(row[j] + 1, row[j + 1] + 1), diag + cost)
+            diag = row[j + 1]
+            row[j + 1] = next
+        }
+    }
+    row[bs.len()]
+}
+
+/// `SchemaError.FieldNotFound` for a column looked up in `schema`.
+pub fn field_not_found(relation: Option<TableRef>, name: str, schema: DFSchema) -> SqlError {
+    .Schema(.FieldNotFound {
+        field: Column { relation: relation.clone(), name: name.clone() }
+        valid_fields: schema.columns()
+    })
+}
+
+/// The error that a failure of package `col` becomes: Arrow's name for it, then the message.
+pub fn SqlError.from_col(e: col.Error) -> SqlError {
+    match e {
+        .Overflow => .Arrow("Arithmetic overflow")
+        .DivideByZero => .Arrow("Divide by zero error")
+        .Parse { message } => .Arrow("Parser error: $message")
+        .Invalid { message } => .Arrow("Invalid argument error: $message")
+    }
+}

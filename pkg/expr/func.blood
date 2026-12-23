@@ -1,0 +1,272 @@
+/// Function definitions and the registry that planning looks them up in.
+///
+/// A definition is plain data plus optional hooks. Hooks are plain functions that return a `Result`, so
+/// they can use `?` on results; call a function that `fails` with `(try f())?`. `docs/functions.md` explains
+/// how to add a function. Evaluation is not here: package `func` finds it by `(family, code)`.
+namespace expr
+
+/// What a function's result type may depend on.
+pub struct ReturnArgs {
+    /// The arguments' fields after coercion.
+    pub fields: Vec<col.Field>
+    /// The arguments that are constants, `.None` for the others.
+    pub scalars: Vec<Option<col.Scalar>>
+}
+
+/// What a hook that rewrites calls can see.
+pub struct SimplifyInfo {
+    pub schema: DFSchema
+    pub config: PlanConfig
+    pub registry: view Registry
+}
+
+/// What a `simplify` hook did.
+pub enum Simplified {
+    /// Nothing: the arguments are given back.
+    Original(Vec<Expr>)
+    Expr(Expr)
+}
+
+/// The answer of a `preimage` hook: `f(x) = literal` is the same as `lower <= x AND x < upper`.
+pub struct Preimage { pub expr: Expr, pub lower: col.Scalar, pub upper: col.Scalar }
+
+/// For which columns an expression should be computed early.
+@derive(Copy, Eq)
+pub enum Placement { Literal, Column, MoveTowardsLeafNodes, KeepInPlace }
+
+/// One entry of the documentation, used by `information_schema` and `SHOW FUNCTIONS`.
+pub struct Documentation {
+    pub section: str = ""
+    pub description: str
+    pub syntax: str
+    pub sql_example: Option<str> = .None
+    /// Name and description.
+    pub arguments: Vec<(str, str)> = []
+}
+
+/// A scalar function.
+pub struct ScalarDef {
+    /// The canonical name, in lower case. Plans show it even when the SQL used an alias.
+    pub name: str
+    pub aliases: Vec<str> = []
+    pub signature: Signature
+    /// Which family evaluates it, and the family's own number for it.
+    pub family: u32
+    pub code: u32
+    /// Give this or `return_field`. The result is nullable and named after the function.
+    pub return_type: Option<fn([col.DataType]) -> Result<col.DataType, SqlError>> = .None
+    /// For results that are not always nullable, have metadata, or depend on constant arguments.
+    pub return_field: Option<fn(ReturnArgs) -> Result<col.Field, SqlError>> = .None
+    /// The types to cast the arguments to, for `TypeSignature.UserDefined`.
+    pub coerce_types: Option<fn([col.DataType]) -> Result<Vec<col.DataType>, SqlError>> = .None
+    /// Rewrite a call while planning. Runs after coercion.
+    pub simplify: Option<fn(Vec<Expr>, SimplifyInfo) -> Result<Simplified, SqlError>> = .None
+    /// The range of `x` for which the call equals a constant: arguments, constant.
+    pub preimage: Option<fn(Vec<Expr>, Expr, SimplifyInfo) -> Result<Option<Preimage>, SqlError>> = .None
+    /// The output column name, if not `name(arg,arg)`.
+    pub schema_name: Option<fn(Vec<Expr>) -> Result<str, SqlError>> = .None
+    /// Whether some arguments may not be evaluated, as in `coalesce`.
+    pub short_circuits: bool = false
+    /// How many leading arguments are always evaluated even so.
+    pub eager_args: u64 = 0
+    /// Whether the result is null whenever an argument is null.
+    pub strict: bool = false
+    pub placement: Option<fn([Placement]) -> Placement> = .None
+    pub doc: Option<Documentation> = .None
+}
+
+/// Whether an aggregate's result depends on the input order.
+@derive(Copy, Eq)
+pub enum OrderSensitivity { Insensitive, HardRequirement, SoftRequirement, Beneficial }
+
+/// What evaluates a function `OVER` a reversed frame.
+@derive(Eq)
+pub enum ReversedAggregate { Identical, NotSupported, Reversed(str) }
+
+/// How `DISTINCT` changes the result: not at all for `min` and `max`.
+@derive(Copy, Eq)
+pub enum DistinctHandling { Sensitive, Insensitive }
+
+/// An aggregate function.
+pub struct AggregateDef {
+    pub name: str
+    pub aliases: Vec<str> = []
+    pub signature: Signature
+    pub family: u32
+    pub code: u32
+    pub return_type: Option<fn([col.DataType]) -> Result<col.DataType, SqlError>> = .None
+    pub return_field: Option<fn([col.Field]) -> Result<col.Field, SqlError>> = .None
+    /// The result can be null. False for `count`.
+    pub nullable: bool = true
+    pub coerce_types: Option<fn([col.DataType]) -> Result<Vec<col.DataType>, SqlError>> = .None
+    /// The columns of a partial result: name, argument fields, distinct, order by fields. Without the hook,
+    /// one column `name[value]` of the result's type, then the order by fields.
+    pub state_fields: Option<fn(str, [col.Field], bool, [col.Field]) -> Result<Vec<col.Field>, SqlError>> = .None
+    /// Rewrite the call. The expression is the whole `AggregateFn`; `.None` leaves it.
+    pub simplify: Option<fn(Expr, SimplifyInfo) -> Result<Option<Expr>, SqlError>> = .None
+    /// The result over no rows, if not null: 0 for `count`.
+    pub default_value: Option<fn(col.DataType) -> col.Scalar> = .None
+    pub order_sensitivity: OrderSensitivity = .HardRequirement
+    pub reversed: ReversedAggregate = .NotSupported
+    /// `.Some(true)` for `max`, `.Some(false)` for `min`: the function keeps one end of the order.
+    pub is_descending: Option<bool> = .None
+    /// `IGNORE NULLS` is allowed.
+    pub supports_null_handling: bool = false
+    /// `WITHIN GROUP (ORDER BY ..)` is allowed.
+    pub supports_within_group: bool = false
+    pub distinct_handling: DistinctHandling = .Sensitive
+    pub doc: Option<Documentation> = .None
+}
+
+/// Which rows a window function reads, for pushing limits through it.
+@derive(Copy, Eq)
+pub enum LimitEffect { None, Unknown, Relative(u64), Absolute(u64) }
+
+/// A window function that is not an aggregate.
+pub struct WindowDef {
+    pub name: str
+    pub aliases: Vec<str> = []
+    pub signature: Signature
+    pub family: u32
+    pub code: u32
+    /// The result field, from the arguments' fields and the output name.
+    pub return_field: fn([col.Field], str) -> Result<col.Field, SqlError>
+    pub coerce_types: Option<fn([col.DataType]) -> Result<Vec<col.DataType>, SqlError>> = .None
+    /// The function that gives the same results in reverse order.
+    pub reversed: ReversedAggregate = .NotSupported
+    /// The order of the results, as for `row_number`.
+    pub sort_order: Option<SortOrder> = .None
+    pub limit_effect: LimitEffect = .Unknown
+    pub doc: Option<Documentation> = .None
+}
+
+/// A function used in `FROM`.
+pub struct TableFnDef {
+    pub name: str
+    pub aliases: Vec<str> = []
+    pub family: u32
+    pub code: u32
+    /// The schema of the rows, from the constant arguments.
+    pub schema: fn([Expr]) -> Result<col.Schema, SqlError>
+    pub doc: Option<Documentation> = .None
+}
+
+/// One argument while a higher-order function is being typed.
+pub enum ValueOrLambda {
+    Value(col.Field)
+    /// The body's field, once the parameters' types are known.
+    Lambda(Option<col.Field>)
+}
+
+/// A function with lambda arguments.
+pub struct HigherOrderDef {
+    pub name: str
+    pub aliases: Vec<str> = []
+    /// `true` at the positions of lambdas. Empty when `variadic`.
+    pub lambda_args: Vec<bool>
+    pub volatility: Volatility = .Immutable
+    pub parameter_names: Vec<str> = []
+    pub family: u32
+    pub code: u32
+    /// The types to cast the value arguments to.
+    pub coerce_types: Option<fn([col.DataType]) -> Result<Vec<col.DataType>, SqlError>> = .None
+    /// The parameter fields of each lambda, given the arguments; `.None` when a lambda's body is needed first.
+    /// The first argument counts the attempts.
+    pub lambda_parameters: fn(u64, [ValueOrLambda]) -> Result<Vec<Option<Vec<col.Field>>>, SqlError>
+    pub return_field: fn([ValueOrLambda]) -> Result<col.Field, SqlError>
+    pub doc: Option<Documentation> = .None
+}
+
+/// Every function that queries can use. A `FuncRef.id` is a position in one of the lists.
+pub struct Registry {
+    pub scalars: Vec<ScalarDef> = []
+    pub aggregates: Vec<AggregateDef> = []
+    pub windows: Vec<WindowDef> = []
+    pub tables: Vec<TableFnDef> = []
+    pub higher_order: Vec<HigherOrderDef> = []
+    priv scalar_names: Map<str, u32> = Map.new()
+    priv aggregate_names: Map<str, u32> = Map.new()
+    priv window_names: Map<str, u32> = Map.new()
+    priv table_names: Map<str, u32> = Map.new()
+    priv higher_order_names: Map<str, u32> = Map.new()
+}
+
+/// No functions.
+pub fn Registry.new() -> Registry { Registry {} }
+
+priv fn add_names(mut m: Map<str, u32>, name: str, aliases: [str], id: u32) {
+    m.insert(name.clone(), id)
+    for a in aliases { m.insert(a.clone(), id) }
+}
+
+/// Add a scalar function. A later one replaces an earlier one of the same name.
+pub fn Registry.add_scalar(mut r: Registry, move d: ScalarDef) {
+    add_names(mut r.scalar_names, d.name, d.aliases, r.scalars.len().to_u32())
+    r.scalars.push(move d)
+}
+
+/// Add an aggregate function.
+pub fn Registry.add_aggregate(mut r: Registry, move d: AggregateDef) {
+    add_names(mut r.aggregate_names, d.name, d.aliases, r.aggregates.len().to_u32())
+    r.aggregates.push(move d)
+}
+
+/// Add a window function.
+pub fn Registry.add_window(mut r: Registry, move d: WindowDef) {
+    add_names(mut r.window_names, d.name, d.aliases, r.windows.len().to_u32())
+    r.windows.push(move d)
+}
+
+/// Add a table function.
+pub fn Registry.add_table(mut r: Registry, move d: TableFnDef) {
+    add_names(mut r.table_names, d.name, d.aliases, r.tables.len().to_u32())
+    r.tables.push(move d)
+}
+
+/// Add a higher-order function.
+pub fn Registry.add_higher_order(mut r: Registry, move d: HigherOrderDef) {
+    add_names(mut r.higher_order_names, d.name, d.aliases, r.higher_order.len().to_u32())
+    r.higher_order.push(move d)
+}
+
+/// Find a scalar function by name or alias, in lower case.
+pub fn Registry.scalar(r: Registry, name: str) -> Option<FuncRef> {
+    let .Some(id) = r.scalar_names.lookup(name) else { return .None }
+    .Some(FuncRef { id, name: r.scalars[id.to_u64()].name.clone() })
+}
+
+/// Find an aggregate function by name or alias.
+pub fn Registry.aggregate(r: Registry, name: str) -> Option<FuncRef> {
+    let .Some(id) = r.aggregate_names.lookup(name) else { return .None }
+    .Some(FuncRef { id, name: r.aggregates[id.to_u64()].name.clone() })
+}
+
+/// Find a window function by name or alias.
+pub fn Registry.window(r: Registry, name: str) -> Option<FuncRef> {
+    let .Some(id) = r.window_names.lookup(name) else { return .None }
+    .Some(FuncRef { id, name: r.windows[id.to_u64()].name.clone() })
+}
+
+/// Find a table function by name or alias.
+pub fn Registry.table(r: Registry, name: str) -> Option<FuncRef> {
+    let .Some(id) = r.table_names.lookup(name) else { return .None }
+    .Some(FuncRef { id, name: r.tables[id.to_u64()].name.clone() })
+}
+
+/// Find a higher-order function by name or alias.
+pub fn Registry.higher_order_fn(r: Registry, name: str) -> Option<FuncRef> {
+    let .Some(id) = r.higher_order_names.lookup(name) else { return .None }
+    .Some(FuncRef { id, name: r.higher_order[id.to_u64()].name.clone() })
+}
+
+/// The definition of a scalar function.
+pub fn Registry.scalar_def(r: Registry, f: FuncRef) -> view ScalarDef { r.scalars[f.id.to_u64()] }
+
+/// The definition of an aggregate function.
+pub fn Registry.aggregate_def(r: Registry, f: FuncRef) -> view AggregateDef { r.aggregates[f.id.to_u64()] }
+
+/// The definition of a window function.
+pub fn Registry.window_def(r: Registry, f: FuncRef) -> view WindowDef { r.windows[f.id.to_u64()] }
+
+/// The definition of a higher-order function.
+pub fn Registry.higher_order_def(r: Registry, f: FuncRef) -> view HigherOrderDef { r.higher_order[f.id.to_u64()] }

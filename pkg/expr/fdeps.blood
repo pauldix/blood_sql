@@ -1,0 +1,313 @@
+/// Table constraints and functional dependencies between the columns of a plan node's output.
+namespace expr
+
+/// A primary key or unique constraint, over column positions.
+@derive(Eq, Hash)
+pub enum Constraint {
+    PrimaryKey(Vec<u64>)
+    Unique(Vec<u64>)
+}
+
+/// The `source` columns determine the `target` columns.
+@derive(Eq, Hash)
+pub struct FunctionalDependence {
+    pub source: Vec<u64>
+    pub target: Vec<u64>
+    /// Whether the source columns may be null.
+    pub nullable: bool
+    /// Whether rows with null sources are equal to each other.
+    pub null_equals_null: bool = false
+    /// Whether each source value occurs in at most one row.
+    pub single: bool = false
+}
+
+/// `PrimaryKey([0])`, as in `constraints=[..]` of a plan.
+impl std.Show for Constraint {
+    fn show(c: Self, mut s: str) {
+        match c {
+            .PrimaryKey(ix) => s.push("PrimaryKey(${show_indices(ix)})")
+            .Unique(ix) => s.push("Unique(${show_indices(ix)})")
+        }
+    }
+}
+
+/// `[0, 1, 2]`
+pub fn show_indices(ix: [u64]) -> str {
+    let s: str = "["
+    for i in 0..ix.len() {
+        if i > 0 { s.push(", ") }
+        s.push_u64(ix[i])
+    }
+    s.push("]")
+    s
+}
+
+/// Keep the constraints whose columns are all in `proj`, renumbered.
+pub fn project_constraints(cs: [Constraint], proj: [u64]) -> Vec<Constraint> {
+    let out: Vec<Constraint> = []
+    for c in cs {
+        match c {
+            .PrimaryKey(ix) => {
+                let n = renumber(ix, proj)
+                if n.len() == ix.len() { out.push(.PrimaryKey(n)) }
+            }
+            .Unique(ix) => {
+                let n = renumber(ix, proj)
+                if n.len() == ix.len() { out.push(.Unique(n)) }
+            }
+        }
+    }
+    out
+}
+
+/// The positions in `proj` whose value is in `entries`.
+priv fn renumber(entries: [u64], proj: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in entries {
+        for i in 0..proj.len() {
+            if proj[i] == e {
+                out.push(i)
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn has(xs: [u64], x: u64) -> bool {
+    for y in xs { if x == y { return true } }
+    false
+}
+
+priv fn up_to(n: u64) -> Vec<u64> { [i for i in 0..n] }
+
+/// The dependencies that constraints give a table of `n` columns.
+pub fn fdeps_from_constraints(cs: [Constraint], n: u64) -> Vec<FunctionalDependence> {
+    let out: Vec<FunctionalDependence> = []
+    for c in cs {
+        match c {
+            .PrimaryKey(ix) => out.push(FunctionalDependence { source: ix.clone(), target: up_to(n), nullable: false, single: true })
+            .Unique(ix) => out.push(FunctionalDependence { source: ix.clone(), target: up_to(n), nullable: true, single: true })
+        }
+    }
+    out
+}
+
+/// Whether the dependency also holds between rows whose source is null.
+pub fn FunctionalDependence.valid_across_nulls(d: FunctionalDependence, s: DFSchema) -> bool {
+    if d.null_equals_null || !d.nullable { return true }
+    for i in d.source { if s.field(i).nullable { return false } }
+    true
+}
+
+/// The dependencies left after keeping only the columns `proj`, in an output of `n_out` columns.
+pub fn project_fdeps(ds: [FunctionalDependence], proj: [u64], n_out: u64) -> Vec<FunctionalDependence> {
+    let out: Vec<FunctionalDependence> = []
+    for d in ds {
+        let src = renumber(d.source, proj)
+        if src.len() != d.source.len() { continue }
+        let tgt = if d.single { up_to(n_out) } else { renumber(d.target, proj) }
+        out.push(FunctionalDependence {
+            source: src, target: tgt, nullable: d.nullable, null_equals_null: d.null_equals_null, single: d.single
+        })
+    }
+    out
+}
+
+/// The dependencies of a join's output. `n_left` is the number of columns on the left.
+pub fn join_fdeps(l: [FunctionalDependence], r: [FunctionalDependence], jt: JoinType, n_left: u64) -> Vec<FunctionalDependence> {
+    match jt {
+        .Inner | .Left | .Right => {
+            let out: Vec<FunctionalDependence> = []
+            for d in l {
+                let e = d.clone()
+                e.single = false
+                if !(jt is .Right) || downgrade(mut e) { out.push(e) }
+            }
+            for d in r {
+                let e = d.clone()
+                e.single = false
+                for i in mut e.source { i += n_left }
+                for i in mut e.target { i += n_left }
+                if !(jt is .Left) || downgrade(mut e) { out.push(e) }
+            }
+            out
+        }
+        .LeftSemi | .LeftAnti | .LeftMark => l.to_vec()
+        .RightSemi | .RightAnti | .RightMark => r.to_vec()
+        .Full => []
+    }
+}
+
+/// Adjust for the null-extended side of an outer join. False means the dependency is lost.
+priv fn downgrade(mut d: FunctionalDependence) -> bool {
+    if d.nullable { return false }
+    d.nullable = true
+    d.null_equals_null = true
+    true
+}
+
+/// Make unique dependencies cover all of `n_out` output columns.
+pub fn extend_fdep_targets(mut ds: Vec<FunctionalDependence>, n_out: u64) {
+    for d in mut ds { if d.single { d.target = up_to(n_out) } }
+}
+
+/// The dependencies of an aggregate's output. For each group expression, `inputs[i]` is the input column
+/// it refers to, or `.None` when it is computed; then `computed[i]` lists the columns it reads, or is
+/// `.None` when it is volatile.
+pub fn aggregate_fdeps(
+    input: DFSchema, inputs: [Option<u64>], computed: [Option<Vec<u64>>], aggr: DFSchema,
+) -> Vec<FunctionalDependence> {
+    let out: Vec<FunctionalDependence> = []
+    let all = up_to(aggr.len())
+    for d in input.fdeps {
+        let src_out: Vec<u64> = []
+        let grouped: Vec<u64> = []
+        for i in 0..inputs.len() {
+            if inputs[i] is .Some(k) && d.source.contains(k) && !grouped.contains(k) {
+                src_out.push(i)
+                grouped.push(k)
+            }
+        }
+        let determined = targets_of(input.fdeps, grouped)
+        let positions = positions_determined_by(determined, inputs, computed)
+        let is_key = d.single || positions.len() == inputs.len()
+        if src_out.len() != d.source.len() { continue }
+        let whole = src_out.len() == inputs.len()
+        out.push(FunctionalDependence {
+            source: src_out
+            target: if is_key { all.clone() } else { positions }
+            nullable: d.nullable
+            null_equals_null: whole || d.null_equals_null
+            single: is_key || d.single
+        })
+    }
+    if inputs.len() > 0 {
+        let count = inputs.len()
+        let source = group_key_indices(input, inputs, computed)
+        let nullable = false
+        for i in source { if aggr.field(i).nullable { nullable = true } }
+        let known = false
+        for d in out {
+            let inside = d.single && d.valid_across_nulls(aggr)
+            for i in d.source { if i >= count { inside = false } }
+            if inside { known = true }
+        }
+        if !known {
+            out.push(FunctionalDependence { source, target: all, nullable, null_equals_null: true, single: true })
+        }
+    }
+    out
+}
+
+/// The union of the targets of every dependency whose sources are all in `known`, sorted.
+priv fn targets_of(ds: [FunctionalDependence], known: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for d in ds {
+        let all = true
+        for i in d.source { if !has(known, i) { all = false } }
+        if all { for t in d.target { if !out.contains(t) { out.push(t) } } }
+    }
+    out.sort()
+    out
+}
+
+priv fn positions_determined_by(fields: [u64], inputs: [Option<u64>], computed: [Option<Vec<u64>>]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..inputs.len() {
+        if inputs[i] is .Some(k) {
+            if has(fields, k) { out.push(i) }
+        } else if computed[i] is .Some(read) {
+            let all = true
+            for k in read { if !has(fields, k) { all = false } }
+            if all { out.push(i) }
+        }
+    }
+    out
+}
+
+/// The group expressions that make up the key: those that the others do not determine.
+priv fn group_key_indices(s: DFSchema, inputs: [Option<u64>], computed: [Option<Vec<u64>>]) -> Vec<u64> {
+    let column_inputs: Vec<Option<u64>> = []
+    for x in inputs { if x.is_some() { column_inputs.push(x) } }
+    let .Some(required) = required_group_indices(s, column_inputs) else { return up_to(inputs.len()) }
+    let key_inputs: Vec<Option<u64>> = [column_inputs[i] for i in required]
+    let fields: Vec<u64> = []
+    for x in column_inputs { if x is .Some(k) { fields.push(k) } }
+    if target_fdeps(s, key_inputs) is .Some(more) { for k in more { fields.push(k) } }
+    let determined = positions_determined_by(fields, inputs, computed)
+    let key_positions: Vec<u64> = []
+    for k in key_inputs {
+        for i in 0..inputs.len() {
+            if inputs[i] == k {
+                key_positions.push(i)
+                break
+            }
+        }
+    }
+    let key: Vec<u64> = []
+    for i in 0..inputs.len() {
+        if key_positions.contains(i) || !determined.contains(i) { key.push(i) }
+    }
+    if key.len() == 0 { return up_to(inputs.len()) }
+    key
+}
+
+/// The columns determined by the group columns `inputs`, or `.None` when no dependency applies.
+pub fn target_fdeps(s: DFSchema, inputs: [Option<u64>]) -> Option<Vec<u64>> {
+    let ds: Vec<FunctionalDependence> = []
+    for d in s.fdeps { if d.valid_across_nulls(s) { ds.push(d.clone()) } }
+    let known: Vec<u64> = []
+    for x in inputs { if x is .Some(k) { known.push(k) } }
+    let out = targets_of(ds, known)
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// The positions of the group columns that are needed to keep the same groups. `.None` when some group
+/// expression is computed.
+pub fn required_group_indices(s: DFSchema, inputs: [Option<u64>]) -> Option<Vec<u64>> {
+    let cur: Vec<u64> = []
+    for x in inputs {
+        let .Some(k) = x else { return .None }
+        cur.push(k)
+    }
+    cur.sort()
+    for d in s.fdeps {
+        let all = d.valid_across_nulls(s)
+        for i in d.source { if !cur.contains(i) { all = false } }
+        if !all { continue }
+        let next: Vec<u64> = []
+        for i in cur { if !d.target.contains(i) { next.push(i) } }
+        for i in d.source { if !next.contains(i) { next.push(i) } }
+        next.sort()
+        cur = next
+    }
+    let out: Vec<u64> = []
+    for k in cur {
+        let at: Option<u64> = .None
+        for i in 0..inputs.len() { if at.is_none() && inputs[i] == .Some(k) { at = .Some(i) } }
+        let .Some(i) = at else { return .None }
+        out.push(i)
+    }
+    .Some(out)
+}
+
+/// The positions of the sort expressions that still matter: a column determined by earlier ones does not.
+pub fn required_sort_indices(s: DFSchema, inputs: [Option<u64>]) -> Vec<u64> {
+    let known: Vec<u64> = []
+    let out: Vec<u64> = []
+    for i in 0..inputs.len() {
+        if inputs[i] is .Some(k) {
+            let removable = false
+            for d in s.fdeps {
+                let all = d.target.contains(k) && d.valid_across_nulls(s)
+                for x in d.source { if !has(known, x) { all = false } }
+                if all { removable = true }
+            }
+            if removable { continue }
+            known.push(k)
+        }
+        out.push(i)
+    }
+    out
+}

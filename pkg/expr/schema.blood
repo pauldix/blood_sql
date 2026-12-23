@@ -1,0 +1,377 @@
+/// `DFSchema`: a schema whose fields can carry the relation they come from.
+namespace expr
+
+/// The output of a logical plan node. `qualifiers` runs parallel to `schema.fields`.
+@derive(Eq, Hash)
+pub struct DFSchema {
+    pub schema: col.Schema
+    pub qualifiers: Vec<Option<TableRef>>
+    pub fdeps: Vec<FunctionalDependence> = []
+}
+
+/// One qualified field, used to build a schema.
+@derive(Eq, Hash)
+pub struct QField { pub qualifier: Option<TableRef>, pub field: col.Field }
+
+/// No fields.
+pub fn DFSchema.empty() -> DFSchema {
+    DFSchema { schema: col.Schema { fields: [] }, qualifiers: [] }
+}
+
+/// Build from qualified fields. Fails when names collide.
+pub fn DFSchema.new(move fields: Vec<QField>, move metadata: Vec<col.Meta>) -> DFSchema fails { SqlError } {
+    let s = DFSchema.new_unchecked(move fields, move metadata)
+    s.check_names()?
+    s
+}
+
+/// Build from qualified fields without looking for name collisions.
+pub fn DFSchema.new_unchecked(move fields: Vec<QField>, move metadata: Vec<col.Meta>) -> DFSchema {
+    let fs: Vec<col.Field> = Vec.with_capacity(fields.len())
+    let qs: Vec<Option<TableRef>> = Vec.with_capacity(fields.len())
+    for q in move fields {
+        let QField { qualifier, field } = move q
+        fs.push(field)
+        qs.push(qualifier)
+    }
+    DFSchema { schema: col.Schema { fields: fs, metadata: move metadata }, qualifiers: qs }
+}
+
+/// Every field gets the same qualifier, or none.
+pub fn DFSchema.from_schema(schema: col.Schema, qualifier: Option<TableRef>) -> DFSchema {
+    let qs: Vec<Option<TableRef>> = Vec.with_capacity(schema.fields.len())
+    for f in schema.fields { qs.push(qualifier.clone()) }
+    DFSchema { schema: schema.clone(), qualifiers: qs }
+}
+
+/// The number of fields.
+pub fn DFSchema.len(s: DFSchema) -> u64 { s.schema.fields.len() }
+
+/// Field `i`.
+pub fn DFSchema.field(s: DFSchema, i: u64) -> view col.Field { s.schema.fields[i] }
+
+/// All fields, without qualifiers.
+pub fn DFSchema.fields(s: DFSchema) -> [col.Field] { s.schema.fields }
+
+/// The qualifier of field `i`.
+pub fn DFSchema.qualifier(s: DFSchema, i: u64) -> view Option<TableRef> { s.qualifiers[i] }
+
+/// Field `i` as a column reference.
+pub fn DFSchema.column(s: DFSchema, i: u64) -> Column {
+    Column { relation: s.qualifiers[i].clone(), name: s.schema.fields[i].name.clone() }
+}
+
+/// Every field as a column reference.
+pub fn DFSchema.columns(s: DFSchema) -> Vec<Column> { [s.column(i) for i in 0..s.len()] }
+
+/// Field `i` with its qualifier.
+pub fn DFSchema.qfield(s: DFSchema, i: u64) -> QField {
+    QField { qualifier: s.qualifiers[i].clone(), field: s.schema.fields[i].clone() }
+}
+
+/// Every field with its qualifier.
+pub fn DFSchema.qfields(s: DFSchema) -> Vec<QField> { [s.qfield(i) for i in 0..s.len()] }
+
+/// Fails when two fields have the same qualifier and name, or when a qualified and an unqualified field
+/// share a name.
+pub fn DFSchema.check_names(s: DFSchema) fails { SqlError } {
+    let qualified: Set<Column> = Set.new()
+    let bare: Set<str> = Set.new()
+    for i in 0..s.len() {
+        let c = s.column(i)
+        if c.relation is .Some(q) {
+            if qualified.contains(c) {
+                fail SqlError.Schema(.DuplicateQualifiedField { qualifier: q.clone(), name: c.name.clone() })
+            }
+            let _ = qualified.insert(c)
+        } else {
+            if bare.contains(c.name) { fail SqlError.Schema(.DuplicateUnqualifiedField(c.name.clone())) }
+            let _ = bare.insert(c.name.clone())
+        }
+    }
+    if bare.len() == 0 || qualified.len() == 0 { return }
+    let clash: Option<Column> = .None
+    for c in qualified.items_view() {
+        if bare.contains(c.name) {
+            let first = match clash { .None => true, .Some(k) => c.cmp(k) is .Less }
+            if first { clash = .Some(c.clone()) }
+        }
+    }
+    if clash is .Some(c) { fail SqlError.Schema(.AmbiguousReference(c.clone())) }
+}
+
+/// Attach functional dependencies.
+pub fn DFSchema.with_fdeps(move s: DFSchema, move fdeps: Vec<FunctionalDependence>) -> DFSchema fails { SqlError } {
+    for d in fdeps {
+        for i in d.source { if i >= s.len() { fail SqlError.Plan("Invalid functional dependency") } }
+        for i in d.target { if i >= s.len() { fail SqlError.Plan("Invalid functional dependency") } }
+    }
+    s.fdeps = move fdeps
+    s
+}
+
+/// The fields of `a` then those of `b`. Dependencies are dropped; metadata is merged, `b` winning.
+pub fn DFSchema.join(a: DFSchema, b: DFSchema) -> DFSchema fails { SqlError } {
+    let fields = a.qfields()
+    for i in 0..b.len() { fields.push(b.qfield(i)) }
+    DFSchema.new(move fields, merge_metadata(a.schema.metadata, b.schema.metadata))?
+}
+
+/// Add the fields of `b` that `a` does not have yet.
+pub fn DFSchema.merge(mut a: DFSchema, b: DFSchema) {
+    if b.len() == 0 { return }
+    let n = a.len()
+    for i in 0..b.len() {
+        let dup = false
+        for j in 0..n {
+            if b.qualifiers[i].is_some() {
+                if a.qualifiers[j] == b.qualifiers[i] && a.schema.fields[j] == b.schema.fields[i] { dup = true }
+            } else if a.schema.fields[j].name == b.schema.fields[i].name {
+                dup = true
+            }
+        }
+        if !dup {
+            a.schema.fields.push(b.schema.fields[i].clone())
+            a.qualifiers.push(b.qualifiers[i].clone())
+        }
+    }
+    a.schema.metadata = merge_metadata(a.schema.metadata, b.schema.metadata)
+}
+
+/// Both lists of pairs, sorted by key; a key in both takes its value from `b`.
+pub fn merge_metadata(a: [col.Meta], b: [col.Meta]) -> Vec<col.Meta> {
+    if a.len() == 0 { return b.to_vec() }
+    if b.len() == 0 { return a.to_vec() }
+    let out: Vec<col.Meta> = b.to_vec()
+    for m in a {
+        let found = false
+        for n in b { if n.key == m.key { found = true } }
+        if !found { out.push(m.clone()) }
+    }
+    out.sort_by { x, y => x.key.cmp(y.key) }
+    out
+}
+
+/// The first field that `relation.name` can mean. Without a relation any field with the name matches.
+pub fn DFSchema.index_of_name(s: DFSchema, relation: Option<TableRef>, name: str) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.schema.fields[i].name != name { continue }
+        let .Some(q) = relation else { return .Some(i) }
+        if s.qualifiers[i] is .Some(fq) && q.resolved_eq(fq) { return .Some(i) }
+    }
+    .None
+}
+
+/// The first field that the column can mean.
+pub fn DFSchema.maybe_index_of(s: DFSchema, c: Column) -> Option<u64> { s.index_of_name(c.relation, c.name) }
+
+/// The first field that the column can mean, or DataFusion's "No field named" error.
+pub fn DFSchema.index_of(s: DFSchema, c: Column) -> u64 fails { SqlError } {
+    if s.maybe_index_of(c) is .Some(i) { return i }
+    fail field_not_found(c.relation, c.name, s)
+}
+
+/// Whether the column can be resolved here.
+pub fn DFSchema.contains(s: DFSchema, c: Column) -> bool { s.maybe_index_of(c).is_some() }
+
+/// Every field with this name, whatever its qualifier.
+pub fn DFSchema.indices_named(s: DFSchema, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.len() {
+        if s.schema.fields[i].name == name { out.push(i) }
+    }
+    out
+}
+
+/// Every field whose qualifier is exactly `q`.
+pub fn DFSchema.indices_qualified(s: DFSchema, q: TableRef) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.len() {
+        if s.qualifiers[i] is .Some(x) && x == q { out.push(i) }
+    }
+    out
+}
+
+/// Resolve a column. Unlike `index_of`, an unqualified name that several fields have is an error, unless
+/// exactly one of them is unqualified.
+pub fn DFSchema.resolve(s: DFSchema, relation: Option<TableRef>, name: str) -> u64 fails { SqlError } {
+    if relation.is_some() {
+        if s.index_of_name(relation, name) is .Some(i) { return i }
+        fail field_not_found(relation, name, s)
+    }
+    let found = s.indices_named(name)
+    if found.len() == 0 { fail field_not_found(.None, name, s) }
+    if found.len() == 1 { return found[0] }
+    let bare: Vec<u64> = []
+    for i in found { if s.qualifiers[i].is_none() { bare.push(i) } }
+    if bare.len() == 1 { return bare[0] }
+    fail SqlError.Schema(.AmbiguousReference(Column.bare(name)))
+}
+
+/// Resolve a column to its field; see `resolve`.
+pub fn DFSchema.field_from_column(s: DFSchema, c: Column) -> view col.Field from { s } fails { SqlError } {
+    let i = s.resolve(c.relation, c.name)?
+    s.schema.fields[i]
+}
+
+/// Whether a field has exactly this qualifier and name; without a qualifier the name is enough.
+pub fn DFSchema.has_column(s: DFSchema, c: Column) -> bool {
+    for i in 0..s.len() {
+        if s.schema.fields[i].name != c.name { continue }
+        if c.relation.is_none() || s.qualifiers[i] == c.relation { return true }
+    }
+    false
+}
+
+/// Drop every qualifier.
+pub fn DFSchema.strip_qualifiers(move s: DFSchema) -> DFSchema {
+    for q in mut s.qualifiers { q = .None }
+    s
+}
+
+/// Give every field the same qualifier.
+pub fn DFSchema.replace_qualifier(move s: DFSchema, q: TableRef) -> DFSchema {
+    for x in mut s.qualifiers { x = .Some(q.clone()) }
+    s
+}
+
+/// `qualifier.name` of every field.
+pub fn DFSchema.field_names(s: DFSchema) -> Vec<str> {
+    [qualified_name(s.qualifiers[i], s.schema.fields[i].name) for i in 0..s.len()]
+}
+
+/// Whether the schemas agree in length, qualifiers, names and logical types.
+pub fn DFSchema.logically_equivalent(a: DFSchema, b: DFSchema) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a.qualifiers[i] != b.qualifiers[i] || a.field(i).name != b.field(i).name { return false }
+        if !type_logically_equal(a.field(i).data_type, b.field(i).data_type) { return false }
+    }
+    true
+}
+
+/// Fails with "Schema mismatch: .." unless names and types (precision, scale and time zone aside) agree.
+pub fn DFSchema.check_equivalent(a: DFSchema, b: DFSchema) fails { SqlError } {
+    if a.len() != b.len() {
+        fail SqlError.Plan("Schema mismatch: the schema length are not same Expected schema length: ${a.len()}, got: ${b.len()}")
+    }
+    for i in 0..a.len() {
+        let f = a.field(i)
+        let g = b.field(i)
+        if f.name != g.name || !type_semantically_equal(f.data_type, g.data_type) {
+            fail SqlError.Plan("Schema mismatch: Expected field '${f.name}', but got '${g.name}'.")
+        }
+    }
+}
+
+/// Equal up to dictionary and run encoding, and `Utf8` against `Utf8View`.
+pub fn type_logically_equal(a: col.DataType, b: col.DataType) -> bool {
+    match a {
+        .Dictionary { value: va, .. } => {
+            if b is .Dictionary { value: vb, .. } { return type_logically_equal(va.view(), vb.view()) }
+            return type_logically_equal(va.view(), b)
+        }
+        .RunEndEncoded { values: va, .. } => {
+            if b is .RunEndEncoded { values: vb, .. } {
+                return type_logically_equal(va.view().data_type, vb.view().data_type)
+            }
+            return type_logically_equal(va.view().data_type, b)
+        }
+        _ => {}
+    }
+    match b {
+        .Dictionary { value, .. } => { return type_logically_equal(a, value.view()) }
+        .RunEndEncoded { values, .. } => { return type_logically_equal(a, values.view().data_type) }
+        _ => {}
+    }
+    if (a is .Utf8 && b is .Utf8View) || (a is .Utf8View && b is .Utf8) { return true }
+    nested_equal(a, b, true)
+}
+
+/// Equal up to decimal precision and scale, timestamp unit and zone, and nested nullability.
+pub fn type_semantically_equal(a: col.DataType, b: col.DataType) -> bool {
+    if a is .Dictionary { key: ka, value: va } && b is .Dictionary { key: kb, value: vb } {
+        return type_semantically_equal(ka.view(), kb.view()) && type_semantically_equal(va.view(), vb.view())
+    }
+    nested_equal(a, b, false)
+}
+
+priv fn type_eq_mode(a: col.DataType, b: col.DataType, logical: bool) -> bool {
+    if logical { type_logically_equal(a, b) } else { type_semantically_equal(a, b) }
+}
+
+priv fn nested_equal(a: col.DataType, b: col.DataType, logical: bool) -> bool {
+    if list_item(a) is .Some(ia) {
+        if list_item(b) is .Some(ib) {
+            if col_type_tag(a) != col_type_tag(b) { return false }
+            return type_eq_mode(ia.data_type, ib.data_type, logical)
+        }
+        return false
+    }
+    match a {
+        .Map { entries: ea, .. } => {
+            if b is .Map { entries: eb, .. } {
+                if ea.view().data_type is .Struct { fields: fa } && eb.view().data_type is .Struct { fields: fb } {
+                    if fa.len() != fb.len() { return false }
+                    for i in 0..fa.len() {
+                        if !type_eq_mode(fa[i].data_type, fb[i].data_type, logical) { return false }
+                    }
+                    return true
+                }
+            }
+            false
+        }
+        .Struct { fields: fa } => {
+            if b is .Struct { fields: fb } {
+                if fa.len() != fb.len() { return false }
+                for i in 0..fa.len() {
+                    if fa[i].name != fb[i].name { return false }
+                    if !type_eq_mode(fa[i].data_type, fb[i].data_type, logical) { return false }
+                }
+                return true
+            }
+            false
+        }
+        .Union { fields: fa, .. } => {
+            if b is .Union { fields: fb, .. } {
+                if fa.len() != fb.len() { return false }
+                for i in 0..fa.len() {
+                    if fa[i].type_id != fb[i].type_id || fa[i].field.name != fb[i].field.name { return false }
+                    if !type_eq_mode(fa[i].field.data_type, fb[i].field.data_type, logical) { return false }
+                }
+                return true
+            }
+            false
+        }
+        .Decimal32 { .. } => b is .Decimal32 { .. }
+        .Decimal64 { .. } => b is .Decimal64 { .. }
+        .Decimal128 { .. } => b is .Decimal128 { .. }
+        .Decimal256 { .. } => b is .Decimal256 { .. }
+        .Timestamp { .. } => b is .Timestamp { .. }
+        _ => a == b
+    }
+}
+
+/// The item field of any list type.
+pub fn list_item(t: view col.DataType) -> Option<view col.Field> from { t } {
+    match t {
+        .List { item } => .Some(unbox(item))
+        .LargeList { item } => .Some(unbox(item))
+        .ListView { item } => .Some(unbox(item))
+        .LargeListView { item } => .Some(unbox(item))
+        .FixedSizeList { item, .. } => .Some(unbox(item))
+        _ => .None
+    }
+}
+
+/// A number per list kind, to compare the kinds of two list types.
+priv fn col_type_tag(t: col.DataType) -> u8 {
+    match t {
+        .List { .. } => 1
+        .LargeList { .. } => 2
+        .ListView { .. } => 3
+        .LargeListView { .. } => 4
+        .FixedSizeList { .. } => 5
+        _ => 0
+    }
+}

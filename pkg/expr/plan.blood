@@ -1,0 +1,392 @@
+/// Logical plans.
+///
+/// A `LogicalPlan` is a node plus its inputs, so that rewrites loop over `inputs`. The expressions are in
+/// the node; `plan_walk.blood` visits and rewrites them. `p.schema()` is the output schema: nodes that
+/// pass their input's rows through do not store one.
+namespace expr
+
+@derive(Eq, Hash)
+pub struct LogicalPlan {
+    pub node: PlanNode
+    pub inputs: Vec<LogicalPlan> = []
+    /// Read it with `p.schema()`. Empty for the nodes that `keeps_schema` lists.
+    pub own_schema: DFSchema
+}
+
+/// The comment on a variant says which inputs it has, when that is not one.
+@derive(Eq, Hash)
+pub enum PlanNode {
+    Projection { exprs: Vec<Expr> }
+    Filter { predicate: Expr }
+    Window { exprs: Vec<Expr> }
+    /// The output is the group columns, `__grouping_id` if there are grouping sets, then the aggregates.
+    Aggregate { group: Vec<Expr>, aggr: Vec<Expr> }
+    Sort { exprs: Vec<SortExpr>, fetch: Option<u64> }
+    /// Inputs: left, right.
+    Join(Join)
+    /// Inputs: left, right.
+    AsOfJoin { on: Vec<(Expr, Expr)>, match_left: Expr, match_op: Operator, match_right: Expr, using: bool }
+    Repartition(Partitioning)
+    /// Inputs: two or more.
+    Union
+    /// No input.
+    TableScan(TableScan)
+    /// No input.
+    EmptyRelation { one_row: bool }
+    /// A subquery that was moved into the plan, as a lateral join has.
+    Subquery { outer_refs: Vec<Expr> }
+    SubqueryAlias { alias: TableRef }
+    Limit { skip: Option<Expr>, fetch: Option<Expr> }
+    /// No input, except `Prepare`.
+    Statement(Statement)
+    /// No input.
+    Values { rows: Vec<Vec<Expr>> }
+    Explain { options: ExplainOptions }
+    Analyze { options: ExplainOptions }
+    Distinct
+    DistinctOn { on: Vec<Expr>, select: Vec<Expr>, sort: Option<Vec<SortExpr>> }
+    Dml(DmlStatement)
+    /// Input: the query, for `CreateMemoryTable` and `CreateView`.
+    Ddl(DdlStatement)
+    Copy(CopyTo)
+    /// No input.
+    Show(ShowKind)
+    Unnest(Unnest)
+    /// Inputs: static term, recursive term.
+    RecursiveQuery { name: str, distinct: bool }
+    /// Inputs: the CTE, then the plan that reads it.
+    MaterializedCte { id: u64, name: str }
+    /// No input.
+    MaterializedCteScan { id: u64, name: str, projection: Option<Vec<u64>> }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum JoinType { Inner, Left, Right, Full, LeftSemi, RightSemi, LeftAnti, RightAnti, LeftMark, RightMark }
+
+@derive(Eq, Hash)
+pub struct Join {
+    /// Equal pairs: left expression, right expression.
+    pub on: Vec<(Expr, Expr)> = []
+    pub filter: Option<Expr> = .None
+    pub join_type: JoinType
+    /// Whether it was written with `USING` or `NATURAL`.
+    pub using: bool = false
+    /// Whether null keys match each other.
+    pub null_equals_null: bool = false
+    /// An anti join with the null rules of `NOT IN`.
+    pub null_aware: bool = false
+    /// How many of the keys come from the `NOT IN` value; the others are correlation keys.
+    pub null_aware_value_keys: u64 = 0
+}
+
+@derive(Eq, Hash)
+pub enum Partitioning {
+    RoundRobin(u64)
+    Hash { exprs: Vec<Expr>, n: u64 }
+    /// `splits` separate the partitions: each has one value per sort expression.
+    Range { order: Vec<SortExpr>, splits: Vec<Vec<Literal>> }
+    DistributeBy(Vec<Expr>)
+}
+
+@derive(Eq, Hash)
+pub struct TableScan {
+    pub name: TableRef
+    pub source: TableSource
+    /// Column positions in the source's schema.
+    pub projection: Option<Vec<u64>> = .None
+    pub filters: Vec<Expr> = []
+    pub fetch: Option<u64> = .None
+    pub skip: Option<u64> = .None
+}
+
+/// How well a source applies a filter given to it.
+@derive(Copy, Eq, Hash)
+pub enum FilterPushdown { Unsupported, Inexact, Exact }
+
+/// What the planner knows about a table. The catalog makes it; `id` lets the engine find the table again.
+pub struct TableSource {
+    pub id: u64
+    pub schema: col.Schema
+    pub kind: TableKind = .Base
+    pub constraints: Vec<Constraint> = []
+    /// `DEFAULT` expressions by column name.
+    pub defaults: Vec<(str, Expr)> = []
+    /// The answer for filters that `exact_columns` does not decide.
+    pub filter_pushdown: FilterPushdown = .Unsupported
+    /// Filters that read only these columns, such as the partition columns of files, are `.Exact`.
+    pub exact_columns: Vec<str> = []
+    /// The plan of a view, to be planned in place of the scan.
+    pub view_plan: Option<Box<LogicalPlan>> = .None
+    /// The `CREATE` statement, for `SHOW CREATE TABLE`.
+    pub definition: Option<str> = .None
+}
+
+@derive(Copy, Eq, Hash)
+pub enum TableKind { Base, View, Temporary }
+
+impl std.Eq for TableSource {
+    fn eq(a: Self, b: Self) -> bool { a.id == b.id }
+}
+
+impl std.Hash for TableSource {
+    fn hash(a: Self) -> u64 { a.id.hash() }
+}
+
+@derive(Eq, Hash)
+pub struct Unnest {
+    /// The input columns to unnest.
+    pub exec_columns: Vec<Column>
+    pub list_columns: Vec<UnnestList>
+    /// Positions of the struct columns in the input.
+    pub struct_columns: Vec<u64>
+    /// For each output column, the input column it comes from.
+    pub dependency_indices: Vec<u64>
+    pub options: UnnestOptions
+}
+
+/// One list column to unnest.
+@derive(Eq, Hash)
+pub struct UnnestList { pub input_index: u64, pub output: Column, pub depth: u64 }
+
+@derive(Eq, Hash)
+pub struct UnnestOptions {
+    /// Whether a null or empty list gives one null row.
+    pub preserve_nulls: bool = true
+    /// Input column, output column and depth, when a column is unnested more than once.
+    pub recursions: Vec<RecursionUnnest> = []
+}
+
+@derive(Eq, Hash)
+pub struct RecursionUnnest { pub input: Column, pub output: Column, pub depth: u64 }
+
+@derive(Copy, Eq, Hash)
+pub enum ExplainFormat { Indent, Tree, PgJson, Graphviz }
+
+@derive(Eq, Hash)
+pub struct ExplainOptions {
+    pub verbose: bool = false
+    pub analyze: bool = false
+    pub format: ExplainFormat = .Indent
+    pub show_statistics: Option<bool> = .None
+    /// `summary` or `dev`.
+    pub analyze_level: Option<str> = .None
+    pub analyze_categories: Option<str> = .None
+}
+
+@derive(Eq, Hash)
+pub enum ShowKind {
+    Describe(col.Schema)
+    Tables
+    /// `describe` when it was written `DESCRIBE t`.
+    Columns { table: TableRef, extended: bool, full: bool, describe: bool }
+    CreateTable(TableRef)
+    Variables { name: Option<str>, verbose: bool }
+    Functions { filter: Option<str> }
+}
+
+@derive(Eq, Hash)
+pub enum Statement {
+    TransactionStart { read_only: bool, isolation: str }
+    TransactionEnd { commit: bool, chain: bool }
+    SetVariable { name: str, value: str }
+    ResetVariable(str)
+    Prepare { name: str, fields: Vec<col.Field> }
+    Execute { name: str, params: Vec<Expr> }
+    Deallocate(str)
+}
+
+@derive(Eq, Hash)
+pub struct DmlStatement { pub table: TableRef, pub target: TableSource, pub op: WriteOp }
+
+@derive(Eq, Hash)
+pub enum WriteOp {
+    InsertAppend
+    InsertOverwrite
+    InsertReplace
+    Delete
+    Update
+    Ctas
+    Truncate
+    MergeInto(MergeInto)
+}
+
+@derive(Eq, Hash)
+pub struct MergeInto { pub on: Expr, pub clauses: Vec<MergeClause>, pub target: TableRef }
+
+@derive(Eq, Hash)
+pub struct MergeClause { pub kind: MergeClauseKind, pub predicate: Option<Expr>, pub action: MergeAction }
+
+@derive(Copy, Eq, Hash)
+pub enum MergeClauseKind { Matched, NotMatched, NotMatchedByTarget, NotMatchedBySource }
+
+@derive(Eq, Hash)
+pub enum MergeAction {
+    Update(Vec<(str, Expr)>)
+    Insert { columns: Vec<str>, values: Vec<Expr> }
+    Delete
+}
+
+/// Options keep the order in which they were written.
+@derive(Eq, Hash)
+pub struct CopyTo {
+    pub output_url: str
+    pub partition_by: Vec<str>
+    /// `parquet`, `csv`, `json`, `arrow`, ..
+    pub format: str
+    pub options: Vec<(str, str)>
+}
+
+@derive(Eq, Hash)
+pub enum DdlStatement {
+    CreateExternalTable(CreateExternalTable)
+    CreateMemoryTable {
+        name: TableRef
+        constraints: Vec<Constraint>
+        if_not_exists: bool
+        or_replace: bool
+        defaults: Vec<(str, Expr)>
+        temporary: bool
+    }
+    CreateView { name: TableRef, or_replace: bool, definition: Option<str>, temporary: bool }
+    CreateCatalogSchema { name: str, if_not_exists: bool }
+    CreateCatalog { name: str, if_not_exists: bool }
+    CreateExternalCatalog {
+        name: str
+        catalog_type: str
+        location: Option<str>
+        if_not_exists: bool
+        or_replace: bool
+        options: Vec<(str, str)>
+    }
+    CreateIndex {
+        name: Option<str>
+        table: TableRef
+        using: Option<str>
+        columns: Vec<SortExpr>
+        unique: bool
+        if_not_exists: bool
+    }
+    DropTable { name: TableRef, if_exists: bool }
+    DropView { name: TableRef, if_exists: bool }
+    /// `name` has one or two parts.
+    DropCatalogSchema { name: Vec<str>, if_exists: bool, cascade: bool }
+    DropCatalog { name: str, if_exists: bool, cascade: bool }
+    CreateFunction(CreateFunction)
+    DropFunction { name: str, if_exists: bool }
+}
+
+@derive(Eq, Hash)
+pub struct CreateExternalTable {
+    pub name: TableRef
+    pub locations: Vec<str>
+    pub file_type: str
+    pub partition_cols: Vec<str> = []
+    pub if_not_exists: bool = false
+    pub or_replace: bool = false
+    pub temporary: bool = false
+    pub definition: Option<str> = .None
+    pub order_exprs: Vec<Vec<SortExpr>> = []
+    pub unbounded: bool = false
+    pub options: Vec<(str, str)> = []
+    pub constraints: Vec<Constraint> = []
+    pub defaults: Vec<(str, Expr)> = []
+}
+
+@derive(Eq, Hash)
+pub struct CreateFunction {
+    pub or_replace: bool
+    pub temporary: bool
+    pub name: str
+    pub args: Option<Vec<FunctionArgDef>>
+    pub return_field: Option<col.Field>
+    pub language: Option<str>
+    pub volatility: Option<Volatility>
+    pub body: Option<Expr>
+}
+
+@derive(Eq, Hash)
+pub struct FunctionArgDef { pub name: Option<str>, pub field: col.Field, pub default: Option<Expr> }
+
+/// A plan without rows, or with one row and no columns.
+pub fn LogicalPlan.empty(one_row: bool) -> LogicalPlan {
+    LogicalPlan { node: .EmptyRelation { one_row }, own_schema: DFSchema.empty() }
+}
+
+/// Whether the output schema is that of the first input, so that `own_schema` stays empty.
+pub fn PlanNode.keeps_schema(n: PlanNode) -> bool {
+    match n {
+        .Filter { .. } | .Sort { .. } | .Repartition(_) | .Limit { .. } | .Subquery { .. } | .Distinct => true
+        .MaterializedCte { .. } => true
+        _ => false
+    }
+}
+
+/// The output schema.
+pub fn LogicalPlan.schema(p: LogicalPlan) -> view DFSchema {
+    if p.node is .MaterializedCte { .. } { return p.inputs[1].schema() }
+    if p.node.keeps_schema() && p.inputs.len() > 0 { return p.inputs[0].schema() }
+    p.own_schema
+}
+
+/// Take the plan out, leaving an empty relation.
+pub fn LogicalPlan.take(mut p: LogicalPlan) -> LogicalPlan { std.mem.replace(mut p, LogicalPlan.empty(false)) }
+
+/// Input `i`, leaving an empty relation in its place.
+pub fn LogicalPlan.take_input(mut p: LogicalPlan, i: u64) -> LogicalPlan { p.inputs[i].take() }
+
+/// Take the node out, leaving `EmptyRelation`.
+pub fn LogicalPlan.take_node(mut p: LogicalPlan) -> PlanNode {
+    std.mem.replace(mut p.node, .EmptyRelation { one_row: false })
+}
+
+/// How well the source applies the filter.
+pub fn TableSource.supports_filter(s: TableSource, e: Expr) -> FilterPushdown {
+    if s.exact_columns.len() > 0 {
+        let cols = e.column_refs()
+        let inside = cols.len() > 0
+        for c in cols { if !s.exact_columns.contains(c.name) { inside = false } }
+        if inside && !e.is_volatile_kind() { return .Exact }
+    }
+    s.filter_pushdown
+}
+
+priv fn Expr.is_volatile_kind(e: Expr) -> bool { e.any { x => x.subquery().is_some() } }
+
+/// The name used in plans: `Inner`, `LeftSemi`, ..
+pub fn JoinType.name(j: JoinType) -> str {
+    match j {
+        .Inner => "Inner"
+        .Left => "Left"
+        .Right => "Right"
+        .Full => "Full"
+        .LeftSemi => "LeftSemi"
+        .RightSemi => "RightSemi"
+        .LeftAnti => "LeftAnti"
+        .RightAnti => "RightAnti"
+        .LeftMark => "LeftMark"
+        .RightMark => "RightMark"
+    }
+}
+
+impl std.Show for JoinType {
+    fn show(j: Self, mut s: str) { s.push(j.name()) }
+}
+
+/// The type of the same join with its inputs exchanged.
+pub fn JoinType.swap(j: JoinType) -> JoinType {
+    match j {
+        .Inner => .Inner
+        .Full => .Full
+        .Left => .Right
+        .Right => .Left
+        .LeftSemi => .RightSemi
+        .RightSemi => .LeftSemi
+        .LeftAnti => .RightAnti
+        .RightAnti => .LeftAnti
+        .LeftMark => .RightMark
+        .RightMark => .LeftMark
+    }
+}
+
+/// `Inner`, `Left`, `Right` or `Full`.
+pub fn JoinType.is_outer_or_inner(j: JoinType) -> bool { j is .Inner | .Left | .Right | .Full }
