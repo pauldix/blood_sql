@@ -1,0 +1,637 @@
+/// `GroupTable`: numbers the distinct keys of a stream of rows 0, 1, 2, .. in order of first appearance.
+/// Grouping, joins, `DISTINCT` and set operations all use it.
+///
+/// It is one flat array with linear probing, at most half full, that maps whole batches at a time.
+///
+/// - Keys that fit in 64 bits (one integer, or several packed) are stored in the slots, so that a lookup
+///   touches one cache line. Nulls of a single nullable integer have a group outside the table.
+/// - For all others a slot holds 32 bits of the hash and the group number. A batch is probed in rounds: find
+///   for each row the first slot that is empty or has its tag, append the keys of the new groups together,
+///   compare the rest with their groups column by column, and let the few that differ go on. Text is
+///   therefore compared only when 32 bits of the hash agree, which is nearly always a match.
+///
+/// Null equals null here. Joins that want otherwise leave rows with null keys out.
+namespace exec
+
+/// What `lookup` gives for a key that is not in the table.
+pub const NO_GROUP: u32 = 0xffff_ffff
+
+@derive(Copy)
+priv struct IntSlot {
+    key: u64
+    /// The group number plus one; 0 for an empty slot.
+    group: u64
+}
+
+const EMPTY_INT: IntSlot = IntSlot { key: 0, group: 0 }
+
+pub struct GroupTable {
+    priv mask: u64
+    /// The number of groups.
+    pub len: u64
+    pub types: Vec<col.DataType>
+    /// How to pack the keys into one integer. Empty when they do not fit.
+    priv packing: Vec<PackedKey>
+    // Packed keys.
+    priv int_slots: Vec<IntSlot>
+    priv int_keys: Vec<u64>
+    priv null_group: u32
+    // Other keys.
+    priv slots: Vec<u64>
+    priv hashes: Vec<u64>
+    priv columns: Vec<col.Column>
+    priv scratch: Scratch
+}
+
+/// Buffers that are kept between batches.
+priv struct Scratch {
+    words: Vec<u64> = []
+    hashes: Vec<u64> = []
+    at: Vec<u64> = []
+}
+
+/// Where one key column is in a packed key.
+@derive(Copy)
+priv struct PackedKey { shift: u64, bits: u64, nullable: bool }
+
+const MIN_SLOTS: u64 = 64
+
+priv fn int_bits(l: col.Layout) -> Option<u64> {
+    match l {
+        .Bool => .Some(1)
+        .I8 | .U8 => .Some(8)
+        .I16 | .U16 => .Some(16)
+        .I32 | .U32 => .Some(32)
+        .I64 | .U64 => .Some(64)
+        _ => .None
+    }
+}
+
+/// How to pack these keys, or nothing if they need more than 64 bits.
+priv fn plan_packing(types: [col.DataType], nullable: [bool]) -> Vec<PackedKey> {
+    let out: Vec<PackedKey> = []
+    let at: u64 = 0
+    for i in 0..types.len() {
+        let .Some(bits) = int_bits(types[i].layout()) else { return [] }
+        // A single column keeps its nulls outside the table.
+        let mark = nullable[i] && types.len() > 1
+        let total: u64 = if mark { bits + 1 } else { bits }
+        if at + total > 64 { return [] }
+        out.push(PackedKey { shift: at, bits, nullable: nullable[i] })
+        at += total
+    }
+    out
+}
+
+/// An empty table for keys of these types. `nullable` may be wrong; it is only slower then.
+pub fn GroupTable.new(types: [col.DataType], nullable: [bool]) -> GroupTable {
+    let packing = plan_packing(types, nullable)
+    let packed = packing.len() > 0
+    GroupTable {
+        mask: MIN_SLOTS - 1
+        len: 0
+        types: types.to_vec()
+        packing
+        int_slots: if packed { Vec.filled(MIN_SLOTS, EMPTY_INT) } else { [] }
+        int_keys: []
+        null_group: NO_GROUP
+        slots: if packed { [] } else { Vec.filled(MIN_SLOTS, 0u64) }
+        hashes: []
+        columns: if packed { [] } else { [empty_column(t) for t in types] }
+        scratch: Scratch {}
+    }
+}
+
+/// Forget all groups, but keep the memory.
+pub fn GroupTable.clear(mut t: GroupTable) {
+    t.len = 0
+    for s in mut t.int_slots { s = EMPTY_INT }
+    t.int_keys.clear()
+    t.null_group = NO_GROUP
+    for s in mut t.slots { s = 0 }
+    t.hashes.clear()
+    for i in 0..t.columns.len() { t.columns[i] = empty_column(t.types[i]) }
+}
+
+/// Bytes in use, about.
+pub fn GroupTable.memory(t: GroupTable) -> u64 {
+    let n: u64 = t.int_slots.len() * 16 + t.int_keys.len() * 8 + t.slots.len() * 8 + t.hashes.len() * 8
+    for c in t.columns { n += column_bytes(c) }
+    n
+}
+
+/// Give each row the number of its key, adding keys that are new. `groups` has one item per row.
+pub fn GroupTable.assign(mut t: GroupTable, keys: [view col.Column], mut groups: [u32]) fails { expr.SqlError } {
+    let n: u64 = groups.len()
+    if n == 0 { return }
+    if t.types.len() == 0 {
+        // No keys: one group.
+        t.len = 1
+        for g in mut groups { g = 0 }
+        return
+    }
+    if t.packing.len() > 0 {
+        let words = std.mem.replace(mut t.scratch.words, [])
+        resize_u64(mut words, n)
+        if pack_keys(t.packing, keys, mut words) {
+            t.reserve_int(n)
+            if keys.len() == 1 && keys[0].nulls is .Some(b) {
+                t.assign_ints_or_null(words, b, mut groups)
+            } else {
+                t.assign_ints(words, mut groups)
+            }
+            t.scratch.words = move words
+            return
+        }
+        // A null where the plan said there are none: go on with unpacked keys.
+        t.unpack()?
+    }
+    t.assign_columns(keys, mut groups)?
+}
+
+/// Give each row the number of its key, or `NO_GROUP`.
+pub fn GroupTable.lookup(t: GroupTable, keys: [view col.Column], mut buffers: LookupBuffers, mut groups: [u32])
+    fails { expr.SqlError } {
+    let n: u64 = groups.len()
+    if n == 0 { return }
+    if t.len == 0 {
+        for g in mut groups { g = NO_GROUP }
+        return
+    }
+    if t.packing.len() > 0 {
+        resize_u64(mut buffers.words, n)
+        if !pack_keys(t.packing, keys, mut buffers.words) {
+            // Rows with a null in a column that has none here match nothing.
+            for i in 0..n { buffers.words[i] = 0 }
+            let _ = pack_valid(t.packing, keys, mut buffers.words)
+            lookup_ints(t.int_slots, t.mask, buffers.words, mut groups)
+            for k in 0..keys.len() {
+                if !t.packing[k].nullable && keys[k].nulls is .Some(b) {
+                    for i in 0..n { if !b.get(i) { groups[i] = NO_GROUP } }
+                }
+            }
+            return
+        }
+        lookup_ints(t.int_slots, t.mask, buffers.words, mut groups)
+        if keys.len() == 1 && keys[0].nulls is .Some(b) {
+            for i in 0..n { if !b.get(i) { groups[i] = t.null_group } }
+        }
+        return
+    }
+    t.lookup_columns(keys, mut buffers, mut groups)?
+}
+
+/// Buffers for `lookup`, one per worker.
+pub struct LookupBuffers {
+    priv words: Vec<u64> = []
+    priv hashes: Vec<u64> = []
+    priv at: Vec<u64> = []
+}
+
+/// The keys, one row per group, in the order of the group numbers. The table is empty afterwards.
+pub fn GroupTable.take_keys(mut t: GroupTable) -> Vec<col.Column> {
+    let out = if t.packing.len() > 0 {
+        t.unpacked_columns()
+    } else {
+        std.mem.replace(mut t.columns, [empty_column(x) for x in t.types])
+    }
+    t.clear()
+    for i in 0..out.len() { out[i].data_type = t.types[i].clone() }
+    out
+}
+
+/// The hash of each group's key, for dividing groups among partitions.
+pub fn GroupTable.group_hashes(t: GroupTable) -> Vec<u64> {
+    if t.packing.len() == 0 { return t.hashes.clone() }
+    let out: Vec<u64> = Vec.filled(t.int_keys.len(), 0u64)
+    for i in 0..t.int_keys.len() { out[i] = col.hash_mix(col.HASH_SEED, t.int_keys[i]) }
+    if t.null_group != NO_GROUP { out[t.null_group.to_u64()] = 0 }
+    out
+}
+
+/// The hash that decides which partition each row belongs to; the same as `group_hashes` gives.
+pub fn GroupTable.row_hashes(t: GroupTable, keys: [view col.Column], mut hashes: [u64]) {
+    if t.packing.len() > 0 && pack_keys(t.packing, keys, mut hashes) {
+        for h in mut hashes { h = col.hash_mix(col.HASH_SEED, h) }
+        if keys.len() == 1 && keys[0].nulls is .Some(b) {
+            for i in 0..hashes.len() { if !b.get(i) { hashes[i] = 0 } }
+        }
+        return
+    }
+    col.hash_columns(keys, mut hashes)
+}
+
+// ---- packed keys
+
+/// Make a buffer `n` long. What it holds is unspecified.
+pub fn resize_u64(mut v: Vec<u64>, n: u64) {
+    if v.len() > n { v.truncate(n) }
+    if v.len() < n { v = Vec.filled(n, 0u64) }
+}
+
+/// Pack each row's keys. False if there is a null in a column that should have none.
+priv fn pack_keys(packing: [PackedKey], keys: [view col.Column], mut out: [u64]) -> bool {
+    if packing.len() == 1 {
+        // The caller looks after nulls.
+        pack_first(keys[0], mut out)
+        return true
+    }
+    for k in 0..keys.len() { if !packing[k].nullable && keys[k].nulls.is_some() { return false } }
+    pack_valid(packing, keys, mut out)
+}
+
+priv fn pack_valid(packing: [PackedKey], keys: [view col.Column], mut out: [u64]) -> bool {
+    if packing.len() == 1 {
+        pack_first(keys[0], mut out)
+        return true
+    }
+    for i in 0..out.len() { out[i] = 0 }
+    for k in 0..keys.len() { pack_more(keys[k], packing[k], mut out) }
+    true
+}
+
+@inline(always)
+priv fn pack_each<T: std.Copy + std.Storable>(v: [T], mut out: [u64], f: T -> u64) {
+    let n: u64 = out.len()
+    let xs: [T] = v[0..n]
+    for i in 0..n { out[i] = f(xs[i]) }
+}
+
+priv fn pack_first(c: col.Column, mut out: [u64]) {
+    match c.data {
+        .Bool(b) => for i in 0..out.len() { out[i] = if b.get(i) { 1 } else { 0 } }
+        .I8(v) => pack_each(v, mut out) { x => x.to_u8().to_u64() }
+        .I16(v) => pack_each(v, mut out) { x => x.to_u16().to_u64() }
+        .I32(v) => pack_each(v, mut out) { x => x.to_u32().to_u64() }
+        .I64(v) => pack_each(v, mut out) { x => x.to_u64() }
+        .U8(v) => pack_each(v, mut out) { x => x.to_u64() }
+        .U16(v) => pack_each(v, mut out) { x => x.to_u64() }
+        .U32(v) => pack_each(v, mut out) { x => x.to_u64() }
+        .U64(v) => pack_each(v, mut out) { x => x }
+        _ => {}
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn or_each<T: std.Copy + std.Storable>(v: [T], shift: u64, mut out: [u64], f: T -> u64) {
+    let n: u64 = out.len()
+    let xs: [T] = v[0..n]
+    for i in 0..n { out[i] |= f(xs[i]) << shift }
+}
+
+@overflow(wrap)
+priv fn pack_more(c: col.Column, p: PackedKey, mut out: [u64]) {
+    let s: u64 = p.shift
+    match c.data {
+        .Bool(b) => for i in 0..out.len() { if b.get(i) { out[i] |= 1u64 << s } }
+        .I8(v) => or_each(v, s, mut out) { x => x.to_u8().to_u64() }
+        .I16(v) => or_each(v, s, mut out) { x => x.to_u16().to_u64() }
+        .I32(v) => or_each(v, s, mut out) { x => x.to_u32().to_u64() }
+        .I64(v) => or_each(v, s, mut out) { x => x.to_u64() }
+        .U8(v) => or_each(v, s, mut out) { x => x.to_u64() }
+        .U16(v) => or_each(v, s, mut out) { x => x.to_u64() }
+        .U32(v) => or_each(v, s, mut out) { x => x.to_u64() }
+        .U64(v) => or_each(v, s, mut out) { x => x }
+        _ => {}
+    }
+    if p.nullable && c.nulls is .Some(valid) {
+        // A null is the mark bit alone.
+        let field: u64 = (if p.bits == 64 { 0xffff_ffff_ffff_ffff } else { (1u64 << p.bits) - 1 }) << s
+        for i in 0..out.len() {
+            if !valid.get(i) { out[i] = (out[i] & ~field) | (1u64 << (s + p.bits)) }
+        }
+    }
+}
+
+priv fn GroupTable.reserve_int(mut t: GroupTable, more: u64) {
+    let need: u64 = (t.len + more) * 2
+    if need <= t.int_slots.len() { return }
+    let size: u64 = t.int_slots.len()
+    while size < need { size *= 2 }
+    t.int_slots = Vec.filled(size, EMPTY_INT)
+    t.mask = size - 1
+    refill_ints(mut t.int_slots.slice_mut(0, size), t.mask, t.int_keys, t.null_group)
+}
+
+@overflow(wrap)
+priv fn refill_ints(mut slots: [IntSlot], mask: u64, keys: [u64], skip: u32) {
+    for g in 0..keys.len() {
+        if g == skip.to_u64() { continue }
+        let s: u64 = col.hash_mix(col.HASH_SEED, keys[g]) & mask
+        while slots[s].group != 0 { s = (s + 1) & mask }
+        slots[s] = IntSlot { key: keys[g], group: g + 1 }
+    }
+}
+
+/// Find or add one key.
+@inline(always) @overflow(wrap)
+priv fn assign_int(mut slots: [IntSlot], mask: u64, mut keys: Vec<u64>, key: u64) -> u32 {
+    let s: u64 = col.hash_mix(col.HASH_SEED, key) & mask
+    loop {
+        let e: IntSlot = slots[s]
+        if e.key == key && e.group != 0 { return (e.group - 1).to_u32() }
+        if e.group == 0 {
+            keys.push(key)
+            let len: u64 = keys.len()
+            slots[s] = IntSlot { key, group: len }
+            return (len - 1).to_u32()
+        }
+        s = (s + 1) & mask
+    }
+}
+
+priv fn GroupTable.assign_ints(mut t: GroupTable, words: [u64], mut groups: [u32]) {
+    let mask: u64 = t.mask
+    let size: u64 = t.int_slots.len()
+    let slots: [IntSlot] = t.int_slots.slice_mut(0, size)
+    let n: u64 = groups.len()
+    let xs: [u64] = words[0..n]
+    for i in 0..n { groups[i] = assign_int(mut slots, mask, mut t.int_keys, xs[i]) }
+    t.len = t.int_keys.len()
+}
+
+/// The same for a column with nulls. The null group has a key too, which means nothing.
+priv fn GroupTable.assign_ints_or_null(mut t: GroupTable, words: [u64], valid: col.Bits, mut groups: [u32]) {
+    let mask: u64 = t.mask
+    let size: u64 = t.int_slots.len()
+    let slots: [IntSlot] = t.int_slots.slice_mut(0, size)
+    for i in 0..groups.len() {
+        if valid.get(i) {
+            groups[i] = assign_int(mut slots, mask, mut t.int_keys, words[i])
+        } else {
+            if t.null_group == NO_GROUP {
+                t.null_group = t.int_keys.len().to_u32()
+                t.int_keys.push(0)
+            }
+            groups[i] = t.null_group
+        }
+    }
+    t.len = t.int_keys.len()
+}
+
+@overflow(wrap)
+priv fn lookup_ints(slots: [IntSlot], mask: u64, words: [u64], mut groups: [u32]) {
+    let n: u64 = groups.len()
+    let xs: [u64] = words[0..n]
+    for i in 0..n {
+        let key: u64 = xs[i]
+        let s: u64 = col.hash_mix(col.HASH_SEED, key) & mask
+        loop {
+            let e: IntSlot = slots[s]
+            if e.key == key || e.group == 0 {
+                // For an empty slot this is NO_GROUP.
+                groups[i] = (e.group - 1).to_u32()
+                break
+            }
+            s = (s + 1) & mask
+        }
+    }
+}
+
+/// The key columns that the packed keys stand for.
+priv fn GroupTable.unpacked_columns(t: GroupTable) -> Vec<col.Column> {
+    let out: Vec<col.Column> = []
+    let n: u64 = t.int_keys.len()
+    for k in 0..t.packing.len() {
+        let p: PackedKey = t.packing[k]
+        let single = t.packing.len() == 1
+        let nulls: Option<col.Bits> = .None
+        if single {
+            if t.null_group != NO_GROUP {
+                let b = col.Bits.filled(n, true)
+                b.set(t.null_group.to_u64(), false)
+                nulls = .Some(b)
+            }
+        } else if p.nullable {
+            let b = col.Bits.filled(n, true)
+            for i in 0..n { if (t.int_keys[i] >> (p.shift + p.bits)) & 1 == 1 { b.set(i, false) } }
+            nulls = move b.into_nulls()
+        }
+        out.push(col.Column {
+            data_type: t.types[k].clone()
+            len: n
+            nulls: move nulls
+            data: unpack_data(t.types[k].layout(), t.int_keys, p.shift)
+        })
+    }
+    out
+}
+
+@inline(always) @overflow(wrap)
+priv fn unpack_each<T: std.Copy + std.Storable>(words: [u64], shift: u64, zero: T, f: u64 -> T) -> Vec<T> {
+    let n: u64 = words.len()
+    let v: Vec<T> = Vec.filled(n, zero.clone())
+    let out: [T] = v.slice_mut(0, n)
+    for i in 0..n { out[i] = f(words[i] >> shift) }
+    v
+}
+
+priv fn unpack_data(l: col.Layout, words: [u64], shift: u64) -> col.ColumnData {
+    match l {
+        .Bool => {
+            let b = col.Bits.filled(words.len(), false)
+            for i in 0..words.len() { if (words[i] >> shift) & 1 == 1 { b.set(i, true) } }
+            .Bool(b)
+        }
+        .I8 => .I8(unpack_each(words, shift, 0i8) { x => x.to_i8() })
+        .I16 => .I16(unpack_each(words, shift, 0i16) { x => x.to_i16() })
+        .I32 => .I32(unpack_each(words, shift, 0i32) { x => x.to_i32() })
+        .I64 => .I64(unpack_each(words, shift, 0i64) { x => x.to_i64() })
+        .U8 => .U8(unpack_each(words, shift, 0u8) { x => x.to_u8() })
+        .U16 => .U16(unpack_each(words, shift, 0u16) { x => x.to_u16() })
+        .U32 => .U32(unpack_each(words, shift, 0u32) { x => x.to_u32() })
+        _ => .U64(unpack_each(words, shift, 0u64) { x => x })
+    }
+}
+
+/// Change to unpacked keys, with the same group numbers.
+priv fn GroupTable.unpack(mut t: GroupTable) fails { expr.SqlError } {
+    let old = t.unpacked_columns()
+    t.packing = []
+    t.int_slots = []
+    t.int_keys = []
+    t.null_group = NO_GROUP
+    t.slots = Vec.filled(MIN_SLOTS, 0u64)
+    t.mask = MIN_SLOTS - 1
+    t.columns = [empty_column(x) for x in t.types]
+    let n: u64 = t.len
+    t.len = 0
+    if n == 0 { return }
+    let ids: Vec<u32> = Vec.filled(n, 0u32)
+    let refs = column_refs(old)
+    t.assign_columns(refs, mut ids)?
+}
+
+/// Borrow each column of a list.
+pub fn column_refs(cs: [col.Column]) -> Vec<view col.Column> from { cs } {
+    let out: Vec<view col.Column> = Vec.with_capacity(cs.len())
+    for i in 0..cs.len() {
+        let c: view col.Column = cs[i]
+        out.push(c)
+    }
+    out
+}
+
+// ---- other keys
+
+const TAG: u64 = 0xffff_ffff_0000_0000
+
+priv fn GroupTable.reserve_tagged(mut t: GroupTable, more: u64) {
+    let need: u64 = (t.len + more) * 2
+    if need <= t.slots.len() { return }
+    let size: u64 = t.slots.len()
+    while size < need { size *= 2 }
+    t.slots = Vec.filled(size, 0u64)
+    t.mask = size - 1
+    refill_tagged(mut t.slots.slice_mut(0, size), t.mask, t.hashes)
+}
+
+@overflow(wrap)
+priv fn refill_tagged(mut slots: [u64], mask: u64, hashes: [u64]) {
+    for g in 0..hashes.len() {
+        let s: u64 = hashes[g] & mask
+        while slots[s] != 0 { s = (s + 1) & mask }
+        slots[s] = (hashes[g] & TAG) | (g + 1)
+    }
+}
+
+priv fn GroupTable.assign_columns(mut t: GroupTable, keys: [view col.Column], mut groups: [u32])
+    fails { expr.SqlError } {
+    let n: u64 = groups.len()
+    t.reserve_tagged(n)
+    let hashes = std.mem.replace(mut t.scratch.hashes, [])
+    let at = std.mem.replace(mut t.scratch.at, [])
+    resize_u64(mut hashes, n)
+    resize_u64(mut at, n)
+    col.hash_columns(keys, mut hashes)
+    start_slots(hashes, t.mask, mut at)
+    let rows: Vec<u32> = col.identity(n)
+    while rows.len() > 0 {
+        let added: Vec<u32> = []
+        let check: Vec<u32> = Vec.with_capacity(rows.len())
+        t.len = claim(mut t.slots, t.mask, t.len, rows, hashes, mut at, mut groups, mut added, mut check)
+        if added.len() > 0 {
+            for k in 0..keys.len() { append_column(mut t.columns[k], keys[k].take(added))? }
+            for r in added { t.hashes.push(hashes[r.to_u64()]) }
+        }
+        rows = mismatches(t.columns, keys, check, groups)
+        for r in rows { at[r.to_u64()] = (at[r.to_u64()] + 1) & t.mask }
+    }
+    t.scratch.hashes = move hashes
+    t.scratch.at = move at
+}
+
+priv fn start_slots(hashes: [u64], mask: u64, mut at: [u64]) {
+    for i in 0..at.len() { at[i] = hashes[i] & mask }
+}
+
+/// Move each row to the first slot that is empty or has its tag. An empty slot becomes a new group, and the
+/// row goes to `added`; the others go to `check`. Returns the new number of groups.
+@overflow(wrap)
+priv fn claim(
+    mut slots: [u64], mask: u64, groups_before: u64, rows: [u32], hashes: [u64],
+    mut at: [u64], mut groups: [u32], mut added: Vec<u32>, mut check: Vec<u32>,
+) -> u64 {
+    let len: u64 = groups_before
+    for r in rows {
+        let i: u64 = r.to_u64()
+        let tag: u64 = hashes[i] & TAG
+        let s: u64 = at[i]
+        loop {
+            let e: u64 = slots[s]
+            if e == 0 {
+                len += 1
+                slots[s] = tag | len
+                groups[i] = (len - 1).to_u32()
+                added.push(r)
+                break
+            }
+            if e & TAG == tag {
+                groups[i] = (e - 1).to_u32()
+                check.push(r)
+                break
+            }
+            s = (s + 1) & mask
+        }
+        at[i] = s
+    }
+    len
+}
+
+/// The rows of `check` whose keys are not those of their groups.
+priv fn mismatches(columns: [col.Column], keys: [view col.Column], check: [u32], groups: [u32]) -> Vec<u32> {
+    let n: u64 = check.len()
+    if n == 0 { return [] }
+    let theirs: Vec<u32> = Vec.filled(n, 0u32)
+    for k in 0..n { theirs[k] = groups[check[k].to_u64()] }
+    let same: Vec<bool> = Vec.filled(n, true)
+    for k in 0..keys.len() { keys[k].eq_pairs(check, columns[k], theirs, mut same) }
+    let out: Vec<u32> = []
+    for k in 0..n { if !same[k] { out.push(check[k]) } }
+    out
+}
+
+@overflow(wrap)
+priv fn GroupTable.lookup_columns(t: GroupTable, keys: [view col.Column], mut b: LookupBuffers, mut groups: [u32])
+    fails { expr.SqlError } {
+    let n: u64 = groups.len()
+    resize_u64(mut b.hashes, n)
+    resize_u64(mut b.at, n)
+    col.hash_columns(keys, mut b.hashes)
+    start_slots(b.hashes, t.mask, mut b.at)
+    let rows: Vec<u32> = col.identity(n)
+    while rows.len() > 0 {
+        let check: Vec<u32> = Vec.with_capacity(rows.len())
+        for r in rows {
+            let i: u64 = r.to_u64()
+            let tag: u64 = b.hashes[i] & TAG
+            let s: u64 = b.at[i]
+            loop {
+                let e: u64 = t.slots[s]
+                if e == 0 {
+                    groups[i] = NO_GROUP
+                    break
+                }
+                if e & TAG == tag {
+                    groups[i] = (e - 1).to_u32()
+                    check.push(r)
+                    break
+                }
+                s = (s + 1) & t.mask
+            }
+            b.at[i] = s
+        }
+        rows = mismatches(t.columns, keys, check, groups)
+        for r in rows { b.at[r.to_u64()] = (b.at[r.to_u64()] + 1) & t.mask }
+    }
+}
+
+/// The size of a column's buffers.
+pub fn column_bytes(c: col.Column) -> u64 {
+    let nulls: u64 = match c.nulls {
+        .None => 0
+        .Some(b) => b.words.len() * 8
+    }
+    nulls + match c.data {
+        .Null => 0
+        .Bool(b) => b.words.len() * 8
+        .I8(_) | .U8(_) => c.len
+        .I16(_) | .U16(_) | .F16(_) => c.len * 2
+        .I32(_) | .U32(_) | .F32(_) => c.len * 4
+        .I64(_) | .U64(_) | .F64(_) | .DayTime(_) => c.len * 8
+        .I128(_) | .MonthDayNano(_) => c.len * 16
+        .I256(_) => c.len * 32
+        .Bytes(b) => b.offsets.len() * 8 + b.bytes.len()
+        .List(l) => l.offsets.len() * 8 + column_bytes(l.items.view())
+        .Struct(kids) => sum_bytes(kids)
+        .Union(u) => u.type_ids.len() * 5 + sum_bytes(u.children)
+        .Dict(d) => d.keys.len() * 4 + column_bytes(d.values.view())
+        .Run(r) => r.ends.len() * 8 + column_bytes(r.values.view())
+    }
+}
+
+priv fn sum_bytes(cs: [col.Column]) -> u64 {
+    let n: u64 = 0
+    for c in cs { n += column_bytes(c) }
+    n
+}

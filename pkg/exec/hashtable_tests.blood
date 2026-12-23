@@ -1,0 +1,104 @@
+namespace exec
+
+priv fn ints(xs: [i64]) -> col.Column { col.Column.new(.Int64, .None, .I64(xs.to_vec())) }
+
+priv fn with_nulls(move c: col.Column, bad: [u64]) -> col.Column {
+    let b = col.Bits.filled(c.len, true)
+    for i in bad { b.set(i, false) }
+    c.nulls = .Some(b)
+    c
+}
+
+priv fn strs(xs: [str]) -> col.Column {
+    let b = col.Builder.new(.Utf8, xs.len())
+    for x in xs { b.push_str(x) catch { _ => {} } }
+    b.finish()
+}
+
+/// Group rows one batch at a time and compare with a scan over all earlier rows.
+priv fn check_groups(types: [col.DataType], batches: [Vec<col.Column>]) fails { expr.SqlError } {
+    let nullable: Vec<bool> = Vec.filled(types.len(), true)
+    let t = GroupTable.new(types, nullable)
+    let seen: Vec<(u64, u64)> = []
+    for b in 0..batches.len() {
+        let refs = column_refs(batches[b])
+        let n: u64 = batches[b][0].len
+        let got: Vec<u32> = Vec.filled(n, 0u32)
+        t.assign(refs, mut got)?
+        for i in 0..n {
+            let want: u64 = seen.len()
+            for g in 0..seen.len() {
+                let same = true
+                for k in 0..types.len() {
+                    if !batches[seen[g].0][k].eq_rows(seen[g].1, batches[b][k], i) { same = false }
+                }
+                if same { want = g }
+            }
+            if want == seen.len() { seen.push((b, i)) }
+            assert got[i].to_u64() == want
+        }
+        let found: Vec<u32> = Vec.filled(n, 0u32)
+        let buffers = LookupBuffers {}
+        t.lookup(refs, mut buffers, mut found)?
+        assert found == got
+    }
+    assert t.len == seen.len()
+    let hashes = t.group_hashes()
+    let keys = t.take_keys()
+    for k in 0..types.len() {
+        assert keys[k].len == seen.len()
+        for g in 0..seen.len() { assert keys[k].eq_rows(g, batches[seen[g].0][k], seen[g].1) }
+    }
+    // Hashes of groups and of rows agree.
+    let again: Vec<u64> = Vec.filled(seen.len(), 0u64)
+    t.row_hashes(column_refs(keys), mut again)
+    assert again == hashes
+}
+
+test "single integers" {
+    check_groups([.Int64], [[ints([5, 5, 7, 0, -1, 7])], [ints([0, 9, 9, 5])]])?
+    check_groups([.Int64], [[with_nulls(ints([5, 5, 7, 0, 3, 7]), [1, 4])], [ints([0, 9, 9, 5])]])?
+}
+
+test "packed keys" {
+    let a = col.Column.new(.Int32, .None, .I32([1, 1, -2, -2, 0]))
+    let b = col.Column.new(.Int16, .None, .I16([1, 1, 3, -3, 0]))
+    let an = with_nulls(a.clone(), [1, 4])
+    let bn = with_nulls(b.clone(), [1])
+    check_groups([.Int32, .Int16], [[a, b.clone()], [an.clone(), bn], [an, b]])?
+}
+
+test "two wide integers and text" {
+    check_groups([.Int64, .Int64], [[ints([1, 1, 2, 2]), ints([1, 2, 1, 1])], [ints([2, 1]), ints([1, 1])]])?
+    check_groups([.Utf8], [[strs(["a", "b", "", "a"])], [with_nulls(strs(["", "zz", "b", "a"]), [0])]])?
+    check_groups([.Utf8, .Int64], [[strs(["a", "b", "a", "a"]), ints([1, 1, 1, 2])]])?
+}
+
+test "many groups grow the table" {
+    let batches: Vec<Vec<col.Column>> = []
+    let x: u64 = 1
+    for _ in 0..4 {
+        let v: Vec<i64> = []
+        for _ in 0..300 {
+            x = (x * 48271) % 2147483647
+            v.push((x % 500).to_i64())
+        }
+        let names: Vec<str> = ["key number $k" for k in v]
+        batches.push([ints(v), strs(names)])
+    }
+    check_groups([.Int64, .Utf8], batches)?
+    let first: Vec<Vec<col.Column>> = [[b[0].clone()] for b in batches]
+    check_groups([.Int64], first)?
+}
+
+test "a null where none was planned" {
+    let t = GroupTable.new([.Int32, .Int32], [false, false])
+    let a = col.Column.new(.Int32, .None, .I32([1, 1, 2]))
+    let g: Vec<u32> = Vec.filled(3, 0u32)
+    let k1 = [a.clone(), a.clone()]
+    t.assign(column_refs(k1), mut g)?
+    assert g == [0, 0, 1]
+    let k2 = [with_nulls(a.clone(), [0]), a.clone()]
+    t.assign(column_refs(k2), mut g)?
+    assert g == [2, 0, 1]
+}
