@@ -1,0 +1,52 @@
+# Notes on Blood 0.0.21
+
+Problems we hit, and what works instead. Add yours: one line for the symptom, one for the way out.
+Say so if you did not find the cause.
+
+## Compiler problems
+
+- `blood check` does not report lowering errors. Code that no test or program reaches can still fail to compile,
+  so cover it with a test.
+- Generic code is only checked where it is used, so test each type that matters.
+- `Vec.push` refuses an enum or struct that has both owned and borrowed fields (`BIR ownership rule BorrowedReturn`).
+  A `Vec` literal or comprehension works. Better: one type that owns and one that borrows, as `col.Datum` and `col.Arg`.
+- A `match` arm cannot return a borrow of the payload of such a mixed enum (`view_escapes`).
+  Take the parameter as `view T` and declare `from { param }`.
+- `b.view()` of a `Box` bound in a pattern cannot be returned. Return the box: `Option<view Box<Field>>`.
+- The payload of an enum cannot be changed in place. Use a struct of buffers (`col.Builder`), or take the value out and
+  put it back.
+- `let (a, b) = (x.view(), y.view())` can fail with `UseUninit`. Call a helper function with two parameters.
+- An `@inline` function may call its closure parameter at one place only. Merge the branches first.
+- An `@overflow(wrap)` function that takes a closure cannot expand into a caller with another overflow mode
+  (`block_expand`). Leave the attribute off the outer function and put it on a helper that has the arithmetic.
+- A `mut` argument of a function that takes a closure must be a variable or a field, not an expression.
+- A borrow of a temporary cannot be passed to a generic inline function (`view_escapes`). Bind it with `let` first.
+
+## Language surprises
+
+- There is no `panic`. Use `assert "message" == ""` in tests, `fail` in library code.
+- `bool` has no `&` or `|`. For code without branches compute both sides first, then use `&&` and `||`.
+- `_ = f()` is not allowed; write `let _ = f()`.
+- `is` does not work on tuples. Use `match`.
+- `try f() catch { .. }` needs the `?`: `try { f()? } catch { e => .. }`, or `f() catch { e => .. }` for one call.
+- `let` with a struct pattern, or `is` on a field, can move the field. A helper that borrows the struct avoids it.
+- `boxed.view().clone()` clones the reference. `boxed.clone()` clones the value.
+- Closures have no parentheses around their parameters: `{ x, y => x + y }`.
+- A literal passed to a generic function needs its suffix: `Vec.filled(n, 0u32)`.
+- A mutable subslice exists only as an argument: `f(mut out[a..b])`.
+- A comprehension gives a `Vec`. For a `[T]` parameter bind it to a `Vec` first.
+- Generic code that writes into a `[T]` needs `T: std.Copy + std.Storable`, and `Vec.filled(n, zero.clone())`.
+
+## Library
+
+- `std.u64.div_rem_wide` is a loop over bits when the divisor has more than 32. `col` has its own (`i128.blood`).
+- There is no unchecked way from `[u8]` to `str`. Work on `[u8]` where speed matters.
+- `std.text.push_f64_shortest` and `push_f32_shortest` change to exponents at other sizes than Rust's `ryu`.
+  Use `col.push_f64`, `col.push_f32` and `col.push_f16`, which match arrow-rs.
+
+## Speed
+
+- For loops that vectorize, make the output with `Vec.filled(n, zero)`, take `v.slice_mut(0, n)`, cut the inputs to the
+  same length (`xs[0..n]`) and index all of them with one counter. Put `@overflow(wrap)` on the function.
+- Do not `match` on an enum inside a loop over rows.
+- Lengths of short text are unpredictable, so branches on them are slow. `col.load_short` and `col.same_bytes` have none.

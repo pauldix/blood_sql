@@ -2,6 +2,7 @@
 
 Read `docs/architecture.md` first. Then the Blood skill: `skills/blood/SKILL.md` and its `references/` in the
 Blood repo, plus `blood guide <topic>`. Blood is new: do not guess syntax, check it.
+[docs/blood-notes.md](docs/blood-notes.md) lists compiler problems and ways around them; add what you find.
 
 ## Environment
 
