@@ -1,0 +1,134 @@
+/// Physical plans of the statements that write rows. The planner makes the plan of their query.
+namespace engine
+
+/// Plan a `Dml` or `Copy` node, or any query.
+fn plan_statement(p: expr.LogicalPlan, cx: phys.PlanContext) -> phys.PhysicalPlan fails { expr.SqlError } {
+    match p.node {
+        .Copy(_) => sink_over(phys.plan(p.inputs[0], cx)?)
+        .Dml(d) => match d.op {
+            .Delete | .Update => row_change(p, d, cx)?
+            _ => sink_over(phys.plan(p.inputs[0], cx)?)
+        }
+        _ => phys.plan(p, cx)?
+    }
+}
+
+priv fn count_schema() -> col.Schema { col.Schema.new([col.Field.new("count", .UInt64, false)]) }
+
+priv fn sink_over(move input: phys.PhysicalPlan) -> phys.PhysicalPlan {
+    phys.PhysicalPlan.new(.DataSink { display: "" }, [input], count_schema())
+}
+
+/// `DELETE` and `UPDATE` do not run their query. The predicates and new values are taken out of it and
+/// evaluated over the table's own rows, so a query of another shape has to be refused.
+priv fn row_change(p: expr.LogicalPlan, d: expr.DmlStatement, cx: phys.PlanContext) -> phys.PhysicalPlan
+    fails { expr.SqlError } {
+    let query: view expr.LogicalPlan = p.inputs[0]
+    let what: str = if d.op is .Delete { "DELETE" } else { "UPDATE" }
+    let names: Vec<expr.TableRef> = [d.table.clone()]
+    alias_names(query, d.table, mut names)
+    let found: Vec<expr.Expr> = []
+    if !target_filters(query, d.table, names, what, mut found)? {
+        // No row can match: one row that says 0.
+        let zero = phys.PhysExpr.lit(col.Scalar.new(.UInt64, .UInt(0)))
+        return phys.PhysicalPlan.new(.Scan(.Values { rows: [[zero]] }), [], count_schema())
+    }
+    let sc = expr.DFSchema.from_schema(d.target.schema, .None)
+    let predicates: Vec<phys.PhysExpr> = []
+    for e in found { predicates.push(lower_alone(e, sc, cx)?) }
+    let node: phys.PhysNode = if d.op is .Delete {
+        .MemDelete { table: d.target.id, predicates }
+    } else {
+        let set: Vec<(str, phys.PhysExpr)> = []
+        for a in assignments(query) { set.push((a.0.clone(), lower_alone(a.1, sc, cx)?)) }
+        .MemUpdate { table: d.target.id, assignments: set, predicates }
+    }
+    phys.PhysicalPlan.new(move node, [], count_schema())
+}
+
+/// Lower an expression that no plan node will hold, so it cannot have subqueries.
+priv fn lower_alone(e: expr.Expr, sc: expr.DFSchema, cx: phys.PlanContext) -> phys.PhysExpr fails { expr.SqlError } {
+    let l = phys.Lowering { cx }
+    let out = l.expr(e, sc)?
+    if l.subqueries.len() > 0 {
+        fail expr.SqlError.NotImplemented("Physical plan does not support logical expression $e")
+    }
+    out
+}
+
+/// The names that the query gives to scans of the target.
+priv fn alias_names(p: expr.LogicalPlan, target: expr.TableRef, mut out: Vec<expr.TableRef>) {
+    if p.node is .SubqueryAlias { alias } && p.inputs[0].node is .TableScan(t) && t.name.resolved_eq(target) {
+        out.push(alias.clone())
+    }
+    for i in p.inputs { alias_names(i, target, mut out) }
+}
+
+/// Collect the conditions on the target's rows, each once and without table names. False if no row can match.
+priv fn target_filters(
+    p: expr.LogicalPlan, target: expr.TableRef, names: [expr.TableRef], what: str, mut out: Vec<expr.Expr>
+) -> bool fails { expr.SqlError } {
+    match p.node {
+        .EmptyRelation { one_row } => if !one_row { return false }
+        .Join(j) => {
+            fail expr.SqlError.NotImplemented(
+                "$what on table '$target' with an IN or an EXISTS subquery in its WHERE clause is not supported: the optimizer rewrites the subquery into a ${j.join_type} join, and the condition does not reach the table provider"
+            )
+        }
+        .Filter { predicate } => {
+            for e in expr.split_and(predicate) {
+                for c in e.column_refs() {
+                    if c.relation is .Some(r) && !names_table(names, r) {
+                        fail expr.SqlError.NotImplemented(
+                            "$what on table '$target' with a WHERE clause that references another table is not supported"
+                        )
+                    }
+                }
+                add_once(mut out, e.clone())
+            }
+        }
+        .TableScan(t) => if t.name.resolved_eq(target) {
+            for f in t.filters { for e in expr.split_and(f) { add_once(mut out, e.clone()) } }
+        }
+        // As in DataFusion, `LIMIT` has no effect on which rows are deleted.
+        .Projection { .. } | .SubqueryAlias { .. } | .Sort { .. } | .Repartition(_) | .Limit { .. } | .Subquery { .. } => {}
+        _ => {
+            fail expr.SqlError.NotImplemented(
+                "$what on table '$target' is not supported: the statement plan contains \"${p.line()}\", and its effect on the rows cannot reach the table provider as a filter"
+            )
+        }
+    }
+    for i in p.inputs { if !target_filters(i, target, names, what, mut out)? { return false } }
+    true
+}
+
+priv fn names_table(names: [expr.TableRef], r: expr.TableRef) -> bool {
+    for n in names { if n.resolved_eq(r) { return true } }
+    false
+}
+
+/// A filter may be both in a `Filter` node and in the scan below it.
+priv fn add_once(mut out: Vec<expr.Expr>, move e: expr.Expr) {
+    e.unqualify()
+    if !out.contains(e) { out.push(move e) }
+}
+
+/// The columns that the topmost projection changes, with their new values.
+priv fn assignments(p: expr.LogicalPlan) -> Vec<(str, expr.Expr)> {
+    let out: Vec<(str, expr.Expr)> = []
+    if p.node is .Projection { exprs } {
+        for e in exprs {
+            let .Alias(a) = e.kind else { continue }
+            if e.args[0].kind is .Column(c) && c.name == a.name { continue }
+            let value = e.args[0].clone()
+            value.unqualify()
+            out.push((a.name.clone(), move value))
+        }
+        return out
+    }
+    for i in p.inputs {
+        let found = assignments(i)
+        if found.len() > 0 { return found }
+    }
+    out
+}

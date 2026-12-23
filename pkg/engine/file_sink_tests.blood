@@ -1,0 +1,62 @@
+namespace engine
+
+priv fn sample() -> (col.Schema, Vec<col.Batch>) fails { col.Error } {
+    let a = col.Builder.new(.Int64, 3)
+    for v in [1i64, 2, 3] { a.push_int(v)? }
+    let p = col.Builder.new(.Utf8, 3)
+    for v in ["x", "y/z", "x"] { p.push_str(v)? }
+    let schema = col.Schema.new([col.Field.new("a", .Int64, true), col.Field.new("p", .Utf8, true)])
+    (schema, [col.Batch.new([a.finish(), p.finish()], 3)])
+}
+
+priv fn copy_to(url: str, format: str, move partition_by: Vec<str>, move options: Vec<(str, str)>) -> expr.CopyTo {
+    expr.CopyTo { output_url: url.clone(), format: format.clone(), partition_by: move partition_by, options: move options }
+}
+
+priv fn paths(dir: str) -> Vec<FoundFile> needs { std.sys.Fs } fails { expr.SqlError } {
+    Location { path: dir.clone() }.list("", false)?
+}
+
+priv fn file_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+}
+
+priv fn write_and_read() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError, std.sys.IoError, col.Error } {
+    let s = Session.new(4, "/base")
+    let (schema, rows) = sample()?
+
+    let one = s.copy_sink(copy_to("one.csv", "csv", [], [("format.delimiter", ";")]))?
+    assert one.single && one.path == "/base/one.csv"
+    one.write(s.config, schema, rows)?
+    assert file_text("/base/one.csv")? == "a;p\n1;x\n2;y/z\n3;x\n"
+
+    // No extension and no slash: a directory.
+    let dir = s.copy_sink(copy_to("dir", "parquet", [], []))?
+    assert !dir.single
+    dir.write(s.config, schema, rows)?
+    let found = paths("/base/dir/")?
+    assert found.len() == 1 && found[0].path.ends_with("_0.parquet") && found[0].path.len() == "/base/dir/".len() + 26
+    let c = expr.CreateExternalTable { name: expr.TableRef.bare("t"), locations: ["dir/"], file_type: "PARQUET" }
+    s.create_external(move c, col.Schema.new([]))?
+    let info = s.table_info(s.catalog.tables[0])?
+    assert info.statistics.num_rows is .Exact(3) && info.schema.fields[0].data_type is .Int64
+
+    let by = s.copy_sink(copy_to("by/", "csv", ["p"], []))?
+    by.write(s.config, schema, rows)?
+    let parts = paths("/base/by/")?
+    assert parts.len() == 2 && parts[0].path.starts_with("/base/by/p=x/") && parts[1].path.starts_with("/base/by/p=y%2Fz/")
+    assert file_text(parts[0].path)? == "a\n1\n3\n"
+    // Reading them back: `p` comes from the directories, `a` is inferred.
+    let d = expr.CreateExternalTable { name: expr.TableRef.bare("u"), locations: ["by/"], file_type: "CSV" }
+    s.create_external(move d, col.Schema.new([]))?
+    let u = s.table_info(s.catalog.tables[1])?
+    assert u.schema.fields[0].data_type is .Int64 && u.schema.fields[1].name == "p"
+    assert u.kind is .Files(f) && f.groups[1][0].partition_values[0].value is .Str(v) && v == "y/z"
+
+    let flag = try { "${s.copy_sink(copy_to("x", "csv", [], [("single_file_output", "maybe")]))?.single}" } catch { e => "$e" }
+    assert flag.ends_with("provided value for 'single_file_output' was not recognized: \"maybe\"")
+}
+
+test "copy to files and read them back" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } { write_and_read()? }
+}

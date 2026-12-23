@@ -1,0 +1,240 @@
+/// `INSERT`, `UPDATE` and `DELETE`. The new rows are complete before the table is touched, so a statement that
+/// fails leaves the table as it was.
+namespace engine
+
+/// Refuse what the target cannot do. Planning calls this, so that `EXPLAIN` reports it too.
+fn Session.check_write(s: Session, p: expr.LogicalPlan) fails { expr.SqlError } {
+    let .Dml(d) = p.node else { return }
+    let .Some(i) = s.catalog.find_id(d.target.id) else { fail expr.SqlError.Internal("no table ${d.table}") }
+    let t: view Table = s.catalog.tables[i]
+    let kind: str = match t.source.kind { .Base => "Base", .View => "View", .Temporary => "Temporary" }
+    let what: str = match d.op {
+        .Truncate => "TRUNCATE"
+        .MergeInto(_) => "MERGE INTO"
+        .Delete => if t.storage is .Memory { return } else { "DELETE" }
+        .Update => if t.storage is .Memory { return } else { "UPDATE" }
+        .InsertAppend | .InsertOverwrite | .InsertReplace | .Ctas => {
+            if t.storage is .View { fail expr.SqlError.NotImplemented("Insert into not implemented for this table") }
+            check_insert_schema(t.source.schema, p.inputs[0].schema().schema)?
+            return check_insert_kind(t, d.op)?
+        }
+    }
+    let e = expr.SqlError.NotImplemented("$what not supported for $kind table")
+    fail e.context("$what operation on table '${d.table}'")
+}
+
+priv fn check_insert_kind(t: Table, op: expr.WriteOp) fails { expr.SqlError } {
+    if t.listing is .Some(l) {
+        if !l.locations[0].is_collection() {
+            fail expr.SqlError.Plan(
+                "Inserting into a ListingTable backed by a single file is not supported, URL is possibly missing a trailing `/`. To append to an existing file use StreamTable, e.g. by using CREATE UNBOUNDED EXTERNAL TABLE"
+            )
+        }
+        if !(op is .InsertAppend) {
+            let name: str = match l.options.kind {
+                .Parquet => "Parquet", .Csv => "CSV", .Json => "Json", .Arrow => "Arrow format"
+            }
+            fail expr.SqlError.NotImplemented("Overwrites are not implemented yet for $name")
+        }
+    } else if op is .InsertReplace {
+        fail expr.SqlError.NotImplemented("${op.name()} not implemented for MemoryTable yet")
+    }
+}
+
+/// The query must have the table's columns, by name, with types that convert.
+priv fn check_insert_schema(table: col.Schema, query: col.Schema) fails { expr.SqlError } {
+    if table.fields.len() != query.fields.len() {
+        fail expr.SqlError.Plan(
+            "Inserting query must have the same schema length as the table. Expected table schema length: ${table.fields.len()}, got: ${query.fields.len()}"
+        )
+    }
+    for i in 0..table.fields.len() {
+        let a: view col.Field = table.fields[i]
+        let b: view col.Field = query.fields[i]
+        let fits = a.data_type == b.data_type || expr.can_cast(b.data_type, a.data_type)
+        if a.name != b.name || !fits {
+            fail expr.SqlError.Plan(
+                "Inserting query schema mismatch: Expected table field '${a.name}' with type ${a.data_type}, but got '${b.name}' with type ${b.data_type}."
+            )
+        }
+    }
+}
+
+/// Run a `Dml` plan. The result is the number of rows that were written or removed.
+fn Session.run_dml(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let planned = s.physical(registry, p)?
+    let .Dml(d) = p.node else { fail expr.SqlError.Internal("not DML") }
+    let .Some(at) = s.catalog.find_id(d.target.id) else { fail expr.SqlError.Internal("no table ${d.table}") }
+    let none: Vec<col.Scalar> = []
+    let count: u64 = match planned.plan.node {
+        .DataSink { .. } => {
+            let input: view phys.PhysicalPlan = planned.plan.inputs[0]
+            let batches = s.collect(registry, planned, input)?
+            s.insert_rows(at, d.op is .InsertOverwrite, move batches)?
+        }
+        .MemDelete { predicates, .. } => {
+            let cx = exec.EvalCx { config: planned.config, subqueries: none }
+            let (kept, n) = delete_rows(s.catalog.tables[at].rows, predicates, cx)?
+            s.catalog.tables[at].replace_rows(move kept)
+            n
+        }
+        .MemUpdate { predicates, assignments, .. } => {
+            let cx = exec.EvalCx { config: planned.config, subqueries: none }
+            let (new, n) = update_rows(s.catalog.tables[at].rows, assignments, predicates, cx)?
+            s.catalog.tables[at].replace_rows(move new)
+            n
+        }
+        // Planning found that no row can match, and made a plan that says 0.
+        _ => {
+            let batches = s.collect(registry, planned, planned.plan)?
+            return QueryResult { schema: planned.plan.schema.clone(), batches }
+        }
+    }
+    count_result(count)?
+}
+
+/// One row with the number of rows affected.
+fn count_result(n: u64) -> QueryResult fails { expr.SqlError } {
+    let b = RowBuilder.new(col.Schema.new([col.Field.new("count", .UInt64, false)]))
+    b.uint(.Some(n))?
+    result_of(b.finish())
+}
+
+/// The table's rows are no longer known to be in any order.
+priv fn Table.replace_rows(mut t: Table, move partitions: Vec<Vec<col.Batch>>) {
+    t.rows.partitions = partitions
+    t.orders = []
+}
+
+/// Add batches to the table at `at`, or replace its rows. They go to the partitions in turn.
+fn Session.insert_rows(mut s: Session, at: u64, overwrite: bool, move batches: Vec<col.Batch>) -> u64
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let schema = s.catalog.tables[at].source.schema.clone()
+    let ready: Vec<col.Batch> = []
+    let n: u64 = 0
+    for b in move batches {
+        let fitted = fit_batch(schema, move b)?
+        n += fitted.len
+        ready.push(fitted)
+    }
+    if s.catalog.tables[at].listing is .Some(l) {
+        let sink = l.sink(s.config)
+        sink.write(s.config, schema, ready)?
+        return n
+    }
+    let parts = std.mem.take(mut s.catalog.tables[at].rows.partitions)
+    if parts.len() == 0 { parts.push([]) }
+    if overwrite { for i in 0..parts.len() { parts[i] = [] } }
+    let next: u64 = 0
+    for b in move ready {
+        if b.len > 0 { parts[next].push(b) }
+        next = (next + 1) % parts.len()
+    }
+    s.catalog.tables[at].replace_rows(move parts)
+    n
+}
+
+/// The batch with the types of `schema`. Fails if a column that may not be null is.
+priv fn fit_batch(schema: col.Schema, move b: col.Batch) -> col.Batch fails { expr.SqlError } {
+    let len = b.len
+    let columns: Vec<col.Column> = []
+    let i: u64 = 0
+    for c in move b.columns {
+        let f: view col.Field = schema.fields[i]
+        if !f.nullable && c.null_count() > 0 {
+            fail expr.SqlError.Execution("Invalid batch column at '$i' has null but schema specifies non-nullable")
+        }
+        columns.push(if c.data_type == f.data_type { c } else { func.cast_column(c, f.data_type, false)? })
+        i += 1
+    }
+    col.Batch { columns, len }
+}
+
+/// The rows for which all predicates are true.
+priv fn matching(b: col.Batch, predicates: [phys.PhysExpr], cx: exec.EvalCx) -> col.Bits fails { expr.SqlError } {
+    let c = exec.Chunk.borrow(b)
+    let st = exec.EvalState.new()
+    let hit = col.Bits.filled(b.len, true)
+    for p in predicates { hit = hit.and(exec.eval_filter(p, c, cx, mut st)?) }
+    hit
+}
+
+/// The rows that a `DELETE` leaves, and how many it removes.
+fn delete_rows(t: exec.MemTable, predicates: [phys.PhysExpr], cx: exec.EvalCx) -> (Vec<Vec<col.Batch>>, u64)
+    fails { expr.SqlError } {
+    let out: Vec<Vec<col.Batch>> = []
+    let n: u64 = 0
+    for part in t.partitions {
+        let kept: Vec<col.Batch> = []
+        for b in part {
+            let hit = matching(b, predicates, cx)?
+            let gone = hit.count()
+            n += gone
+            if gone < b.len { kept.push(b.take(hit.not().indices())) }
+        }
+        out.push(kept)
+    }
+    (out, n)
+}
+
+/// The rows after an `UPDATE`, and how many of them it changed. New values are computed only for the rows
+/// that match: `SET a = 1 / b WHERE b <> 0` is no error.
+fn update_rows(t: exec.MemTable, set: [(str, phys.PhysExpr)], predicates: [phys.PhysExpr], cx: exec.EvalCx)
+    -> (Vec<Vec<col.Batch>>, u64) fails { expr.SqlError } {
+    let targets: Vec<u64> = []
+    for a in set {
+        let .Some(i) = t.schema.index_of(a.0) else {
+            let names: Vec<str> = [f.name.clone() for f in t.schema.fields]
+            fail expr.SqlError.Plan(
+                "UPDATE failed: column '${a.0}' does not exist. Available columns: ${join_text(names, ", ")}"
+            )
+        }
+        targets.push(i)
+    }
+    let st = exec.EvalState.new()
+    let out: Vec<Vec<col.Batch>> = []
+    let n: u64 = 0
+    for part in t.partitions {
+        let new: Vec<col.Batch> = []
+        for b in part {
+            let hit = matching(b, predicates, cx)?
+            let rows = hit.indices()
+            n += rows.len()
+            if rows.len() == 0 {
+                new.push(b.clone())
+                continue
+            }
+            let changed = b.take(rows)
+            let c = exec.Chunk.borrow(changed)
+            // Row `i` of the result is row `i` of the old column, or a row of the new values after it.
+            let from: Vec<u32> = [i.to_u32() for i in 0..b.len]
+            for k in 0..rows.len() { from[rows[k].to_u64()] = (b.len + k).to_u32() }
+            let columns: Vec<col.Column> = []
+            for i in 0..b.columns.len() {
+                let old: view col.Column = b.columns[i]
+                let by: Option<u64> = .None
+                for k in 0..targets.len() { if targets[k] == i { by = .Some(k) } }
+                let .Some(k) = by else {
+                    columns.push(old.to_owned())
+                    continue
+                }
+                let value = exec.eval_column(set[k].1, c, cx, mut st)?
+                let typed = if value.data_type == old.data_type { value } else {
+                    func.cast_column(value, old.data_type, false)?
+                }
+                let both = try { col.concat(old.data_type, [old, typed])? } catch { e => { fail expr.SqlError.from_col(e) } }
+                let result = both.take(from)
+                if !t.schema.fields[i].nullable && result.null_count() > 0 {
+                    fail expr.SqlError.Arrow(
+                        "Invalid argument error: Column '${t.schema.fields[i].name}' is declared as non-nullable but contains null values"
+                    )
+                }
+                columns.push(result)
+            }
+            new.push(col.Batch { columns, len: b.len })
+        }
+        out.push(new)
+    }
+    (out, n)
+}

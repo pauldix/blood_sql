@@ -109,7 +109,7 @@ priv fn Session.open_listing(
                     "No files found at ${l.url()}. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table."
                 )
             }
-            let one = infer_schema(options, found)?
+            let one = infer_schema(options, s.config, found)?
             if first is .Some(f) && !same_fields(f, one) {
                 fail expr.SqlError.Plan(
                     "All locations of a CREATE EXTERNAL TABLE must have the same schema, but schema inferred from '${l.url()}' differs from schema inferred from '${locations[0].url()}'"
@@ -130,7 +130,7 @@ priv fn glob_text(l: Location) -> str {
 }
 
 /// `.gz` for `a/b.csv.gz`.
-priv fn file_extension(path: str) -> str {
+fn file_extension(path: str) -> str {
     let parts = split_text(path, '/')
     let name: str = parts[parts.len() - 1].clone()
     let pieces = split_text(name, '.')
@@ -160,7 +160,8 @@ priv fn check_order_columns(orders: [Vec<expr.SortExpr>], schema: col.Schema) fa
 }
 
 /// The schema of all files together.
-priv fn infer_schema(o: FormatOptions, files: [FoundFile]) -> col.Schema needs { std.sys.Fs } fails { expr.SqlError } {
+priv fn infer_schema(o: FormatOptions, c: Config, files: [FoundFile]) -> col.Schema needs { std.sys.Fs } fails { expr.SqlError } {
+    if o.kind is .Csv { return infer_csv_schema(o, c, files)? }
     if !(o.kind is .Parquet) { fail expr.SqlError.NotImplemented("inferring the schema of ${o.kind.extension()} files") }
     let opts = parquet_schema_options(o)
     let schemas: Vec<col.Schema> = []
@@ -173,6 +174,49 @@ priv fn infer_schema(o: FormatOptions, files: [FoundFile]) -> col.Schema needs {
         schemas.push(info.schema.schema.clone())
     }
     merge_schemas(schemas, !o.flag("skip_metadata", true))?
+}
+
+/// The schema of CSV files from their first records: at most `schema_infer_max_rec` of all files together.
+priv fn infer_csv_schema(o: FormatOptions, c: Config, files: [FoundFile]) -> col.Schema
+    needs { std.sys.Fs } fails { expr.SqlError } {
+    let .Csv(scan) = o.scan_format(c) else { fail expr.SqlError.Internal("not CSV") }
+    let format = text_io.CsvFormat {
+        delimiter: scan.delimiter
+        quote: scan.quote
+        escape: scan.escape
+        terminator: scan.terminator
+        comment: scan.comment
+        header: scan.has_header
+        null_regex: scan.null_regex.clone()
+        truncated_rows: scan.truncated_rows
+    }
+    let left = o.num("schema_infer_max_rec") ?? 1000
+    let schemas: Vec<col.Schema> = []
+    for f in files {
+        if f.size == 0 { continue }
+        let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f.path))? } catch { e => { fail io_error(e, f.path) } }
+        let found = try infer_csv_bytes(map.view_of(), format, scan.compression, left)
+        // Failing to unmap a file that was only read loses nothing.
+        let _ = try map.close()
+        let one = match move found {
+            .Ok(x) => x
+            .Err(e) => { fail e.context("Error when processing CSV file ${f.path[1..]}") }
+        }
+        try { check_unique_names(one.schema)? } catch {
+            e => { fail e.clone().context("Error when processing CSV file ${f.path[1..]}") }
+        }
+        left -= std.num.min(one.records, left)
+        schemas.push(one.schema.clone())
+        if left == 0 { break }
+    }
+    merge_schemas(schemas, true)?
+}
+
+priv fn infer_csv_bytes(data: [u8], format: text_io.CsvFormat, packed: phys.Compression, most: u64) -> text_io.Inferred
+    fails { expr.SqlError } {
+    if packed is .None { return try { text_io.infer_csv(data, format, most)? } catch { e => { fail text_error(e) } } }
+    let plain = decompress_file(packed, data)?
+    try { text_io.infer_csv(plain, format, most)? } catch { e => { fail text_error(e) } }
 }
 
 /// How the types of Parquet files are chosen.

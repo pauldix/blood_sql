@@ -1,0 +1,128 @@
+/// Rows as the bytes of a file.
+namespace engine
+
+/// The bytes of a file with the batches at the positions `which`.
+pub fn encode_file(o: FormatOptions, c: Config, schema: col.Schema, batches: [col.Batch], which: [u64]) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    match o.kind {
+        .Parquet => encode_parquet(o, schema, batches, which)?
+        .Csv => compress_file(o, encode_csv(o, c, schema, batches, which)?)?
+        .Json => { fail expr.SqlError.NotImplemented("writing JSON files") }
+        .Arrow => { fail expr.SqlError.NotImplemented("writing Arrow files") }
+    }
+}
+
+priv fn encode_csv(o: FormatOptions, c: Config, schema: col.Schema, batches: [col.Batch], which: [u64]) -> Vec<u8>
+    fails { expr.SqlError } {
+    let quoting: text_io.QuoteStyle = match std.text.ascii_lower_str(o.get("quote_style") ?? "") {
+        "always" => .Always
+        "nonnumeric" => .NonNumeric
+        "never" => .Never
+        _ => .Necessary
+    }
+    let w = text_io.CsvWriter.new(text_io.CsvOutput {
+        header: o.flag("has_header", c.flag("catalog.has_header"))
+        delimiter: o.byte("delimiter") ?? ','
+        quote: o.byte("quote") ?? '"'
+        escape: o.byte("escape") ?? 92
+        double_quote: o.flag("double_quote", true)
+        quote_style: quoting
+        null: o.get("null_value") ?? ""
+        trim_start: o.flag("ignore_leading_whitespace", false)
+        trim_end: o.flag("ignore_trailing_whitespace", false)
+        date_format: o.get("date_format")
+        datetime_format: o.get("datetime_format")
+        timestamp_format: o.get("timestamp_format")
+        timestamp_tz_format: o.get("timestamp_tz_format")
+        time_format: o.get("time_format")
+    })
+    let out = std.bytes.Bytes.new()
+    w.write_header(schema, mut out)
+    for i in which {
+        try { w.write(batches[i], mut out)? } catch { e => { fail text_error(e) } }
+    }
+    out.into_vec()
+}
+
+priv fn compress_file(o: FormatOptions, move data: Vec<u8>) -> Vec<u8> fails { expr.SqlError } {
+    match o.compression() {
+        .None => data
+        .Gzip => std.compress.gzip.compress_level(data, (o.num("compression_level") ?? 6).to_u8())
+        .Zstd => std.compress.zstd.compress(data)
+        .Bzip2 => { fail expr.SqlError.NotImplemented("writing bzip2 files") }
+        .Xz => { fail expr.SqlError.NotImplemented("writing xz files") }
+    }
+}
+
+/// The contents of a compressed file.
+fn decompress_file(kind: phys.Compression, data: [u8]) -> Vec<u8> fails { expr.SqlError } {
+    let most: u64 = 1 << 40
+    match kind {
+        .None => data.to_vec()
+        .Gzip => try { std.compress.gzip.decompress(data, most)? } catch { _ => { fail expr.SqlError.Execution("invalid gzip data") } }
+        .Zstd => try { std.compress.zstd.decompress(data, most)? } catch { _ => { fail expr.SqlError.Execution("invalid zstd data") } }
+        .Bzip2 => { fail expr.SqlError.NotImplemented("reading bzip2 files") }
+        .Xz => { fail expr.SqlError.NotImplemented("reading xz files") }
+    }
+}
+
+/// An error of package `text_io`: arrow-rs errors, without the prefix that `SqlError` adds.
+pub fn text_error(e: text_io.Error) -> expr.SqlError { .Arrow(e.message()) }
+
+priv fn encode_parquet(o: FormatOptions, schema: col.Schema, batches: [col.Batch], which: [u64]) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let options = try { parquet_write_options(o)? } catch { e => { fail parquet_error(e) } }
+    try {
+        let w = parquet_io.ParquetWriter.new(schema.clone(), options)?
+        for i in which { w.write(batches[i].clone())? }
+        w.finish()?
+        w.take_bytes()
+    } catch { e => { fail parquet_error(e) } }
+}
+
+/// The writer's settings from the options `format.*`.
+fn parquet_write_options(o: FormatOptions) -> parquet_io.WriteOptions fails { parquet_io.Error } {
+    let w = parquet_io.WriteOptions {
+        data_page_size: o.num("data_pagesize_limit") ?? 0x10_0000
+        data_page_rows: o.num("data_page_row_count_limit") ?? 20_000
+        write_batch_size: o.num("write_batch_size") ?? 1024
+        version_2: o.get("writer_version") == .Some("2.0")
+        skip_arrow_schema: o.flag("skip_arrow_metadata", false)
+        dictionary: o.flag("dictionary_enabled", true)
+        dictionary_page_size: o.num("dictionary_page_size_limit") ?? 0x10_0000
+        statistics_truncate: o.num("statistics_truncate_length")
+        column_index_truncate: o.num("column_index_truncate_length")
+        distinct_counts: o.flag("write_row_group_number_distinct_values", false)
+        row_group_rows: o.num("max_row_group_size") ?? 0x10_0000
+        row_group_bytes: o.num("max_row_group_bytes")
+        bloom_filter: o.flag("bloom_filter_on_write", false)
+        bloom_filter_fpp: float_of(o.get("bloom_filter_fpp")) ?? 0.05
+        bloom_filter_ndv: o.num("bloom_filter_ndv") ?? 1_000_000
+    }
+    if o.get("created_by") is .Some(by) { w.created_by = by }
+    if o.get("compression") is .Some(s) { w.compression = parquet_io.parse_compression(s)? }
+    if o.get("encoding") is .Some(s) { w.encoding = .Some(parquet_io.parse_encoding(s)?) }
+    if o.get("statistics_enabled") is .Some(s) { w.statistics = parquet_io.parse_stats_level(s)? }
+    for kv in o.metadata { w.key_values.push(parquet_io.KeyValue { key: kv.0.clone(), value: .Some(kv.1.clone()) }) }
+    for (column, key, value) in o.columns {
+        let at: u64 = w.columns.len()
+        for i in 0..w.columns.len() { if w.columns[i].path == column { at = i } }
+        if at == w.columns.len() { w.columns.push(parquet_io.ColumnOptions { path: column.clone() }) }
+        match key {
+            "bloom_filter_enabled" => w.columns[at].bloom_filter = .Some(value == "true")
+            "encoding" => w.columns[at].encoding = .Some(parquet_io.parse_encoding(value)?)
+            "dictionary_enabled" => w.columns[at].dictionary = .Some(value == "true")
+            "compression" => w.columns[at].compression = .Some(parquet_io.parse_compression(value)?)
+            "statistics_enabled" => w.columns[at].statistics = .Some(parquet_io.parse_stats_level(value)?)
+            "bloom_filter_fpp" => w.columns[at].bloom_filter_fpp = float_of(.Some(value.clone()))
+            "bloom_filter_ndv" => w.columns[at].bloom_filter_ndv = (try std.num.parse_u64(value)).ok()
+            _ => {}
+        }
+    }
+    w
+}
+
+priv fn float_of(s: Option<str>) -> Option<f64> {
+    let .Some(x) = s else { return .None }
+    (try std.num.parse_f64(x)).ok()
+}

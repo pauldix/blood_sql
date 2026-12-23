@@ -40,7 +40,7 @@ pub fn QueryResult.rows(r: QueryResult) -> u64 {
     n
 }
 
-priv fn result_of(move t: exec.MemTable) -> QueryResult {
+fn result_of(move t: exec.MemTable) -> QueryResult {
     let exec.MemTable { schema, partitions } = move t
     let batches: Vec<col.Batch> = []
     for p in move partitions { batches.append_move(move p) }
@@ -88,6 +88,8 @@ pub fn Session.run_plan(mut s: Session, registry: expr.Registry, move p: expr.Lo
         .Show(kind) => { return result_of(show(s.info_source(registry), kind)?) }
         .Statement(_) => { return s.run_statement(registry, move p)? }
         .Ddl(_) => { return s.run_ddl(registry, move p)? }
+        .Dml(_) => { return s.run_dml(registry, move p)? }
+        .Copy(_) => { return s.run_copy(registry, move p)? }
         _ => {}
     }
     s.query(registry, move p)?
@@ -126,26 +128,45 @@ priv fn Session.run_statement(mut s: Session, registry: expr.Registry, move p: e
     QueryResult.none()
 }
 
+/// A physical plan with what running it needs besides the tables.
+struct Planned { plan: phys.PhysicalPlan, config: expr.PlanConfig, tables: Vec<u64> }
+
 /// Plan and run a query over the session's tables.
 fn Session.query(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let planned = s.physical(registry, p)?
+    let batches = s.collect(registry, planned, planned.plan)?
+    QueryResult { schema: planned.plan.schema.clone(), batches }
+}
+
+/// Make the physical plan of a query, or of a statement that writes rows.
+fn Session.physical(s: Session, registry: expr.Registry, p: expr.LogicalPlan) -> Planned
+    needs { std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    s.check_write(p)?
     let config = s.config.plan_config(std.sys.Clock.wall().ns)
     let options = s.config.phys_options()
     let used: Vec<u64> = []
     collect_tables(p, mut used)
     let infos: Vec<phys.TableInfo> = []
-    let rows: Vec<exec.TableRef> = []
     for id in used {
         let .Some(i) = s.catalog.find_id(id) else { fail expr.SqlError.Internal("no table with id $id") }
-        let t: view Table = s.catalog.tables[i]
-        infos.push(s.table_info(t)?)
-        rows.push(exec.TableRef { id, table: t.rows })
+        infos.push(s.table_info(s.catalog.tables[i])?)
     }
     let tables = phys.Tables { items: infos }
-    let plan = phys.plan(p, phys.PlanContext { registry, config, options, tables })?
-    let schema = plan.schema.clone()
-    let batches = exec.collect(plan, exec.ExecContext { registry, config, options, tables: rows })?
-    QueryResult { schema, batches }
+    let plan = plan_statement(p, phys.PlanContext { registry, config, options, tables })?
+    Planned { plan, config, tables: used }
+}
+
+/// Run `plan`, which is that of `made` or a part of it.
+fn Session.collect(s: Session, registry: expr.Registry, made: Planned, plan: phys.PhysicalPlan) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let options = s.config.phys_options()
+    let rows: Vec<exec.TableRef> = []
+    for id in made.tables {
+        let .Some(i) = s.catalog.find_id(id) else { fail expr.SqlError.Internal("no table with id $id") }
+        rows.push(exec.TableRef { id, table: s.catalog.tables[i].rows })
+    }
+    exec.collect(plan, exec.ExecContext { registry, config: made.config, options, tables: rows })?
 }
 
 /// The ids of the tables that a plan scans, each once.

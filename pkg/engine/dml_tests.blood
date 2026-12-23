@@ -1,0 +1,145 @@
+namespace engine
+
+priv fn int_table(a: [Option<i64>], b: [i64]) -> exec.MemTable fails { col.Error } {
+    let x = col.Builder.new(.Int64, a.len())
+    for v in a { if v is .Some(n) { x.push_int(n)? } else { x.push_null() } }
+    let y = col.Builder.new(.Int64, b.len())
+    for v in b { y.push_int(v)? }
+    exec.MemTable {
+        schema: col.Schema.new([col.Field.new("a", .Int64, true), col.Field.new("b", .Int64, false)])
+        partitions: [[col.Batch.new([x.finish(), y.finish()], a.len())], []]
+    }
+}
+
+priv fn binary(op: expr.Operator, move l: phys.PhysExpr, move r: phys.PhysExpr, t: col.DataType) -> phys.PhysExpr {
+    phys.PhysExpr { kind: .Binary { op, fail_on_overflow: false }, args: [move l, move r], data_type: t.clone() }
+}
+
+priv fn int(n: i64) -> phys.PhysExpr { phys.PhysExpr.lit(col.Scalar.new(.Int64, .Int(n))) }
+
+priv fn cells(schema: col.Schema, parts: [Vec<col.Batch>]) -> str {
+    let f = col.Formatter.new(col.FormatOptions.new())
+    let out: str = ""
+    for p in parts { for b in p { for i in 0..b.len {
+        for c in 0..b.columns.len() { out.push("${f.text(b.columns[c], i)} ") }
+        out.push("/ ")
+    } } }
+    out
+}
+
+test "delete and update" {
+    let config = Config.new(4).plan_config(0)
+    let none: Vec<col.Scalar> = []
+    let cx = exec.EvalCx { config, subqueries: none }
+    let t = int_table([.Some(1), .None, .Some(3)], [0, 2, 3])?
+    let a = phys.PhysExpr.col(t.schema, 0)
+    let b = phys.PhysExpr.col(t.schema, 1)
+
+    // A null predicate deletes nothing.
+    let (kept, n) = delete_rows(t, [binary(.Gt, a.clone(), int(1), .Boolean)], cx)?
+    assert n == 1 && cells(t.schema, kept) == "1 0 / NULL 2 / "
+    let (rest, all) = delete_rows(t, [], cx)?
+    assert all == 3 && cells(t.schema, rest) == ""
+
+    // Row 0 would divide by zero, but it does not match.
+    let set = [("a", binary(.Divide, int(6), b.clone(), .Int64))]
+    let (new, m) = update_rows(t, set, [binary(.Gt, b.clone(), int(0), .Boolean)], cx)?
+    assert m == 2 && cells(t.schema, new) == "1 0 / 3 2 / 2 3 / "
+
+    let e = try { "${update_rows(t, [("c", int(1))], [], cx)?.1}" } catch { e => "$e" }
+    assert e == "Error during planning: UPDATE failed: column 'c' does not exist. Available columns: a, b"
+    let null = try { "${update_rows(t, [("b", a.clone())], [], cx)?.1}" } catch { e => "$e" }
+    assert null.contains("Column 'b' is declared as non-nullable but contains null values")
+}
+
+test "insert into a table in memory" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let s = Session.new(4, "/")
+        let t = int_table([.Some(1)], [0])?
+        s.register_table(expr.TableRef.bare("t"), int_table([.Some(1)], [0])?)?
+        let more = int_table([.None, .Some(5)], [7, 8])?
+        assert s.insert_rows(0, false, more.partitions[0].clone())? == 2
+        assert cells(t.schema, s.catalog.tables[0].rows.partitions) == "1 0 / NULL 7 / 5 8 / "
+        let swapped: Vec<col.Batch> = [col.Batch.new([more.partitions[0][0].columns[1].clone(), more.partitions[0][0].columns[0].clone()], 2)]
+        let e = try { "${s.insert_rows(0, false, swapped)?}" } catch { e => "$e" }
+        assert e == "Execution error: Invalid batch column at '1' has null but schema specifies non-nullable"
+        assert s.insert_rows(0, true, t.partitions[0].clone())? == 1
+        assert cells(t.schema, s.catalog.tables[0].rows.partitions) == "1 0 / "
+    }
+}
+
+priv fn number(n: i64) -> expr.Expr { expr.Expr.int(n) }
+
+priv fn count_of(r: QueryResult) -> str { cells(r.schema, [r.batches.clone()]) }
+
+priv fn statements() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError, col.Error } {
+    let r = func.registry()
+    let s = Session.new(4, "/")
+    let name = expr.TableRef.bare("t")
+    s.register_table(name, int_table([.Some(1), .Some(2), .None], [10, 20, 30])?)?
+    let source = s.catalog.tables[0].source.clone()
+    let schema = source.schema.clone()
+    let scan = expr.LogicalPlan {
+        node: .TableScan(expr.TableScan { name: name.clone(), source: source.clone() })
+        inputs: []
+        own_schema: expr.DFSchema.from_schema(schema, .Some(name.clone()))
+    }
+    let a = expr.Expr.column(expr.Column.new(.Some(name.clone()), "a"))
+    let b = expr.Expr.column(expr.Column.new(.Some(name.clone()), "b"))
+    let big = expr.LogicalPlan {
+        node: .Filter { predicate: expr.Expr.binary(b.clone(), .Gt, number(10)) }
+        inputs: [scan.clone()]
+        own_schema: expr.DFSchema.empty()
+    }
+    let projected = expr.LogicalPlan {
+        node: .Projection { exprs: [
+            expr.Expr.binary(b.clone(), .Plus, number(1)).alias("a"), b.clone().alias("b")
+        ] }
+        inputs: [big.clone()]
+        own_schema: expr.DFSchema.from_schema(schema, .None)
+    }
+    let update = expr.LogicalPlan {
+        node: .Dml(expr.DmlStatement { table: name.clone(), target: source.clone(), op: .Update })
+        inputs: [projected.clone()]
+        own_schema: expr.DFSchema.empty()
+    }
+    assert count_of(s.run_plan(r, move update)?) == "2 / "
+    assert cells(schema, s.catalog.tables[0].rows.partitions) == "1 10 / 21 20 / 31 30 / "
+
+    // `INSERT INTO t SELECT b + 1, b FROM t WHERE b > 10` reads the table before it writes.
+    let insert = expr.LogicalPlan {
+        node: .Dml(expr.DmlStatement { table: name.clone(), target: source.clone(), op: .InsertAppend })
+        inputs: [projected.clone()]
+        own_schema: expr.DFSchema.empty()
+    }
+    assert count_of(s.run_plan(r, move insert)?) == "2 / "
+    assert cells(schema, s.catalog.tables[0].rows.partitions) == "1 10 / 21 20 / 31 30 / 21 20 / 31 30 / "
+
+    let delete = expr.LogicalPlan {
+        node: .Dml(expr.DmlStatement { table: name.clone(), target: source.clone(), op: .Delete })
+        inputs: [big.clone()]
+        own_schema: expr.DFSchema.empty()
+    }
+    assert count_of(s.run_plan(r, move delete)?) == "4 / "
+    assert cells(schema, s.catalog.tables[0].rows.partitions) == "1 10 / "
+
+    let truncate = expr.LogicalPlan {
+        node: .Dml(expr.DmlStatement { table: name.clone(), target: source.clone(), op: .Truncate })
+        inputs: [scan.clone()]
+        own_schema: expr.DFSchema.empty()
+    }
+    let e = try { count_of(s.run_plan(r, move truncate)?) } catch { x => "$x" }
+    assert e.contains("TRUNCATE operation on table 't'") && e.contains("TRUNCATE not supported for Base table")
+
+    let copy = expr.LogicalPlan {
+        node: .Copy(expr.CopyTo { output_url: "/out.csv", partition_by: [], format: "csv", options: [] })
+        inputs: [scan.clone()]
+        own_schema: expr.DFSchema.empty()
+    }
+    assert count_of(s.run_plan(r, move copy)?) == "1 / "
+    assert ((try std.sys.Fs.read_text("/out.csv")).ok() ?? "") == "a,b\n1,10\n"
+}
+
+test "statements that write rows, from logical plan to result" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } { statements()? }
+}

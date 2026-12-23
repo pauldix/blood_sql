@@ -1,0 +1,237 @@
+/// Writing rows to files: `COPY` and `INSERT INTO` a table over files.
+namespace engine
+
+/// Where rows go and in which form.
+pub struct FileSink {
+    /// Absolute. The file itself if `single`, otherwise the directory.
+    pub path: str
+    pub options: FormatOptions
+    /// Without a dot in front: `csv.gz`.
+    pub extension: str
+    /// Columns whose values become directory names.
+    pub partition_by: Vec<str> = []
+    /// Write those columns to the files as well.
+    pub keep_partition_columns: bool = false
+    /// One file, even if there are no rows.
+    pub single: bool = false
+}
+
+/// The sink for `INSERT INTO` this table.
+fn Listing.sink(l: Listing, c: Config) -> FileSink {
+    FileSink {
+        path: l.locations[0].path.clone()
+        options: l.options.clone()
+        extension: l.options.kind.extension()
+        partition_by: [p.name.clone() for p in l.partitions]
+        keep_partition_columns: c.flag("execution.keep_partition_by_columns")
+    }
+}
+
+/// The sink for `COPY`.
+fn Session.copy_sink(s: Session, c: expr.CopyTo) -> FileSink needs { std.sys.Fs } fails { expr.SqlError } {
+    let keep = s.config.flag("execution.keep_partition_by_columns")
+    let single: Option<bool> = .None
+    let rest: Vec<(str, str)> = []
+    for kv in c.options {
+        match kv.0 {
+            "execution.keep_partition_by_columns" => keep = copy_flag(kv.0, kv.1)?
+            "single_file_output" => single = .Some(copy_flag(kv.0, kv.1)?)
+            _ => rest.push(kv.clone())
+        }
+    }
+    let .Some(kind) = FileKind.named(c.format) else {
+        fail expr.SqlError.Configuration("Unable to create table with format ${c.format}! Could not find FileFormat.")
+    }
+    let options = FormatOptions.new(kind, s.config)
+    options.apply(rest)?
+    let to = Location.parse(c.output_url, s.base_dir)?
+    FileSink {
+        single: single ?? (!to.is_collection() && !file_extension(to.path).is_empty())
+        path: to.path
+        extension: options.extension()
+        options
+        partition_by: c.partition_by.clone()
+        keep_partition_columns: keep
+    }
+}
+
+priv fn copy_flag(key: str, value: str) -> bool fails { expr.SqlError } {
+    match value.trim() {
+        "true" => true
+        "false" => false
+        _ => { fail expr.SqlError.Configuration("provided value for '$key' was not recognized: \"$value\"") }
+    }
+}
+
+/// Run a `COPY` plan. The result is the number of rows written.
+fn Session.run_copy(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let .Copy(c) = p.node else { fail expr.SqlError.Internal("not COPY") }
+    let sink = s.copy_sink(c)?
+    let planned = s.physical(registry, p)?
+    let .DataSink { .. } = planned.plan.node else { fail expr.SqlError.Internal("the plan of COPY has no sink") }
+    let input: view phys.PhysicalPlan = planned.plan.inputs[0]
+    let batches = s.collect(registry, planned, input)?
+    let n: u64 = 0
+    for b in batches { n += b.len }
+    sink.write(s.config, input.schema, batches)?
+    count_result(n)?
+}
+
+/// Write the rows. Files get names that no earlier statement has used.
+fn FileSink.write(k: FileSink, c: Config, schema: col.Schema, batches: [col.Batch])
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let id = write_id()
+    if k.partition_by.len() > 0 { return k.write_partitions(c, schema, batches, id)? }
+    if k.single {
+        let all: Vec<u64> = [i for i in 0..batches.len()]
+        return k.write_file(c, schema, k.path, batches, all)?
+    }
+    // Batches go to several files in turn, so that a later scan has something to do in parallel.
+    let files = std.num.max(c.num("execution.minimum_parallel_output_files"), 1)
+    let most = std.num.max(c.num("execution.soft_max_rows_per_output_file"), 1)
+    let parts: Vec<Vec<u64>> = []
+    let rows: Vec<u64> = []
+    let open: Vec<u64> = []
+    for i in 0..batches.len() {
+        let slot = i % files
+        if slot == open.len() || rows[open[slot]] >= most {
+            if slot == open.len() { open.push(parts.len()) } else { open[slot] = parts.len() }
+            parts.push([])
+            rows.push(0)
+        }
+        parts[open[slot]].push(i)
+        rows[open[slot]] += batches[i].len
+    }
+    let dir: str = if k.path.ends_with("/") { k.path.clone() } else { "${k.path}/" }
+    for i in 0..parts.len() { k.write_file(c, schema, "$dir${id}_$i.${k.extension}", batches, parts[i])? }
+}
+
+/// One file in `a=1/b=x/` for each combination of values.
+priv fn FileSink.write_partitions(k: FileSink, c: Config, schema: col.Schema, batches: [col.Batch], id: str)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let by: Vec<u64> = []
+    for name in k.partition_by {
+        let .Some(i) = schema.index_of(name) else {
+            let known: Vec<str> = [f.name.clone() for f in schema.fields]
+            fail expr.SqlError.Arrow(
+                "Schema error: Unable to get field named \"$name\". Valid fields: ${quoted_list(known)}"
+            )
+        }
+        by.push(i)
+    }
+    let null_name = c.text("execution.listing_table_hive_default_partition_name")
+    let kept: Vec<u64> = []
+    for i in 0..schema.fields.len() { if k.keep_partition_columns || !by.contains(i) { kept.push(i) } }
+    let own = col.Schema { fields: [schema.fields[i].clone() for i in kept], metadata: schema.metadata.clone() }
+
+    let index: Map<str, u64> = Map.new()
+    let dirs: Vec<str> = []
+    let parts: Vec<Vec<col.Batch>> = []
+    for b in batches {
+        let texts: Vec<Vec<str>> = []
+        for i in by { texts.push(partition_names(b.columns[i], schema.fields[i].name, null_name)?) }
+        let rows: Vec<Vec<u32>> = []
+        for r in 0..b.len {
+            let dir: str = ""
+            for i in 0..by.len() { dir.push("${path_part("${k.partition_by[i]}=${texts[i][r]}")}/") }
+            let at = index.get(dir) ?? dirs.len()
+            if at == dirs.len() {
+                let _ = index.insert(dir.clone(), at)
+                dirs.push(dir)
+                parts.push([])
+            }
+            while rows.len() <= at { rows.push([]) }
+            rows[at].push(r.to_u32())
+        }
+        for at in 0..rows.len() {
+            if rows[at].len() == 0 { continue }
+            let columns: Vec<col.Column> = [b.columns[i].take(rows[at]) for i in kept]
+            parts[at].push(col.Batch { columns, len: rows[at].len() })
+        }
+    }
+    let root: str = if k.path.ends_with("/") { k.path.clone() } else { "${k.path}/" }
+    for i in 0..dirs.len() {
+        let all: Vec<u64> = [j for j in 0..parts[i].len()]
+        k.write_file(c, own, "$root${dirs[i]}$id.${k.extension}", parts[i], all)?
+    }
+}
+
+/// The values of a partition column as directory names.
+priv fn partition_names(c: col.Column, name: str, null_name: str) -> Vec<str> fails { expr.SqlError } {
+    if c.null_count() > 0 {
+        fail expr.SqlError.Execution("NULL values are not supported for partition column '$name'")
+    }
+    let ok = match c.data_type {
+        .Boolean | .Utf8 | .LargeUtf8 | .Utf8View | .Date32 | .Date64 => true
+        .Dictionary { value, .. } => value.view().is_text()
+        _ => expr.is_integer(c.data_type) || c.data_type is .Float16 | .Float32 | .Float64
+    }
+    if !ok {
+        fail expr.SqlError.NotImplemented("it is not yet supported to write to hive partitions with datatype ${c.data_type}")
+    }
+    let f = col.Formatter.new(col.FormatOptions.new())
+    let out: Vec<str> = []
+    for i in 0..c.len {
+        let s = f.text(c, i)
+        // Dates have no time of day in a directory name.
+        if c.data_type is .Date64 { s = split_text(s, 'T')[0].clone() }
+        if !null_name.is_empty() && s == null_name {
+            fail expr.SqlError.Execution(
+                "Cannot write value '$null_name' for partition column '$name': it is the null partition name and would be read back as NULL"
+            )
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// A directory name with the bytes that the object store does not allow in one percent-encoded.
+priv fn path_part(s: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    for c in b {
+        let bad = c < 32 || c == 127 || has_byte("/\\{^}%`]\">[~<#|*?", c)
+        if bad {
+            out.push('%')
+            out.push(hex.byte((c >> 4).to_u64()))
+            out.push(hex.byte((c & 15).to_u64()))
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn has_byte(s: str, c: u8) -> bool {
+    let b: [u8] = s
+    for x in b { if x == c { return true } }
+    false
+}
+
+/// 16 letters and digits. Two statements get the same only if they start in the same nanosecond.
+priv fn write_id() -> str needs { std.sys.Clock } {
+    let letters: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let r = std.rand.seeded(std.sys.Clock.wall().ns.to_u64())
+    let out: str = ""
+    for _ in 0..16 {
+        let i = r.below(62)
+        out.push(letters[i..i + 1])
+    }
+    out
+}
+
+/// Encode the batches at the positions `which` and store them as one file, with the directories that it needs.
+priv fn FileSink.write_file(
+    k: FileSink, c: Config, schema: col.Schema, path: str, batches: [col.Batch], which: [u64]
+)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let bytes = encode_file(k.options, c, schema, batches, which)?
+    let parts = split_text(path, '/')
+    let dir = join_text(parts[0..parts.len() - 1], "/")
+    try {
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write(path, bytes)?
+    } catch { e => { fail io_error(e, path) } }
+}
