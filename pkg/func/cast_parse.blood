@@ -1,0 +1,284 @@
+/// Casts from text.
+namespace func
+
+/// Text to any type but decimals, which are in `cast_decimal.blood`.
+fn cast_from_text(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    if to.is_text() || to is .Binary | .LargeBinary | .BinaryView { return relabel(c.clone(), to) }
+    let .Bytes(b) = c.data else { fail cast_unsupported(c.data_type, to) }
+    let n: u64 = c.len
+    if is_integer(to) { return text_to_integer(c, b, to, safe)? }
+    let bad: col.Bits = col.Bits.filled(n, false)
+    match to {
+        .Boolean => {
+            let bits: col.Bits = col.Bits.filled(n, false)
+            for i in 0..n {
+                if !bit_valid(c.nulls, i) { continue }
+                match parse_bool(b.row(i)) {
+                    .Some(x) => bits.set(i, x)
+                    .None => bad.set(i, true)
+                }
+            }
+            let set: Settled = settle(c.nulls, bad, safe)
+            if set.row is .Some(i) {
+                fail cast_error("Cannot cast value '${std.text.trim(std.text.ascii_lower_str(b.text(i)))}' to value of Boolean type")
+            }
+            bool_column(move set.nulls, move bits)
+        }
+        .Float16 | .Float32 | .Float64 => {
+            let single: bool = !(to is .Float64)
+            let v: Vec<f64> = Vec.filled(n, 0.0)
+            for i in 0..n {
+                if !bit_valid(c.nulls, i) { continue }
+                let r: Option<f64> = if single {
+                    match parse_f32_text(b.row(i)) { .Some(x) => .Some(x.to_f64()), .None => .None }
+                } else { parse_f64_text(b.row(i)) }
+                if r is .Some(x) { v[i] = x } else { bad.set(i, true) }
+            }
+            let nulls: Option<col.Bits> = parsed_nulls(c, b, bad, to, safe)?
+            floats_to(v, nulls, to, safe, single)?
+        }
+        .Date32 => {
+            let v: Vec<i32> = Vec.filled(n, 0)
+            for i in 0..n {
+                if !bit_valid(c.nulls, i) { continue }
+                if cal.parse_date32(col.text_of(b.row(i))) is .Some(x) { v[i] = x } else { bad.set(i, true) }
+            }
+            let nulls: Option<col.Bits> = parsed_nulls(c, b, bad, to, safe)?
+            col.Column.new(.Date32, move nulls, .I32(move v))
+        }
+        .Date64 | .Time32 { .. } | .Time64 { .. } => {
+            let per_sec: i64 = match to { .Time32 { unit } => units_per_second(unit), .Time64 { unit } => units_per_second(unit), _ => 0 }
+            let v: Vec<i64> = Vec.filled(n, 0)
+            for i in 0..n {
+                if !bit_valid(c.nulls, i) { continue }
+                let t: str = col.text_of(b.row(i))
+                let r: Option<i64> = if per_sec == 0 { cal.parse_date64(t) } else { cal.parse_time(t, per_sec) }
+                if r is .Some(x) { v[i] = x } else { bad.set(i, true) }
+            }
+            let nulls: Option<col.Bits> = parsed_nulls(c, b, bad, to, safe)?
+            let data: col.ColumnData = if to is .Time32 { .. } { .I32(map1(v, 0i32) { x => x.to_i32() }) } else { .I64(move v) }
+            col.Column.new(to.clone(), move nulls, move data)
+        }
+        .Timestamp { unit, tz } => text_to_timestamp(c, b, unit, tz, to, safe)?
+        .Duration { unit } => {
+            let v: Vec<i64> = Vec.filled(n, 0)
+            for i in 0..n {
+                if !bit_valid(c.nulls, i) { continue }
+                let r = try parse_duration(b.row(i), unit, to)
+                match r {
+                    .Ok(x) => v[i] = x
+                    .Err(e) => {
+                        if !safe { fail e.clone() }
+                        bad.set(i, true)
+                    }
+                }
+            }
+            { let nulls: Option<col.Bits> = settle(c.nulls, bad, true).nulls
+            col.Column.new(to.clone(), move nulls, .I64(move v)) }
+        }
+        .Interval { unit } => text_to_interval(c, b, unit, to, safe)?
+        _ => fail cast_unsupported(c.data_type, to)
+    }
+}
+
+/// The nulls after parsing, or arrow-rs's error for the first text that is not a value.
+fn parsed_nulls(c: col.Column, b: col.BytesData, bad: col.Bits, to: col.DataType, safe: bool) -> Option<col.Bits> fails { expr.SqlError } {
+    if !bad.any() { return c.nulls.clone() }
+    let set: Settled = settle(c.nulls, bad, safe)
+    if set.row is .Some(i) { fail not_a_value(b.row(i), to) }
+    move set.nulls
+}
+
+fn not_a_value(t: [u8], to: col.DataType) -> expr.SqlError {
+    cast_error("Cannot cast string '${col.text_of(t)}' to value of $to type")
+}
+
+/// The white space that Rust's `trim_ascii` removes.
+@inline
+fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13 && c != 11) }
+
+/// `b` without white space at the ends, as positions.
+@inline
+pub fn trim_range(b: [u8]) -> (u64, u64) {
+    let from: u64 = 0
+    let to: u64 = b.len()
+    while from < to && is_space(b[from]) { from += 1 }
+    while to > from && is_space(b[to - 1]) { to -= 1 }
+    (from, to)
+}
+
+/// A whole number in decimal digits with an optional sign, as its sign and size. White space around it is
+/// fine. `.None` for anything else and for more than 64 bits.
+@inline
+@overflow(wrap)
+pub fn parse_whole(b: [u8]) -> Option<(bool, u64)> {
+    let (from, to): (u64, u64) = (0, b.len())
+    if to > 0 && (is_space(b[0]) || is_space(b[to - 1])) {
+        let (x, y): (u64, u64) = trim_range(b)
+        from = x
+        to = y
+    }
+    if from == to { return .None }
+    let neg: bool = b[from] == '-'
+    if neg || b[from] == '+' { from += 1 }
+    if from == to { return .None }
+    let v: u64 = 0
+    if to - from <= 18 {
+        for i in from..to {
+            let d: u8 = b[i] - 48
+            if d > 9 { return .None }
+            v = v * 10 + d.to_u64()
+        }
+        return .Some((neg, v))
+    }
+    for i in from..to {
+        let d: u8 = b[i] - 48
+        if d > 9 { return .None }
+        if v > 1844674407370955161 || (v == 1844674407370955161 && d > 5) { return .None }
+        v = v * 10 + d.to_u64()
+    }
+    .Some((neg, v))
+}
+
+fn text_to_integer(c: col.Column, b: col.BytesData, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let n: u64 = c.len
+    let bad: col.Bits = col.Bits.filled(n, false)
+    let (lo, hi): (i64, i64) = int_bounds(to)
+    let most: u64 = if to is .UInt64 { std.u64.MAX } else { hi.to_u64() }
+    let least: u64 = lo.unsigned_abs()
+    let v: Vec<i64> = Vec.filled(n, 0)
+    for i in 0..n {
+        if !bit_valid(c.nulls, i) { continue }
+        let ok: bool = false
+        if parse_whole(b.row(i)) is .Some((neg, x)) {
+            ok = x <= (if neg { least } else { most })
+            if ok { v[i] = if neg { 0i64.wrapping_sub(x.to_i64()) } else { x.to_i64() } }
+        }
+        if !ok { bad.set(i, true) }
+    }
+    let nulls: Option<col.Bits> = parsed_nulls(c, b, bad, to, safe)?
+    if to is .UInt64 { return col.Column.new(.UInt64, move nulls, .U64(map1(v, 0u64) { x => x.to_u64() })) }
+    if to is .Int64 { return col.Column.new(.Int64, move nulls, .I64(move v)) }
+    ints_to(v, nulls, to, safe, .Number)?
+}
+
+/// `true` and `false` by the names that arrow-rs knows, in any case.
+pub fn parse_bool(b: [u8]) -> Option<bool> {
+    let (from, to): (u64, u64) = trim_range(b)
+    if to - from > 5 || to == from { return .None }
+    match std.text.ascii_lower_str(col.text_of(b[from..to])) {
+        "t" | "tr" | "tru" | "true" | "y" | "ye" | "yes" | "on" | "1" => .Some(true)
+        "f" | "fa" | "fal" | "fals" | "false" | "n" | "no" | "of" | "off" | "0" => .Some(false)
+        _ => .None
+    }
+}
+
+/// An `f64` in the forms that arrow-rs reads: decimal digits with an optional exponent, `NaN`, `inf`, `infinity`.
+pub fn parse_f64_text(b: [u8]) -> Option<f64> {
+    if (try std.num.parse_f64_bytes(b)) is .Ok(x) { return .Some(x) }
+    let (from, to): (u64, u64) = float_range(b)
+    (try std.num.parse_f64_bytes(b[from..to])).ok()
+}
+
+/// An `f32` likewise, rounded once.
+pub fn parse_f32_text(b: [u8]) -> Option<f32> {
+    if (try std.num.parse_f32_bytes(b)) is .Ok(x) { return .Some(x) }
+    let (from, to): (u64, u64) = float_range(b)
+    (try std.num.parse_f32_bytes(b[from..to])).ok()
+}
+
+/// arrow-rs drops white space only from an end without a digit, which comes to the same.
+fn float_range(b: [u8]) -> (u64, u64) { trim_range(b) }
+
+fn text_to_timestamp(c: col.Column, b: col.BytesData, unit: col.TimeUnit, tz: Option<str>, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let per_sec: i64 = units_per_second(unit)
+    let parser: cal.TimestampParser = cal.TimestampParser.new(parse_zone(tz)?)
+    let v: Vec<i64> = Vec.filled(c.len, 0)
+    let bad: col.Bits = col.Bits.filled(c.len, false)
+    for i in 0..c.len {
+        if !bit_valid(c.nulls, i) { continue }
+        let r = try parser.parse(col.text_of(b.row(i)))
+        match r {
+            .Ok(t) => {
+                match t.ticks(per_sec) {
+                    .Some(x) => v[i] = x
+                    .None => {
+                        if !safe { fail timestamp_overflow(t, unit) }
+                        bad.set(i, true)
+                    }
+                }
+            }
+            .Err(e) => {
+                if !safe { fail cal_error(e) }
+                bad.set(i, true)
+            }
+        }
+    }
+    let nulls: Option<col.Bits> = if bad.any() { settle(c.nulls, bad, true).nulls } else { c.nulls.clone() }
+    col.Column.new(to.clone(), move nulls, .I64(move v))
+}
+
+fn timestamp_overflow(t: cal.DateTime, unit: col.TimeUnit) -> expr.SqlError {
+    let s = std.bytes.Bytes.new()
+    cal.push_datetime(mut s, t)
+    let text: str = std.text.replace(col.text_of(s.view_of()), "T", " ")
+    if unit is .Nanosecond { return cast_error("Overflow converting $text to Nanosecond. ${cal.ERR_NANOS_RANGE}") }
+    cast_error("Overflow converting $text to ${expr.unit_name(unit)}")
+}
+
+/// A number of units, or an interval without months.
+fn parse_duration(b: [u8], unit: col.TimeUnit, to: col.DataType) -> i64 fails { expr.SqlError } {
+    if parse_whole(b) is .Some((neg, x)) {
+        if x <= (if neg { 9223372036854775808 } else { 9223372036854775807 }) {
+            return if neg { 0i64.wrapping_sub(x.to_i64()) } else { x.to_i64() }
+        }
+    }
+    let default_unit: cal.IntervalUnit = match unit {
+        .Second => .Second
+        .Millisecond => .Millisecond
+        .Microsecond => .Microsecond
+        .Nanosecond => .Nanosecond
+    }
+    let options = cal.IntervalOptions { default_unit, whole_calendar_units: true }
+    let v: cal.Interval = cal.parse_interval(col.text_of(b), options) catch { _ => fail not_a_value(b, to) }
+    if v.months != 0 { fail compute_error("Cannot convert interval containing non-zero months to duration") }
+    let day: i64 = cal.SECS_PER_DAY * cal.NANOS_PER_SEC
+    let total: col.I128 = col.I128.mul_i64(day, v.days.to_i64()).wrapping_add(col.I128.from_i64(v.nanos))
+    let units: col.I128 = total.checked_div(col.I128.from_i64(cal.NANOS_PER_SEC / units_per_second(unit))) ?? col.I128.ZERO
+    match units.to_i64() {
+        .Some(x) => x
+        .None => fail not_a_value(b, to)
+    }
+}
+
+fn text_to_interval(c: col.Column, b: col.BytesData, unit: col.IntervalUnit, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let n: u64 = c.len
+    let bad: col.Bits = col.Bits.filled(n, false)
+    let months: Vec<i32> = Vec.filled(if unit is .YearMonth { n } else { 0 }, 0)
+    let days: Vec<col.DayTime> = Vec.filled(if unit is .DayTime { n } else { 0 }, col.DayTime { days: 0, millis: 0 })
+    let full: Vec<col.MonthDayNano> = Vec.filled(if unit is .MonthDayNano { n } else { 0 }, col.MonthDayNano { months: 0, days: 0, nanos: 0 })
+    for i in 0..n {
+        if !bit_valid(c.nulls, i) { continue }
+        let t: str = col.text_of(b.row(i))
+        let r = try {
+            match unit {
+                .YearMonth => months[i] = cal.parse_year_month(t)?
+                .DayTime => {
+                    let (d, ms) = cal.parse_day_time(t)?
+                    days[i] = col.DayTime { days: d, millis: ms }
+                }
+                .MonthDayNano => {
+                    let v: cal.Interval = cal.parse_interval(t, cal.IntervalOptions {})?
+                    full[i] = col.MonthDayNano { months: v.months, days: v.days, nanos: v.nanos }
+                }
+            }
+        }
+        if r is .Err(e) {
+            if !safe { fail cal_error(e) }
+            bad.set(i, true)
+        }
+    }
+    let nulls: Option<col.Bits> = if bad.any() { settle(c.nulls, bad, true).nulls } else { c.nulls.clone() }
+    let data: col.ColumnData = match unit { .YearMonth => .I32(move months), .DayTime => .DayTime(move days), .MonthDayNano => .MonthDayNano(move full) }
+    col.Column.new(to.clone(), move nulls, move data)
+}

@@ -1,0 +1,448 @@
+/// Casts to, from and between decimals, with arrow-rs's rounding: half away from zero when digits are
+/// dropped, but toward zero when the target is an integer.
+///
+/// The fast loops assume that every value fits and set a flag if one does not. The slow parts, which decide
+/// which error to report, work in 256 bits.
+namespace func
+
+/// Whether `v` fits the integer that the decimal type `t` is stored in.
+fn fits_storage(v: col.I256, t: col.DataType) -> bool {
+    match t {
+        .Decimal32 { .. } => match v.to_i64() { .Some(x) => x == x.to_i32().to_i64(), .None => false }
+        .Decimal64 { .. } => v.to_i64().is_some()
+        .Decimal128 { .. } => v.fits_i128()
+        _ => true
+    }
+}
+
+/// Decimal text of an unscaled value.
+fn decimal_text(v: col.I256, scale: i8) -> str {
+    let b = std.bytes.Bytes.new()
+    v.push_decimal(mut b, scale)
+    col.text_of(b.view_of())
+}
+
+/// arrow-rs's `validate_decimal_precision` error.
+fn precision_error(v: col.I256, to: col.DataType) -> expr.SqlError {
+    let (p, s): (u8, i8) = decimal_parts(to) ?? (0, 0)
+    let bits: u64 = expr.decimal_bits(to)
+    let most: col.I256 = col.I256.pow10(p.to_u64()).wrapping_sub(col.I256.from_i64(1))
+    if v.is_negative() {
+        return invalid_argument("${decimal_text(v, s)} is too small to store in a Decimal$bits of precision $p. Min is ${decimal_text(most.wrapping_neg(), s)}")
+    }
+    invalid_argument("${decimal_text(v, s)} is too large to store in a Decimal$bits of precision $p. Max is ${decimal_text(most, s)}")
+}
+
+fn overflowing_on(value: str, to: col.DataType) -> expr.SqlError { cast_error("Cannot cast to $to. Overflowing on $value") }
+
+/// Put wide values into the storage of `to`. Values that do not fit are cut off.
+fn store_decimals(v: [col.I256], to: col.DataType) -> col.ColumnData {
+    match to {
+        .Decimal32 { .. } => .I32(map1(v, 0i32) { x => x.w0.to_i32() })
+        .Decimal64 { .. } => .I64(map1(v, 0i64) { x => x.w0.to_i64() })
+        .Decimal128 { .. } => .I128(map1(v, col.I128.ZERO) { x => col.I128 { lo: x.w0, hi: x.w1.to_i64() } })
+        _ => .I256(col.copy_vec(v))
+    }
+}
+
+/// The unscaled values of a decimal column in 256 bits.
+fn wide_decimals(c: col.Column) -> Vec<col.I256> {
+    match c.data {
+        .I32(v) => map1(v, col.I256.ZERO) { x => col.I256.from_i64(x.to_i64()) }
+        .I64(v) => map1(v, col.I256.ZERO) { x => col.I256.from_i64(x) }
+        .I128(v) => map1(v, col.I256.ZERO) { x => col.I256.from_i128(x) }
+        .I256(v) => v.clone()
+        _ => []
+    }
+}
+
+/// From a number or text to a decimal.
+fn cast_to_decimal(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    check_decimal(to)?
+    if is_integer(c.data_type) {
+        if c.data is .U64(v) {
+            let any: bool = false
+            for x in v { if x > std.i64.MAX.to_u64() { any = true } }
+            if any { return wide_to_decimal(map1(v, col.I256.ZERO) { x => col.I256.from_u64(x) }, c.nulls, to, safe)? }
+        }
+        let wide: col.Column = cast_number(c, .Int64, false)?
+        let .I64(xs) = wide.data else { fail cast_unsupported(c.data_type, to) }
+        return ints_to_decimal(xs, c.nulls, to, safe)?
+    }
+    if is_float(c.data_type) {
+        let wide: col.Column = cast_number(c, .Float64, false)?
+        let .F64(xs) = wide.data else { fail cast_unsupported(c.data_type, to) }
+        return floats_to_decimal(xs, c.nulls, to, safe, !(c.data_type is .Float64))?
+    }
+    if c.data_type.is_text() { return text_to_decimal(c, to, safe)? }
+    fail cast_unsupported(c.data_type, to)
+}
+
+fn ints_to_decimal(xs: [i64], nulls: Option<col.Bits>, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let (p, s): (u8, i8) = decimal_parts(to) ?? (0, 0)
+    // A value fits when it has at most this many digits.
+    let digits: u64 = (p.to_i64() - s.to_i64()).to_u64()
+    if digits < 19 {
+        let most: i64 = col.pow10_i64(digits) - 1
+        if any_outside(xs, -most, most) {
+            return wide_to_decimal(map1(xs, col.I256.ZERO) { x => col.I256.from_i64(x) }, nulls, to, safe)?
+        }
+    }
+    let data: col.ColumnData = if s >= 0 && s <= 18 {
+        let k: i64 = col.pow10_i64(s.to_u64())
+        match to {
+            .Decimal32 { .. } => .I32(map1(xs, 0i32) { x => x.wrapping_mul(k).to_i32() })
+            .Decimal64 { .. } => .I64(map1(xs, 0i64) { x => x.wrapping_mul(k) })
+            .Decimal128 { .. } => .I128(if p <= 18 {
+                map1(xs, col.I128.ZERO) { x => col.I128.from_i64(x.wrapping_mul(k)) }
+            } else {
+                map1(xs, col.I128.ZERO) { x => col.I128.mul_i64(x, k) }
+            })
+            _ => .I256(map1(xs, col.I256.ZERO) { x => col.I256.from_i128(col.I128.mul_i64(x, k)) })
+        }
+    } else {
+        let wide: Vec<col.I256> = [scaled_integer(col.I256.from_i64(x), s) for x in xs]
+        store_decimals(wide, to)
+    }
+    col.Column.new(to.clone(), nulls.clone(), move data)
+}
+
+/// `x * 10^s`, rounded toward zero.
+fn scaled_integer(x: col.I256, s: i8) -> col.I256 {
+    if s >= 0 { return x.overflowing_mul(col.I256.pow10(s.to_u64())).0 }
+    let k: u64 = (0 - s.to_i64()).to_u64()
+    if k > 76 { return col.I256.ZERO }
+    x.checked_div(col.I256.pow10(k)) ?? col.I256.ZERO
+}
+
+/// Integers to a decimal type when some may not fit.
+fn wide_to_decimal(xs: [col.I256], nulls: Option<col.Bits>, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let (p, s): (u8, i8) = decimal_parts(to) ?? (0, 0)
+    let out: Vec<col.I256> = [scaled_integer(x, s) for x in xs]
+    let set: Settled = settle(nulls, col.pack(xs.len()) { i => !out[i].fits_precision(p) }, safe)
+    if set.row is .Some(i) {
+        let before: col.I256 = if s < 0 { out[i].clone() } else { xs[i].clone() }
+        if !fits_storage(before, to) { fail overflowing_on("${xs[i]}", to) }
+        if !fits_storage(out[i], to) { fail overflow_error("Overflow happened on: ${xs[i]} * ${col.I256.pow10(s.to_u64())}") }
+        fail precision_error(out[i], to)
+    }
+    col.Column.new(to.clone(), move set.nulls, store_decimals(out, to))
+}
+
+/// 10^s as a float.
+fn float_pow10(s: i8) -> f64 {
+    let k: u64 = s.to_i64().unsigned_abs()
+    let x: f64 = if k <= 18 { col.pow10_i64(k).to_f64() } else { col.I256.pow10(std.num.min(k, 76)).to_f64() }
+    if s < 0 { 1.0 / x } else { x }
+}
+
+/// `x` rounded half away from zero.
+@inline(always)
+fn round_away(x: f64) -> f64 {
+    let t: f64 = std.f64.trunc(x)
+    if std.f64.abs(x - t) >= 0.5 { t + std.f64.copysign(1.0, x) } else { t }
+}
+
+fn floats_to_decimal(xs: [f64], nulls: Option<col.Bits>, to: col.DataType, safe: bool, single: bool) -> col.Column fails { expr.SqlError } {
+    let (p, s): (u8, i8) = decimal_parts(to) ?? (0, 0)
+    let k: f64 = float_pow10(s)
+    let n: u64 = xs.len()
+    let scaled: Vec<f64> = map1(xs, 0.0f64) { x => round_away(k * x) }
+    let out: Option<col.Bits> = nulls.clone()
+    if p <= 18 {
+        let limit: f64 = col.pow10_i64(p.to_u64()).to_f64()
+        let any: bool = false
+        for x in scaled { if !(std.f64.abs(x) < limit) { any = true } }
+        if any {
+            let set: Settled = settle(nulls, col.pack(n) { i => !(std.f64.abs(scaled[i]) < limit) }, safe)
+            if set.row is .Some(i) { fail float_decimal_error(xs[i], scaled[i], to, single) }
+            out = move set.nulls
+        }
+        let whole: Vec<i64> = map1(scaled, 0i64) { x => if std.f64.abs(x) < limit { x.to_i64() } else { 0 } }
+        let data: col.ColumnData = match to {
+            .Decimal32 { .. } => .I32(map1(whole, 0i32) { x => x.to_i32() })
+            .Decimal64 { .. } => .I64(move whole)
+            .Decimal128 { .. } => .I128(map1(whole, col.I128.ZERO) { x => col.I128.from_i64(x) })
+            _ => .I256(map1(whole, col.I256.ZERO) { x => col.I256.from_i64(x) })
+        }
+        return col.Column.new(to.clone(), move out, move data)
+    }
+    let wide: Vec<col.I256> = Vec.filled(n, col.I256.ZERO)
+    let bad: col.Bits = col.Bits.filled(n, false)
+    for i in 0..n {
+        let v: Option<col.I256> = col.I256.from_f64(scaled[i])
+        if v is .Some(x) && x.fits_precision(p) { wide[i] = x } else { bad.set(i, true) }
+    }
+    if bad.any() {
+        let set: Settled = settle(nulls, bad, safe)
+        if set.row is .Some(i) { fail float_decimal_error(xs[i], scaled[i], to, single) }
+        out = move set.nulls
+    }
+    col.Column.new(to.clone(), move out, store_decimals(wide, to))
+}
+
+fn float_decimal_error(x: f64, scaled: f64, to: col.DataType, single: bool) -> expr.SqlError {
+    if col.I256.from_f64(scaled) is .Some(v) { if fits_storage(v, to) { return precision_error(v, to) } }
+    overflowing_on(float_debug(x, single), to)
+}
+
+fn text_to_decimal(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let .Bytes(b) = c.data else { fail cast_unsupported(c.data_type, to) }
+    let (p, s): (u8, i8) = decimal_parts(to) ?? (0, 0)
+    let out: Option<col.Bits> = c.nulls.clone()
+    let bad: col.Bits = col.Bits.filled(c.len, false)
+    let any: bool = false
+    // Up to 18 digits: keep the values in 64 bits.
+    let small: Vec<i64> = []
+    let wide: Vec<col.I256> = []
+    let narrow: bool = p <= 18
+    if narrow { small = Vec.filled(c.len, 0) } else { wide = Vec.filled(c.len, col.I256.ZERO) }
+    for i in 0..c.len {
+        if !bit_valid(c.nulls, i) { continue }
+        let t: [u8] = b.row(i)
+        if short_decimal(t, s) is .Some(v) {
+            if narrow {
+                if v.unsigned_abs() < col.pow10_i64(p.to_u64()).to_u64() { small[i] = v; continue }
+            } else {
+                wide[i] = col.I256.from_i64(v)
+                continue
+            }
+        }
+        let r = try col.parse_decimal(t, p, s)
+        match r {
+            .Ok(v) => if narrow { small[i] = v.w0.to_i64() } else { wide[i] = v }
+            .Err(e) => {
+                if !safe {
+                    let reason: str = if e is .Overflow { "value does not fit" } else { "invalid decimal format" }
+                    fail cast_error("Cannot cast string '${col.text_of(t)}' to value of $to type: $reason")
+                }
+                bad.set(i, true)
+                any = true
+            }
+        }
+    }
+    if any { out = settle(c.nulls, bad, true).nulls }
+    let data: col.ColumnData = if narrow {
+        match to {
+            .Decimal32 { .. } => .I32(map1(small, 0i32) { x => x.to_i32() })
+            .Decimal64 { .. } => .I64(move small)
+            .Decimal128 { .. } => .I128(map1(small, col.I128.ZERO) { x => col.I128.from_i64(x) })
+            _ => .I256(map1(small, col.I256.ZERO) { x => col.I256.from_i64(x) })
+        }
+    } else { store_decimals(wide, to) }
+    col.Column.new(to.clone(), move out, move data)
+}
+
+/// Parse a plain `[-]digits[.digits]` of at most 17 digits whose fraction is not longer than `scale`. `.None`
+/// for anything else, right or wrong.
+@inline
+@overflow(wrap)
+fn short_decimal(t: [u8], scale: i8) -> Option<i64> {
+    let n: u64 = t.len()
+    let i: u64 = 0
+    if n > 0 && t[0] == '-' { i = 1 }
+    if n == i || n - i > 17 || scale < 0 { return .None }
+    let v: i64 = 0
+    let point: u64 = n
+    for k in i..n {
+        let d: u8 = t[k] - 48
+        if d > 9 {
+            if t[k] != '.' || point != n { return .None }
+            point = k
+        } else {
+            v = v * 10 + d.to_i64()
+        }
+    }
+    let fraction: u64 = if point == n { 0 } else { n - point - 1 }
+    if fraction > scale.to_u64() || n - i == n - point && point != n { return .None }
+    let missing: u64 = scale.to_u64() - fraction
+    if missing > 18 || (n - i) + missing > 18 { return .None }
+    v *= col.pow10_i64(missing)
+    .Some(if t[0] == '-' { 0 - v } else { v })
+}
+
+/// From a decimal to anything that is not a time type.
+fn cast_from_decimal(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let (p, s): (u8, i8) = decimal_parts(c.data_type) ?? (0, 0)
+    if is_decimal(to) { return rescale(c, p, s, to, safe)? }
+    if to.is_text() { return cast_to_text(c, to, safe)? }
+    if is_float(to) {
+        let xs: Vec<f64> = match c.data {
+            .I32(v) => [decimal_to_float(v[i].to_f64(), v[i].to_i64(), .None, s) for i in 0..c.len]
+            .I64(v) => [decimal_to_float(v[i].to_f64(), v[i], .None, s) for i in 0..c.len]
+            .I128(v) => [if v[i].fits_i64() { decimal_to_float(v[i].lo.to_i64().to_f64(), v[i].lo.to_i64(), .None, s) } else {
+                decimal_to_float(v[i].to_f64(), 0, .Some(col.I256.from_i128(v[i])), s) } for i in 0..c.len]
+            .I256(v) => [decimal_to_float(v[i].to_f64(), 0, .Some(v[i]), s) for i in 0..c.len]
+            _ => []
+        }
+        if to is .Float32 { return col.Column.new(.Float32, c.nulls.clone(), .F32(decimals_to_f32(c, xs, s))) }
+        return floats_to(xs, c.nulls, to, safe, false)?
+    }
+    if !is_integer(to) { fail cast_unsupported(c.data_type, to) }
+    if s >= 0 && s <= 18 {
+        // Values that fit 64 bits, which most do.
+        let k: i64 = col.pow10_i64(s.to_u64())
+        match c.data {
+            .I32(v) => return ints_to(map1(v, 0i64) { x => x.to_i64() / k }, c.nulls, to, safe, .Decimal)?
+            .I64(v) => return ints_to(map1(v, 0i64) { x => x / k }, c.nulls, to, safe, .Decimal)?
+            .I128(v) => {
+                let all: bool = true
+                for x in v { if !x.fits_i64() { all = false } }
+                if all { return ints_to(map1(v, 0i64) { x => x.lo.to_i64() / k }, c.nulls, to, safe, .Decimal)? }
+            }
+            _ => {}
+        }
+    }
+    let wide: Vec<col.I256> = wide_decimals(c)
+    let k: col.I256 = col.I256.pow10(s.to_i64().unsigned_abs())
+    let lo: i64 = int_bounds(to).0
+    let hi: col.I256 = if to is .UInt64 { col.I256.from_u64(std.u64.MAX) } else { col.I256.from_i64(int_bounds(to).1) }
+    let whole: Vec<col.I256> = [if s < 0 { x.overflowing_mul(k).0 } else { x.checked_div(k) ?? col.I256.ZERO } for x in wide]
+    let low: col.I256 = col.I256.from_i64(lo)
+    let set: Settled = settle(c.nulls, col.pack(c.len) { i => whole[i] < low || whole[i] > hi }, safe)
+    if set.row is .Some(i) {
+        if s < 0 && !fits_storage(whole[i], c.data_type) { fail overflow_error("Overflow happened on: ${wide[i]} * $k") }
+        fail out_of_range(.Decimal, "${whole[i]}", to)
+    }
+    if to is .UInt64 { return col.Column.new(.UInt64, move set.nulls, .U64(map1(whole, 0u64) { x => x.w0 })) }
+    let cut: Vec<i64> = map1(whole, 0i64) { x => if x < low || x > hi { 0 } else { x.w0.to_i64() } }
+    ints_to(cut, set.nulls, to, safe, .Decimal)?
+}
+
+/// The float nearest to `v * 10^-s`. `x` is `v` as a float, `small` is `v` if it fits 64 bits and `big` if not.
+@inline
+fn decimal_to_float(x: f64, small: i64, big: Option<col.I256>, s: i8) -> f64 {
+    // Both operands are exact here, so this rounds once.
+    if s >= 0 && s <= 22 && std.f64.abs(x) < 9007199254740992.0 { return x / float_pow10(s) }
+    if s < 0 && s >= -22 && std.f64.abs(x) < 9007199254740992.0 { return x * float_pow10((0 - s.to_i64()).to_i8()) }
+    std.num.parse_f64(decimal_text(big ?? col.I256.from_i64(small), s)) ?? x
+}
+
+/// To `Float32` with one rounding.
+fn decimals_to_f32(c: col.Column, doubles: [f64], s: i8) -> Vec<f32> {
+    let wide: Vec<col.I256> = wide_decimals(c)
+    let out: Vec<f32> = Vec.filled(c.len, 0.0f32)
+    for i in 0..c.len {
+        let v: f64 = wide[i].to_f64()
+        out[i] = if s >= -10 && s <= 10 && std.f64.abs(v) < 16777216.0 {
+            if s >= 0 { v.to_f32() / float_pow10(s).to_f32() } else { v.to_f32() * float_pow10((0 - s.to_i64()).to_i8()).to_f32() }
+        } else {
+            std.num.parse_f32(decimal_text(wide[i], s)) ?? doubles[i].to_f32()
+        }
+    }
+    out
+}
+
+/// From one decimal type to another.
+fn rescale(c: col.Column, p: u8, s: i8, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let (q, t): (u8, i8) = decimal_parts(to) ?? (0, 0)
+    check_decimal(to)?
+    let same: bool = expr.decimal_bits(c.data_type) == expr.decimal_bits(to)
+    if same && s == t && p <= q { return relabel(c.clone(), to) }
+    if t >= s {
+        let up: u64 = (t.to_i64() - s.to_i64()).to_u64()
+        if up > decimal_max_precision(to).to_u64() { fail cast_error("Cannot cast to $to. Value overflows for output scale") }
+        // Whether the new type has room for every value of the old one.
+        let sure: bool = p.to_u64() + up <= q.to_u64()
+        if same {
+            let done: Option<col.ColumnData> = match c.data {
+                .I32(v) => match move scale_up(v, up, q, sure, 0i32) { .Some(x) => .Some(.I32(move x)), .None => .None }
+                .I64(v) => match move scale_up(v, up, q, sure, 0i64) { .Some(x) => .Some(.I64(move x)), .None => .None }
+                .I128(v) => match move scale_up(v, up, q, sure, col.I128.ZERO) { .Some(x) => .Some(.I128(move x)), .None => .None }
+                .I256(v) => match move scale_up(v, up, q, sure, col.I256.ZERO) { .Some(x) => .Some(.I256(move x)), .None => .None }
+                _ => .None
+            }
+            match move done {
+                .Some(data) => return col.Column.new(to.clone(), c.nulls.clone(), move data)
+                .None => {}
+            }
+        }
+        let k: col.I256 = col.I256.pow10(up)
+        let wide: Vec<col.I256> = wide_decimals(c)
+        let out: Vec<col.I256> = Vec.filled(c.len, col.I256.ZERO)
+        let bad: col.Bits = col.Bits.filled(c.len, false)
+        for i in 0..c.len {
+            let (r, over) = wide[i].overflowing_mul(k)
+            out[i] = r
+            if over || !r.fits_precision(q) { bad.set(i, true) }
+        }
+        return finish_rescale(c, wide, out, bad, to, safe)?
+    }
+    let down: u64 = (s.to_i64() - t.to_i64()).to_u64()
+    if down > decimal_max_precision(c.data_type).to_u64() {
+        return col.Column.new(to.clone(), c.nulls.clone(), store_decimals(Vec.filled(c.len, col.I256.ZERO), to))
+    }
+    if same {
+        let sure: bool = p.to_u64() < q.to_u64() + down
+        let done: Option<col.ColumnData> = match c.data {
+            .I32(v) => match move scale_down(v, down, q, sure, 0i32) { .Some(x) => .Some(.I32(move x)), .None => .None }
+            .I64(v) => match move scale_down(v, down, q, sure, 0i64) { .Some(x) => .Some(.I64(move x)), .None => .None }
+            .I128(v) => match move scale_down(v, down, q, sure, col.I128.ZERO) { .Some(x) => .Some(.I128(move x)), .None => .None }
+            .I256(v) => match move scale_down(v, down, q, sure, col.I256.ZERO) { .Some(x) => .Some(.I256(move x)), .None => .None }
+            _ => .None
+        }
+        match move done {
+            .Some(data) => return col.Column.new(to.clone(), c.nulls.clone(), move data)
+            .None => {}
+        }
+    }
+    let wide: Vec<col.I256> = wide_decimals(c)
+    let out: Vec<col.I256> = [round_down_scale(x, down) for x in wide]
+    finish_rescale(c, wide, out, col.pack(c.len) { i => !out[i].fits_precision(q) }, to, safe)?
+}
+
+fn finish_rescale(c: col.Column, wide: [col.I256], out: [col.I256], bad: col.Bits, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let set: Settled = settle(c.nulls, bad, safe)
+    if set.row is .Some(i) {
+        if !fits_storage(out[i], to) { fail overflowing_on("${wide[i]}", to) }
+        fail precision_error(out[i], to)
+    }
+    col.Column.new(to.clone(), move set.nulls, store_decimals(out, to))
+}
+
+/// `v * 10^up`, or `.None` if a value then has more than `q` digits. `sure` if that cannot happen.
+fn scale_up<D: Dec + std.Copy + std.Storable>(v: [D], up: u64, q: u8, sure: bool, zero: D) -> Option<Vec<D>> {
+    let (k, _): (D, bool) = zero.ten_to(up)
+    if sure { return .Some(map1(v, zero) { x => x.times(k).0 }) }
+    let (limit, _): (D, bool) = zero.ten_to(q.to_u64())
+    let low: D = zero.minus(limit).0
+    let out: Vec<D> = Vec.filled(v.len(), zero.clone())
+    let to: [D] = out.slice_mut(0, v.len())
+    let bad: bool = false
+    for i in 0..v.len() {
+        let (r, over) = v[i].times(k)
+        to[i] = r
+        if over || !r.under(limit) || !low.under(r) { bad = true }
+    }
+    if bad { .None } else { .Some(move out) }
+}
+
+/// `v / 10^down` rounded half away from zero, or `.None` if a value then has more than `q` digits.
+fn scale_down<D: Dec + std.Copy + std.Storable>(v: [D], down: u64, q: u8, sure: bool, zero: D) -> Option<Vec<D>> {
+    let (k, _): (D, bool) = zero.ten_to(down)
+    let (half, _, _): (D, D, bool) = k.quot_rem(zero.small(2))
+    let below: D = zero.minus(half).0
+    let one: D = zero.small(1)
+    let (limit, _): (D, bool) = zero.ten_to(q.to_u64())
+    let low: D = zero.minus(limit).0
+    let out: Vec<D> = Vec.filled(v.len(), zero.clone())
+    let to: [D] = out.slice_mut(0, v.len())
+    let bad: bool = false
+    for i in 0..v.len() {
+        let (d, r, _) = v[i].quot_rem(k)
+        let x: D = if !r.under(half) { d.plus(one).0 } else if !below.under(r) { d.minus(one).0 } else { d }
+        to[i] = x
+        if !x.under(limit) || !low.under(x) { bad = true }
+    }
+    if bad && !sure { .None } else { .Some(move out) }
+}
+
+/// `x / 10^down` rounded half away from zero.
+fn round_down_scale(x: col.I256, down: u64) -> col.I256 {
+    let k: col.I256 = col.I256.pow10(down)
+    let half: col.I256 = col.I256.from_i64(5).overflowing_mul(col.I256.pow10(down - 1)).0
+    let (d, r) = x.checked_div_rem(k) ?? (col.I256.ZERO, col.I256.ZERO)
+    if r >= half { return d.wrapping_add(col.I256.from_i64(1)) }
+    if r <= half.wrapping_neg() { return d.wrapping_sub(col.I256.from_i64(1)) }
+    d
+}

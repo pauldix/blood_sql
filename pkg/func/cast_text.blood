@@ -1,0 +1,294 @@
+/// Casts to text: how arrow-rs prints each type.
+namespace func
+
+/// Any column as text.
+fn cast_to_text(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    if is_binary(c.data_type) { return binary_to_text(c, to, safe)? }
+    if c.data_type is .Struct { .. } | .FixedSizeList { .. } | .Map { .. } { fail cast_unsupported(c.data_type, to) }
+    let offsets: Vec<u64> = Vec.filled(c.len + 1, 0)
+    let out = std.bytes.Bytes.with_capacity(c.len * 8)
+    let nulls: Option<col.Bits> = c.nulls.clone()
+    let scale: i8 = (decimal_parts(c.data_type) ?? (0, 0)).1
+    let plain: bool = is_integer(c.data_type)
+    match c.data {
+        .Bool(b) => for i in 0..c.len {
+            if bit_valid(nulls, i) { out.push_str(if b.get(i) { "true" } else { "false" }) }
+            offsets[i + 1] = out.len()
+        }
+        .I32(v) if plain => for i in 0..c.len {
+            if bit_valid(nulls, i) { out.push_i64(v[i].to_i64()) }
+            offsets[i + 1] = out.len()
+        }
+        .I64(v) if plain => for i in 0..c.len {
+            if bit_valid(nulls, i) { out.push_i64(v[i]) }
+            offsets[i + 1] = out.len()
+        }
+        .I128(v) => for i in 0..c.len {
+            if bit_valid(nulls, i) { v[i].push_decimal(mut out, scale) }
+            offsets[i + 1] = out.len()
+        }
+        .F64(v) => for i in 0..c.len {
+            if bit_valid(nulls, i) { push_ryu(mut out, v[i]) }
+            offsets[i + 1] = out.len()
+        }
+        _ => {
+            let w: TextWriter = TextWriter.new(c.data_type)?
+            for i in 0..c.len {
+                if bit_valid(nulls, i) { w.push(mut out, c, i)? }
+                offsets[i + 1] = out.len()
+            }
+        }
+    }
+    col.Column.new(to.clone(), move nulls, .Bytes(col.BytesData { offsets: move offsets, bytes: std.bytes.Bytes.into_vec(move out) }))
+}
+
+/// What printing a value of a type needs besides the value: its time zone, and the writers of its parts.
+pub struct TextWriter {
+    priv zone: Option<cal.Zone>
+    priv parts: Vec<TextWriter>
+    /// What a null inside a list, struct or map prints as.
+    priv null_text: str
+    /// Quote text inside nested values.
+    priv quoted: bool
+}
+
+/// A writer for casts, where nulls inside nested values print as nothing.
+pub fn TextWriter.new(t: col.DataType) -> TextWriter fails { expr.SqlError } { TextWriter.with_options(t, "", false)? }
+
+/// A writer that prints `null_text` for nested nulls, and with `quoted`, nested text in quotes.
+pub fn TextWriter.with_options(t: col.DataType, null_text: str, quoted: bool) -> TextWriter fails { expr.SqlError } {
+    let zone: Option<cal.Zone> = .None
+    let parts: Vec<TextWriter> = []
+    match t {
+        .Timestamp { tz, .. } => { if tz.is_some() { zone = .Some(parse_zone(tz)?) } }
+        .Struct { fields } => for f in fields { parts.push(TextWriter.with_options(f.data_type, null_text, quoted)?) }
+        .Union { fields, .. } => for f in fields { parts.push(TextWriter.with_options(f.field.data_type, null_text, quoted)?) }
+        .Dictionary { value, .. } => parts.push(TextWriter.with_options(value.view(), null_text, quoted)?)
+        .RunEndEncoded { values, .. } => parts.push(TextWriter.with_options(values.view().data_type, null_text, quoted)?)
+        .Map { entries, .. } => parts.push(TextWriter.with_options(entries.view().data_type, null_text, quoted)?)
+        _ => if t.item() is .Some(f) { parts.push(TextWriter.with_options(f.view().data_type, null_text, quoted)?) }
+    }
+    TextWriter { zone: move zone, parts: move parts, null_text: null_text.clone(), quoted }
+}
+
+/// Append row `i` of `c`, a column of the writer's type.
+pub fn TextWriter.push(w: TextWriter, mut out: std.bytes.Bytes, c: col.Column, i: u64) fails { expr.SqlError } {
+    if c.is_null(i) { return out.push_str(w.null_text) }
+    match c.data {
+        .Null => out.push_str(w.null_text)
+        .Bool(b) => out.push_str(if b.get(i) { "true" } else { "false" })
+        .I8(v) => out.push_i64(v[i].to_i64())
+        .I16(v) => out.push_i64(v[i].to_i64())
+        .U8(v) => out.push_u64(v[i].to_u64())
+        .U16(v) => out.push_u64(v[i].to_u64())
+        .U32(v) => out.push_u64(v[i].to_u64())
+        .U64(v) => out.push_u64(v[i])
+        .F16(v) => push_float_text(mut out, v[i].to_f64(), true)
+        .F32(v) => push_ryu_single(mut out, v[i])
+        .F64(v) => push_ryu(mut out, v[i])
+        .I32(v) => push_stored(mut out, c.data_type, v[i].to_i64(), w.zone)?
+        .I64(v) => push_stored(mut out, c.data_type, v[i], w.zone)?
+        .I128(v) => v[i].push_decimal(mut out, (decimal_parts(c.data_type) ?? (0, 0)).1)
+        .I256(v) => v[i].push_decimal(mut out, (decimal_parts(c.data_type) ?? (0, 0)).1)
+        .DayTime(v) => cal.push_day_time(mut out, v[i].days, v[i].millis)
+        .MonthDayNano(v) => cal.push_interval(mut out, cal.Interval { months: v[i].months, days: v[i].days, nanos: v[i].nanos })
+        .Bytes(b) => {
+            if !c.data_type.is_text() {
+                for x in b.row(i) { push_hex_pair(mut out, x) }
+            } else if w.quoted {
+                cal.push_debug(mut out, col.text_of(b.row(i)))
+            } else {
+                out.push_bytes(b.row(i))
+            }
+        }
+        .List(l) => {
+            let items: view col.Column = l.items.view()
+            let (from, to): (u64, u64) = (l.offsets[i], l.offsets[i + 1])
+            if c.data_type is .Map { .. } {
+                let .Struct(kids) = items.data else { return }
+                out.push_byte('{')
+                for k in from..to {
+                    if k > from { out.push_str(", ") }
+                    w.parts[0].parts[0].push(mut out, kids[0], k)?
+                    out.push_str(": ")
+                    w.parts[0].parts[1].push(mut out, kids[1], k)?
+                }
+                out.push_byte('}')
+                return
+            }
+            out.push_byte('[')
+            for k in from..to {
+                if k > from { out.push_str(", ") }
+                w.parts[0].push(mut out, items, k)?
+            }
+            out.push_byte(']')
+        }
+        .Struct(kids) => {
+            let .Struct { fields } = c.data_type else { return }
+            out.push_byte('{')
+            for k in 0..kids.len() {
+                if k > 0 { out.push_str(", ") }
+                out.push_str(fields[k].name)
+                out.push_str(": ")
+                w.parts[k].push(mut out, kids[k], i)?
+            }
+            out.push_byte('}')
+        }
+        .Union(u) => {
+            let .Union { fields, .. } = c.data_type else { return }
+            let k: u64 = c.data_type.union_positions()[u.type_ids[i].to_u64()].to_u64()
+            out.push_byte('{')
+            out.push_str(fields[k].field.name)
+            out.push_byte('=')
+            w.parts[k].push(mut out, u.children[k], u.offsets[i].to_u64())?
+            out.push_byte('}')
+        }
+        .Dict(d) => w.parts[0].push(mut out, d.values.view(), d.keys[i].to_u64())?
+        .Run(r) => w.parts[0].push(mut out, r.values.view(), r.find(i))?
+    }
+}
+
+/// A value stored as an integer: an integer, a decimal, or a date or time.
+fn push_stored(mut out: std.bytes.Bytes, t: col.DataType, v: i64, zone: Option<cal.Zone>) fails { expr.SqlError } {
+    match t {
+        .Date32 => if !cal.push_date32(mut out, v.to_i32()) { fail not_temporal(v, t) }
+        .Date64 => if !cal.push_date64(mut out, v) { fail not_temporal(v, t) }
+        .Time32 { unit } => if !cal.push_time_ticks(mut out, v, units_per_second(unit)) { fail not_temporal(v, t) }
+        .Time64 { unit } => if !cal.push_time_ticks(mut out, v, units_per_second(unit)) { fail not_temporal(v, t) }
+        .Timestamp { unit, .. } => {
+            if !cal.push_timestamp(mut out, v, units_per_second(unit), zone) {
+                fail cast_error("Failed to convert $v to datetime for $t")
+            }
+        }
+        .Duration { unit } => if !cal.push_duration(mut out, v, units_per_second(unit)) { out.push_str("<invalid>") }
+        .Interval { .. } => cal.push_year_month(mut out, v.to_i32())
+        .Decimal32 { scale, .. } => col.push_decimal_i64(mut out, v, scale)
+        .Decimal64 { scale, .. } => col.push_decimal_i64(mut out, v, scale)
+        _ => out.push_i64(v)
+    }
+}
+
+fn not_temporal(v: i64, t: col.DataType) -> expr.SqlError { cast_error("Failed to convert $v to temporal for $t") }
+
+/// Two lower-case hexadecimal digits.
+@inline
+pub fn push_hex_pair(mut out: std.bytes.Bytes, x: u8) {
+    let (h, l): (u8, u8) = (x >> 4, x & 15)
+    out.push_byte(if h < 10 { 48 + h } else { 87 + h })
+    out.push_byte(if l < 10 { 48 + l } else { 87 + l })
+}
+
+/// An `f64` as Rust's `ryu` crate prints it, which casts to text use: `1.0`, `0.001`, `1e16`, `1.5e-7`.
+pub fn push_ryu(mut out: std.bytes.Bytes, x: f64) {
+    let a: f64 = std.f64.abs(x)
+    // The text of `"$x"` differs only here.
+    if a < 1e-4 && a >= 1e-5 { return push_float_text(mut out, x, false) }
+    out.push_str("$x")
+}
+
+/// An `f32` as `ryu` prints it. It switches to exponents at 1e13 and below 1e-6.
+pub fn push_ryu_single(mut out: std.bytes.Bytes, x: f32) {
+    let a: f32 = std.f32.abs(x)
+    if a < 1e-4f32 && a >= 1e-6f32 { return push_float_text(mut out, x.to_f64(), true) }
+    if a >= 1e13f32 && a < 1e16f32 {
+        // Digits without exponent and with a zero fraction, or 1.234e13.
+        let s: str = ""
+        expr.push_float(a.to_f64(), true, mut s)
+        if x < 0.0f32 { out.push_byte('-') }
+        let n: u64 = s.len()
+        while n > 1 && s.byte(n - 1) == '0' { n -= 1 }
+        out.push_byte(s.byte(0))
+        if n > 1 {
+            out.push_byte('.')
+            out.push_str(s[1..n])
+        }
+        out.push_byte('e')
+        return out.push_u64(s.len() - 1)
+    }
+    out.push_str("$x")
+}
+
+/// Rust's `{}` of a float: never an exponent.
+pub fn push_float_text(mut out: std.bytes.Bytes, x: f64, single: bool) {
+    let s: str = ""
+    expr.push_float(x, single, mut s)
+    out.push_str(s)
+}
+
+/// Binary to text: it must be UTF-8.
+fn binary_to_text(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    if c.data_type is .FixedSizeBinary { .. } { fail cast_unsupported(c.data_type, to) }
+    let .Bytes(b) = c.data else { fail cast_unsupported(c.data_type, to) }
+    let bad: col.Bits = col.Bits.filled(c.len, false)
+    if !std.bytes.is_ascii(b.bytes) {
+        for i in 0..c.len { if bit_valid(c.nulls, i) && (try std.text.from_utf8_slice(b.row(i))) is .Err(_) { bad.set(i, true) } }
+    }
+    if !bad.any() { return relabel(c.clone(), to) }
+    let set: Settled = settle(c.nulls, bad, safe)
+    if set.row is .Some(i) {
+        // arrow-rs checks all rows as one text, so it counts from the start of the column.
+        fail invalid_argument("Encountered non UTF-8 data: ${utf8_error(b.bytes[b.offsets[0]..b.offsets[c.len]])}")
+    }
+    // Text columns hold valid UTF-8 even under a null.
+    let rows: Vec<u32> = [if bad.get(i) { col.NULL_ROW } else { i.to_u32() } for i in 0..c.len]
+    relabel(c.take_or_null(rows), to)
+}
+
+/// Rust's `Utf8Error` text for bytes that are not UTF-8.
+pub fn utf8_error(b: [u8]) -> str {
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c < 0x80 { i += 1; continue }
+        let need: u64 = if c >= 0xc2 && c < 0xe0 { 1 } else if c >= 0xe0 && c < 0xf0 { 2 } else if c >= 0xf0 && c < 0xf5 { 3 } else { 0 }
+        if need == 0 { return "invalid utf-8 sequence of 1 bytes from index $i" }
+        for k in 1..=need {
+            if i + k >= b.len() { return "incomplete utf-8 byte sequence from index $i" }
+            let x: u8 = b[i + k]
+            let (lo, hi): (u8, u8) = if k > 1 { (0x80, 0xbf) } else if c == 0xe0 { (0xa0, 0xbf) } else if c == 0xed { (0x80, 0x9f) }
+                else if c == 0xf0 { (0x90, 0xbf) } else if c == 0xf4 { (0x80, 0x8f) } else { (0x80, 0xbf) }
+            if x < lo || x > hi { return "invalid utf-8 sequence of $k bytes from index $i" }
+        }
+        i += need + 1
+    }
+    "valid"
+}
+
+/// Between binary types, text to binary, and integers to binary.
+fn cast_binary(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let from: view col.DataType = c.data_type
+    if c.data is .Bytes(b) {
+        if to is .FixedSizeBinary { size } {
+            if from is .BinaryView | .FixedSizeBinary { .. } { fail cast_unsupported(from, to) }
+            let n: u64 = size
+            let set: Settled = settle(c.nulls, col.pack(c.len) { i => b.offsets[i + 1] - b.offsets[i] != n }, safe)
+            if set.row is .Some(i) {
+                fail invalid_argument("Byte slice does not have the same length as FixedSizeBinaryBuilder value lengths")
+            }
+            let out: col.Column = relabel(c.clone(), to)
+            out.nulls = move set.nulls
+            return out
+        }
+        if !is_binary(to) { fail cast_unsupported(from, to) }
+        return relabel(c.clone(), to)
+    }
+    if !(to is .Binary | .LargeBinary) || !is_integer(from) { fail cast_unsupported(from, to) }
+    let width: u64 = match from { .Int8 | .UInt8 => 1, .Int16 | .UInt16 => 2, .Int32 | .UInt32 => 4, _ => 8 }
+    let bytes: Vec<u8> = Vec.filled(c.len * width, 0)
+    for i in 0..c.len {
+        let v: u64 = match c.data {
+            .I8(x) => x[i].to_u64()
+            .I16(x) => x[i].to_u64()
+            .I32(x) => x[i].to_u64()
+            .I64(x) => x[i].to_u64()
+            .U8(x) => x[i].to_u64()
+            .U16(x) => x[i].to_u64()
+            .U32(x) => x[i].to_u64()
+            .U64(x) => x[i]
+            _ => 0
+        }
+        for k in 0..width { bytes[i * width + k] = (v >> (8 * k)).to_u8() }
+    }
+    let offsets: Vec<u64> = [i * width for i in 0..c.len + 1]
+    col.Column.new(to.clone(), c.nulls.clone(), .Bytes(col.BytesData { offsets: move offsets, bytes: move bytes }))
+}

@@ -1,0 +1,317 @@
+/// Casts of lists, maps and structs, and of dictionary, run-end encoded and union columns.
+namespace func
+
+/// Lists, maps and structs. At least one of the types is one of these; encoded types are gone already.
+fn cast_nested(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let from: view col.DataType = c.data_type
+    let a: Option<col.DataType> = cast_item_type(from)
+    let b: Option<col.DataType> = cast_item_type(to)
+    if a.is_some() {
+        if b is .Some(item) { return list_to_list(c, item, to, safe)? }
+        if from is .FixedSizeList { size, .. } && size == 1 {
+            let .List(l) = c.data else { fail cast_unsupported(from, to) }
+            // Null rows have no item.
+            let rows: Vec<u32> = [if c.is_null(i) { col.NULL_ROW } else { l.offsets[i].to_u32() } for i in 0..c.len]
+            return cast_arrow(l.items.view().take_or_null(rows), to, safe)?
+        }
+        if !(from is .FixedSizeList { .. }) {
+            if to.is_text() { return cast_to_text(c, to, safe)? }
+            fail invalid_argument("Cannot cast LIST to non-list data type $to")
+        }
+    }
+    if b is .Some(item) {
+        if !(to is .FixedSizeList { .. }) || to is .FixedSizeList { size: 1, .. } {
+            // Every value becomes a list of one.
+            let items: col.Column = cast_arrow(c, item, safe)?
+            let offsets: Vec<u64> = [i for i in 0..c.len + 1]
+            return col.Column.new(to.clone(), .None, .List(col.ListData { offsets: move offsets, items: Box.new(move items) }))
+        }
+    }
+    match (from, to) {
+        (.Map { sorted, .. }, .Map { entries, sorted: want }) => if sorted == want {
+            let .Struct { fields } = entries.view().data_type else { fail cast_error("map is missing key field") }
+            if fields.len() == 0 { fail cast_error("map is missing key field") }
+            if fields.len() == 1 { fail cast_error("map is missing value field") }
+            return cast_items(c, to, safe, false)?
+        }
+        (.Struct { fields: old }, .Struct { fields: new }) => {
+            let .Struct(kids) = c.data else { fail cast_unsupported(from, to) }
+            let order: Vec<u64> = []
+            let in_order: bool = old.len() == new.len()
+            for i in 0..new.len() { if in_order && old[i].name != new[i].name { in_order = false } }
+            if !in_order {
+                for f in new { if field_position(old, f.name) is .Some(k) { order.push(k) } }
+            }
+            if in_order || order.len() != new.len() { order = [i for i in 0..std.num.min(old.len(), new.len())] }
+            if order.len() != new.len() {
+                fail invalid_argument("Incorrect number of arrays for StructArray fields, expected ${new.len()} got ${order.len()}")
+            }
+            let out: Vec<col.Column> = []
+            for i in 0..new.len() { out.push(cast_arrow(kids[order[i]], new[i].data_type, safe)?) }
+            return col.Column.with_len(to.clone(), c.len, c.nulls.clone(), .Struct(move out))
+        }
+        _ => {}
+    }
+    fail cast_unsupported(from, to)
+}
+
+fn field_position(fields: [col.Field], name: str) -> Option<u64> {
+    for i in 0..fields.len() { if fields[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The item type of a list, but not of a map.
+fn cast_item_type(t: col.DataType) -> Option<col.DataType> {
+    if t is .Map { .. } { return .None }
+    match t.item() {
+        .Some(f) => .Some(f.view().data_type.clone())
+        .None => .None
+    }
+}
+
+/// A list column whose items are exactly those of its rows.
+fn compact_list(c: col.Column) -> col.Column {
+    let .List(l) = c.data else { return c.clone() }
+    let hidden: bool = false
+    if c.nulls is .Some(v) { for i in 0..c.len { if l.offsets[i + 1] != l.offsets[i] && !v.get(i) { hidden = true } } }
+    if !hidden && l.offsets[0] == 0 && l.offsets[c.len] == l.items.view().len { return c.clone() }
+    let rows: Vec<u32> = [if c.is_null(i) { col.NULL_ROW } else { i.to_u32() } for i in 0..c.len]
+    c.take_or_null(rows)
+}
+
+/// The same lists with other items. `by_name` for DataFusion's way of matching struct fields.
+fn cast_items(c: col.Column, to: col.DataType, safe: bool, by_name: bool) -> col.Column fails { expr.SqlError } {
+    let tight: col.Column = compact_list(c)
+    let .List(l) = tight.data else { fail cast_unsupported(c.data_type, to) }
+    let item: Option<col.DataType> = match to {
+        .Map { entries, .. } => .Some(entries.view().data_type.clone())
+        _ => cast_item_type(to)
+    }
+    let .Some(t) = item else { fail cast_unsupported(c.data_type, to) }
+    let items: view col.Column = l.items.view()
+    let done: col.Column = if to is .Map { .. } { cast_entries(items, t, safe, by_name)? }
+        else if by_name { cast_by_name(items, t, safe)? } else { cast_arrow(items, t, safe)? }
+    col.Column.new(to.clone(), tight.nulls.clone(), .List(col.ListData { offsets: l.offsets.clone(), items: Box.new(move done) }))
+}
+
+/// The keys and values of a map, by position.
+fn cast_entries(c: col.Column, to: col.DataType, safe: bool, by_name: bool) -> col.Column fails { expr.SqlError } {
+    let .Struct { fields } = to else { fail cast_unsupported(c.data_type, to) }
+    let .Struct(kids) = c.data else { fail cast_unsupported(c.data_type, to) }
+    let out: Vec<col.Column> = []
+    for i in 0..2 {
+        let r = try { if by_name { cast_by_name(kids[i], fields[i].data_type, safe)? } else { cast_arrow(kids[i], fields[i].data_type, safe)? } }
+        match move r {
+            .Ok(x) => out.push(x)
+            .Err(e) => {
+                if by_name { fail e.context(if i == 0 { "While casting Map keys" } else { "While casting Map values" }) }
+                fail e
+            }
+        }
+    }
+    col.Column.with_len(to.clone(), c.len, c.nulls.clone(), .Struct(move out))
+}
+
+fn list_to_list(c: col.Column, item: col.DataType, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let .FixedSizeList { size, .. } = to else { return cast_items(c, to, safe, false)? }
+    if c.data_type is .FixedSizeList { size: old, .. } {
+        if old != size { fail invalid_argument("cannot cast fixed-size-list to fixed-size-list with different size") }
+        return cast_items(c, to, safe, false)?
+    }
+    let .List(l) = c.data else { fail cast_unsupported(c.data_type, to) }
+    let want: u64 = size
+    let set: Settled = settle(c.nulls, col.pack(c.len) { i => l.offsets[i + 1] - l.offsets[i] != want }, safe)
+    if set.row is .Some(i) {
+        fail cast_error("Cannot cast to FixedSizeList($size): value at index $i has length ${l.offsets[i + 1] - l.offsets[i]}")
+    }
+    let kept: col.Column = c.clone()
+    kept.nulls = move set.nulls
+    cast_items(kept, to, safe, false)?
+}
+
+/// Dictionary, run-end encoded and union columns.
+fn cast_encoded(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let from: view col.DataType = c.data_type
+    match c.data {
+        .Union(u) => {
+            let .Union { fields, .. } = from else { fail cast_unsupported(from, to) }
+            let .Some(k) = expr.union_child(fields, to) else {
+                let names: str = ""
+                for f in fields {
+                    if names.len() > 0 { names.push(", ") }
+                    names.push("${f.field.data_type}")
+                }
+                fail invalid_argument("cannot cast Union with fields $names to $to")
+            }
+            let id: i8 = fields[k].type_id
+            let rows: Vec<u32> = [if u.type_ids[i] == id && bit_valid(c.nulls, i) { u.offsets[i] } else { col.NULL_ROW } for i in 0..c.len]
+            cast_arrow(u.children[k].take_or_null(rows), to, safe)?
+        }
+        .Dict(d) => {
+            if to is .Dictionary { key, value } {
+                let old: view col.DataType = d.values.view().data_type
+                if !is_encoded(old) {
+                    let values: col.Column = cast_arrow(d.values.view(), value.view(), safe)?
+                    let most: u64 = key_limit(key.view())
+                    let any: bool = false
+                    for i in 0..c.len { if d.keys[i].to_u64() > most && bit_valid(c.nulls, i) { any = true } }
+                    if any {
+                        let set: Settled = settle(c.nulls, col.pack(c.len) { i => d.keys[i].to_u64() > most }, false)
+                        fail cast_error("Can't cast value ${d.keys[set.row ?? 0]} to type ${key.view()}")
+                    }
+                    // A value that became null makes its rows null.
+                    let nulls: Option<col.Bits> = c.nulls.clone()
+                    if values.nulls is .Some(v) { nulls = col.union_nulls(c.nulls, .Some(v.take(dictionary_keys(c, d)))) }
+                    return col.Column.new(to.clone(), move nulls, .Dict(col.DictData { keys: d.keys.clone(), values: Box.new(move values) }))
+                }
+            }
+            // Cast each distinct value once.
+            let values: col.Column = cast_arrow(d.values.view(), if to is .RunEndEncoded { .. } { dictionary_value_type(from) } else { to }, safe)?
+            let rows: Vec<u32> = [if bit_valid(c.nulls, i) { d.keys[i] } else { col.NULL_ROW } for i in 0..c.len]
+            let out: col.Column = values.take_or_null(rows)
+            if to is .RunEndEncoded { .. } { cast_arrow(out, to, safe)? } else { out }
+        }
+        .Run(r) => {
+            if to is .RunEndEncoded { run_ends, values: want } {
+                let values: col.Column = cast_arrow(r.values.view(), want.view().data_type, safe)?
+                if c.len > run_end_limit(run_ends.view().data_type) { fail cast_error("Can't cast value ${c.len} to type ${run_ends.view().data_type}") }
+                let nulls: Option<col.Bits> = c.nulls.clone()
+                if values.nulls.is_some() {
+                    let rows: Vec<u32> = [r.find(i).to_u32() for i in 0..c.len]
+                    nulls = .Some(values.validity().take(rows))
+                }
+                return col.Column.new(to.clone(), move nulls, .Run(col.RunData { ends: r.ends.clone(), values: Box.new(move values) }))
+            }
+            let flat: col.Column = c.flatten()
+            cast_arrow(flat, to, safe)?
+        }
+        _ => fail cast_unsupported(from, to)
+    }
+}
+
+/// The value type of a dictionary type, or the type itself.
+fn dictionary_value_type(t: col.DataType) -> col.DataType { if t is .Dictionary { value, .. } { let v: view col.DataType = value.view(); v.to_owned() } else { t.clone() } }
+
+/// Keys that are in range even for null rows.
+fn dictionary_keys(c: col.Column, d: col.DictData) -> Vec<u32> { [if bit_valid(c.nulls, i) { d.keys[i] } else { 0 } for i in 0..c.len] }
+
+/// The largest key of a dictionary's key type.
+fn key_limit(t: col.DataType) -> u64 { if t is .UInt64 { std.u64.MAX } else { int_bounds(t).1.to_u64() } }
+
+fn run_end_limit(t: col.DataType) -> u64 { int_bounds(t).1.to_u64() }
+
+/// Turn a plain column into a dictionary with the distinct values in the order they first occur.
+pub fn dictionary_encode(c: col.Column, to: col.DataType, key: col.DataType) -> col.Column fails { expr.SqlError } {
+    let hashes: Vec<u64> = Vec.filled(c.len, 0)
+    c.hash_into(mut hashes)
+    let size: u64 = 16
+    while size < c.len * 2 { size *= 2 }
+    // Row numbers plus 1.
+    let table: Vec<u32> = Vec.filled(size, 0)
+    let keys: Vec<u32> = Vec.filled(c.len, 0)
+    let first: Vec<u32> = []
+    for i in 0..c.len {
+        if c.is_null(i) { continue }
+        let at: u64 = (hashes[i] ^ (hashes[i] >> 32)) & (size - 1)
+        loop {
+            let e: u32 = table[at]
+            if e == 0 {
+                first.push(i.to_u32())
+                table[at] = first.len().to_u32()
+                keys[i] = first.len().to_u32() - 1
+                break
+            }
+            if c.eq_rows(first[(e - 1).to_u64()].to_u64(), c, i) {
+                keys[i] = e - 1
+                break
+            }
+            at = (at + 1) & (size - 1)
+        }
+    }
+    if first.len() > 0 && first.len() - 1 > key_limit(key) { fail expr.SqlError.Arrow("Dictionary key bigger than the key type") }
+    // Null rows point at a value too, so there must be one.
+    let values: col.Column = if first.len() == 0 && c.len > 0 { col.Column.new_null(c.data_type.clone(), 1) } else { c.take(first) }
+    col.Column.new(to.clone(), c.nulls.clone(), .Dict(col.DictData { keys: move keys, values: Box.new(move values) }))
+}
+
+/// Turn a plain column into runs of equal values.
+pub fn run_encode(c: col.Column, to: col.DataType, end_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let ends: Vec<u64> = []
+    let rows: Vec<u32> = []
+    for i in 0..c.len {
+        if i > 0 && c.eq_rows(i - 1, c, i) { continue }
+        if i > 0 { ends.push(i) }
+        rows.push(i.to_u32())
+    }
+    if c.len > 0 { ends.push(c.len) }
+    if c.len > run_end_limit(end_type) {
+        for e in ends { if e > run_end_limit(end_type) { fail cast_error("Run end index out of range: $e") } }
+    }
+    let values: col.Column = c.take(rows)
+    col.Column.new(to.clone(), c.nulls.clone(), .Run(col.RunData { ends: move ends, values: Box.new(move values) }))
+}
+
+/// Whether DataFusion casts these types by the names of struct fields.
+pub fn needs_struct_cast(from: col.DataType, to: col.DataType) -> bool {
+    match (from, to) {
+        (.Struct { .. }, .Struct { .. }) => true
+        (.Map { entries: a, .. }, .Map { entries: b, .. }) => {
+            let .Struct { fields: x } = a.view().data_type else { return false }
+            let .Struct { fields: y } = b.view().data_type else { return false }
+            x.len() == 2 && y.len() == 2 && (needs_struct_cast(x[0].data_type, y[0].data_type) || needs_struct_cast(x[1].data_type, y[1].data_type))
+        }
+        (.Dictionary { value: a, .. }, .Dictionary { value: b, .. }) => needs_struct_cast(a.view(), b.view())
+        (.FixedSizeList { item: a, size: m }, .FixedSizeList { item: b, size: n }) => m == n && needs_struct_cast(a.view().data_type, b.view().data_type)
+        (.List { item: a }, .List { item: b }) => needs_struct_cast(a.view().data_type, b.view().data_type)
+        (.LargeList { item: a }, .LargeList { item: b }) => needs_struct_cast(a.view().data_type, b.view().data_type)
+        (.ListView { item: a }, .ListView { item: b }) => needs_struct_cast(a.view().data_type, b.view().data_type)
+        (.LargeListView { item: a }, .LargeListView { item: b }) => needs_struct_cast(a.view().data_type, b.view().data_type)
+        _ => false
+    }
+}
+
+/// DataFusion's cast: struct fields are matched by name, and missing ones are null.
+fn cast_by_name(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let from: view col.DataType = c.data_type
+    if from == to { return c.clone() }
+    if to is .Struct { fields: new } {
+        if from is .Null { return col.Column.new_null(to.clone(), c.len) }
+        let .Struct { fields: old } = from else {
+            fail expr.SqlError.Plan("Cannot cast column of type $from to struct type. Source must be a struct to cast to struct.")
+        }
+        let .Struct(kids) = c.data else { fail cast_unsupported(from, to) }
+        let places: Vec<Option<u64>> = [field_position(old, f.name) for f in new]
+        if old.len() > 0 {
+            let overlap: bool = false
+            for p in places { if p.is_some() { overlap = true } }
+            if !overlap {
+                fail expr.SqlError.Plan("Cannot cast struct with ${old.len()} fields to ${new.len()} fields because there is no field name overlap")
+            }
+        }
+        if c.len > 0 && c.null_count() == c.len { return col.Column.new_null(to.clone(), c.len) }
+        let out: Vec<col.Column> = []
+        for i in 0..new.len() {
+            match places[i] {
+                .Some(k) => {
+                    let r = try cast_by_name(kids[k], new[i].data_type, safe)
+                    match move r {
+                        .Ok(x) => out.push(x)
+                        .Err(e) => fail e.context("While casting struct field '${new[i].name}'")
+                    }
+                }
+                .None => out.push(col.Column.new_null(new[i].data_type.clone(), c.len))
+            }
+        }
+        return col.Column.with_len(to.clone(), c.len, c.nulls.clone(), .Struct(move out))
+    }
+    if !needs_struct_cast(from, to) { return cast_arrow(c, to, safe)? }
+    match c.data {
+        .List(_) => cast_items(c, to, safe, true)?
+        .Dict(d) => {
+            let .Dictionary { value, .. } = to else { fail cast_unsupported(from, to) }
+            let values: col.Column = cast_by_name(d.values.view(), value.view(), safe)?
+            col.Column.new(to.clone(), c.nulls.clone(), .Dict(col.DictData { keys: d.keys.clone(), values: Box.new(move values) }))
+        }
+        _ => cast_arrow(c, to, safe)?
+    }
+}

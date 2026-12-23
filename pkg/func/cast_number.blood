@@ -1,0 +1,175 @@
+/// Casts between integers, floats and booleans.
+///
+/// Every source is first widened to `i64`, `u64` or `f64`, so that each target needs three loops and not
+/// eleven. The common widenings have loops of their own.
+namespace func
+
+/// How the error for a value out of range begins.
+@derive(Copy, Eq)
+enum RangeWords {
+    /// `Can't cast value 300 to type Int8`
+    Number
+    /// `value of 300 is out of range Int8`
+    Decimal
+}
+
+fn out_of_range(words: RangeWords, value: str, to: col.DataType) -> expr.SqlError {
+    match words {
+        .Number => cast_error("Can't cast value $value to type $to")
+        .Decimal => cast_error("value of $value is out of range $to")
+    }
+}
+
+/// From a number or boolean to a number or boolean.
+fn cast_number(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let nulls: Option<col.Bits> = c.nulls.clone()
+    if to is .Boolean {
+        let bits: col.Bits = match c.data {
+            .I8(v) => nonzero(v, 0i8)
+            .I16(v) => nonzero(v, 0i16)
+            .I32(v) => nonzero(v, 0i32)
+            .I64(v) => nonzero(v, 0i64)
+            .U8(v) => nonzero(v, 0u8)
+            .U16(v) => nonzero(v, 0u16)
+            .U32(v) => nonzero(v, 0u32)
+            .U64(v) => nonzero(v, 0u64)
+            .F16(v) => nonzero(map1(v, 0.0f32) { x => x.to_f32() }, 0.0f32)
+            .F32(v) => nonzero(v, 0.0f32)
+            .F64(v) => nonzero(v, 0.0f64)
+            _ => fail cast_unsupported(c.data_type, to)
+        }
+        return bool_column(move nulls, move bits)
+    }
+    match c.data {
+        .Bool(b) => {
+            let ones: Vec<i64> = Vec.filled(c.len, 0)
+            let out: [i64] = ones.slice_mut(0, c.len)
+            for i in 0..c.len { out[i] = ((b.words[i >> 6] >> (i & 63)) & 1).to_i64() }
+            ints_to(ones, nulls, to, safe, .Number)?
+        }
+        .I32(v) => {
+            if to is .Float64 { return col.Column.new(.Float64, move nulls, .F64(map1(v, 0.0f64) { x => x.to_f64() })) }
+            let wide: Vec<i64> = map1(v, 0i64) { x => x.to_i64() }
+            if to is .Int64 { return col.Column.new(.Int64, move nulls, .I64(move wide)) }
+            ints_to(wide, nulls, to, safe, .Number)?
+        }
+        .I8(v) => ints_to(map1(v, 0i64) { x => x.to_i64() }, nulls, to, safe, .Number)?
+        .I16(v) => ints_to(map1(v, 0i64) { x => x.to_i64() }, nulls, to, safe, .Number)?
+        .I64(v) => ints_to(v, nulls, to, safe, .Number)?
+        .U8(v) => ints_to(map1(v, 0i64) { x => x.to_i64() }, nulls, to, safe, .Number)?
+        .U16(v) => ints_to(map1(v, 0i64) { x => x.to_i64() }, nulls, to, safe, .Number)?
+        .U32(v) => ints_to(map1(v, 0i64) { x => x.to_i64() }, nulls, to, safe, .Number)?
+        .U64(v) => uints_to(v, nulls, to, safe, .Number)?
+        .F16(v) => floats_to(map1(v, 0.0f64) { x => x.to_f64() }, nulls, to, safe, true)?
+        .F32(v) => {
+            let wide: Vec<f64> = map1(v, 0.0f64) { x => x.to_f64() }
+            if to is .Float64 { return col.Column.new(.Float64, move nulls, .F64(move wide)) }
+            floats_to(wide, nulls, to, safe, true)?
+        }
+        .F64(v) => floats_to(v, nulls, to, safe, false)?
+        _ => fail cast_unsupported(c.data_type, to)
+    }
+}
+
+fn nonzero<T: Num + std.Copy + std.Storable>(xs: [T], zero: T) -> col.Bits { col.pack(xs.len()) { i => !xs[i].same(zero) } }
+
+/// The smallest and largest value of an integer type, as far as an `i64` can say.
+fn int_bounds(t: col.DataType) -> (i64, i64) {
+    match t {
+        .Int8 => (-128, 127)
+        .Int16 => (-32768, 32767)
+        .Int32 => (-2147483648, 2147483647)
+        .UInt8 => (0, 255)
+        .UInt16 => (0, 65535)
+        .UInt32 => (0, 4294967295)
+        .UInt64 => (0, std.i64.MAX)
+        _ => (std.i64.MIN, std.i64.MAX)
+    }
+}
+
+/// Whether any value is outside `lo..=hi`.
+fn any_outside(xs: [i64], lo: i64, hi: i64) -> bool {
+    let any: bool = false
+    for x in xs { if x < lo || x > hi { any = true } }
+    any
+}
+
+/// Integers to a numeric type.
+fn ints_to(xs: [i64], nulls: Option<col.Bits>, to: col.DataType, safe: bool, words: RangeWords) -> col.Column fails { expr.SqlError } {
+    let (lo, hi): (i64, i64) = int_bounds(to)
+    let out: Option<col.Bits> = nulls.clone()
+    if any_outside(xs, lo, hi) {
+        let s: Settled = settle(nulls, col.pack(xs.len()) { i => xs[i] < lo || xs[i] > hi }, safe)
+        if s.row is .Some(i) { fail out_of_range(words, "${xs[i]}", to) }
+        out = move s.nulls
+    }
+    let data: col.ColumnData = match to {
+        .Int8 => .I8(map1(xs, 0i8) { x => x.to_i8() })
+        .Int16 => .I16(map1(xs, 0i16) { x => x.to_i16() })
+        .Int32 => .I32(map1(xs, 0i32) { x => x.to_i32() })
+        .Int64 => .I64(col.copy_vec(xs))
+        .UInt8 => .U8(map1(xs, 0u8) { x => x.to_u8() })
+        .UInt16 => .U16(map1(xs, 0u16) { x => x.to_u16() })
+        .UInt32 => .U32(map1(xs, 0u32) { x => x.to_u32() })
+        .UInt64 => .U64(map1(xs, 0u64) { x => x.to_u64() })
+        .Float16 => .F16(map1(xs, 0.0f32.to_f16()) { x => x.to_f32().to_f16() })
+        .Float32 => .F32(map1(xs, 0.0f32) { x => x.to_f32() })
+        .Float64 => .F64(map1(xs, 0.0f64) { x => x.to_f64() })
+        _ => fail expr.SqlError.Internal("$to is not a number type")
+    }
+    col.Column.new(to.clone(), move out, move data)
+}
+
+/// `UInt64` values to a numeric type.
+fn uints_to(xs: [u64], nulls: Option<col.Bits>, to: col.DataType, safe: bool, words: RangeWords) -> col.Column fails { expr.SqlError } {
+    match to {
+        .UInt64 => return col.Column.new(.UInt64, nulls.clone(), .U64(col.copy_vec(xs)))
+        .Float16 => return col.Column.new(.Float16, nulls.clone(), .F16(map1(xs, 0.0f32.to_f16()) { x => x.to_f32().to_f16() }))
+        .Float32 => return col.Column.new(.Float32, nulls.clone(), .F32(map1(xs, 0.0f32) { x => x.to_f32() }))
+        .Float64 => return col.Column.new(.Float64, nulls.clone(), .F64(map1(xs, 0.0f64) { x => x.to_f64() }))
+        _ => {}
+    }
+    let hi: u64 = int_bounds(to).1.to_u64()
+    let any: bool = false
+    for x in xs { if x > hi { any = true } }
+    let out: Option<col.Bits> = nulls.clone()
+    if any {
+        let s: Settled = settle(nulls, col.pack(xs.len()) { i => xs[i] > hi }, safe)
+        if s.row is .Some(i) { fail out_of_range(words, "${xs[i]}", to) }
+        out = move s.nulls
+    }
+    // What is left fits in an `i64`; rows that do not are null now.
+    ints_to(map1(xs, 0i64) { x => if x > hi { 0 } else { x.to_i64() } }, out, to, safe, words)?
+}
+
+/// Floats to a numeric type. Integers are rounded toward zero. `single` if the values came from a smaller
+/// float, which matters for the error text.
+fn floats_to(xs: [f64], nulls: Option<col.Bits>, to: col.DataType, safe: bool, single: bool) -> col.Column fails { expr.SqlError } {
+    match to {
+        .Float16 => return col.Column.new(.Float16, nulls.clone(), .F16(map1(xs, 0.0f32.to_f16()) { x => x.to_f16() }))
+        .Float32 => return col.Column.new(.Float32, nulls.clone(), .F32(map1(xs, 0.0f32) { x => x.to_f32() }))
+        .Float64 => return col.Column.new(.Float64, nulls.clone(), .F64(col.copy_vec(xs)))
+        _ => {}
+    }
+    // Exclusive bounds: what rounds toward zero into the type.
+    let (lo, hi): (f64, f64) = match to {
+        .Int64 => (-9223372036854777856.0, 9223372036854775808.0)
+        .UInt64 => (-1.0, 18446744073709551616.0)
+        _ => (int_bounds(to).0.to_f64() - 1.0, int_bounds(to).1.to_f64() + 1.0)
+    }
+    let any: bool = false
+    for x in xs { if !(x > lo && x < hi) { any = true } }
+    let out: Option<col.Bits> = nulls.clone()
+    if any {
+        let s: Settled = settle(nulls, col.pack(xs.len()) { i => !(xs[i] > lo && xs[i] < hi) }, safe)
+        if s.row is .Some(i) { fail out_of_range(.Number, float_debug(xs[i], single), to) }
+        out = move s.nulls
+    }
+    if to is .UInt64 { return col.Column.new(.UInt64, move out, .U64(map1(xs, 0u64) { x => if x > lo && x < hi { x.to_u64() } else { 0 } })) }
+    let whole: Vec<i64> = map1(xs, 0i64) { x => if x > lo && x < hi { x.to_i64() } else { 0 } }
+    if to is .Int64 { return col.Column.new(.Int64, move out, .I64(move whole)) }
+    ints_to(whole, out, to, safe, .Number)?
+}
+
+/// Rust's `{:?}` of a float.
+pub fn float_debug(x: f64, single: bool) -> str { if single { x.to_f32().text() } else { x.text() } }

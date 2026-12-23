@@ -1,0 +1,274 @@
+/// Casts between dates, times, timestamps, durations, intervals and numbers.
+namespace func
+
+/// At least one side is a time type; neither is text, binary or nested.
+fn cast_time(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let from: view col.DataType = c.data_type
+    if from is .Interval { .. } || to is .Interval { .. } { return cast_interval(c, to, safe)? }
+    if !is_time_type(from) { return number_to_time(c, to, safe)? }
+    if !is_time_type(to) { return time_to_number(c, to, safe)? }
+    let nulls: Option<col.Bits> = c.nulls.clone()
+    match (from, to) {
+        (.Date32, .Date64) => {
+            let .I32(v) = c.data else { fail cast_unsupported(from, to) }
+            return col.Column.new(.Date64, nulls.clone(), .I64(map1(v, 0i64) { x => x.to_i64() * 86_400_000 }))
+        }
+        (.Date64, .Date32) => {
+            let .I64(v) = c.data else { fail cast_unsupported(from, to) }
+            let days: Vec<i64> = map1(v, 0i64) { x => x / 86_400_000 }
+            let set: Settled = settle(nulls, col.pack(c.len) { i => days[i] != days[i].to_i32().to_i64() }, safe)
+            if set.row is .Some(i) { fail cast_error("Cannot cast Date64 value ${v[i]} to Date32 without overflow") }
+            return col.Column.new(.Date32, move set.nulls, .I32(map1(days, 0i32) { x => x.to_i32() }))
+        }
+        _ => {}
+    }
+    match (time_unit(from), time_unit(to)) {
+        (.Some(a), .Some(b)) => {
+            let xs: Vec<i64> = stored_integers(c)
+            if from is .Timestamp { tz: from_tz, .. } {
+                if to is .Timestamp { tz, .. } {
+                    let r: col.Column = change_unit(xs, nulls, a, b, .Int64, safe)?
+                    if from_tz.is_none() && tz.is_some() { return local_to_zone(r, b, parse_zone(tz)?, to, safe)? }
+                    return relabel(move r, to)
+                }
+                if to is .Time32 { .. } | .Time64 { .. } { return timestamp_to_time(xs, nulls, a, from_tz, b, from, to, safe)? }
+                fail cast_unsupported(from, to)
+            }
+            if from is .Duration { .. } && to is .Duration { .. } { return relabel(change_unit(xs, nulls, a, b, .Int64, safe)?, to) }
+            if from is .Time32 { .. } | .Time64 { .. } && to is .Time32 { .. } | .Time64 { .. } {
+                return time_to_time(xs, nulls, a, b, from, to, safe)?
+            }
+        }
+        (.None, .Some(b)) => if to is .Timestamp { tz, .. } {
+            let xs: Vec<i64> = stored_integers(c)
+            let r: col.Column = if from is .Date32 {
+                multiply_checked(xs, nulls, cal.SECS_PER_DAY * units_per_second(b), .Int64, safe)?
+            } else { change_unit(xs, nulls, .Millisecond, b, .Int64, safe)? }
+            if tz.is_some() { return local_to_zone(r, b, parse_zone(tz)?, to, safe)? }
+            return relabel(move r, to)
+        }
+        (.Some(a), .None) => if from is .Timestamp { tz, .. } { return timestamp_to_date(stored_integers(c), nulls, a, tz, to, safe)? }
+        _ => {}
+    }
+    fail cast_unsupported(from, to)
+}
+
+/// The unit of a time, timestamp or duration.
+fn time_unit(t: col.DataType) -> Option<col.TimeUnit> {
+    match t {
+        .Time32 { unit } => .Some(unit)
+        .Time64 { unit } => .Some(unit)
+        .Timestamp { unit, .. } => .Some(unit)
+        .Duration { unit } => .Some(unit)
+        _ => .None
+    }
+}
+
+/// The values of a column that is stored as `i32` or `i64`.
+fn stored_integers(c: col.Column) -> Vec<i64> {
+    match c.data {
+        .I32(v) => map1(v, 0i64) { x => x.to_i64() }
+        .I64(v) => col.copy_vec(v)
+        _ => []
+    }
+}
+
+/// `x * k` for each value, where overflow is an error or a null. `into` is the type of the result.
+fn multiply_checked(xs: [i64], nulls: Option<col.Bits>, k: i64, into: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let (lo, hi): (i64, i64) = (std.i64.MIN / k, std.i64.MAX / k)
+    let out: Vec<i64> = map1(xs, 0i64) { x => x.wrapping_mul(k) }
+    if !any_outside(xs, lo, hi) { return col.Column.new(into.clone(), nulls.clone(), .I64(move out)) }
+    let set: Settled = settle(nulls, col.pack(xs.len()) { i => xs[i] < lo || xs[i] > hi }, safe)
+    if set.row is .Some(i) { fail overflow_error("Overflow happened on: ${xs[i]} * $k") }
+    col.Column.new(into.clone(), move set.nulls, .I64(move out))
+}
+
+/// From one unit to another. Finer units are cut off, rounding toward zero.
+fn change_unit(xs: [i64], nulls: Option<col.Bits>, a: col.TimeUnit, b: col.TimeUnit, into: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let (p, q): (i64, i64) = (units_per_second(a), units_per_second(b))
+    if p < q { return multiply_checked(xs, nulls, q / p, into, safe)? }
+    let k: i64 = p / q
+    let out: Vec<i64> = if k == 1 { col.copy_vec(xs) } else { map1(xs, 0i64) { x => x / k } }
+    col.Column.new(into.clone(), nulls.clone(), .I64(move out))
+}
+
+/// Read timestamps without a zone as local times of `zone`.
+fn local_to_zone(c: col.Column, unit: col.TimeUnit, zone: cal.Zone, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let .I64(xs) = c.data else { fail cast_unsupported(c.data_type, to) }
+    let per_sec: i64 = units_per_second(unit)
+    let out: Vec<i64> = Vec.filled(c.len, 0)
+    let bad: col.Bits = col.Bits.filled(c.len, false)
+    let any: bool = false
+    let cursor: cal.ZoneCursor = cal.ZoneCursor.new()
+    let fixed: Option<i32> = zone.fixed_offset()
+    let bound: i64 = if per_sec == cal.NANOS_PER_SEC { std.i64.MAX } else { 90_000_000 * cal.SECS_PER_DAY * per_sec }
+    if fixed is .Some(0) && !any_outside(xs, -bound, bound) { return relabel(c.clone(), to) }
+    for i in 0..c.len {
+        if !bit_valid(c.nulls, i) { continue }
+        let done: Option<i64> = .None
+        if cal.DateTime.from_ticks(xs[i], per_sec) is .Some(t) {
+            let offset: i64 = if fixed is .Some(o) { o.to_i64() } else { cursor.at_local(zone, t.secs) }
+            done = cal.DateTime { secs: t.secs - offset, nanos: t.nanos }.ticks(per_sec)
+        }
+        if done is .Some(v) { out[i] = v } else {
+            bad.set(i, true)
+            any = true
+        }
+    }
+    let nulls: Option<col.Bits> = c.nulls.clone()
+    if any {
+        if !safe { fail cast_error("Cannot cast timezone to different timezone") }
+        nulls = settle(c.nulls, bad, true).nulls
+    }
+    col.Column.new(to.clone(), move nulls, .I64(move out))
+}
+
+/// The local time of each timestamp in units since 1970: the values themselves without a zone. Values that
+/// chrono cannot represent are marked in `bad`, but only if there is a zone.
+fn zone_to_local(xs: [i64], nulls: Option<col.Bits>, per_sec: i64, zone: cal.Zone, mut bad: col.Bits) -> Vec<i64> {
+    let out: Vec<i64> = Vec.filled(xs.len(), 0)
+    let cursor: cal.ZoneCursor = cal.ZoneCursor.new()
+    let low: i64 = if per_sec == cal.NANOS_PER_SEC { std.i64.MIN } else { cal.MIN_DAY * cal.SECS_PER_DAY * per_sec }
+    let high: i64 = if per_sec == cal.NANOS_PER_SEC { std.i64.MAX } else { (cal.MAX_DAY + 1) * cal.SECS_PER_DAY * per_sec - 1 }
+    for i in 0..xs.len() {
+        if !bit_valid(nulls, i) { continue }
+        if xs[i] < low || xs[i] > high {
+            bad.set(i, true)
+            continue
+        }
+        let offset: i64 = cursor.at(zone, cal.floor_div(xs[i], per_sec))
+        // Near the ends of the range of nanoseconds the sum wraps, which the remainder of a day would not notice.
+        out[i] = xs[i].wrapping_add(offset * per_sec)
+    }
+    out
+}
+
+fn rust_timestamp_type(unit: col.TimeUnit) -> str { "arrow_array::types::Timestamp${expr.unit_name(unit)}Type" }
+
+fn timestamp_to_date(xs: [i64], nulls: Option<col.Bits>, unit: col.TimeUnit, tz: Option<str>, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    if !(to is .Date32 | .Date64) { fail cast_unsupported(.Timestamp { unit, tz: tz.clone() }, to) }
+    let per_sec: i64 = units_per_second(unit)
+    let day: i64 = cal.SECS_PER_DAY * per_sec
+    let bad: col.Bits = col.Bits.filled(xs.len(), false)
+    let days: Vec<i64> = if tz.is_some() {
+        let zone: cal.Zone = parse_zone(tz)?
+        map1(zone_to_local(xs, nulls, per_sec, zone, mut bad), 0i64) { x => cal.floor_div(x, day) }
+    } else {
+        map1(xs, 0i64) { x => cal.floor_div(x, day) }
+    }
+    let wide: bool = to is .Date64
+    let limit: i64 = if wide { std.i64.MAX / 86_400_000 } else { 2147483647 }
+    if any_outside(days, -limit - 1, limit) {
+        bad = bad.or(col.pack(xs.len()) { i => days[i] < -limit - (if wide { 0 } else { 1 }) || days[i] > limit })
+    }
+    let out: Option<col.Bits> = nulls.clone()
+    if bad.any() {
+        let set: Settled = settle(nulls, bad, safe)
+        if set.row is .Some(i) { fail cast_error("Cannot convert ${rust_timestamp_type(unit)} ${xs[i]} to $to") }
+        out = move set.nulls
+    }
+    if wide { return col.Column.new(.Date64, move out, .I64(map1(days, 0i64) { x => x.wrapping_mul(86_400_000) })) }
+    col.Column.new(.Date32, move out, .I32(map1(days, 0i32) { x => x.to_i32() }))
+}
+
+fn timestamp_to_time(xs: [i64], nulls: Option<col.Bits>, unit: col.TimeUnit, tz: Option<str>, into: col.TimeUnit, from: col.DataType, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let (p, q): (i64, i64) = (units_per_second(unit), units_per_second(into))
+    let day: i64 = cal.SECS_PER_DAY * p
+    let bad: col.Bits = col.Bits.filled(xs.len(), false)
+    let part: Vec<i64> = if tz.is_some() {
+        let zone: cal.Zone = parse_zone(tz)?
+        map1(zone_to_local(xs, nulls, p, zone, mut bad), 0i64) { x => cal.floor_mod(x, day) }
+    } else {
+        map1(xs, 0i64) { x => cal.floor_mod(x, day) }
+    }
+    let out: Option<col.Bits> = nulls.clone()
+    if bad.any() {
+        let set: Settled = settle(nulls, bad, safe)
+        if set.row is .Some(i) { fail cast_error("Failed to create naive time with ${rust_timestamp_type(unit)} ${xs[i]}") }
+        out = move set.nulls
+    }
+    let r: col.Column = change_unit(part, out, unit, into, .Int64, true)?
+    store_time(r, to)?
+}
+
+/// Put `Int64` values that fit into the storage of a time type.
+fn store_time(c: col.Column, to: col.DataType) -> col.Column fails { expr.SqlError } {
+    let .I64(v) = c.data else { fail cast_unsupported(c.data_type, to) }
+    if to is .Time32 { .. } { return col.Column.new(to.clone(), c.nulls.clone(), .I32(map1(v, 0i32) { x => x.to_i32() })) }
+    relabel(c.clone(), to)
+}
+
+fn time_to_time(xs: [i64], nulls: Option<col.Bits>, a: col.TimeUnit, b: col.TimeUnit, from: col.DataType, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let r: col.Column = change_unit(xs, nulls, a, b, .Int64, safe)?
+    if to is .Time32 { .. } {
+        let .I64(v) = r.data else { fail cast_unsupported(from, to) }
+        if any_outside(v, -2147483648, 2147483647) {
+            let set: Settled = settle(r.nulls, col.pack(v.len()) { i => v[i] != v[i].to_i32().to_i64() }, safe)
+            if set.row is .Some(i) {
+                if from is .Time32 { .. } { fail overflow_error("Overflow happened on: ${xs[i]} * 1000") }
+                fail cast_error("Can't cast value ${v[i]} to type $to")
+            }
+            return store_time(col.Column.new(.Int64, move set.nulls, .I64(v.clone())), to)?
+        }
+    }
+    store_time(r, to)?
+}
+
+/// Integers, floats and decimals to a time type: the number is what is stored.
+fn number_to_time(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let from: view col.DataType = c.data_type
+    if to is .Timestamp { .. } | .Duration { .. } && !(from is .Boolean) { return relabel(cast_arrow(c, .Int64, safe)?, to) }
+    let ok: bool = match from {
+        .Int32 => to is .Date32 | .Date64 | .Time32 { .. }
+        .Int64 => to is .Date32 | .Date64 | .Time64 { .. }
+        _ => false
+    }
+    if !ok { fail cast_unsupported(from, to) }
+    match (from, to) {
+        (.Int32, .Date64) => cast_arrow(relabel(c.clone(), .Date32), .Date64, safe)?
+        (.Int64, .Date32) => relabel(cast_number(c, .Int32, safe)?, .Date32)
+        _ => relabel(c.clone(), to)
+    }
+}
+
+/// A time type to a number: the number that is stored.
+fn time_to_number(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let from: view col.DataType = c.data_type
+    if from is .Timestamp { .. } | .Duration { .. } {
+        if !is_plain_number(to) && !is_decimal(to) { fail cast_unsupported(from, to) }
+        return cast_arrow(relabel(c.clone(), .Int64), to, safe)?
+    }
+    let ok: bool = to is .Int64 || to is .Int32 && !(from is .Time64 { .. })
+    if !ok { fail cast_unsupported(from, to) }
+    let same: col.Column = relabel(c.clone(), if c.data is .I32(_) { .Int32 } else { .Int64 })
+    cast_arrow(same, to, safe)?
+}
+
+fn cast_interval(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let from: view col.DataType = c.data_type
+    let nulls: Option<col.Bits> = c.nulls.clone()
+    match (from, to) {
+        (.Int32, .Interval { unit }) => if unit is .YearMonth { return relabel(c.clone(), to) }
+        (.Interval { unit }, .Interval { unit: into }) => if into is .MonthDayNano {
+            let v: Vec<col.MonthDayNano> = [col.MonthDayNano { months: s.months.to_i32(), days: s.days.to_i32(), nanos: s.nanos } for s in spans(c)]
+            return col.Column.new(to.clone(), nulls.clone(), .MonthDayNano(move v))
+        }
+        (.Interval { unit }, .Duration { unit: into }) => if c.data is .MonthDayNano(v) {
+            let k: i64 = cal.NANOS_PER_SEC / units_per_second(into)
+            let set: Settled = settle(nulls, col.pack(c.len) { i => v[i].months != 0 || v[i].days != 0 }, safe)
+            if set.row.is_some() { fail compute_error("Cannot convert interval containing non-zero months or days to duration") }
+            return col.Column.new(to.clone(), move set.nulls, .I64(map1(v, 0i64) { x => x.nanos / k }))
+        }
+        (.Duration { unit }, .Interval { unit: into }) => if into is .MonthDayNano {
+            let k: i64 = cal.NANOS_PER_SEC / units_per_second(unit)
+            let xs: Vec<i64> = stored_integers(c)
+            let (lo, hi): (i64, i64) = (std.i64.MIN / k, std.i64.MAX / k)
+            let set: Settled = settle(nulls, col.pack(c.len) { i => xs[i] < lo || xs[i] > hi }, safe)
+            if set.row is .Some(i) { fail compute_error("Cannot cast to Interval(MonthDayNano). Overflowing on ${xs[i]}") }
+            let zero = col.MonthDayNano { months: 0, days: 0, nanos: 0 }
+            return col.Column.new(to.clone(), move set.nulls, .MonthDayNano(map1(xs, zero) { x => col.MonthDayNano { months: 0, days: 0, nanos: x.wrapping_mul(k) } }))
+        }
+        _ => {}
+    }
+    fail cast_unsupported(from, to)
+}

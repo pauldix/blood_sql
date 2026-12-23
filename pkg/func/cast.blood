@@ -1,0 +1,140 @@
+/// `CAST` and `TRY_CAST`: which conversion applies to a pair of types.
+///
+/// The rules, results and error texts are those of arrow-rs's `cast` and of DataFusion's additions to it:
+/// structs are matched by field name, and dates and timestamps that do not fit get DataFusion's message.
+/// The conversions are in the other `cast_*.blood` files.
+namespace func
+
+/// Convert to type `to`. A value that cannot be converted becomes null if `safe` (`TRY_CAST`), and fails
+/// otherwise (`CAST`).
+pub fn cast(a: col.Arg, to: col.DataType, safe: bool) -> col.Datum fails { expr.SqlError } {
+    match a {
+        .Column(c) => .Column(cast_column(c, to, safe)?)
+        .Scalar(s) => .Scalar(cast_scalar(s, to, safe)?)
+    }
+}
+
+/// `cast` for a constant.
+pub fn cast_scalar(s: col.Scalar, to: col.DataType, safe: bool) -> col.Scalar fails { expr.SqlError } {
+    if s.data_type == to { return s.clone() }
+    if s.is_null() { return col.Scalar.null(to.clone()) }
+    if s.value is .Str(_) && to.is_text() { return col.Scalar.new(to.clone(), s.value.clone()) }
+    let one: col.Column = scalar_column(s)?
+    cast_column(one, to, safe)?.scalar(0)
+}
+
+/// `cast` for a column.
+pub fn cast_column(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    if c.data_type == to { return c.clone() }
+    if needs_struct_cast(c.data_type, to) { return cast_by_name(c, to, safe)? }
+    let r = try cast_arrow(c, to, safe)
+    match move r {
+        .Ok(out) => out
+        .Err(e) => {
+            if !safe { check_timestamp_bounds(c, to)? }
+            fail e
+        }
+    }
+}
+
+/// The error text of DataFusion's `CastExpr`, which says what was being cast. `source` is the column's name
+/// or the text of the expression, as in `field 'a'` or `expression '1 + 2'`.
+pub fn cast_failed(move e: expr.SqlError, source: str, from: col.DataType, to: col.DataType) -> expr.SqlError {
+    e.context("Failed to cast $source from $from to $to")
+}
+
+/// arrow-rs's `cast`.
+pub fn cast_arrow(c: col.Column, to: col.DataType, safe: bool) -> col.Column fails { expr.SqlError } {
+    let from: view col.DataType = c.data_type
+    if from == to { return c.clone() }
+    if from is .Null { return col.Column.new_null(to.clone(), c.len) }
+    if is_encoded(from) || from is .Union { .. } { return cast_encoded(c, to, safe)? }
+    if to is .RunEndEncoded { run_ends, values } {
+        let flat: col.Column = cast_arrow(c, values.view().data_type, safe)?
+        return run_encode(flat, to, run_ends.view().data_type)?
+    }
+    if to is .Union { .. } { fail cast_unsupported(from, to) }
+    if to is .Dictionary { key, value } {
+        let flat: col.Column = cast_arrow(c, value.view(), safe)?
+        return dictionary_encode(flat, to, key.view())?
+    }
+    if is_nested(from) || is_nested(to) { return cast_nested(c, to, safe)? }
+    if is_decimal(from) && !is_time_type(to) { return cast_from_decimal(c, to, safe)? }
+    if is_decimal(to) && !is_time_type(from) { return cast_to_decimal(c, to, safe)? }
+    if from.is_text() { return cast_from_text(c, to, safe)? }
+    if to.is_text() { return cast_to_text(c, to, safe)? }
+    if is_binary(from) || is_binary(to) { return cast_binary(c, to, safe)? }
+    if is_time_type(from) || is_time_type(to) { return cast_time(c, to, safe)? }
+    cast_number(c, to, safe)?
+}
+
+/// arrow-rs's error for types without a conversion.
+fn cast_unsupported(from: col.DataType, to: col.DataType) -> expr.SqlError {
+    invalid_argument("Casting from $from to $to not supported")
+}
+
+/// `Binary`, `LargeBinary`, `BinaryView` and `FixedSizeBinary`.
+pub fn is_binary(t: col.DataType) -> bool { t is .Binary | .LargeBinary | .BinaryView | .FixedSizeBinary { .. } }
+
+/// Dates, times, timestamps, durations and intervals.
+pub fn is_time_type(t: col.DataType) -> bool {
+    t is .Date32 | .Date64 | .Time32 { .. } | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } | .Interval { .. }
+}
+
+/// The nulls after some values turned out to be impossible, or the first such row that is not null.
+struct Settled { nulls: Option<col.Bits>, row: Option<u64> }
+
+/// Decide about the rows in `bad`. Rows that are null anyway do not count.
+fn settle(nulls: Option<col.Bits>, bad: col.Bits, safe: bool) -> Settled {
+    if safe {
+        let valid: col.Bits = match nulls {
+            .None => bad.not()
+            .Some(v) => v.and_not(bad)
+        }
+        return Settled { nulls: valid.into_nulls(), row: .None }
+    }
+    let real: col.Bits = match nulls {
+        .None => bad.clone()
+        .Some(v) => v.and(bad)
+    }
+    let rows: Vec<u32> = if real.any() { real.indices() } else { [] }
+    Settled { nulls: nulls.clone(), row: if rows.len() > 0 { .Some(rows[0].to_u64()) } else { .None } }
+}
+
+/// The same values under another type with the same layout.
+fn relabel(move c: col.Column, to: col.DataType) -> col.Column {
+    c.data_type = to.clone()
+    c
+}
+
+/// DataFusion's check before a conversion that multiplies: it reports the smallest value if that does not
+/// fit, else the largest.
+fn check_timestamp_bounds(c: col.Column, to: col.DataType) fails { expr.SqlError } {
+    let .Timestamp { unit, .. } = to else { return }
+    let per_sec: i64 = units_per_second(unit)
+    let factor: i64 = match c.data_type {
+        .Date32 => cal.SECS_PER_DAY * per_sec
+        .Date64 => per_sec / 1000
+        .Timestamp { unit: from, .. } => per_sec / units_per_second(from)
+        _ => return
+    }
+    if factor <= 1 { return }
+    let low: Option<i64> = .None
+    let high: Option<i64> = .None
+    for i in 0..c.len {
+        if c.is_null(i) { continue }
+        let v: i64 = match c.data {
+            .I32(xs) => xs[i].to_i64()
+            .I64(xs) => xs[i]
+            _ => 0
+        }
+        if low is .Some(x) { if v < x { low = .Some(v) } } else { low = .Some(v) }
+        if high is .Some(x) { if v > x { high = .Some(v) } } else { high = .Some(v) }
+    }
+    for v in [low ?? 0, high ?? 0] {
+        if v.mul_over(factor) {
+            let name: str = match unit { .Second => "s", .Millisecond => "ms", .Microsecond => "us", .Nanosecond => "ns" }
+            fail expr.SqlError.Execution("Cannot cast ${c.data_type} value $v to Timestamp($name): converted value exceeds the representable i64 range")
+        }
+    }
+}
