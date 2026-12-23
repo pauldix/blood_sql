@@ -54,18 +54,30 @@ pub struct ParquetWriter {
 pub fn WritePlan.encode_group(p: WritePlan, batches: [col.Batch], from: u64, rows: u64) -> EncodedGroup
     needs { std.tasks.Tasks } fails { Error }
 {
-    let jobs: Vec<u64> = [i for i in 0..p.leaves.len()]
+    let gs: Vec<EncodedGroup> = p.encode_groups(batches, from, rows, 1)?
+    gs.pop() catch { _ => fail .Invalid("no row group") }
+}
+
+/// Encodes `count` row groups of `rows` rows each, which follow each other in `batches`. Every column of every
+/// group is a task of its own.
+pub fn WritePlan.encode_groups(p: WritePlan, batches: [col.Batch], from: u64, rows: u64, count: u64) -> Vec<EncodedGroup>
+    needs { std.tasks.Tasks } fails { Error }
+{
+    let n: u64 = p.leaves.len()
+    let jobs: Vec<u64> = [i for i in 0..n * count]
     let done: Vec<Result<EncodedChunk, Error>> = std.tasks.par_map_dynamic(jobs, 1) { i =>
-        try p.encode_leaf(i, batches, from, rows)
+        try p.encode_leaf(i % n, batches, from + i / n * rows, rows)
     }
-    let chunks: Vec<EncodedChunk> = Vec.with_capacity(p.leaves.len())
+    let out: Vec<EncodedGroup> = []
+    let chunks: Vec<EncodedChunk> = Vec.with_capacity(n)
     for r in move done {
         match move r {
             .Ok(c) => chunks.push(move c)
             .Err(e) => fail e
         }
+        if chunks.len() == n { out.push(EncodedGroup { rows, chunks: std.mem.take(mut chunks) }) }
     }
-    EncodedGroup { rows, chunks: move chunks }
+    out
 }
 
 priv fn WritePlan.encode_leaf(p: WritePlan, leaf: u64, batches: [col.Batch], from: u64, rows: u64) -> EncodedChunk
@@ -121,22 +133,26 @@ pub fn ParquetWriter.write(mut w: ParquetWriter, move b: col.Batch) needs { std.
     if b.len == 0 { return }
     w.waiting += b.len
     w.pending.push(move b)
-    while w.waiting >= w.plan.options.row_group_rows { w.write_group(w.plan.options.row_group_rows)? }
+    let rows: u64 = w.plan.options.row_group_rows
+    let together: u64 = std.num.max(w.plan.options.parallel_groups, 1)
+    if w.waiting / together >= rows { w.write_groups(rows, w.waiting / rows)? }
     if w.plan.options.row_group_bytes is .Some(most) && w.waiting_bytes >= most { w.flush()? }
 }
 
-/// Writes the rows collected so far as a row group.
+/// Writes the rows collected so far, ending the row group.
 pub fn ParquetWriter.flush(mut w: ParquetWriter) needs { std.tasks.Tasks } fails { Error } {
-    if w.waiting > 0 { w.write_group(w.waiting)? }
+    let rows: u64 = w.plan.options.row_group_rows
+    if w.waiting >= rows { w.write_groups(rows, w.waiting / rows)? }
+    if w.waiting > 0 { w.write_groups(w.waiting, 1)? }
 }
 
-priv fn ParquetWriter.write_group(mut w: ParquetWriter, rows: u64) needs { std.tasks.Tasks } fails { Error } {
-    let g: EncodedGroup = w.plan.encode_group(w.pending, w.used, rows)?
-    w.append_group(move g)?
-    w.waiting -= rows
+priv fn ParquetWriter.write_groups(mut w: ParquetWriter, rows: u64, count: u64) needs { std.tasks.Tasks } fails { Error } {
+    let gs: Vec<EncodedGroup> = w.plan.encode_groups(w.pending, w.used, rows, count)?
+    for g in move gs { w.append_group(move g)? }
+    w.waiting -= rows * count
     w.waiting_bytes = 0
     // Drop the batches that are written.
-    let gone: u64 = w.used + rows
+    let gone: u64 = w.used + rows * count
     let keep: Vec<col.Batch> = []
     for b in move std.mem.take(mut w.pending) {
         if gone >= b.len && keep.len() == 0 { gone -= b.len } else { keep.push(move b) }
