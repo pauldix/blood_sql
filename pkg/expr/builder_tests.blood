@@ -1,0 +1,69 @@
+namespace expr
+
+priv fn first_type(ts: [col.DataType]) -> Result<col.DataType, SqlError> { .Ok(ts[0].clone()) }
+
+priv fn test_registry() -> Registry {
+    let r = Registry.new()
+    r.add_aggregate(AggregateDef { name: "sum", signature: Signature.numeric(1, .Immutable), family: 0, code: 0, return_type: .Some(first_type) })
+    r
+}
+
+priv fn test_scan(name: str, columns: [str], key: Vec<Constraint>) -> LogicalPlan fails { SqlError } {
+    let fields: Vec<col.Field> = [col.Field.new(n, .Int64, true) for n in columns]
+    let source = TableSource { id: 1, schema: col.Schema { fields }, constraints: key.clone() }
+    new_table_scan(TableScan { name: TableRef.bare(name), source })?
+}
+
+priv fn column(name: str) -> Expr { Expr.column(Column.from_qualified_name(name)) }
+
+priv fn sum(move e: Expr) -> Expr {
+    Expr.aggregate(AggregateParts { func: FuncRef { id: 0, name: "sum" }, args: [move e] })
+}
+
+test "projection, aggregate and sort with a missing column" {
+    let reg = test_registry()
+    let t = test_scan("t", ["a", "b", "c"], [])?
+    let p = t.clone().aggregate([column("a")], [sum(column("b"))], true, reg)?.project([sum(column("b"))], reg)?
+    assert "${p.display_indent(false)}" == "Projection: sum(t.b)\n  Aggregate: groupBy=[[t.a]], aggr=[[sum(t.b)]]\n    TableScan: t"
+    let q = p.sort([SortExpr.new(column("a"), true, false)], .None, reg)?
+    assert "${q.display_indent(false)}" == "Projection: sum(t.b)\n  Sort: t.a ASC NULLS LAST\n    Projection: sum(t.b), t.a\n      Aggregate: groupBy=[[t.a]], aggr=[[sum(t.b)]]\n        TableScan: t"
+    let bad = try t.project([column("a"), column("t.a")], reg)
+    assert bad is .Err(e) && "$e".starts_with("Error during planning: Projections require unique expression names")
+}
+
+test "a primary key adds group keys" {
+    let reg = test_registry()
+    let t = test_scan("t", ["a", "b"], [.PrimaryKey([0])])?
+    let p = t.aggregate([column("a")], [sum(column("b"))], true, reg)?
+    assert p.line() == "Aggregate: groupBy=[[t.a, t.b]], aggr=[[sum(t.b)]]"
+}
+
+test "joins" {
+    let reg = test_registry()
+    let l = test_scan("l", ["a", "b"], [])?
+    let r = test_scan("r", ["a", "c"], [])?
+    let j = join_using(l.clone(), r.clone(), .Left, [Column.bare("a")], reg)?
+    assert j.line() == "Left Join: Using l.a = r.a"
+    assert expand_wildcard(j, [])?.len() == 3
+    assert normalize_column(Column.bare("a"), j)? == Column.from_qualified_name("l.a")
+    let k = cross_join(l.clone(), r.clone())?
+    assert (try normalize_column(Column.bare("a"), k)).is_err()
+    let i = intersect_or_except(l, r, false, false, reg)?
+    assert i.line() == "LeftSemi Join: l.a = r.a, l.b = r.c"
+}
+
+test "values and types" {
+    let reg = test_registry()
+    let v = new_values([[Expr.int(1), Expr.null(.Null)], [Expr.int(2), Expr.text("x")]], reg)?
+    assert v.schema().field(0).name == "column1" && v.schema().field(1).data_type is .Utf8
+    let p = v.project([Expr.binary(column("column1"), .Gt, Expr.int(1))], reg)?
+    assert p.schema().field(0).data_type is .Boolean && !p.schema().field(0).nullable
+    assert p.max_rows() == .Some(2)
+}
+
+test "grouping sets combine" {
+    let roll = Expr { kind: .Rollup, args: [column("a"), column("b")] }
+    let g = combine_grouping_sets([roll, column("c")])?
+    assert g.len() == 1 && grouping_sets_of(g[0]).len() == 3
+    assert "${g[0]}" == "GROUPING SETS ((c), (a, c), (a, b, c))"
+}

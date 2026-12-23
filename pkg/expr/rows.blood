@@ -1,0 +1,103 @@
+/// Bounds on the number of rows a plan returns.
+namespace expr
+
+/// The most rows the plan can return, when that is known.
+pub fn LogicalPlan.max_rows(p: LogicalPlan) -> Option<u64> {
+    match p.node {
+        .Projection { .. } | .Window { .. } | .Repartition(_) | .SubqueryAlias { .. } | .Distinct | .DistinctOn { .. } => p.inputs[0].max_rows()
+        .AsOfJoin { .. } => p.inputs[0].max_rows()
+        .Filter { predicate } => if selects_one_key(predicate, p.inputs[0].schema()) { .Some(1) } else { p.inputs[0].max_rows() }
+        .Aggregate { group, .. } => {
+            for g in group { if !(g.kind is .Literal(_)) { return p.inputs[0].max_rows() } }
+            .Some(1)
+        }
+        .Sort { fetch, .. } => {
+            let n = p.inputs[0].max_rows()
+            let .Some(f) = fetch else { return n }
+            if n is .Some(k) { .Some(std.num.min(k, f)) } else { .Some(f) }
+        }
+        .Join(j) => {
+            if j.join_type is .LeftSemi | .LeftAnti | .LeftMark { return p.inputs[0].max_rows() }
+            if j.join_type is .RightSemi | .RightAnti | .RightMark { return p.inputs[1].max_rows() }
+            let .Some(l) = p.inputs[0].max_rows() else { return .None }
+            let .Some(r) = p.inputs[1].max_rows() else { return .None }
+            if l > 0 && r == 0 && j.join_type is .Left | .Full { return .Some(l) }
+            if l == 0 && r > 0 && j.join_type is .Right | .Full { return .Some(r) }
+            if r != 0 && l > std.u64.MAX / r { return .None }
+            .Some(l * r)
+        }
+        .Union => {
+            let sum: u64 = 0
+            for i in p.inputs {
+                let .Some(n) = i.max_rows() else { return .None }
+                sum += n
+            }
+            .Some(sum)
+        }
+        .TableScan(t) => t.fetch
+        .EmptyRelation { one_row } => .Some(if one_row { 1 } else { 0 })
+        .Limit { fetch, .. } => {
+            if literal_fetch(fetch) is .Some(n) { n } else { .None }
+        }
+        .Values { rows } => .Some(rows.len())
+        _ => .None
+    }
+}
+
+/// The fewest rows the plan can return.
+pub fn LogicalPlan.min_rows(p: LogicalPlan) -> u64 {
+    match p.node {
+        .Projection { .. } | .Window { .. } | .Repartition(_) | .SubqueryAlias { .. } | .Subquery { .. } | .AsOfJoin { .. } => p.inputs[0].min_rows()
+        .Aggregate { group, .. } => if group.len() == 0 { 1 } else { 0 }
+        .Sort { fetch, .. } => {
+            let n = p.inputs[0].min_rows()
+            if fetch is .Some(f) { std.num.min(n, f) } else { n }
+        }
+        .Join(j) => match j.join_type {
+            .Inner => if j.on.len() == 0 && j.filter.is_none() { p.inputs[0].min_rows().saturating_mul(p.inputs[1].min_rows()) } else { 0 }
+            .Left | .LeftMark => p.inputs[0].min_rows()
+            .Right | .RightMark => p.inputs[1].min_rows()
+            .Full => std.num.max(p.inputs[0].min_rows(), p.inputs[1].min_rows())
+            _ => 0
+        }
+        .Union => {
+            let sum: u64 = 0
+            for i in p.inputs { sum = sum.saturating_add(i.min_rows()) }
+            sum
+        }
+        .EmptyRelation { one_row } => if one_row { 1 } else { 0 }
+        .Limit { skip, fetch } => {
+            let .Some(s) = literal_skip(skip) else { return 0 }
+            let .Some(f) = literal_fetch(fetch) else { return 0 }
+            let n = p.inputs[0].min_rows().saturating_sub(s)
+            if f is .Some(k) { std.num.min(n, k) } else { n }
+        }
+        .Distinct | .DistinctOn { .. } => std.num.min(p.inputs[0].min_rows(), 1)
+        .Values { rows } => rows.len()
+        _ => 0
+    }
+}
+
+/// Whether the predicate fixes every column of a unique key to one value.
+priv fn selects_one_key(predicate: Expr, s: DFSchema) -> bool {
+    if s.fdeps.len() == 0 { return false }
+    let fixed: Vec<u64> = []
+    for e in split_and(predicate) {
+        if !(e.kind is .Binary(op) && op is .Eq) || e.args[0] == e.args[1] { continue }
+        let l = e.args[0].as_column()
+        let r = e.args[1].as_column()
+        if l.is_some() && r.is_some() { continue }
+        if l is .Some(c) { if s.maybe_index_of(c) is .Some(i) { fixed.push(i) } }
+        if r is .Some(c) { if s.maybe_index_of(c) is .Some(i) { fixed.push(i) } }
+    }
+    for d in s.fdeps {
+        if !d.single || d.target.len() != s.len() { continue }
+        let all = true
+        for i in d.source {
+            if d.nullable && s.field(i).nullable { all = false }
+            if !fixed.contains(i) { all = false }
+        }
+        if all { return true }
+    }
+    false
+}

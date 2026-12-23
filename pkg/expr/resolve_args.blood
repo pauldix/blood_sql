@@ -1,0 +1,487 @@
+/// Matching the arguments of a call against a function's signature, and choosing the types to cast them to.
+namespace expr
+
+/// In a signature, a timestamp's time zone that stands for any zone.
+pub const ANY_ZONE: str = "+TZ"
+/// In a signature, the length of a fixed size list of any length.
+pub const ANY_LIST_SIZE: u64 = 0xffff_ffff
+
+/// The arguments' fields after coercion. Fails with DataFusion's message when the arguments do not fit.
+pub fn resolve_args(name: str, sig: Signature, coerce: Option<fn([col.DataType]) -> Result<Vec<col.DataType>, SqlError>>, fields: [col.Field]) -> Vec<col.Field> fails { SqlError } {
+    let types: Vec<col.DataType> = [f.data_type.clone() for f in fields]
+    match try resolve_types_for(name, sig.types, coerce, types) {
+        .Ok(ts) => [recast_field(fields[i], ts[i]) for i in 0..fields.len()]
+        .Err(e) => {
+            let text: str = match e { .Plan(m) => m.clone(), _ => "$e" }
+            fail SqlError.Plan("$text. ${no_match_text(name, sig, types)}")
+        }
+    }
+}
+
+/// The field with a new type. Metadata of an extension type goes when the storage changes.
+priv fn recast_field(f: col.Field, t: col.DataType) -> col.Field {
+    if f.data_type == t { return f.clone() }
+    let out = retyped(f, t.clone())
+    if f.data_type is .Null {
+        out.metadata = []
+    } else if !same_storage_type(f.data_type, t) {
+        out.metadata = without_extension(f.metadata)
+    }
+    out
+}
+
+/// The metadata without the keys that make a field an extension type.
+pub fn without_extension(ms: [col.Meta]) -> Vec<col.Meta> {
+    let out: Vec<col.Meta> = []
+    for m in ms { if m.key != EXTENSION_NAME && m.key != EXTENSION_METADATA { out.push(m.clone()) } }
+    out
+}
+
+/// The metadata key with the name of an extension type.
+pub const EXTENSION_NAME: str = "ARROW:extension:name"
+/// The metadata key with the parameters of an extension type.
+pub const EXTENSION_METADATA: str = "ARROW:extension:metadata"
+
+priv fn supports_zero(t: TypeSignature) -> bool {
+    match t {
+        .Exact(ts) => ts.len() == 0
+        .Nullary => true
+        .OneOf(ts) => {
+            for x in ts { if supports_zero(x) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The types to cast the arguments to, in DataFusion's order of preference.
+pub fn resolve_types_for(name: str, sig: TypeSignature, coerce: Option<fn([col.DataType]) -> Result<Vec<col.DataType>, SqlError>>, types: [col.DataType]) -> Vec<col.DataType> fails { SqlError } {
+    if types.len() == 0 && !(sig is .UserDefined) {
+        if supports_zero(sig) { return [] }
+        if sig is .Any(0) { fail SqlError.Plan("'$name' does not support zero arguments. Use TypeSignature::Nullary for zero arguments") }
+        fail SqlError.Plan("'$name' does not support zero arguments")
+    }
+    let options = valid_types(name, sig, coerce, types)?
+    for o in options { if same_types(o, types) { return [t.clone() for t in types] } }
+    if options.len() > 0 && well_supported(sig) {
+        if castable(options[0], types) is .Some(ts) { return ts }
+    } else {
+        for o in options { if coercible(o, types) is .Some(ts) { return ts } }
+    }
+    fail SqlError.Plan("Failed to coerce arguments to satisfy a call to '$name' function: coercion from ${show_types(types, ", ")} to the signature $sig failed")
+}
+
+priv fn same_types(a: [col.DataType], b: [col.DataType]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Rules that already chose the final types, which any cast may reach.
+priv fn well_supported(t: TypeSignature) -> bool {
+    match t {
+        .OneOf(ts) => {
+            for x in ts { if !well_supported(x) { return false } }
+            true
+        }
+        .UserDefined | .Numeric(_) | .String(_) | .Coercible(_) | .Any(_) | .Nullary | .Comparable(_) => true
+        _ => false
+    }
+}
+
+priv fn castable(want: [col.DataType], have: [col.DataType]) -> Option<Vec<col.DataType>> {
+    if want.len() != have.len() { return .None }
+    for i in 0..want.len() { if !can_cast(have[i], want[i]) { return .None } }
+    .Some([t.clone() for t in want])
+}
+
+priv fn coercible(want: [col.DataType], have: [col.DataType]) -> Option<Vec<col.DataType>> {
+    if want.len() != have.len() { return .None }
+    let out: Vec<col.DataType> = []
+    for i in 0..want.len() {
+        if have[i] == want[i] {
+            out.push(have[i].clone())
+        } else {
+            let .Some(t) = coerced_from(want[i], have[i]) else { return .None }
+            out.push(t)
+        }
+    }
+    .Some(out)
+}
+
+priv fn repeat_type(t: col.DataType, n: u64) -> Vec<col.DataType> { [t.clone() for i in 0..n] }
+
+priv fn check_length(name: str, have: u64, want: u64) fails { SqlError } {
+    if have != want { fail SqlError.Plan("Function '$name' expects $want arguments but received $have") }
+}
+
+/// The argument type lists that the signature allows for arguments of these types.
+priv fn valid_types(name: str, sig: TypeSignature, coerce: Option<fn([col.DataType]) -> Result<Vec<col.DataType>, SqlError>>, types: [col.DataType]) -> Vec<Vec<col.DataType>> fails { SqlError } {
+    let n = types.len()
+    match sig {
+        .UserDefined => {
+            let .Some(f) = coerce else {
+                fail SqlError.Internal("Function '$name' has a user-defined signature but no coerce_types")
+            }
+            match f(types) {
+                .Ok(ts) => [ts.clone()]
+                .Err(e) => fail SqlError.Execution("Function '$name' user-defined coercion failed with: $e")
+            }
+        }
+        .OneOf(sigs) => {
+            let out: Vec<Vec<col.DataType>> = []
+            let errors: Vec<str> = []
+            for x in sigs {
+                match try valid_types(name, x, coerce, types) {
+                    .Ok(more) => for ts in more { out.push(ts.clone()) }
+                    .Err(e) => errors.push("$e")
+                }
+            }
+            if out.len() == 0 {
+                fail SqlError.Plan("Function '$name' failed to match any signature, errors: ${std.text.join(errors, ",")}")
+            }
+            out
+        }
+        .Variadic(ts) => [repeat_type(t, n) for t in ts]
+        .String(want) => {
+            check_length(name, n, want)?
+            [repeat_type(common_string(name, types)?, want)]
+        }
+        .Numeric(want) => {
+            check_length(name, n, want)?
+            [repeat_type(common_number(name, types)?, want)]
+        }
+        .Comparable(want) => {
+            check_length(name, n, want)?
+            let t = types[0].clone()
+            for i in 1..n {
+                let .Some(next) = comparison_type(t, types[i]) else {
+                    fail SqlError.Plan("For function '$name' $t and ${types[i]} is not comparable")
+                }
+                t = next
+            }
+            [repeat_type(if t is .Null { .Utf8View } else { t }, want)]
+        }
+        .Coercible(rules) => {
+            check_length(name, n, rules.len())?
+            let out: Vec<col.DataType> = []
+            for i in 0..n { out.push(coerce_one(name, types[i], rules[i])?) }
+            [out]
+        }
+        .Uniform { n: want, types: ts } => {
+            if want == 0 { fail SqlError.Plan("The function '$name' expected at least one argument") }
+            [repeat_type(t, want) for t in ts]
+        }
+        .VariadicAny => {
+            if n == 0 { fail SqlError.Plan("Function '$name' expected at least one argument but received 0") }
+            [[t.clone() for t in types]]
+        }
+        .Exact(ts) => [[t.clone() for t in ts]]
+        .Array { args, coercion } => [array_types(name, args, coercion.is_some(), types)?]
+        .RecursiveArray => {
+            if n != 1 || !is_list(types[0]) { return [[]] }
+            [[variable_lists(types[0])]]
+        }
+        .MapArray => {
+            if n != 1 || !(types[0] is .Map { .. }) { return [[]] }
+            [[types[0].clone()]]
+        }
+        .Nullary => {
+            if n > 0 { fail SqlError.Plan("The function '$name' expected zero argument but received $n") }
+            [[]]
+        }
+        .Any(want) => {
+            if n == 0 { fail SqlError.Plan("The function '$name' expected at least one argument but received 0") }
+            if n != want { fail SqlError.Plan("The function '$name' expected $want arguments but received $n") }
+            [[t.clone() for t in types]]
+        }
+    }
+}
+
+priv fn common_string(name: str, types: [col.DataType]) -> col.DataType fails { SqlError } {
+    let out: Option<col.DataType> = .None
+    for t in types {
+        let l = logical_type(t)
+        if !(l is .String | .Null) { fail SqlError.Plan("Function '$name' expects String but received $l") }
+        let p: col.DataType = if l is .Null { .Utf8 } else { plain_type(t) }
+        out = match out {
+            .None => .Some(p)
+            .Some(o) => {
+                let .Some(next) = string_type(o, p) else {
+                    fail SqlError.Plan("Function '$name' could not coerce $o and $p to a common string type")
+                }
+                .Some(next)
+            }
+        }
+    }
+    out ?? .Utf8
+}
+
+priv fn common_number(name: str, types: [col.DataType]) -> col.DataType fails { SqlError } {
+    let out: Option<col.DataType> = .None
+    for t in types {
+        let l = logical_type(t)
+        if l is .Null { continue }
+        if out is .Some(o) {
+            if !is_numeric(plain_type(t)) { fail SqlError.Plan("Function '$name' expects Numeric but received $l") }
+            let next = numeric_type(o, t)
+            if next.is_none() {
+                fail SqlError.Plan("For function '$name' $o and $t are not coercible to a common numeric type")
+            }
+            out = next
+        } else {
+            out = .Some(t.clone())
+        }
+    }
+    let t: col.DataType = out ?? .Float64
+    if !is_numeric(plain_type(t)) { fail SqlError.Plan("Function '$name' expects Numeric but received ${logical_type(t)}") }
+    t
+}
+
+/// Whether the class holds the type. Null belongs to every class.
+pub fn TypeClass.matches(c: TypeClass, t: LogicalType) -> bool {
+    if t is .Null { return true }
+    match c {
+        .Any => true
+        .Native(n) => n == t
+        .Timestamp => t is .Timestamp { .. }
+        .Time => t is .Time(_)
+        .Interval => t is .Interval(_)
+        .Duration => t is .Duration(_)
+        .Integer => logical_integer(t)
+        .Binary => t is .Binary | .FixedSizeBinary(_)
+        .Decimal => t is .Decimal { .. }
+        .Float => t is .Float16 | .Float32 | .Float64
+        .Numeric => logical_integer(t) || t is .Float16 | .Float32 | .Float64 | .Decimal { .. }
+    }
+}
+
+priv fn logical_integer(t: LogicalType) -> bool {
+    t is .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64
+}
+
+/// The Arrow type to cast `origin` to, to get a value of the logical type: the encoding stays close.
+pub fn LogicalType.default_cast(t: LogicalType, origin: col.DataType) -> col.DataType fails { SqlError } {
+    match t {
+        .Null => .Null
+        .Boolean => .Boolean
+        .Int8 => .Int8
+        .Int16 => .Int16
+        .Int32 => .Int32
+        .Int64 => .Int64
+        .UInt8 => .UInt8
+        .UInt16 => .UInt16
+        .UInt32 => .UInt32
+        .UInt64 => .UInt64
+        .Float16 => .Float16
+        .Float32 => .Float32
+        .Float64 => .Float64
+        .Decimal { precision, scale } => {
+            decimal_of(if precision <= 9 { 32 } else if precision <= 18 { 64 } else if precision <= 38 { 128 } else { 256 }, precision, scale)
+        }
+        .Timestamp { unit, tz } => timestamp(unit, tz.clone())
+        .Date => if origin is .Date64 { .Date64 } else { .Date32 }
+        .Time(unit) => if unit is .Second | .Millisecond { .Time32 { unit } } else { .Time64 { unit } }
+        .Duration(unit) => .Duration { unit }
+        .Interval(unit) => .Interval { unit }
+        .FixedSizeBinary(size) => .FixedSizeBinary { size }
+        .Binary => {
+            if origin is .LargeUtf8 { return .LargeBinary }
+            if origin is .Utf8View { return .BinaryView }
+            if origin is .Binary | .LargeBinary | .BinaryView { return origin.clone() }
+            if can_cast(origin, .BinaryView) { return .BinaryView }
+            if can_cast(origin, .LargeBinary) { return .LargeBinary }
+            if can_cast(origin, .Binary) { return .Binary }
+            fail no_default_cast(t, origin)
+        }
+        .String => {
+            if origin is .LargeBinary { return .LargeUtf8 }
+            if is_string(origin) { return origin.clone() }
+            if can_cast(origin, .Utf8View) { return .Utf8View }
+            fail no_default_cast(t, origin)
+        }
+        .Nested(d) => d.view().to_owned()
+    }
+}
+
+priv fn no_default_cast(t: LogicalType, origin: col.DataType) -> SqlError {
+    .Internal("Unavailable default cast for native type $t from physical type $origin")
+}
+
+priv fn coerce_one(name: str, t: col.DataType, rule: Coercion) -> col.DataType fails { SqlError } {
+    let l = logical_type(t)
+    let any = rule.desired is .Any
+    let value: col.DataType = if any { t.clone() } else { undictionary(t) }
+    let out: Option<col.DataType> = .None
+    if rule.desired.matches(l) {
+        out = .Some(match rule.desired {
+            .Native(n) => n.default_cast(value)?
+            .Binary => if l is .Null { .Binary } else { value.clone() }
+            _ => value.clone()
+        })
+    } else {
+        for s in rule.sources {
+            if out.is_none() && s.matches(l) && rule.default_type is .Some(d) { out = .Some(d.default_cast(value)?) }
+        }
+    }
+    let .Some(casted) = out else {
+        let hint: str = if l is .Binary {
+            "\n\nHint: Binary types are not automatically coerced to String. Use CAST(column AS VARCHAR) to convert Binary data to String."
+        } else {
+            ""
+        }
+        fail SqlError.Plan("Function '$name' requires ${rule.desired}, but received $l (DataType: $t).$hint")
+    }
+    if !any && rule.preserve_dictionary { return redictionary(t, casted) }
+    casted
+}
+
+priv fn undictionary(t: col.DataType) -> col.DataType {
+    match t {
+        .Dictionary { value, .. } => undictionary(value.view())
+        _ => t.clone()
+    }
+}
+
+/// `casted` inside the dictionaries of `t`.
+priv fn redictionary(t: col.DataType, casted: col.DataType) -> col.DataType {
+    match t {
+        .Dictionary { key, value } => .Dictionary { key: Box.new(key.view().to_owned()), value: Box.new(redictionary(value.view(), casted)) }
+        _ => casted.clone()
+    }
+}
+
+/// Fixed size lists at every depth become lists.
+pub fn variable_lists(t: col.DataType) -> col.DataType {
+    let .Some(f) = list_item(t) else { return t.clone() }
+    let item = Box.new(retyped(f, variable_lists(f.data_type)))
+    match t {
+        .LargeList { .. } => .LargeList { item }
+        .ListView { .. } => .ListView { item }
+        .LargeListView { .. } => .LargeListView { item }
+        _ => .List { item }
+    }
+}
+
+priv fn array_types(name: str, args: [ArrayArg], to_list: bool, types: [col.DataType]) -> Vec<col.DataType> fails { SqlError } {
+    if args.len() != types.len() { return [] }
+    let large = false
+    let fixed = !to_list
+    let elements: Vec<col.DataType> = []
+    for i in 0..args.len() {
+        match args[i] {
+            .Index | .String => {}
+            .Element => elements.push(types[i].clone())
+            .Array => {
+                if types[i] is .Null {
+                    elements.push(.Null)
+                    continue
+                }
+                let .Some(f) = list_item(types[i]) else { fail SqlError.Plan("$name does not support type ${types[i]}") }
+                elements.push(f.data_type.clone())
+                if types[i] is .LargeList { .. } | .LargeListView { .. } { large = true }
+                if !(types[i] is .FixedSizeList { .. }) { fixed = false }
+            }
+        }
+    }
+    let .Some(element) = resolve_types(elements) else { return [] }
+    let out: Vec<col.DataType> = []
+    for i in 0..args.len() {
+        out.push(match args[i] {
+            .Index => .Int64
+            .String => .Utf8
+            .Element => element.clone()
+            .Array => if types[i] is .Null { .Null } else { rebuilt_list(types[i], element, large, fixed) }
+        })
+    }
+    out
+}
+
+priv fn rebuilt_list(t: col.DataType, element: col.DataType, large: bool, fixed: bool) -> col.DataType {
+    let .Some(f) = list_item(t) else { return t.clone() }
+    let view_type = t is .ListView { .. } | .LargeListView { .. }
+    let made = if view_type { col.Field.item(element.clone()) } else { recast_field(f, element) }
+    made.nullable = f.nullable
+    let item = Box.new(made)
+    if large { return .LargeList { item } }
+    if fixed && t is .FixedSizeList { size, .. } { return .FixedSizeList { item, size } }
+    .List { item }
+}
+
+priv fn list_depth(t: col.DataType) -> u64 {
+    match list_item(t) { .Some(f) => 1 + list_depth(f.data_type), .None => 0 }
+}
+
+priv fn innermost(t: col.DataType) -> col.DataType {
+    match list_item(t) { .Some(f) => innermost(f.data_type), .None => t.clone() }
+}
+
+/// The type to cast a value of type `from` to where `into` is expected, without losing information.
+pub fn coerced_from(into: col.DataType, from: col.DataType) -> Option<col.DataType> {
+    if from is .Dictionary { value, .. } { if coerced_from(into, value.view()).is_some() { return .Some(into.clone()) } }
+    if into is .Dictionary { value, .. } { if coerced_from(value.view(), from).is_some() { return .Some(into.clone()) } }
+    if from is .RunEndEncoded { values, .. } { if coerced_from(into, values.view().data_type).is_some() { return .Some(into.clone()) } }
+    if into is .RunEndEncoded { values, .. } { if coerced_from(values.view().data_type, from).is_some() { return .Some(into.clone()) } }
+    let ok: bool = match into {
+        .Int8 => from is .Null | .Int8
+        .Int16 => from is .Null | .Int8 | .Int16 | .UInt8
+        .Int32 => from is .Null | .Int8 | .Int16 | .Int32 | .UInt8 | .UInt16
+        .Int64 => from is .Null | .UInt8 | .UInt16 | .UInt32 || is_signed(from)
+        .UInt8 => from is .Null | .UInt8
+        .UInt16 => from is .Null | .UInt8 | .UInt16
+        .UInt32 => from is .Null | .UInt8 | .UInt16 | .UInt32
+        .UInt64 => from is .Null || is_unsigned(from)
+        .Float16 => from is .Null | .Int8 | .Int16 | .UInt8 | .UInt16 | .Float16
+        .Float32 => from is .Null | .Float16 | .Float32 || is_integer(from)
+        .Float64 => from is .Null || is_numeric(from)
+        .Interval { .. } => from is .Null || is_string(from)
+        .Utf8 | .LargeUtf8 | .Utf8View => true
+        .BinaryView => from is .Binary | .LargeBinary | .Null
+        .Null => can_cast(from, into)
+        .Timestamp { unit, tz } => {
+            if tz is .Some(z) {
+                if z == ANY_ZONE {
+                    if from is .Timestamp { tz: .Some(y), .. } { return .Some(timestamp(unit, .Some(y.clone()))) }
+                    if from is .Null | .Date32 | .Utf8 | .LargeUtf8 | .Timestamp { .. } { return .Some(timestamp(unit, .Some("+00"))) }
+                    return .None
+                }
+                from is .Null | .Timestamp { .. } | .Date32 | .Utf8 | .LargeUtf8
+            } else {
+                (unit is .Nanosecond && (from is .Timestamp { tz: .None, .. } | .Date32 | .Date64 || is_string(from))) || from is .Null
+            }
+        }
+        _ => false
+    }
+    if ok { return .Some(into.clone()) }
+    if is_list(into) && !(into is .FixedSizeList { .. }) {
+        if into is .List { .. } && from is .FixedSizeList { .. } { return .Some(into.clone()) }
+        if innermost(from) is .Null || list_depth(from) == list_depth(into) { return .Some(into.clone()) }
+    }
+    if into is .FixedSizeList { item: a, size: n } && from is .FixedSizeList { item: b, size: m } {
+        if n == ANY_LIST_SIZE || (n == m && (!b.view().nullable || a.view().nullable)) {
+            let t: col.DataType = a.view().data_type.clone()
+            if a.view().data_type != b.view().data_type {
+                let .Some(x) = coerced_from(a.view().data_type, b.view().data_type) else { return .None }
+                t = x
+            }
+            return .Some(.FixedSizeList { item: Box.new(retyped(a.view(), t)), size: m })
+        }
+    }
+    if into is .Struct { fields: a } && from is .Struct { fields: b } {
+        if a.len() != b.len() { return .None }
+        let out: Vec<col.Field> = []
+        for i in 0..a.len() {
+            if a[i].name != b[i].name || (b[i].nullable && !a[i].nullable) { return .None }
+            if a[i].data_type == b[i].data_type {
+                out.push(a[i].clone())
+            } else {
+                let .Some(t) = coerced_from(a[i].data_type, b[i].data_type) else { return .None }
+                if !can_cast(b[i].data_type, t) { return .None }
+                out.push(retyped(a[i], t))
+            }
+        }
+        return .Some(.Struct { fields: out })
+    }
+    if from is .Null && can_cast(from, into) { return .Some(into.clone()) }
+    .None
+}

@@ -1,0 +1,686 @@
+/// Making plan nodes: each constructor checks its expressions and computes the output schema.
+///
+/// The expressions must be normalized already; `builder.blood` does that for expressions that come from SQL.
+namespace expr
+
+/// The output column that tells grouping sets apart.
+pub const GROUPING_ID: str = "__grouping_id"
+
+/// A plan node over one input.
+pub fn plan1(move node: PlanNode, move input: LogicalPlan, move schema: DFSchema) -> LogicalPlan {
+    let inputs: Vec<LogicalPlan> = Vec.with_capacity(1)
+    inputs.push(move input)
+    LogicalPlan { node: move node, inputs, own_schema: move schema }
+}
+
+/// A plan node over one input that passes the schema through.
+pub fn pass1(move node: PlanNode, move input: LogicalPlan) -> LogicalPlan { plan1(move node, move input, DFSchema.empty()) }
+
+/// The output fields of expressions over the schema.
+pub fn output_fields(es: [Expr], s: DFSchema, reg: Registry) -> Vec<QField> fails { SqlError } {
+    let out: Vec<QField> = Vec.with_capacity(es.len())
+    for e in es { out.push(e.qfield(s, reg)?) }
+    out
+}
+
+/// `SELECT exprs FROM input`
+pub fn new_projection(move exprs: Vec<Expr>, move input: LogicalPlan, reg: Registry) -> LogicalPlan fails { SqlError } {
+    let schema = projection_schema(exprs, input.schema(), reg)?
+    plan1(.Projection { exprs }, input, schema)
+}
+
+/// The output schema of a projection.
+pub fn projection_schema(exprs: [Expr], s: DFSchema, reg: Registry) -> DFSchema fails { SqlError } {
+    let out = DFSchema.new(output_fields(exprs, s, reg)?, s.schema.metadata.clone())?
+    if s.fdeps.len() == 0 { return out }
+    let from: Vec<u64> = []
+    for e in exprs { from.push(passthrough_index(e, s).unwrap_or(std.u64.MAX)) }
+    out.with_fdeps(project_fdeps(s.fdeps, from, exprs.len()))?
+}
+
+/// `WHERE predicate`. Aliases inside the predicate are dropped.
+pub fn new_filter(move predicate: Expr, move input: LogicalPlan, reg: Registry) -> LogicalPlan fails { SqlError } {
+    check_no_windows(predicate, "filter predicates")?
+    if (try predicate.data_type(input.schema(), reg)).ok() is .Some(t) && !is_filter_type(t) {
+        fail SqlError.Plan("Cannot create filter with non-boolean predicate '$predicate' returning $t")
+    }
+    predicate.unalias_nested()
+    pass1(.Filter { predicate }, input)
+}
+
+priv fn is_filter_type(t: col.DataType) -> bool {
+    match t {
+        .Boolean | .Null => true
+        .Dictionary { value, .. } => is_filter_type(value.view())
+        _ => false
+    }
+}
+
+/// Window functions, whose results follow the input columns.
+pub fn new_window(move exprs: Vec<Expr>, move input: LogicalPlan, reg: Registry) -> LogicalPlan fails { SqlError } {
+    check_call_nesting(exprs)?
+    let s = input.schema()
+    let n = s.len()
+    let fields = s.qfields()
+    for f in move output_fields(exprs, s, reg)? { fields.push(f) }
+    let total = fields.len()
+    let fdeps = s.fdeps.clone()
+    extend_fdep_targets(mut fdeps, total)
+    for i in 0..exprs.len() {
+        if exprs[i].kind is .WindowFn(w) {
+            let info = w.view()
+            if !info.is_aggregate && info.func.name == "row_number" && info.n_partition == 0 {
+                fdeps.push(FunctionalDependence { source: [n + i], target: [k for k in 0..total], nullable: false, single: true })
+            }
+        }
+    }
+    for e in exprs {
+        if e.kind is .WindowFn(w) && !w.view().is_aggregate && w.view().has_filter {
+            fail SqlError.Plan("FILTER clause can only be used with aggregate window functions. Found in '$e'")
+        }
+    }
+    let schema = DFSchema.new(fields, s.schema.metadata.clone())?.with_fdeps(fdeps)?
+    plan1(.Window { exprs }, input, schema)
+}
+
+/// `GROUP BY group`, with aggregates. Several grouping sets in `group` are combined into one.
+pub fn new_aggregate(move group: Vec<Expr>, move aggr: Vec<Expr>, move input: LogicalPlan, reg: Registry) -> LogicalPlan fails { SqlError } {
+    check_call_nesting(group)?
+    check_call_nesting(aggr)?
+    let keys = combine_grouping_sets(group)?
+    let s = input.schema()
+    let distinct_keys = group_columns(keys)?
+    let fields = output_fields(distinct_keys, s, reg)?
+    if is_grouping_set(keys) {
+        for i in 0..fields.len() { fields[i].field.nullable = true }
+        let t = grouping_id_type(fields.len(), max_duplicate_ordinal(keys[0]))
+        fields.push(QField { qualifier: .None, field: col.Field.new(GROUPING_ID, t, false) })
+    }
+    for f in move output_fields(aggr, s, reg)? { fields.push(f) }
+    let schema = DFSchema.new(fields, s.schema.metadata.clone())?
+    new_aggregate_with_schema(keys, aggr, input, schema, reg)?
+}
+
+/// Like `new_aggregate`, for a schema that is known.
+pub fn new_aggregate_with_schema(
+    move group: Vec<Expr>, move aggr: Vec<Expr>, move input: LogicalPlan, move schema: DFSchema, reg: Registry
+) -> LogicalPlan fails { SqlError } {
+    if group.len() == 0 && aggr.len() == 0 {
+        fail SqlError.Plan("Aggregate requires at least one grouping or aggregate expression. Aggregate without grouping expressions nor aggregate expressions is logically equivalent to, but less efficient than, VALUES producing single row. Please use VALUES instead.")
+    }
+    let count = group_column_count(group)? + aggr.len()
+    if schema.len() != count {
+        fail SqlError.Plan("Aggregate schema has wrong number of fields. Expected $count got ${schema.len()}")
+    }
+    let fdeps: Vec<FunctionalDependence> = []
+    if !is_grouping_set(group) {
+        let s = input.schema()
+        let at: Vec<Option<u64>> = []
+        let reads: Vec<Option<Vec<u64>>> = []
+        for g in group_columns(group)? {
+            let i = passthrough_index(g, s)
+            reads.push(if i.is_some() { .None } else { fixed_input_indices(g, s, reg) })
+            at.push(i)
+        }
+        fdeps = aggregate_fdeps(s, at, reads, schema)
+    }
+    plan1(.Aggregate { group, aggr }, input, schema.with_fdeps(fdeps)?)
+}
+
+/// The columns a computed group key reads, if equal columns always give an equal key.
+priv fn fixed_input_indices(e: Expr, s: DFSchema, reg: Registry) -> Option<Vec<u64>> {
+    if e.is_volatile(reg) || e.any({ x => x.subquery().is_some() || x.kind is .OuterRef { .. } }) { return .None }
+    let out: Vec<u64> = []
+    for c in e.column_refs() {
+        let .Some(i) = s.maybe_index_of(c) else { return .None }
+        out.push(i)
+    }
+    .Some(out)
+}
+
+/// Whether the group keys are one `ROLLUP`, `CUBE` or `GROUPING SETS`.
+pub fn is_grouping_set(group: [Expr]) -> bool { group.len() == 1 && is_grouping(group[0]) }
+
+priv fn is_grouping(e: Expr) -> bool { e.kind is .Rollup | .Cube | .GroupingSets { .. } }
+
+/// The group columns of the output: the expressions of all grouping sets, each once.
+pub fn group_columns(group: [Expr]) -> Vec<Expr> fails { SqlError } {
+    let out: Vec<Expr> = []
+    if group.len() > 0 && is_grouping(group[0]) {
+        if group.len() > 1 { fail SqlError.Plan("Invalid group by expressions, GroupingSet must be the only expression") }
+        for e in group[0].args { if !out.contains(e) { out.push(e.clone()) } }
+        return out
+    }
+    for e in group { if !out.contains(e) { out.push(e.clone()) } }
+    out
+}
+
+/// How many output columns come before the aggregates.
+pub fn group_column_count(group: [Expr]) -> u64 fails { SqlError } {
+    let n = group_columns(group)?.len()
+    if group.len() > 0 && is_grouping(group[0]) { n + 1 } else { n }
+}
+
+/// The type of `__grouping_id`: one bit per group column and enough for the number of repeated sets.
+pub fn grouping_id_type(columns: u64, max_ordinal: u64) -> col.DataType {
+    let bits = columns
+    let k = max_ordinal
+    while k > 0 {
+        bits += 1
+        k = k / 2
+    }
+    if bits <= 8 { .UInt8 } else if bits <= 16 { .UInt16 } else if bits <= 32 { .UInt32 } else { .UInt64 }
+}
+
+/// How often the most frequent set of `GROUPING SETS` is repeated.
+pub fn max_duplicate_ordinal(e: Expr) -> u64 {
+    if !(e.kind is .GroupingSets { .. }) { return 0 }
+    let sets = grouping_sets_of(e)
+    let most: u64 = 0
+    for i in 0..sets.len() {
+        let n: u64 = 0
+        for j in 0..i { if sets[j] == sets[i] { n += 1 } }
+        most = std.num.max(most, n)
+    }
+    most
+}
+
+/// The sets of a `ROLLUP`, `CUBE` or `GROUPING SETS`; any other expression is one set.
+pub fn grouping_sets_of(e: Expr) -> Vec<Vec<Expr>> {
+    match e.kind {
+        .GroupingSets { sizes } => {
+            let out: Vec<Vec<Expr>> = []
+            let at: u64 = 0
+            for n in sizes {
+                out.push([x.clone() for x in e.args[at..at + n]])
+                at += n
+            }
+            out
+        }
+        .Rollup => [[x.clone() for x in e.args[0..i]] for i in 0..=e.args.len()]
+        .Cube => {
+            let out: Vec<Vec<Expr>> = []
+            let n = e.args.len()
+            for mask in 0..(1 << n) {
+                let set: Vec<Expr> = []
+                for i in 0..n { if (mask >> i) & 1 == 1 { set.push(e.args[i].clone()) } }
+                out.push(set)
+            }
+            out
+        }
+        _ => [[e.clone()]]
+    }
+}
+
+/// `GROUPING SETS (..)` with the given sets.
+pub fn new_grouping_sets(move sets: Vec<Vec<Expr>>) -> Expr {
+    let sizes: Vec<u64> = [s.len() for s in sets]
+    let args: Vec<Expr> = []
+    for s in move sets { for e in move s { args.push(e) } }
+    Expr { kind: .GroupingSets { sizes }, args }
+}
+
+const MAX_SET_SIZE: u64 = 65535
+const MAX_SETS: u64 = 4096
+
+priv fn check_set_count(n: u64) fails { SqlError } {
+    if n > MAX_SETS { fail SqlError.Plan("The number of grouping_set in grouping_sets exceeds the maximum limit $MAX_SETS, found $n") }
+}
+
+/// Group keys that mix plain expressions and grouping sets become one `GROUPING SETS` with every
+/// combination.
+pub fn combine_grouping_sets(group: [Expr]) -> Vec<Expr> fails { SqlError } {
+    let any = false
+    for e in group { if is_grouping(e) { any = true } }
+    if !any || group.len() == 1 { return [e.clone() for e in group] }
+    let acc: Vec<Vec<Expr>> = [[]]
+    for e in group {
+        let n = e.args.len()
+        match e.kind {
+            .Cube => {
+                if n >= 64 { fail SqlError.Plan("The size of the set must be less than 64") }
+                check_set_count(1 << n)?
+            }
+            .Rollup => check_set_count(n * (n + 1) / 2 + 1)?
+            .GroupingSets { sizes } => check_set_count(sizes.len())?
+            _ => {}
+        }
+        let sets = grouping_sets_of(e)
+        check_set_count(acc.len() * sets.len())?
+        let next: Vec<Vec<Expr>> = []
+        for a in acc {
+            for b in sets {
+                let size = a.len() + b.len()
+                if size > MAX_SET_SIZE {
+                    fail SqlError.Plan("The number of group_expression in grouping_set exceeds the maximum limit $MAX_SET_SIZE, found $size")
+                }
+                let set: Vec<Expr> = [x.clone() for x in a]
+                for x in b { set.push(x.clone()) }
+                next.push(set)
+            }
+        }
+        acc = next
+    }
+    [new_grouping_sets(acc)]
+}
+
+/// The output schema of a join.
+pub fn join_schema(left: DFSchema, right: DFSchema, t: JoinType) -> DFSchema fails { SqlError } {
+    let fields: Vec<QField> = []
+    if !(t is .RightSemi | .RightAnti | .RightMark) {
+        for f in move left.qfields() {
+            if t is .Right | .Full { f.field.nullable = true }
+            fields.push(f)
+        }
+    }
+    if !(t is .LeftSemi | .LeftAnti | .LeftMark) {
+        for f in move right.qfields() {
+            if t is .Left | .Full { f.field.nullable = true }
+            fields.push(f)
+        }
+    }
+    if t is .LeftMark { fields.push(mark_field(right)) }
+    if t is .RightMark { fields.push(mark_field(left)) }
+    let metadata = if t is .Right | .RightSemi | .RightAnti | .RightMark {
+        merge_metadata(left.schema.metadata, right.schema.metadata)
+    } else {
+        merge_metadata(right.schema.metadata, left.schema.metadata)
+    }
+    DFSchema.new(fields, metadata)?.with_fdeps(join_fdeps(left.fdeps, right.fdeps, t, left.len()))?
+}
+
+/// The `mark` column, which has the qualifier of the other input if that has only one.
+priv fn mark_field(s: DFSchema) -> QField {
+    let q: Option<TableRef> = .None
+    let same = true
+    for x in s.qualifiers {
+        if x.is_none() { continue }
+        if q.is_none() { q = x.clone() } else if q != x { same = false }
+    }
+    QField { qualifier: if same { q } else { .None }, field: col.Field.new("mark", .Boolean, true) }
+}
+
+/// A join whose expressions are ready.
+pub fn new_join(move j: Join, move left: LogicalPlan, move right: LogicalPlan) -> LogicalPlan fails { SqlError } {
+    let schema = join_schema(left.schema(), right.schema(), j.join_type)?
+    LogicalPlan { node: .Join(move j), inputs: [move left, move right], own_schema: schema }
+}
+
+/// A join without keys, whose filter is empty.
+pub fn cross_join(move left: LogicalPlan, move right: LogicalPlan) -> LogicalPlan fails { SqlError } {
+    new_join(Join { join_type: .Inner }, move left, move right)?
+}
+
+/// `input AS alias`. Repeated column names get suffixes first.
+pub fn new_subquery_alias(move input: LogicalPlan, alias: TableRef, reg: Registry) -> LogicalPlan fails { SqlError } {
+    let p: LogicalPlan = input
+    let s = p.schema()
+    let renames = unique_field_aliases(s.fields())
+    let needed = false
+    for r in renames { if r.is_some() { needed = true } }
+    if needed {
+        let exprs: Vec<Expr> = []
+        for i in 0..s.len() {
+            let e = Expr.column(s.column(i))
+            exprs.push(if renames[i] is .Some(n) { Expr.alias_qualified(e, s.qualifier(i), n) } else { e })
+        }
+        p = new_projection(exprs, p, reg)?
+    }
+    let t = p.schema()
+    let schema = DFSchema.from_schema(t.schema, .Some(alias.clone()))
+    schema.check_names()?
+    let out = schema.with_fdeps(t.fdeps.clone())?
+    plan1(.SubqueryAlias { alias: alias.clone() }, p, out)
+}
+
+/// New names for the fields whose name an earlier field has: `a`, `a:1`, `a:2`.
+priv fn unique_field_aliases(fields: [col.Field]) -> Vec<Option<str>> {
+    let counts: Map<str, u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    let out: Vec<Option<str>> = []
+    for f in fields {
+        let n = counts.get_cloned(f.name).unwrap_or(0)
+        let name = f.name.clone()
+        while seen.contains(name) {
+            n += 1
+            name = "${f.name}:$n"
+        }
+        let _ = counts.insert(f.name.clone(), n)
+        out.push(if name == f.name { .None } else { .Some(name.clone()) })
+        let _ = seen.insert(name)
+    }
+    out
+}
+
+/// How a union finds its output columns.
+@derive(Copy, Eq)
+pub enum UnionMode {
+    /// By position, with equal types.
+    Strict
+    /// By position; the common type is the output type, and casts are added later.
+    Loose
+    /// By name.
+    ByName
+}
+
+/// `UNION ALL` of two or more inputs.
+pub fn new_union(move inputs: Vec<LogicalPlan>, mode: UnionMode, reg: Registry) -> LogicalPlan fails { SqlError } {
+    if inputs.len() < 2 { fail SqlError.Plan("UNION requires at least two inputs") }
+    if mode is .ByName {
+        let schema = union_schema_by_name(inputs)?
+        let wrapped: Vec<LogicalPlan> = []
+        for p in move inputs {
+            let exprs: Vec<Expr> = []
+            for c in schema.columns() {
+                if p.schema().indices_named(c.name).len() > 0 {
+                    exprs.push(Expr.column(c.clone()))
+                } else {
+                    exprs.push(Expr.null(.Null).alias(c.name))
+                }
+            }
+            wrapped.push(plan1(.Projection { exprs }, p, schema.clone()))
+        }
+        return LogicalPlan { node: .Union, inputs: wrapped, own_schema: schema }
+    }
+    let schema = union_schema(inputs, mode is .Loose)?
+    LogicalPlan { node: .Union, inputs, own_schema: schema }
+}
+
+/// The type all fields can become. Fails if there is none.
+pub fn union_field_type(fields: [col.Field]) -> col.DataType fails { SqlError } {
+    if fields.len() == 0 { fail SqlError.Plan("UNION requires at least one input field") }
+    let t = fields[0].data_type.clone()
+    for i in 1..fields.len() {
+        let f = fields[i]
+        let .Some(next) = union_type(t, f.data_type) else {
+            fail SqlError.Plan("Incompatible inputs for Union: Previous inputs were of type $t, but got incompatible type ${f.data_type} on column '${f.name}'")
+        }
+        t = next
+    }
+    t
+}
+
+priv fn union_metadata(inputs: [LogicalPlan]) -> Vec<col.Meta> {
+    let out: Vec<col.Meta> = []
+    for p in inputs { out = merge_metadata(out, p.schema().schema.metadata) }
+    out
+}
+
+priv fn union_schema(inputs: [LogicalPlan], loose: bool) -> DFSchema fails { SqlError } {
+    let first = inputs[0].schema()
+    let n = first.len()
+    for p in inputs {
+        let m = p.schema().len()
+        if m != n { fail SqlError.Plan("UNION queries have different number of columns: left has $n columns whereas right has $m columns") }
+    }
+    let counts: Map<str, u64> = Map.new()
+    let out: Vec<QField> = []
+    for i in 0..n {
+        let fields: Vec<col.Field> = []
+        for p in inputs { fields.push(p.schema().field(i).to_owned()) }
+        let name = fields[0].name.clone()
+        let t = fields[0].data_type.clone()
+        if loose {
+            t = (try union_field_type(fields)).ok().unwrap_or(t)
+        } else {
+            for f in fields {
+                if f.data_type != t {
+                    fail SqlError.Plan("UNION field $i have different type in inputs: left has $t whereas right has ${f.data_type}")
+                }
+            }
+        }
+        let nullable = false
+        let metadata: Vec<col.Meta> = []
+        for f in fields {
+            if f.nullable { nullable = true }
+            metadata = merge_metadata(metadata, f.metadata)
+        }
+        if counts.get_cloned(name) is .Some(k) {
+            let _ = counts.insert(name.clone(), k + 1)
+            name = "${name}_${k + 1}"
+        } else {
+            let _ = counts.insert(name.clone(), 0)
+        }
+        out.push(QField { qualifier: .None, field: col.Field { name, data_type: t, nullable, metadata } })
+    }
+    DFSchema.new(out, union_metadata(inputs))?
+}
+
+priv fn union_schema_by_name(inputs: [LogicalPlan]) -> DFSchema fails { SqlError } {
+    let names: Vec<str> = []
+    for p in inputs { for f in p.schema().fields() { if !names.contains(f.name) { names.push(f.name.clone()) } } }
+    let out: Vec<QField> = []
+    for name in names {
+        let fields: Vec<col.Field> = []
+        let first: Option<col.DataType> = .None
+        let nullable = false
+        let metadata: Vec<col.Meta> = []
+        for p in inputs {
+            let at = p.schema().indices_named(name)
+            if at.len() == 0 {
+                nullable = true
+                fields.push(col.Field.new("", .Null, true))
+                continue
+            }
+            let f = p.schema().field(at[at.len() - 1])
+            if f.nullable { nullable = true }
+            if first.is_none() { first = .Some(f.data_type.clone()) }
+            metadata = merge_metadata(metadata, f.metadata)
+            fields.push(f.to_owned())
+        }
+        let t = (try union_field_type(fields)).ok().unwrap_or(first.unwrap_or(.Null))
+        out.push(QField { qualifier: .None, field: col.Field { name: name.clone(), data_type: t, nullable, metadata } })
+    }
+    DFSchema.new(out, union_metadata(inputs))?
+}
+
+/// `DISTINCT ON (on) select ORDER BY sort`. The caller normalizes the expressions.
+pub fn new_distinct_on(
+    move on: Vec<Expr>, move select: Vec<Expr>, move sort: Option<Vec<SortExpr>>, move input: LogicalPlan, reg: Registry
+) -> LogicalPlan fails { SqlError } {
+    if on.len() == 0 { fail SqlError.Plan("No `ON` expressions provided") }
+    if sort is .Some(keys) {
+        let matched = on.len() <= keys.len()
+        for i in 0..std.num.min(on.len(), keys.len()) { if on[i] != keys[i].expr { matched = false } }
+        if !matched { fail SqlError.Plan("SELECT DISTINCT ON expressions must match initial ORDER BY expressions") }
+    }
+    let s = input.schema()
+    let schema = DFSchema.new(output_fields(select, s, reg)?, s.schema.metadata.clone())?
+    plan1(.DistinctOn { on, select, sort }, input, schema)
+}
+
+/// `WITH RECURSIVE name AS (static UNION [ALL] recursive)`
+pub fn new_recursive_query(name: str, move fixed: LogicalPlan, move recursive: LogicalPlan, distinct: bool) -> LogicalPlan fails { SqlError } {
+    let a = fixed.schema()
+    let b = recursive.schema()
+    if a.len() != b.len() {
+        fail SqlError.Plan("Non-recursive term and recursive term must have the same number of columns (${a.len()} != ${b.len()})")
+    }
+    let fields = a.qfields()
+    for i in 0..fields.len() { if b.field(i).nullable { fields[i].field.nullable = true } }
+    let schema = DFSchema.new(fields, a.schema.metadata.clone())?
+    LogicalPlan { node: .RecursiveQuery { name: name.clone(), distinct }, inputs: [move fixed, move recursive], own_schema: schema }
+}
+
+/// A scan of the whole table, or of the given columns.
+pub fn new_table_scan(move t: TableScan) -> LogicalPlan fails { SqlError } {
+    if t.name.table == "" { fail SqlError.Plan("table_name cannot be empty") }
+    let all = t.source.schema
+    let fdeps = fdeps_from_constraints(t.source.constraints, all.fields.len())
+    let schema = DFSchema.empty()
+    if t.projection is .Some(cols) {
+        let fields: Vec<QField> = [QField { qualifier: .Some(t.name.clone()), field: all.fields[i].clone() } for i in cols]
+        schema = DFSchema.new(fields, all.metadata.clone())?.with_fdeps(project_fdeps(fdeps, cols, cols.len()))?
+    } else {
+        schema = DFSchema.from_schema(all, .Some(t.name.clone()))
+        schema.check_names()?
+        schema = schema.with_fdeps(fdeps)?
+    }
+    LogicalPlan { node: .TableScan(move t), own_schema: schema }
+}
+
+/// Unnest list columns into rows and struct columns into columns.
+pub fn new_unnest(move columns: Vec<Column>, move options: UnnestOptions, move input: LogicalPlan) -> LogicalPlan fails { SqlError } {
+    if columns.len() == 0 { fail SqlError.Plan("unnest plan requires at least 1 column to unnest") }
+    let s = input.schema()
+    let at: Map<u64, u64> = Map.new()
+    for k in 0..columns.len() { let _ = at.insert(s.index_of(columns[k])?, k) }
+    let lists: Vec<UnnestList> = []
+    let structs: Vec<u64> = []
+    let from: Vec<u64> = []
+    let fields: Vec<QField> = []
+    for i in 0..s.len() {
+        let .Some(k) = at.get_cloned(i) else {
+            from.push(i)
+            fields.push(s.qfield(i))
+            continue
+        }
+        let c = columns[k]
+        let f = s.field(i)
+        let done = false
+        for r in options.recursions {
+            if r.input != c { continue }
+            done = true
+            lists.push(UnnestList { input_index: i, output: r.output.clone(), depth: r.depth })
+            from.push(i)
+            fields.push(unnested_fields(r.output.name, f, r.depth)?[0].clone())
+        }
+        if done { continue }
+        if f.data_type is .Struct { .. } {
+            structs.push(i)
+        } else if list_item(f.data_type).is_some() {
+            lists.push(UnnestList { input_index: i, output: Column.bare(c.name), depth: 1 })
+        }
+        for q in move unnested_fields(c.name, f, 1)? {
+            from.push(i)
+            fields.push(q)
+        }
+    }
+    let list_at: Set<u64> = Set.new()
+    for l in lists { let _ = list_at.insert(l.input_index) }
+    let fdeps: Vec<FunctionalDependence> = []
+    for d in s.fdeps {
+        let kept = true
+        for i in d.source { if list_at.contains(i) || structs.contains(i) { kept = false } }
+        if !kept { continue }
+        let e = d.clone()
+        e.source = [o for o in 0..from.len() if d.source.contains(from[o])]
+        e.target = [o for o in 0..from.len() if d.target.contains(from[o]) && !list_at.contains(from[o])]
+        if lists.len() > 0 { e.single = false }
+        fdeps.push(e)
+    }
+    let schema = DFSchema.new(fields, s.schema.metadata.clone())?.with_fdeps(fdeps)?
+    let u = Unnest { exec_columns: columns, list_columns: lists, struct_columns: structs, dependency_indices: from, options }
+    plan1(.Unnest(u), input, schema)
+}
+
+/// The columns that unnesting a field gives: the item of a list, or the fields of a struct.
+priv fn unnested_fields(name: str, f: col.Field, depth: u64) -> Vec<QField> fails { SqlError } {
+    if f.data_type is .Struct { fields } {
+        let out: Vec<QField> = []
+        for x in fields {
+            let y = x.clone()
+            y.name = "$name.${x.name}"
+            y.nullable = f.nullable || x.nullable
+            out.push(QField { qualifier: .None, field: y })
+        }
+        return out
+    }
+    let t = f.data_type.clone()
+    let item: Option<col.Field> = .None
+    for i in 0..depth {
+        let .Some(x) = list_item(t) else { fail SqlError.Internal("trying to unnest on invalid data type $t") }
+        let y = x.to_owned()
+        t = y.data_type.clone()
+        item = .Some(y)
+    }
+    let .Some(y) = item else { fail SqlError.Internal("trying to unnest on invalid data type $t") }
+    y.name = name.clone()
+    y.nullable = true
+    [QField { qualifier: .None, field: y }]
+}
+
+/// Compute the output schema again after the inputs or the expressions of the node changed.
+pub fn LogicalPlan.recompute_schema(mut p: LogicalPlan, reg: Registry) fails { SqlError } {
+    if p.node is .Union {
+        if p.own_schema.len() == p.inputs[0].schema().len() { return }
+        p = new_union(std.mem.replace(mut p.inputs, []), .Strict, reg)?
+        return
+    }
+    if !(p.node is .Projection { .. } | .Filter { .. } | .Window { .. } | .Aggregate { .. } | .Join(_) | .AsOfJoin { .. } | .SubqueryAlias { .. } | .DistinctOn { .. } | .RecursiveQuery { .. } | .Unnest(_)) {
+        return
+    }
+    let inputs = std.mem.replace(mut p.inputs, [])
+    let node = p.take_node()
+    let b: LogicalPlan = if inputs.len() > 1 { inputs[1].take() } else { LogicalPlan.empty(false) }
+    let a = inputs[0].take()
+    p = match move node {
+        .Projection { exprs } => new_projection(exprs, a, reg)?
+        .Filter { predicate } => new_filter(predicate, a, reg)?
+        .Window { exprs } => new_window(exprs, a, reg)?
+        .Aggregate { group, aggr } => new_aggregate(group, aggr, a, reg)?
+        .Join(j) => {
+            for i in 0..j.on.len() {
+                j.on[i].0 = j.on[i].0.take().unalias()
+                j.on[i].1 = j.on[i].1.take().unalias()
+            }
+            new_join(j, a, b)?
+        }
+        .AsOfJoin { on, match_left, match_op, match_right, using } => {
+            for i in 0..on.len() {
+                on[i].0 = on[i].0.take().unalias()
+                on[i].1 = on[i].1.take().unalias()
+            }
+            new_asof_join(on, match_left.unalias(), match_op, match_right.unalias(), using, a, b, reg)?
+        }
+        .SubqueryAlias { alias } => new_subquery_alias(a, alias, reg)?
+        .DistinctOn { on, select, sort } => new_distinct_on(on, select, sort, a, reg)?
+        .RecursiveQuery { name, distinct } => new_recursive_query(name, a, b, distinct)?
+        .Unnest(u) => new_unnest(u.exec_columns, u.options, a)?
+        other => plan1(other, a, DFSchema.empty())
+    }
+}
+
+/// `left ASOF JOIN right MATCH_CONDITION (l op r) ON ..`
+pub fn new_asof_join(
+    move on: Vec<(Expr, Expr)>, move l: Expr, op: Operator, move r: Expr, using: bool,
+    move left: LogicalPlan, move right: LogicalPlan, reg: Registry
+) -> LogicalPlan fails { SqlError } {
+    if !(op is .Lt | .LtEq | .Gt | .GtEq) { fail SqlError.Plan("ASOF MATCH_CONDITION requires <, <=, >, or >=, found $op") }
+    let ls = left.schema()
+    let rs = right.schema()
+    check_asof_side(l, ls, "left match")?
+    check_asof_side(r, rs, "right match")?
+    if l.is_volatile(reg) || r.is_volatile(reg) { fail SqlError.Plan("ASOF MATCH_CONDITION must be deterministic") }
+    let lt = l.data_type(ls, reg)?
+    let rt = r.data_type(rs, reg)?
+    if comparison_type(lt, rt).is_none() { fail SqlError.Plan("ASOF match expressions have incompatible types $lt and $rt") }
+    for pair in on {
+        check_asof_side(pair.0, ls, "left equality")?
+        check_asof_side(pair.1, rs, "right equality")?
+        if pair.0.is_volatile(reg) || pair.1.is_volatile(reg) { fail SqlError.Plan("ASOF equality expressions must be deterministic") }
+        let a = pair.0.data_type(ls, reg)?
+        let b = pair.1.data_type(rs, reg)?
+        let .Some(t) = comparison_type(a, b) else { fail SqlError.Plan("ASOF equality expressions have incompatible types $a and $b") }
+        if !can_hash(t) { fail SqlError.Plan("ASOF equality expressions have unsupported hash type $t") }
+    }
+    if using {
+        for pair in on {
+            if pair.0.join_column().is_none() || pair.1.join_column().is_none() { fail SqlError.Plan("ASOF USING keys must be columns") }
+        }
+    }
+    let joined = join_schema(ls, rs, .Left)?
+    let fdeps = ls.fdeps.clone()
+    extend_fdep_targets(mut fdeps, joined.len())
+    for d in joined.fdeps[ls.fdeps.len()..] { fdeps.push(d.clone()) }
+    let schema = joined.with_fdeps(fdeps)?
+    LogicalPlan { node: .AsOfJoin { on, match_left: l, match_op: op, match_right: r, using }, inputs: [move left, move right], own_schema: schema }
+}
+
+priv fn check_asof_side(e: Expr, s: DFSchema, side: str) fails { SqlError } {
+    let cols = e.column_refs()
+    if cols.len() == 0 { fail SqlError.Plan("ASOF $side expression must reference its input") }
+    for c in cols {
+        if !s.contains(c) { fail SqlError.Plan("ASOF $side expression references column $c outside its input") }
+    }
+}

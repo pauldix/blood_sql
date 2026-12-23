@@ -1,0 +1,213 @@
+/// Finding out which column a name means.
+namespace expr
+
+/// Give every unqualified column of the expressions the relation it comes from. Names are looked up in the
+/// output of `p`, and then in its inputs.
+pub fn normalize_exprs(mut es: Vec<Expr>, p: LogicalPlan) fails { SqlError } {
+    let n = Normalizer {}
+    for i in 0..es.len() { n.normalize(mut es[i], p)? }
+}
+
+/// See `normalize_exprs`.
+pub fn normalize_expr(mut e: Expr, p: LogicalPlan) fails { SqlError } {
+    let n = Normalizer {}
+    n.normalize(mut e, p)?
+}
+
+/// See `normalize_exprs`.
+pub fn normalize_sorts(mut es: Vec<SortExpr>, p: LogicalPlan) fails { SqlError } {
+    let n = Normalizer {}
+    for i in 0..es.len() { n.normalize(mut es[i].expr, p)? }
+}
+
+/// See `normalize_exprs`.
+pub fn normalize_column(c: Column, p: LogicalPlan) -> Column fails { SqlError } {
+    let n = Normalizer {}
+    n.column(c, p)?
+}
+
+/// Remembers the `USING` columns of the plan, which are found only when a name is ambiguous.
+priv struct Normalizer { using: Option<Vec<Vec<Column>>> = .None }
+
+priv fn Normalizer.normalize(mut n: Normalizer, mut e: Expr, p: LogicalPlan) fails { SqlError } {
+    e.rewrite_up<SqlError>({ mut x =>
+        if x.kind is .Column(c) && c.relation.is_none() { x = Expr.column(n.column(c, p)?) }
+    })?
+}
+
+priv fn Normalizer.column(mut n: Normalizer, c: Column, p: LogicalPlan) -> Column fails { SqlError } {
+    if c.relation.is_some() { return c.clone() }
+    let here = columns_named(p.schema(), c.name)
+    if here.len() == 1 { return here[0].clone() }
+    if here.len() == 0 {
+        if searches_inputs(p.node) {
+            for i in p.inputs { for k in columns_named(i.schema(), c.name) { here.push(k.clone()) } }
+        }
+        if here.len() == 1 { return here[0].clone() }
+        if here.len() == 0 {
+            let valid = p.schema().columns()
+            if searches_inputs(p.node) {
+                for i in p.inputs { for k in i.schema().columns() { if !valid.contains(k) { valid.push(k.clone()) } } }
+            }
+            fail SqlError.Schema(.FieldNotFound { field: c.clone(), valid_fields: valid })
+        }
+    }
+    if n.using.is_none() { n.using = .Some(p.using_columns()) }
+    let .Some(using) = n.using else { return here[0].clone() }
+    pick(here, using, c.name)?
+}
+
+priv fn columns_named(s: DFSchema, name: str) -> Vec<Column> { [s.column(i) for i in s.indices_named(name)] }
+
+/// One of several columns with the same name, if a `USING` made them equal.
+priv fn pick(found: [Column], using: [Vec<Column>], name: str) -> Column fails { SqlError } {
+    for u in using {
+        let all = true
+        for c in found { if !u.contains(c) { all = false } }
+        if all { return found[0].clone() }
+    }
+    fail SqlError.Schema(.AmbiguousReference(Column.bare(name)))
+}
+
+priv fn searches_inputs(n: PlanNode) -> bool {
+    n is .Window { .. } | .Projection { .. } | .Aggregate { .. } | .Unnest(_) | .Join(_) | .AsOfJoin { .. }
+}
+
+/// Like `normalize_expr`, over the schemas of the two inputs of a join.
+pub fn normalize_for_join(mut e: Expr, left: DFSchema, right: DFSchema) fails { SqlError } {
+    e.rewrite_up<SqlError>({ mut x =>
+        if x.kind is .Column(c) && c.relation.is_none() {
+            let found = columns_named(left, c.name)
+            for k in columns_named(right, c.name) { found.push(k.clone()) }
+            if found.len() == 0 {
+                let valid = left.columns()
+                for k in right.columns() { if !valid.contains(k) { valid.push(k.clone()) } }
+                fail SqlError.Schema(.FieldNotFound { field: c.clone(), valid_fields: valid })
+            }
+            if found.len() > 1 { fail SqlError.Schema(.AmbiguousReference(Column.bare(c.name))) }
+            x = Expr.column(found[0].clone())
+        }
+    })?
+}
+
+/// Like `normalize_expr`, over one schema.
+pub fn normalize_over(mut e: Expr, s: DFSchema) fails { SqlError } { normalize_for_join(mut e, s, DFSchema.empty())? }
+
+/// For every `JOIN .. USING` in the plan, the columns it made equal. Plans of subqueries are included.
+pub fn LogicalPlan.using_columns(p: LogicalPlan) -> Vec<Vec<Column>> {
+    let out: Vec<Vec<Column>> = []
+    push_using(p, mut out)
+    out
+}
+
+priv fn push_using(p: LogicalPlan, mut out: Vec<Vec<Column>>) {
+    match p.node {
+        .Join(j) => if j.using { out.push(key_columns(j.on)) }
+        .AsOfJoin { on, using, .. } => if using { out.push(key_columns(on)) }
+        _ => {}
+    }
+    p.each_expr { e =>
+        e.visit { x =>
+            if x.subquery() is .Some(q) { push_using(q.plan, mut out) }
+            true
+        }
+    }
+    for i in p.inputs { push_using(i, mut out) }
+}
+
+priv fn key_columns(on: [(Expr, Expr)]) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for k in on {
+        if k.0.join_column() is .Some(c) && !out.contains(c) { out.push(c.to_owned()) }
+        if k.1.join_column() is .Some(c) && !out.contains(c) { out.push(c.to_owned()) }
+    }
+    out
+}
+
+/// The expressions of an aggregation or of window functions, with the output columns that hold them.
+pub fn LogicalPlan.computed_columns(p: LogicalPlan) -> Vec<(Expr, Column)> fails { SqlError } {
+    let out: Vec<(Expr, Column)> = []
+    match p.node {
+        .Aggregate { group, aggr } => {
+            let s = p.schema()
+            let i: u64 = 0
+            for e in move group_columns(group)? {
+                out.push((e, s.column(i)))
+                i += 1
+            }
+            if is_grouping_set(group) {
+                out.push((Expr.column(Column.bare(GROUPING_ID)), s.column(i)))
+                i += 1
+            }
+            for e in aggr {
+                out.push((e.clone(), s.column(i)))
+                i += 1
+            }
+        }
+        .Window { exprs } => {
+            out = p.inputs[0].computed_columns()?
+            let n = p.inputs[0].schema().len()
+            for i in 0..exprs.len() { out.push((exprs[i].clone(), p.schema().column(n + i))) }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Replace the expressions that an aggregation or window node below has computed by the columns that hold
+/// them.
+pub fn columnize_exprs(mut es: Vec<Expr>, computed: [(Expr, Column)]) {
+    if computed.len() == 0 { return }
+    let known: Map<Expr, u64> = Map.new()
+    for i in 0..computed.len() { let _ = known.insert(computed[i].0.clone(), i) }
+    for k in 0..es.len() {
+        es[k].rewrite_down<SqlError> { mut x =>
+            let .Some(i) = known.get_cloned(x) else { return true }
+            x = Expr.column(computed[i].1.clone())
+            false
+        }
+    }
+}
+
+/// See `columnize_exprs`.
+pub fn columnize_expr(move e: Expr, p: LogicalPlan) -> Expr fails { SqlError } {
+    let es: Vec<Expr> = [e]
+    columnize_exprs(mut es, p.computed_columns()?)
+    es[0].take()
+}
+
+/// The columns of `SELECT *`: those that `USING` made equal appear once.
+pub fn expand_wildcard(p: LogicalPlan, exclude: [str]) -> Vec<Expr> fails { SqlError } {
+    let s = p.schema()
+    let skip = excluded_columns(s, .None, exclude)?
+    let all = s.columns()
+    for u in p.using_columns() {
+        let cols: Vec<Column> = [c.clone() for c in u if all.contains(c)]
+        cols.sort()
+        let seen: Vec<str> = []
+        for c in cols {
+            if seen.contains(c.name) { skip.push(c.clone()) } else { seen.push(c.name.clone()) }
+        }
+    }
+    [Expr.column(c.clone()) for c in all if !skip.contains(c)]
+}
+
+/// The columns of `SELECT t.*`.
+pub fn expand_qualified_wildcard(q: TableRef, s: DFSchema, exclude: [str]) -> Vec<Expr> fails { SqlError } {
+    let at = s.indices_qualified(q)
+    if at.len() == 0 { fail SqlError.Plan("Invalid qualifier $q") }
+    let skip = excluded_columns(s, .Some(q.clone()), exclude)?
+    let all: Vec<Column> = [s.column(i) for i in at]
+    [Expr.column(c.clone()) for c in all if !skip.contains(c)]
+}
+
+/// The columns that `EXCLUDE` or `EXCEPT` names.
+priv fn excluded_columns(s: DFSchema, q: Option<TableRef>, names: [str]) -> Vec<Column> fails { SqlError } {
+    let out: Vec<Column> = []
+    let seen: Set<str> = Set.new()
+    for n in names {
+        if !seen.insert(n.clone()) { fail SqlError.Plan("EXCLUDE or EXCEPT contains duplicate column names") }
+    }
+    for n in names { out.push(s.column(s.resolve(q, n)?)) }
+    out
+}

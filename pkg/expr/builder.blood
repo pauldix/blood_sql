@@ -1,0 +1,604 @@
+/// Building plans from expressions that come from SQL: columns are normalized, names checked, and
+/// expressions that a node below has computed are replaced by its output columns.
+namespace expr
+
+/// Fails when two expressions have the same output name.
+pub fn check_unique_names(node: str, es: [Expr]) fails { SqlError } {
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..es.len() {
+        let name = es[i].schema_name()
+        if seen.get_cloned(name) is .Some(j) {
+            fail SqlError.Plan("$node require unique expression names but the expression \"${es[j]}\" at position $j and \"${es[i]}\" at position $i have the same name. Consider aliasing (\"AS\") one of them.")
+        }
+        let _ = seen.insert(name, i)
+    }
+}
+
+/// `SELECT es FROM p`
+pub fn LogicalPlan.project(move p: LogicalPlan, move es: Vec<Expr>, reg: Registry) -> LogicalPlan fails { SqlError } {
+    p.project_as(es, .None, reg)?
+}
+
+/// Like `project`. With `names`, the output columns whose names clash or are generated take the names of
+/// these fields, as the second input of a set operation needs.
+pub fn LogicalPlan.project_as(
+    move p: LogicalPlan, move es: Vec<Expr>, names: Option<DFSchema>, reg: Registry
+) -> LogicalPlan fails { SqlError } {
+    let out: Vec<Expr> = es
+    normalize_exprs(mut out, p)?
+    columnize_exprs(mut out, p.computed_columns()?)
+    if names is .Some(s) { rename_outputs(mut out, s) }
+    check_unique_names("Projections", out)?
+    new_projection(out, p, reg)?
+}
+
+priv fn output_name(e: Expr) -> str {
+    match e.kind {
+        .Column(c) => c.name.clone()
+        .Alias(a) => a.name.clone()
+        _ => e.schema_name()
+    }
+}
+
+priv fn rename_outputs(mut es: Vec<Expr>, s: DFSchema) {
+    let counts: Map<str, u64> = Map.new()
+    for e in es {
+        let n = output_name(e)
+        let k = counts.get_cloned(n).unwrap_or(0)
+        let _ = counts.insert(n, k + 1)
+    }
+    let reserved: Set<str> = Set.new()
+    for e in es {
+        if e.kind is .Column(c) { let _ = reserved.insert(c.name.clone()) }
+        if e.kind is .Alias(a) && counts.get_cloned(a.name) == .Some(1) { let _ = reserved.insert(a.name.clone()) }
+    }
+    for i in 0..std.num.min(es.len(), s.len()) {
+        if es[i].kind is .Column(_) { continue }
+        let field = s.field(i).name.clone()
+        let now = output_name(es[i])
+        let dup = counts.get_cloned(now).unwrap_or(0) > 1
+        if es[i].kind is .Alias(_) {
+            if dup {
+                let relation: Option<TableRef> = .None
+                let metadata: Vec<col.Meta> = []
+                if es[i].kind is .Alias(a) {
+                    relation = a.relation.clone()
+                    metadata = [m.clone() for m in a.metadata]
+                }
+                es[i].kind = .Alias(AliasInfo { relation, name: free_name(field, i, mut reserved), metadata })
+            }
+        } else if !reserved.contains(field) || dup || reserved.contains(now) {
+            es[i] = es[i].take().alias(free_name(field, i, mut reserved))
+        } else {
+            let _ = reserved.insert(now)
+        }
+    }
+}
+
+priv fn free_name(base: str, i: u64, mut reserved: Set<str>) -> str {
+    let name = base.clone()
+    if reserved.contains(name) {
+        name = "${base}_$i"
+        while reserved.contains(name) { name.push("_") }
+    }
+    let _ = reserved.insert(name.clone())
+    name
+}
+
+/// `p WHERE e`
+pub fn LogicalPlan.filter(move p: LogicalPlan, move e: Expr, reg: Registry) -> LogicalPlan fails { SqlError } {
+    let c: Expr = e
+    normalize_expr(mut c, p)?
+    new_filter(c, p, reg)?
+}
+
+/// `p AS alias`
+pub fn LogicalPlan.aliased(move p: LogicalPlan, alias: TableRef, reg: Registry) -> LogicalPlan fails { SqlError } {
+    new_subquery_alias(p, alias, reg)?
+}
+
+/// `SELECT DISTINCT`
+pub fn LogicalPlan.distinct(move p: LogicalPlan) -> LogicalPlan { pass1(.Distinct, p) }
+
+/// `LIMIT fetch OFFSET skip`
+pub fn LogicalPlan.limit(move p: LogicalPlan, move skip: Option<Expr>, move fetch: Option<Expr>) -> LogicalPlan {
+    pass1(.Limit { skip, fetch }, p)
+}
+
+/// Group and aggregate. With `add_keys`, columns that the group keys determine become group keys too.
+pub fn LogicalPlan.aggregate(
+    move p: LogicalPlan, move group: Vec<Expr>, move aggr: Vec<Expr>, add_keys: bool, reg: Registry
+) -> LogicalPlan fails { SqlError } {
+    let g: Vec<Expr> = group
+    let a: Vec<Expr> = aggr
+    normalize_exprs(mut g, p)?
+    normalize_exprs(mut a, p)?
+    let s = p.schema()
+    if add_keys && s.fdeps.len() > 0 {
+        let at: Vec<Option<u64>> = [passthrough_index(e, s) for e in g]
+        if target_fdeps(s, at) is .Some(more) {
+            for i in more {
+                if at.contains(.Some(i)) { continue }
+                at.push(.Some(i))
+                g.push(Expr.column(s.column(i)))
+            }
+        }
+    }
+    new_aggregate(g, a, p, reg)?
+}
+
+/// Window functions, all with the same sort order.
+pub fn LogicalPlan.window(move p: LogicalPlan, move es: Vec<Expr>, reg: Registry) -> LogicalPlan fails { SqlError } {
+    let ws: Vec<Expr> = es
+    normalize_exprs(mut ws, p)?
+    check_unique_names("Windows", ws)?
+    new_window(ws, p, reg)?
+}
+
+/// One sort key of a group of window functions, and whether it only serves `PARTITION BY`.
+@derive(Eq)
+priv struct WindowKey { sort: SortExpr, partition: bool }
+
+priv struct WindowGroup { keys: Vec<WindowKey>, exprs: Vec<Expr> }
+
+priv fn has_sort(keys: [WindowKey], s: SortExpr) -> bool {
+    for k in keys { if k.sort == s { return true } }
+    false
+}
+
+priv fn window_keys(e: Expr) -> Vec<WindowKey> {
+    let order = e.agg_order_by()
+    let out: Vec<WindowKey> = []
+    for p in e.window_partition_by() {
+        let key = SortExpr.new(p.clone(), true, false)
+        for o in order { if o.expr == p {
+            key = o.clone()
+            break
+        } }
+        if !has_sort(out, key) { out.push(WindowKey { sort: key, partition: true }) }
+    }
+    for o in order { if !has_sort(out, o) { out.push(WindowKey { sort: o.clone(), partition: false }) } }
+    out
+}
+
+/// One window node per sort order, the longest order first, so that shorter ones can reuse its rows.
+pub fn LogicalPlan.windows(move p: LogicalPlan, es: [Expr], reg: Registry) -> LogicalPlan fails { SqlError } {
+    let groups: Vec<WindowGroup> = []
+    for e in es {
+        let keys = window_keys(if e.kind is .Alias(_) { e.args[0] } else { e })
+        let at: Option<u64> = .None
+        for i in 0..groups.len() { if at.is_none() && groups[i].keys == keys { at = .Some(i) } }
+        if at is .Some(i) { groups[i].exprs.push(e.clone()) } else { groups.push(WindowGroup { keys, exprs: [e.clone()] }) }
+    }
+    let order = window_order(groups, p.schema())
+    let out: LogicalPlan = p
+    for i in order { out = out.window([e.clone() for e in groups[i].exprs], reg)? }
+    out
+}
+
+priv fn window_order(groups: [WindowGroup], s: DFSchema) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..groups.len()]
+    order.sort_by { a, b => compare_groups(groups[a].keys, groups[b].keys, s) }
+    order
+}
+
+priv fn compare_groups(a: [WindowKey], b: [WindowKey], s: DFSchema) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let c = compare_keys(a[i].sort, b[i].sort, s)
+        if !(c is .Equal) { return c }
+    }
+    b.len().cmp(a.len())
+}
+
+priv fn key_positions(e: Expr, s: DFSchema) -> Vec<u64> {
+    let out: Vec<u64> = []
+    e.visit { x =>
+        if x.kind is .Column(c) { if s.maybe_index_of(c) is .Some(i) { out.push(i) } }
+        if x.kind is .Literal(_) { out.push(std.u64.MAX) }
+        true
+    }
+    out
+}
+
+priv fn compare_keys(a: SortExpr, b: SortExpr, s: DFSchema) -> std.Ordering {
+    let x = key_positions(a.expr, s)
+    let y = key_positions(b.expr, s)
+    for i in 0..std.num.min(x.len(), y.len()) {
+        let c = x[i].cmp(y[i])
+        if !(c is .Equal) { return c }
+    }
+    if x.len() != y.len() { return y.len().cmp(x.len()) }
+    if a.asc != b.asc { return if a.asc { .Greater } else { .Less } }
+    if a.nulls_first != b.nulls_first { return if a.nulls_first { .Less } else { .Greater } }
+    .Equal
+}
+
+/// `ORDER BY sorts`, with `fetch` as the row limit. Sort keys that the plan does not output are added to the
+/// projection below and removed again on top.
+pub fn LogicalPlan.sort(move p: LogicalPlan, move sorts: Vec<SortExpr>, fetch: Option<u64>, reg: Registry) -> LogicalPlan fails { SqlError } {
+    let keys: Vec<SortExpr> = sorts
+    use_output_columns(mut keys, p)?
+    let s = p.schema()
+    let missing: Vec<Column> = []
+    for k in keys {
+        for c in k.expr.column_refs() { if !s.has_column(c) && !missing.contains(c) { missing.push(c.clone()) } }
+    }
+    if missing.len() == 0 {
+        normalize_sorts(mut keys, p)?
+        return pass1(.Sort { exprs: keys, fetch }, p)
+    }
+    let output: Vec<Expr> = [Expr.column(c.clone()) for c in s.columns()]
+    let wide = add_missing_columns(p, missing, false, reg)?
+    normalize_sorts(mut keys, wide)?
+    new_projection(output, pass1(.Sort { exprs: keys, fetch }, wide), reg)?
+}
+
+priv fn add_missing_columns(move p: LogicalPlan, missing: [Column], distinct: bool, reg: Registry) -> LogicalPlan fails { SqlError } {
+    let q: LogicalPlan = p
+    if q.node is .Projection { exprs } {
+        let input = q.inputs[0]
+        let all = true
+        for c in missing { if !input.schema().has_column(c) { all = false } }
+        if all {
+            let more: Vec<Expr> = [Expr.column(c.clone()) for c in missing]
+            normalize_exprs(mut more, input)?
+            let out: Vec<Expr> = [e.clone() for e in exprs]
+            let added: Vec<Expr> = [e.clone() for e in more if !out.contains(e)]
+            if distinct { check_distinct_keys(added, missing, out)? }
+            for e in added { out.push(e.clone()) }
+            return q.take_input(0).project(out, reg)?
+        }
+    }
+    let inner = distinct || q.node is .Distinct | .DistinctOn { .. }
+    for i in 0..q.inputs.len() { q.inputs[i] = add_missing_columns(q.take_input(i), missing, inner, reg)? }
+    q.recompute_schema(reg)?
+    q
+}
+
+priv fn check_distinct_keys(added: [Expr], missing: [Column], projected: [Expr]) fails { SqlError } {
+    for e in added {
+        let found = false
+        for x in projected { if x.kind is .Alias(_) && x.args[0] == e { found = true } }
+        if !found {
+            let names = ""
+            for c in missing { names.push("$c") }
+            fail SqlError.Plan("For SELECT DISTINCT, ORDER BY expressions $names must appear in select list")
+        }
+    }
+}
+
+/// Replace parts of the sort keys that the plan has computed by its output columns.
+priv fn use_output_columns(mut sorts: Vec<SortExpr>, p: LogicalPlan) fails { SqlError } {
+    if p.inputs.len() != 1 { return }
+    let made = p.exprs()
+    let shadowed = shadowed_columns(p)?
+    for i in 0..sorts.len() {
+        sorts[i].expr.rewrite_up<SqlError> { mut x =>
+            if made.len() > 0 && !reads_shadowed(x, shadowed) { use_output_column(mut x, made, p.inputs[0]) }
+        }
+    }
+}
+
+priv fn use_output_column(mut x: Expr, made: [Expr], input: LogicalPlan) {
+    for m in made {
+        if x == (if m.kind is .Alias(_) { m.args[0] } else { m }) {
+            x = Expr.column(m.qualified_name())
+            return
+        }
+    }
+    let y = x.clone()
+    if (try normalize_expr(mut y, input)).is_err() { return }
+    let wanted = Expr.column(Column.bare(y.schema_name()))
+    for m in made {
+        if wanted != (if m.kind is .Alias(_) { m.args[0] } else { m }) { continue }
+        let c = Expr.column(m.qualified_name())
+        if y.kind is .Cast(_) | .TryCast(_) {
+            y.args[0] = c
+            x = y
+        } else {
+            x = c
+        }
+        return
+    }
+}
+
+/// The group columns, `__grouping_id` if there are grouping sets, and the aggregates.
+pub fn aggregate_outputs(group: [Expr], aggr: [Expr]) -> Vec<Expr> fails { SqlError } {
+    let out = group_columns(group)?
+    if is_grouping_set(group) { out.push(Expr.column(Column.bare(GROUPING_ID))) }
+    for e in aggr { out.push(e.clone()) }
+    out
+}
+
+/// Output columns whose name can mean something else inside the node's own expressions.
+priv fn shadowed_columns(p: LogicalPlan) -> Vec<Column> fails { SqlError } {
+    let cols = p.schema().columns()
+    let made: Vec<Expr> = match p.node {
+        .Projection { exprs } => [e.clone() for e in exprs]
+        .Aggregate { group, aggr } => aggregate_outputs(group, aggr)?
+        .DistinctOn { select, .. } => [e.clone() for e in select]
+        _ => return cols
+    }
+    let out: Vec<Column> = []
+    for i in 0..made.len() {
+        if made[i].as_column() is .Some(c) && c == cols[i] { continue }
+        out.push(cols[i].clone())
+    }
+    out
+}
+
+priv fn reads_shadowed(e: Expr, shadowed: [Column]) -> bool {
+    if shadowed.len() == 0 { return false }
+    let found = false
+    e.visit { x =>
+        if x.kind is .AggregateFn(_) | .WindowFn(_) { return false }
+        if x.kind is .Column(c) {
+            for o in shadowed { if o.name == c.name && (c.relation.is_none() || c.relation == o.relation) { found = true } }
+        }
+        !found
+    }
+    found
+}
+
+/// `left JOIN right USING (names)`
+pub fn join_using(
+    move left: LogicalPlan, move right: LogicalPlan, t: JoinType, names: [Column], reg: Registry
+) -> LogicalPlan fails { SqlError } {
+    let on: Vec<(Expr, Expr)> = []
+    let filter: Option<Expr> = .None
+    let pairs: Vec<(Column, Column)> = []
+    for c in names { pairs.push((normalize_column(c, left)?, normalize_column(c, right)?)) }
+    for k in pairs {
+        let hashable = can_hash(left.schema().field_from_column(k.0)?.data_type)
+        if hashable && left.schema().has_column(k.0) && right.schema().has_column(k.1) {
+            on.push((Expr.column(k.0.clone()), Expr.column(k.1.clone())))
+        } else {
+            let e = Expr.equals(Expr.column(k.0.clone()), Expr.column(k.1.clone()))
+            filter = match std.mem.replace(mut filter, .None) {
+                .Some(f) => .Some(Expr.and(e, f))
+                .None => .Some(e)
+            }
+        }
+    }
+    if on.len() == 0 {
+        let .Some(f) = filter else { fail SqlError.Internal("filters should not be None here") }
+        return cross_join(left, right)?.filter(f.clone(), reg)?
+    }
+    new_join(Join { on, filter, join_type: t, using: true }, left, right)?
+}
+
+/// `left JOIN right ON filter`, or a cross join for an inner join without a filter.
+pub fn join_on(
+    move left: LogicalPlan, move right: LogicalPlan, t: JoinType, move filter: Option<Expr>
+) -> LogicalPlan fails { SqlError } {
+    let f: Option<Expr> = .None
+    if filter is .Some(e) {
+        let c = e.clone()
+        normalize_for_join(mut c, left.schema(), right.schema())?
+        f = .Some(c)
+    } else if !(t is .Inner) {
+        fail SqlError.Plan("join condition should not be empty")
+    }
+    new_join(Join { filter: f, join_type: t }, left, right)?
+}
+
+/// `left INTERSECT [ALL] right`, or `EXCEPT`.
+pub fn intersect_or_except(
+    move left: LogicalPlan, move right: LogicalPlan, except: bool, all: bool, reg: Registry
+) -> LogicalPlan fails { SqlError } {
+    let l: LogicalPlan = left
+    let r: LogicalPlan = right
+    let n = l.schema().len()
+    let m = r.schema().len()
+    if n != m { fail SqlError.Plan("INTERSECT/EXCEPT query must have the same number of columns. Left is $n and right is $m.") }
+    if names_clash(l.schema(), r.schema()) {
+        l = l.aliased(TableRef.bare("left"), reg)?
+        r = r.aliased(TableRef.bare("right"), reg)?
+    }
+    let on: Vec<(Expr, Expr)> = []
+    let lefts: Vec<Column> = []
+    let rights: Vec<Column> = []
+    for i in 0..n {
+        lefts.push(normalize_column(Column.bare(l.schema().field(i).name), l)?)
+        rights.push(normalize_column(Column.bare(r.schema().field(i).name), r)?)
+    }
+    for i in 0..n { on.push((Expr.column(lefts[i].clone()), Expr.column(rights[i].clone()))) }
+    if !all { l = l.distinct() }
+    new_join(Join { on, join_type: if except { .LeftAnti } else { .LeftSemi }, null_equals_null: true }, l, r)?
+}
+
+/// Whether a join of the two would have ambiguous column names.
+pub fn names_clash(l: DFSchema, r: DFSchema) -> bool {
+    let rights: Map<str, Vec<u64>> = Map.new()
+    for i in 0..r.len() { rights.push_entry(r.field(i).name.clone(), i) }
+    for i in 0..l.len() {
+        let .Some(at) = rights.get_view(l.field(i).name) else { continue }
+        for k in 0..at.len() {
+            let j = at[k]
+            let a = l.qualifier(i)
+            let b = r.qualifier(j)
+            if a.is_none() || b.is_none() || a == b { return true }
+        }
+    }
+    false
+}
+
+/// `VALUES (..), (..)`. The types come from the rows.
+pub fn new_values(move rows: Vec<Vec<Expr>>, reg: Registry) -> LogicalPlan fails { SqlError } {
+    check_rows(rows, .None)?
+    let s = DFSchema.empty()
+    let fields: Vec<col.Field> = []
+    for j in 0..rows[0].len() {
+        let common: Option<col.DataType> = .None
+        let metadata: Option<Vec<col.Meta>> = .None
+        let nullable = false
+        for i in 0..rows.len() {
+            let f = rows[i][j].to_field(s, reg)?
+            if metadata is .Some(m) {
+                if m != f.metadata {
+                    fail SqlError.Plan("Inconsistent metadata across values list at row $i column $j. Was ${metadata_debug(m)} but found ${metadata_debug(f.metadata)}")
+                }
+            } else {
+                metadata = .Some(f.metadata.clone())
+            }
+            if f.nullable { nullable = true }
+            if f.data_type is .Null { continue }
+            if common is .Some(t) {
+                let .Some(next) = resolve_types([t.clone(), f.data_type.clone()]) else {
+                    fail SqlError.Plan("Inconsistent data type across values list at row $i column $j. Was $t but found ${f.data_type}")
+                }
+                common = .Some(next)
+            } else {
+                common = .Some(f.data_type.clone())
+            }
+        }
+        if common.is_none() { nullable = true }
+        fields.push(col.Field { name: "column${j + 1}", data_type: common.unwrap_or(.Null), nullable, metadata: metadata.unwrap_or([]) })
+    }
+    finish_values(rows, fields, s, reg)?
+}
+
+/// `VALUES (..), (..)` with the types of `target`, as `INSERT` uses.
+pub fn new_values_as(move rows: Vec<Vec<Expr>>, target: DFSchema, reg: Registry) -> LogicalPlan fails { SqlError } {
+    check_rows(rows, .Some(target.len()))?
+    let fields: Vec<col.Field> = []
+    for j in 0..target.len() {
+        let f = target.field(j)
+        for i in 0..rows.len() {
+            let t = rows[i][j].data_type(target, reg)?
+            if !equals_datatype(t, f.data_type) && !can_cast(t, f.data_type) {
+                fail SqlError.Execution("Types don't match and no valid cast exists, received data of type $t for field of type ${f.data_type}")
+            }
+        }
+        fields.push(col.Field { name: "column${j + 1}", data_type: f.data_type.clone(), nullable: f.nullable, metadata: f.metadata.clone() })
+    }
+    finish_values(rows, fields, target, reg)?
+}
+
+priv fn check_rows(rows: [Vec<Expr>], width: Option<u64>) fails { SqlError } {
+    if rows.len() == 0 { fail SqlError.Plan("Values list cannot be empty") }
+    let n = width.unwrap_or(rows[0].len())
+    if n == 0 { fail SqlError.Plan("Values list cannot be zero length") }
+    for i in 0..rows.len() {
+        let m = rows[i].len()
+        if m != n { fail SqlError.Plan("Inconsistent data length across values list: got $m values in row $i but expected $n") }
+    }
+}
+
+priv fn finish_values(move rows: Vec<Vec<Expr>>, move fields: Vec<col.Field>, s: DFSchema, reg: Registry) -> LogicalPlan fails { SqlError } {
+    let out: Vec<Vec<Expr>> = rows
+    for i in 0..out.len() {
+        for j in 0..fields.len() {
+            let t = fields[j].data_type
+            let e = out[i][j].take()
+            if e.kind is .Literal(l) && l.value.data_type is .Null {
+                e.kind = .Literal(Literal { value: col.Scalar { data_type: t.clone(), value: .Null }, metadata: [m.clone() for m in l.metadata] })
+                out[i][j] = e
+            } else {
+                out[i][j] = e.cast_to(t, s, reg)?
+            }
+        }
+    }
+    let schema = DFSchema.new([QField { qualifier: .None, field: f.clone() } for f in fields], [])?
+    LogicalPlan { node: .Values { rows: out }, own_schema: schema }
+}
+
+/// A scan of a table; for a view, its plan under the table's name.
+pub fn scan_table(name: TableRef, move source: TableSource, reg: Registry) -> LogicalPlan fails { SqlError } {
+    if source.view_plan is .Some(v) { return v.view().to_owned().aliased(name, reg)? }
+    new_table_scan(TableScan { name: name.clone(), source })?
+}
+
+/// Cast the output columns to the types of `target`, with a projection if any needs it.
+pub fn LogicalPlan.coerce_to(move p: LogicalPlan, target: DFSchema, reg: Registry) -> LogicalPlan fails { SqlError } {
+    let q: LogicalPlan = p
+    if q.node is .Projection { exprs } {
+        let es: Vec<Expr> = [e.clone() for e in exprs]
+        let changed = coerce_outputs(mut es, q.inputs[0].schema(), target, reg)?
+        if !changed { return q }
+        return new_projection(es, q.take_input(0), reg)?
+    }
+    let es: Vec<Expr> = [Expr.column(c.clone()) for c in q.schema().columns()]
+    if !coerce_outputs(mut es, q.schema(), target, reg)? { return q }
+    new_projection(es, q, reg)?
+}
+
+priv fn coerce_outputs(mut es: Vec<Expr>, s: DFSchema, target: DFSchema, reg: Registry) -> bool fails { SqlError } {
+    let changed = false
+    for i in 0..es.len() {
+        let t = target.field(i).data_type
+        let from = es[i].data_type(s, reg)?
+        if from == t { continue }
+        changed = true
+        if es[i].kind is .Alias(_) {
+            es[i].args[0] = es[i].take_arg(0).cast_from(from, t)?
+        } else {
+            let c = es[i].as_column().map({ move c => c.to_owned() })
+            let e = es[i].take().cast_from(from, t)?
+            es[i] = if c is .Some(k) { Expr.alias_qualified(e, k.relation, k.name) } else { e }
+        }
+    }
+    changed
+}
+
+/// Whether the type of the recursive term may change to that of the static term.
+pub fn recursive_type_fits(from: col.DataType, into: col.DataType) -> bool {
+    if from == into || from is .Null { return true }
+    if is_integer(from) && is_integer(into) { return true }
+    if from is .Date32 && into is .Date64 { return true }
+    if from is .Utf8 && into is .LargeUtf8 | .Utf8View { return true }
+    if from is .LargeUtf8 && into is .Utf8View { return true }
+    if from is .Binary && into is .LargeBinary | .BinaryView { return true }
+    if from is .LargeBinary && into is .BinaryView { return true }
+    if from is .FixedSizeBinary(_) && into is .Binary | .BinaryView { return true }
+    if !is_numeric(from) || !is_numeric(into) { return false }
+    if !is_decimal(into) {
+        let .Some(t) = union_type(into, from) else { return false }
+        if t != into { return false }
+    }
+    if is_decimal(into) { return lossless_decimal_cast(from, into) }
+    if is_decimal(from) { return false }
+    if into is .Float16 { return !(from is .Int16 | .UInt16 | .Int32 | .UInt32 | .Int64 | .UInt64) }
+    if into is .Float32 { return !(from is .Int32 | .UInt32 | .Int64 | .UInt64) }
+    if into is .Float64 { return !(from is .Int64 | .UInt64) }
+    true
+}
+
+/// Whether every value of the numeric type fits the decimal type.
+priv fn lossless_decimal_cast(from: col.DataType, into: col.DataType) -> bool {
+    let .Some(d) = decimal_parts(into) else { return false }
+    if is_float(from) { return false }
+    let .Some(f) = decimal_parts(numeric_as_decimal(from)) else { return false }
+    let whole_from = f.0.to_i64() - f.1.to_i64()
+    let whole_into = d.0.to_i64() - d.1.to_i64()
+    d.1 >= f.1 && whole_into >= whole_from
+}
+
+priv fn numeric_as_decimal(t: col.DataType) -> col.DataType {
+    match t {
+        .Int8 | .UInt8 => .Decimal128 { precision: 3, scale: 0 }
+        .Int16 | .UInt16 => .Decimal128 { precision: 5, scale: 0 }
+        .Int32 | .UInt32 => .Decimal128 { precision: 10, scale: 0 }
+        .Int64 => .Decimal128 { precision: 19, scale: 0 }
+        .UInt64 => .Decimal128 { precision: 20, scale: 0 }
+        _ => t.clone()
+    }
+}
+
+/// `WITH RECURSIVE`, with the recursive term cast to the types of the static term.
+pub fn recursive_query(name: str, move fixed: LogicalPlan, move recursive: LogicalPlan, distinct: bool, reg: Registry) -> LogicalPlan fails { SqlError } {
+    let a = fixed.schema()
+    let b = recursive.schema()
+    if a.len() != b.len() {
+        fail SqlError.Plan("Non-recursive term and recursive term must have the same number of columns (${a.len()} != ${b.len()})")
+    }
+    for i in 0..a.len() {
+        let into = a.field(i).data_type
+        let from = b.field(i).data_type
+        if !recursive_type_fits(from, into) {
+            fail SqlError.Plan("Recursive CTE '$name' column ${i + 1} has type $into in the non-recursive term but $from in the recursive term; cast the non-recursive term to the intended type")
+        }
+    }
+    let cast = recursive.coerce_to(a, reg)?
+    new_recursive_query(name, fixed, cast, distinct)?
+}

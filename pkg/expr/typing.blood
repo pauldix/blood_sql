@@ -1,0 +1,469 @@
+/// The type, nullability and field of an expression, given the schema of its input.
+///
+/// Types of calls come from function definitions, so these functions take the registry.
+namespace expr
+
+/// The qualifier and the field of the output column.
+pub fn Expr.qfield(e: Expr, sc: DFSchema, reg: Registry) -> QField fails { SqlError } {
+    let c = e.qualified_name()
+    QField { qualifier: c.relation.clone(), field: e.to_field(sc, reg)? }
+}
+
+/// The type.
+pub fn Expr.data_type(e: Expr, sc: DFSchema, reg: Registry) -> col.DataType fails { SqlError } {
+    match e.kind {
+        .Alias(_) | .Negative => e.args[0].data_type(sc, reg)?
+        .Column(c) => sc.field_from_column(c)?.data_type.clone()
+        .OuterRef { field, .. } => field.view().data_type.clone()
+        .ScalarVariable { field, .. } => field.data_type.clone()
+        .Literal(l) => l.value.data_type.clone()
+        .Case { has_base, has_else } => {
+            let types: Vec<col.DataType> = []
+            for i in case_results(e, has_base, has_else) { types.push(e.args[i].data_type(sc, reg)?) }
+            case_type(types, has_else)
+        }
+        .Cast(f) => f.view().data_type.clone()
+        .TryCast(f) => f.view().data_type.clone()
+        .Unnest { .. } => {
+            let t = e.args[0].data_type(sc, reg)?
+            if list_item(t) is .Some(f) { return f.data_type.clone() }
+            if t is .Struct { .. } { return t }
+            if t is .Null { fail SqlError.NotImplemented("unnest() does not support null yet") }
+            fail SqlError.Plan("unnest() can only be applied to array, struct and null")
+        }
+        .ScalarFn(_) | .WindowFn(_) | .AggregateFn(_) | .HigherOrderFn(_) => e.to_field(sc, reg)?.data_type
+        .ScalarSubquery(q) => q.view().plan.schema().field(0).data_type.clone()
+        .Binary(op) => {
+            let l = e.args[0].data_type(sc, reg)?
+            let r = e.args[1].data_type(sc, reg)?
+            binary_types(l, op, r)?.result
+        }
+        .Placeholder { field, .. } => match field { .Some(f) => f.view().data_type.clone(), .None => .Null }
+        .LambdaVar { field, .. } => match field { .Some(f) => f.view().data_type.clone(), .None => .Null }
+        .Rollup | .Cube | .GroupingSets { .. } | .Lambda { .. } => .Null
+        _ => .Boolean
+    }
+}
+
+/// Whether the value can be null.
+pub fn Expr.nullable(e: Expr, sc: DFSchema, reg: Registry) -> bool fails { SqlError } {
+    match e.kind {
+        .Alias(_) | .Not | .Negative | .Cast(_) => e.args[0].nullable(sc, reg)?
+        .InList { .. } => {
+            let n = e.args.len()
+            for i in 0..std.num.min(n, 6) { if e.args[i].nullable(sc, reg)? { return true } }
+            n > 6
+        }
+        .Between { .. } | .Like { .. } | .SimilarTo { .. } => {
+            for a in e.args { if a.nullable(sc, reg)? { return true } }
+            false
+        }
+        .Column(c) => sc.field_from_column(c)?.nullable
+        .OuterRef { field, .. } => field.view().nullable
+        .ScalarVariable { field, .. } => field.nullable
+        .Literal(l) => scalar_is_null(l.value)
+        .Case { has_base, has_else } => case_nullable(e, has_base, has_else, sc, reg)?
+        .ScalarFn(_) | .AggregateFn(_) | .WindowFn(_) | .HigherOrderFn(_) => e.to_field(sc, reg)?.nullable
+        .IsNull | .IsNotNull | .IsTrue | .IsFalse | .IsUnknown | .IsNotTrue | .IsNotFalse | .IsNotUnknown | .Exists { .. } => false
+        .InSubquery { subquery, .. } => {
+            let q = subquery.view().plan.schema()
+            let any = false
+            for f in q.fields() { if f.nullable { any = true } }
+            if tuple_values(e.args[0], q.len())? is .Some(vs) {
+                for v in vs { if v.nullable(sc, reg)? { any = true } }
+                return any
+            }
+            if q.len() == 0 { fail SqlError.Plan("subquery must return exactly one column of data to compare against") }
+            e.args[0].nullable(sc, reg)? || q.field(0).nullable
+        }
+        .ScalarSubquery(q) => scalar_subquery_nullable(q.view())
+        .Binary(op) => {
+            if op is .IsDistinctFrom | .IsNotDistinctFrom { return false }
+            e.args[0].nullable(sc, reg)? || e.args[1].nullable(sc, reg)?
+        }
+        .LambdaVar { field, .. } => match field { .Some(f) => f.view().nullable, .None => true }
+        _ => true
+    }
+}
+
+/// The items of the tuple on the left of `(a, b) IN (SELECT ..)` with `columns` columns, `.None` when the
+/// left side is a single value.
+pub fn tuple_values(left: Expr, columns: u64) -> Option<Vec<Expr>> fails { SqlError } {
+    if columns <= 1 { return .None }
+    let out: Vec<Expr> = []
+    match left.kind {
+        .ScalarFn(f) => {
+            if f.name != "struct" { return .None }
+            out = [a.clone() for a in left.args]
+        }
+        .Literal(l) => {
+            if l.value.value is .Struct(vs) { out = [Expr.literal(v.clone()) for v in vs] } else { return .None }
+        }
+        _ => return .None
+    }
+    if out.len() != columns {
+        fail SqlError.Plan("The number of columns in the tuple (${out.len()}) must match the number of columns in the subquery ($columns)")
+    }
+    .Some(out)
+}
+
+priv fn scalar_subquery_nullable(q: Subquery) -> bool { q.plan.schema().field(0).nullable || q.plan.min_rows() == 0 }
+
+/// The field of the output column, named with `schema_name`.
+pub fn Expr.to_field(e: Expr, sc: DFSchema, reg: Registry) -> col.Field fails { SqlError } {
+    let f = e.raw_field(sc, reg)?
+    f.name = e.physical_name()
+    f
+}
+
+priv fn Expr.raw_field(e: Expr, sc: DFSchema, reg: Registry) -> col.Field fails { SqlError } {
+    match e.kind {
+        .Alias(a) => {
+            let f = e.args[0].to_field(sc, reg)?
+            f.metadata = merge_metadata(f.metadata, a.metadata)
+            f
+        }
+        .Negative => e.args[0].to_field(sc, reg)?
+        .Column(c) => sc.field_from_column(c)?.to_owned()
+        .OuterRef { field, .. } => field.view().to_owned()
+        .ScalarVariable { field, .. } => field.clone()
+        .Literal(l) => {
+            col.Field { name: "", data_type: l.value.data_type.clone(), nullable: scalar_is_null(l.value), metadata: [m.clone() for m in l.metadata] }
+        }
+        .ScalarSubquery(q) => {
+            let f = q.view().plan.schema().field(0).to_owned()
+            f.nullable = scalar_subquery_nullable(q.view())
+            f
+        }
+        .Binary(op) => {
+            let l = e.args[0].to_field(sc, reg)?
+            let r = e.args[1].to_field(sc, reg)?
+            let nullable = !(op is .IsDistinctFrom | .IsNotDistinctFrom) && (l.nullable || r.nullable)
+            col.Field.new("", binary_types(l.data_type, op, r.data_type)?.result.clone(), nullable)
+        }
+        .Cast(t) => cast_field(e.args[0].to_field(sc, reg)?, t.view(), false)
+        .TryCast(t) => cast_field(e.args[0].to_field(sc, reg)?, t.view(), true)
+        .Placeholder { field: .Some(f), .. } => f.view().to_owned()
+        .LambdaVar { field: .Some(f), .. } => f.view().to_owned()
+        .Unnest { .. } => {
+            let t = e.args[0].data_type(sc, reg)?
+            if list_item(t) is .Some(f) {
+                let out = f.to_owned()
+                out.nullable = true
+                return out
+            }
+            col.Field.new("", e.data_type(sc, reg)?, true)
+        }
+        .Case { has_base, has_else } => {
+            let fields: Vec<col.Field> = []
+            for i in case_results(e, has_base, has_else) { fields.push(e.args[i].to_field(sc, reg)?) }
+            let types: Vec<col.DataType> = [f.data_type.clone() for f in fields]
+            let nullable = case_nullable(e, has_base, has_else, sc, reg)?
+            col.Field { name: "", data_type: case_type(types, has_else), nullable, metadata: coerced_metadata(fields)? }
+        }
+        .ScalarFn(f) => {
+            let d = reg.scalar_def(f)
+            let fields = arg_fields(e.args, sc, reg)?
+            scalar_return_field(d, resolve_args(d.name, d.signature, d.coerce_types, fields)?, e.args, reg)?
+        }
+        .AggregateFn(i) => {
+            let d = reg.aggregate_def(i.func)
+            aggregate_return_field(d, resolve_args(d.name, d.signature, d.coerce_types, arg_fields(e.args[0..i.n_args], sc, reg)?)?)?
+        }
+        .WindowFn(w) => window_field(w.view(), e, sc, reg)?
+        .HigherOrderFn(f) => higher_order_field(reg.higher_order_def(f), e.args, sc, reg)?
+        _ => col.Field.new("", e.data_type(sc, reg)?, e.nullable(sc, reg)?)
+    }
+}
+
+/// The fields of several expressions.
+pub fn arg_fields(es: [Expr], sc: DFSchema, reg: Registry) -> Vec<col.Field> fails { SqlError } {
+    let out: Vec<col.Field> = []
+    for a in es { out.push(a.to_field(sc, reg)?) }
+    out
+}
+
+/// The result field of a scalar function for arguments that already have the types it wants.
+pub fn scalar_return_field(d: ScalarDef, move fields: Vec<col.Field>, args: [Expr], reg: Registry) -> col.Field fails { SqlError } {
+    if d.return_field is .Some(f) {
+        let scalars: Vec<Option<col.Scalar>> = []
+        for i in 0..args.len() { scalars.push(constant_as(args[i], fields[i].data_type, reg)) }
+        return f(ReturnArgs { fields, scalars }).clone()?
+    }
+    let .Some(f) = d.return_type else { fail SqlError.Internal("Function '${d.name}' does not declare its return type") }
+    let types: Vec<col.DataType> = [x.data_type.clone() for x in fields]
+    col.Field.new(d.name, f(types).clone()?, true)
+}
+
+/// The constant in the type of the argument. It keeps its own type when the cast fails.
+priv fn constant_as(e: Expr, t: col.DataType, reg: Registry) -> Option<col.Scalar> {
+    if e.kind is .Literal(l) {
+        if l.value.data_type != t && reg.cast is .Some(cast) {
+            if cast(l.value, t) is .Ok(v) { return .Some(v.clone()) }
+        }
+        return .Some(l.value.clone())
+    }
+    .None
+}
+
+/// The result field of an aggregate function for arguments that already have the types it wants.
+pub fn aggregate_return_field(d: AggregateDef, fields: [col.Field]) -> col.Field fails { SqlError } {
+    if d.return_field is .Some(f) { return f(fields).clone()? }
+    let .Some(f) = d.return_type else { fail SqlError.Internal("Function '${d.name}' does not declare its return type") }
+    let types: Vec<col.DataType> = [x.data_type.clone() for x in fields]
+    col.Field.new(d.name, f(types).clone()?, d.nullable)
+}
+
+priv fn window_field(w: WindowInfo, e: Expr, sc: DFSchema, reg: Registry) -> col.Field fails { SqlError } {
+    let fields = arg_fields(e.args[0..w.n_args], sc, reg)?
+    if w.is_aggregate {
+        let d = reg.aggregate_def(w.func)
+        return aggregate_return_field(d, resolve_args(d.name, d.signature, d.coerce_types, fields)?)?
+    }
+    let d = reg.window_def(w.func)
+    let given = resolve_args(d.name, d.signature, d.coerce_types, fields)?
+    let f = d.return_field
+    f(given, e.schema_name()).clone()?
+}
+
+priv fn higher_order_field(d: HigherOrderDef, args: [Expr], sc: DFSchema, reg: Registry) -> col.Field fails { SqlError } {
+    let items: Vec<ValueOrLambda> = []
+    for a in args {
+        if a.kind is .Lambda { .. } {
+            items.push(.Lambda(.Some(a.args[0].to_field(sc, reg)?)))
+        } else {
+            items.push(.Value(a.to_field(sc, reg)?))
+        }
+    }
+    let typed = resolve_lambda_call(d, items)?
+    let f = d.return_field
+    f(typed).clone()?
+}
+
+/// Check the positions of lambdas and coerce the value arguments of a higher-order function.
+pub fn resolve_lambda_call(d: HigherOrderDef, items: [ValueOrLambda]) -> Vec<ValueOrLambda> fails { SqlError } {
+    let n = d.lambda_args.len()
+    if n > 0 {
+        if items.len() != n { fail SqlError.Plan("The function '${d.name}' expected $n argument(s) but received ${items.len()}") }
+        for i in 0..n {
+            let is_lambda = items[i] is .Lambda(_)
+            if d.lambda_args[i] && !is_lambda { fail SqlError.Plan("The function '${d.name}' expected a lambda at position $i but received a value") }
+            if !d.lambda_args[i] && is_lambda { fail SqlError.Plan("The function '${d.name}' expected a value at position $i but received a lambda") }
+        }
+    }
+    let .Some(coerce) = d.coerce_types else { return [x.clone() for x in items] }
+    let types: Vec<col.DataType> = []
+    for x in items { if x is .Value(f) { types.push(f.data_type.clone()) } }
+    let want = coerce(types).clone()?
+    if want.len() != types.len() {
+        fail SqlError.Plan("${d.name} coerce_value_types should have returned ${types.len()} items but returned ${want.len()}")
+    }
+    let out: Vec<ValueOrLambda> = []
+    let k: u64 = 0
+    for x in items {
+        if x is .Value(f) {
+            out.push(.Value(retyped(f, want[k].clone())))
+            k += 1
+        } else {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+priv fn cast_field(move source: col.Field, target: col.Field, force_nullable: bool) -> col.Field {
+    let type_only = target.name == "" && target.nullable && target.metadata.len() == 0
+    let metadata: Vec<col.Meta> = if type_only { without_extension(source.metadata) } else { [m.clone() for m in target.metadata] }
+    col.Field { name: "", data_type: target.data_type.clone(), nullable: source.nullable || force_nullable, metadata }
+}
+
+/// The metadata of a field made from several: extension types must agree, and earlier fields win.
+pub fn coerced_metadata(fields: [col.Field]) -> Vec<col.Meta> fails { SqlError } {
+    let out: Vec<col.Meta> = []
+    let extension: Option<str> = .None
+    let params: Option<str> = .None
+    for f in fields {
+        if f.data_type is .Null { continue }
+        let name: Option<str> = .None
+        let param: Option<str> = .None
+        for m in f.metadata {
+            if m.key == EXTENSION_NAME {
+                name = .Some(m.value.clone())
+            } else if m.key == EXTENSION_METADATA {
+                param = .Some(m.value.clone())
+            } else {
+                let have = false
+                for o in out { if o.key == m.key { have = true } }
+                if !have { out.push(m.clone()) }
+            }
+        }
+        if name is .Some(n) {
+            if extension is .Some(x) {
+                if x != n { fail SqlError.Plan("Cannot merge field metadata with differing values of '$EXTENSION_NAME': '$x' and '$n'") }
+            } else {
+                extension = .Some(n.clone())
+                params = param.clone()
+            }
+        }
+    }
+    if extension is .Some(x) { out.push(col.Meta { key: EXTENSION_NAME, value: x.clone() }) }
+    if params is .Some(x) { out.push(col.Meta { key: EXTENSION_METADATA, value: x.clone() }) }
+    out.sort_by { a, b => std.Ord.cmp(a.key, b.key) }
+    out
+}
+
+/// The positions of the `THEN` and `ELSE` expressions in the arguments of a `CASE`.
+priv fn case_results(e: Expr, has_base: bool, has_else: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = if has_base { 2 } else { 1 }
+    while i < e.args.len() {
+        out.push(i)
+        i += 2
+    }
+    if has_else { out.push(e.args.len() - 1) }
+    out
+}
+
+/// The result type of a `CASE`; the type of `ELSE` comes last.
+priv fn case_type(types: [col.DataType], has_else: bool) -> col.DataType {
+    if case_common_type(types, has_else) is .Some(t) { return t }
+    for t in types { if !(t is .Null) { return t.clone() } }
+    .Null
+}
+
+/// The type that all results of a `CASE` can become; the type of `ELSE` comes last.
+pub fn case_common_type(types: [col.DataType], has_else: bool) -> Option<col.DataType> {
+    if types.len() == 0 { return .None }
+    let last = types.len() - 1
+    let t = types[if has_else { last } else { 0 }].clone()
+    for i in 0..types.len() {
+        if i == (if has_else { last } else { 0 }) { continue }
+        let .Some(next) = union_type(t, types[i]) else { return .None }
+        t = next
+    }
+    .Some(t)
+}
+
+/// A `CASE` can be null if there is no `ELSE`, or a result can be null while its condition is true.
+priv fn case_nullable(e: Expr, has_base: bool, has_else: bool, sc: DFSchema, reg: Registry) -> bool fails { SqlError } {
+    let i: u64 = if has_base { 1 } else { 0 }
+    while i + 1 < e.args.len() {
+        if e.args[i + 1].nullable(sc, reg)? {
+            if has_base { return true }
+            if truth(e.args[i], unwrapped(e.args[i + 1]), sc, reg)?.t { return true }
+        }
+        i += 2
+    }
+    if has_else { e.args[e.args.len() - 1].nullable(sc, reg)? } else { true }
+}
+
+/// If `NOT x`, `-x` or a cast of `x` is null, then so is `x`.
+priv fn unwrapped(e: Expr) -> view Expr {
+    if e.kind is .Not | .Negative | .Cast(_) { unwrapped(e.args[0]) } else { e }
+}
+
+/// Which of the three truth values an expression can have.
+@derive(Copy, Eq)
+priv struct Truth { t: bool = false, f: bool = false, n: bool = false }
+
+priv fn Truth.not(a: Truth) -> Truth { Truth { t: a.f, f: a.t, n: a.n } }
+
+/// Which values `predicate` can have where `null_expr` is null.
+priv fn truth(p: Expr, null_expr: Expr, sc: DFSchema, reg: Registry) -> Truth fails { SqlError } {
+    match p.kind {
+        .Literal(l) => {
+            match l.value.value {
+                .Null => Truth { n: true }
+                .Bool(b) => Truth { t: b, f: !b }
+                .Int(i) => Truth { t: i != 0, f: i == 0 }
+                .UInt(i) => Truth { t: i != 0, f: i == 0 }
+                _ => Truth { t: true, f: true, n: true }
+            }
+        }
+        .IsNull => truth_is_null(p.args[0], null_expr, sc, reg)?
+        .IsNotNull => truth_is_null(p.args[0], null_expr, sc, reg)?.not()
+        .IsTrue => is_exactly(truth(p.args[0], null_expr, sc, reg)?, 0)
+        .IsNotTrue => is_exactly(truth(p.args[0], null_expr, sc, reg)?, 0).not()
+        .IsFalse => is_exactly(truth(p.args[0], null_expr, sc, reg)?, 1)
+        .IsNotFalse => is_exactly(truth(p.args[0], null_expr, sc, reg)?, 1).not()
+        .IsUnknown => is_exactly(truth(p.args[0], null_expr, sc, reg)?, 2)
+        .IsNotUnknown => is_exactly(truth(p.args[0], null_expr, sc, reg)?, 2).not()
+        .Not => truth(p.args[0], null_expr, sc, reg)?.not()
+        .Binary(op) => {
+            if op is .And | .Or {
+                let a = truth(p.args[0], null_expr, sc, reg)?
+                let b = truth(p.args[1], null_expr, sc, reg)?
+                return if op is .And { truth_and(a, b) } else { truth_and(a.not(), b.not()).not() }
+            }
+            truth_of_value(p, null_expr, sc, reg)
+        }
+        _ => truth_of_value(p, null_expr, sc, reg)
+    }
+}
+
+priv fn truth_of_value(p: Expr, null_expr: Expr, sc: DFSchema, reg: Registry) -> Truth {
+    let n = null_state(p, null_expr, sc, reg)
+    if n.t && n.f { Truth { t: true, f: true, n: true } } else if n.t { Truth { n: true } } else { Truth { t: true, f: true } }
+}
+
+/// `which` is 0 for true, 1 for false, 2 for unknown: whether `a IS` that value.
+priv fn is_exactly(a: Truth, which: u8) -> Truth {
+    match which {
+        0 => Truth { t: a.t, f: a.f || a.n }
+        1 => Truth { t: a.f, f: a.t || a.n }
+        _ => Truth { t: a.n, f: a.t || a.f }
+    }
+}
+
+priv fn truth_and(a: Truth, b: Truth) -> Truth {
+    Truth { t: a.t && b.t, f: a.f || b.f, n: (a.n && (b.n || b.t)) || (b.n && (a.n || a.t)) }
+}
+
+priv fn truth_is_null(e: Expr, null_expr: Expr, sc: DFSchema, reg: Registry) -> Truth fails { SqlError } {
+    if !e.nullable(sc, reg)? { return Truth { f: true } }
+    if e.data_type(sc, reg)? is .Boolean { return is_exactly(truth(e, null_expr, sc, reg)?, 2) }
+    null_state(e, null_expr, sc, reg)
+}
+
+/// Whether `e IS NULL` can be true, and whether it can be false.
+priv fn null_state(e: Expr, null_expr: Expr, sc: DFSchema, reg: Registry) -> Truth {
+    if e.kind is .Literal(l) { return if scalar_is_null(l.value) { Truth { t: true } } else { Truth { f: true } } }
+    if (try e.nullable(sc, reg)) is .Ok(n) && !n { return Truth { f: true } }
+    if e == null_expr { return Truth { t: true } }
+    let through: bool = match e.kind {
+        .Binary(op) => op.returns_null_on_null()
+        .ScalarFn(f) => reg.scalar_def(f).strict
+        .Alias(_) | .Cast(_) | .Like { .. } | .Negative | .Not | .SimilarTo { .. } => true
+        _ => false
+    }
+    if through {
+        let out = Truth { f: true }
+        for a in e.args {
+            let s = null_state(a, null_expr, sc, reg)
+            if !s.f { return Truth { t: true } }
+            if s.t { out = Truth { t: true, f: true } }
+        }
+        return out
+    }
+    if e.kind is .Between { .. } {
+        let a = null_state(e.args[0], null_expr, sc, reg)
+        let b = null_state(e.args[1], null_expr, sc, reg)
+        let c = null_state(e.args[2], null_expr, sc, reg)
+        if !a.f || (!b.f && !c.f) { return Truth { t: true } }
+    }
+    Truth { t: true, f: true }
+}
+
+/// Cast unless the expression already has the type. The columns of a scalar subquery are cast inside it.
+pub fn Expr.cast_to(move e: Expr, t: col.DataType, sc: DFSchema, reg: Registry) -> Expr fails { SqlError } {
+    let from = e.data_type(sc, reg)?
+    e.cast_from(from, t)?
+}
+
+/// Like `cast_to`, where the current type is known.
+pub fn Expr.cast_from(move e: Expr, from: col.DataType, t: col.DataType) -> Expr fails { SqlError } {
+    if from == t { return e }
+    let ok = (from is .Struct { .. } && t is .Struct { .. }) || can_cast(from, t)
+    if !ok { fail SqlError.Plan("Cannot automatically convert $from to $t") }
+    Expr.cast(e, t.clone())
+}

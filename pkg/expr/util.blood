@@ -1,0 +1,246 @@
+/// Small questions about expressions, and splitting and joining conditions.
+namespace expr
+
+/// The parts of `a AND b AND c`. Aliases are looked through.
+pub fn split_and(e: Expr) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    push_parts(e, .And, mut out)
+    out
+}
+
+/// The parts of a chain of one operator. Aliases are looked through.
+pub fn split_op(e: Expr, op: Operator) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    push_parts(e, op, mut out)
+    out
+}
+
+priv fn push_parts(e: Expr, op: Operator, mut out: Vec<Expr>) {
+    if e.kind is .Binary(o) && o == op {
+        push_parts(e.args[0], op, mut out)
+        push_parts(e.args[1], op, mut out)
+    } else if e.kind is .Alias(_) {
+        push_parts(e.args[0], op, mut out)
+    } else {
+        out.push(e.clone())
+    }
+}
+
+/// `a AND b AND c`, or `.None` for an empty list.
+pub fn join_and(move es: Vec<Expr>) -> Option<Expr> { fold_op(move es, .And) }
+
+/// `a OR b OR c`, or `.None` for an empty list.
+pub fn join_or(move es: Vec<Expr>) -> Option<Expr> { fold_op(move es, .Or) }
+
+priv fn fold_op(move es: Vec<Expr>, op: Operator) -> Option<Expr> {
+    let acc: Option<Expr> = .None
+    for e in move es {
+        acc = match std.mem.replace(mut acc, .None) {
+            .Some(l) => .Some(Expr.binary(l, op, e))
+            .None => .Some(e)
+        }
+    }
+    acc
+}
+
+/// Whether evaluating it twice can give different results. Subqueries are not looked into.
+pub fn Expr.is_volatile(e: Expr, reg: Registry) -> bool {
+    e.any { x => x.is_volatile_node(reg) }
+}
+
+/// Whether the node itself, without its children, is a call of a volatile function.
+pub fn Expr.is_volatile_node(e: Expr, reg: Registry) -> bool {
+    match e.kind {
+        .ScalarFn(f) => reg.scalar_def(f).signature.volatility is .Volatile
+        .HigherOrderFn(f) => reg.higher_order_def(f).volatility is .Volatile
+        .AggregateFn(a) => reg.aggregate_def(a.func).signature.volatility is .Volatile
+        .WindowFn(w) => {
+            let i = w.view()
+            if i.is_aggregate {
+                reg.aggregate_def(i.func).signature.volatility is .Volatile
+            } else {
+                reg.window_def(i.func).signature.volatility is .Volatile
+            }
+        }
+        _ => false
+    }
+}
+
+/// The expressions of the trees for which `f` holds, each once, outermost only.
+pub fn find_exprs(es: [Expr], f: Expr -> bool) -> Vec<Expr> {
+    let found: Vec<Expr> = []
+    for e in es {
+        e.visit { x =>
+            if !f(x) { return true }
+            if !found.contains(x) { found.push(x.clone()) }
+            false
+        }
+    }
+    found
+}
+
+/// The aggregate calls, each once.
+pub fn find_aggregates(es: [Expr]) -> Vec<Expr> { find_exprs(es, { x => x.kind is .AggregateFn(_) }) }
+
+/// The window function calls, each once.
+pub fn find_windows(es: [Expr]) -> Vec<Expr> { find_exprs(es, { x => x.kind is .WindowFn(_) }) }
+
+/// The columns of enclosing queries, each once.
+pub fn find_outer_refs(es: [Expr]) -> Vec<Expr> { find_exprs(es, { x => x.kind is .OuterRef { .. } }) }
+
+/// Remove aliases from the top.
+pub fn Expr.unalias(move e: Expr) -> Expr {
+    while e.kind is .Alias(_) { e = e.take_arg(0) }
+    e
+}
+
+/// Remove every alias in the tree, except those with metadata.
+pub fn Expr.unalias_nested(mut e: Expr) {
+    e.rewrite_down<SqlError> { mut x =>
+        while x.kind is .Alias(a) && a.metadata.len() == 0 { x = x.take_arg(0) }
+        !(x.subquery().is_some())
+    }
+}
+
+/// The column that a join key reads, through aliases.
+pub fn Expr.join_column(e: view Expr) -> Option<view Column> from { e } {
+    if e.kind is .Alias(_) { return e.args[0].join_column() }
+    e.kind.as_column()
+}
+
+/// The column, when the expression is one.
+pub fn Expr.as_column(e: view Expr) -> Option<view Column> from { e } { e.kind.as_column() }
+
+/// See `Expr.as_column`.
+pub fn ExprKind.as_column(k: view ExprKind) -> Option<view Column> from { k } {
+    match k {
+        .Column(c) => .Some(c)
+        _ => .None
+    }
+}
+
+/// Turn references to enclosing queries into plain columns.
+pub fn Expr.strip_outer(mut e: Expr) {
+    e.rewrite_up<SqlError> { mut x =>
+        if x.kind is .OuterRef { column, .. } { x = Expr.column(column.clone()) }
+    }
+}
+
+/// Drop the relation from every column.
+pub fn Expr.unqualify(mut e: Expr) {
+    e.rewrite_up<SqlError> { mut x =>
+        if x.kind is .Column(c) { x = Expr.column(Column.bare(c.name)) }
+    }
+}
+
+/// Replace columns by other expressions.
+pub fn Expr.replace_columns(mut e: Expr, map: Map<Column, Expr>) {
+    if map.len() == 0 { return }
+    e.rewrite_down<SqlError> { mut x =>
+        let hit: Option<Expr> = .None
+        if x.kind is .Column(c) { hit = map.get_cloned(c) }
+        if hit is .Some(y) {
+            x = y
+            return false
+        }
+        true
+    }
+}
+
+/// The position of the input column that the expression passes through unchanged.
+pub fn passthrough_index(e: Expr, s: DFSchema) -> Option<u64> {
+    match e.kind {
+        .Column(c) => (try s.resolve(c.relation, c.name)).ok()
+        .Alias(_) => passthrough_index(e.args[0], s)
+        _ => .None
+    }
+}
+
+/// Whether every column belongs to the schema.
+pub fn all_columns_in(cols: [Column], s: DFSchema) -> bool {
+    for c in cols { if !s.contains(c) { return false } }
+    true
+}
+
+/// `(l, r)` with each side reading only its own input, exchanged if needed. `.None` when a side reads both
+/// inputs or no columns.
+pub fn equijoin_pair(l: Expr, r: Expr, left: DFSchema, right: DFSchema) -> Option<(Expr, Expr)> {
+    let lc = l.column_refs()
+    let rc = r.column_refs()
+    if lc.len() == 0 || rc.len() == 0 { return .None }
+    if all_columns_in(lc, left) && all_columns_in(rc, right) { return .Some((l.clone(), r.clone())) }
+    if all_columns_in(rc, left) && all_columns_in(lc, right) { return .Some((r.clone(), l.clone())) }
+    .None
+}
+
+/// Whether values of the type can be join or group keys.
+pub fn can_hash(t: col.DataType) -> bool {
+    match t {
+        .ListView(_) | .LargeListView(_) | .Union { .. } | .RunEndEncoded { .. } => false
+        .Dictionary { key, value } => is_integer(key.view()) && can_hash(value.view())
+        .Struct { fields } => {
+            for f in fields { if !can_hash(f.data_type) { return false } }
+            true
+        }
+        .List(f) => can_hash(f.view().data_type)
+        .LargeList(f) => can_hash(f.view().data_type)
+        .FixedSizeList { item, .. } => can_hash(item.view().data_type)
+        .Map { entries, .. } => can_hash(entries.view().data_type)
+        _ => true
+    }
+}
+
+/// Fails if an aggregate call contains an aggregate or window call, or a window call another one.
+pub fn check_call_nesting(es: [Expr]) fails { SqlError } {
+    for e in es {
+        let bad: Option<SqlError> = .None
+        e.visit { outer =>
+            if bad.is_some() { return false }
+            if outer.kind is .AggregateFn(_) | .WindowFn(_) {
+                for a in outer.args {
+                    a.visit { inner =>
+                        if bad.is_none() { bad = nesting_error(outer, inner) }
+                        bad.is_none()
+                    }
+                }
+            }
+            true
+        }
+        if bad is .Some(b) { fail b.clone() }
+    }
+}
+
+priv fn nesting_error(outer: Expr, inner: Expr) -> Option<SqlError> {
+    let message = ""
+    if outer.kind is .AggregateFn(_) {
+        if inner.kind is .AggregateFn(_) { message = "Aggregate function calls cannot be nested" }
+        if inner.kind is .WindowFn(_) { message = "Aggregate function calls cannot contain window function calls" }
+    } else if inner.kind is .WindowFn(_) {
+        message = "Window function calls cannot be nested"
+    }
+    if message == "" { return .None }
+    .Some(SqlError.Plan("$message: '$inner' is nested inside '$outer'"))
+}
+
+/// Fails if the expression has a window function call; `clause` says where it stands.
+pub fn check_no_windows(e: Expr, clause: str) fails { SqlError } {
+    let found = find_windows([e.clone()])
+    if found.len() > 0 { fail SqlError.Plan("Window function calls are not allowed in $clause: '${found[0]}'") }
+}
+
+/// `e` unless its output name differs from the given one; then `e AS name`.
+pub fn Expr.with_name(move e: Expr, name: Column) -> Expr {
+    if e.qualified_name() == name { return e }
+    Expr.alias_qualified(e, name.relation, name.name)
+}
+
+/// The name to give back with `with_name` after a rewrite.
+pub fn Expr.saved_name(e: Expr) -> Column {
+    if e.kind is .Alias(a) { return Column { relation: a.relation.clone(), name: a.name.clone() } }
+    e.qualified_name()
+}
+
+/// Whether rewriting an expression of the node could change the name of an output column.
+pub fn PlanNode.names_matter(n: PlanNode) -> bool {
+    !(n is .Filter { .. } | .Join(_) | .TableScan(_) | .Limit { .. } | .Statement(_))
+}
