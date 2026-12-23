@@ -1,0 +1,191 @@
+/// Physical expressions: columns are positions, types are known, functions are resolved.
+///
+/// A `PhysExpr` is a kind plus a flat list of children, like `expr.Expr`. The comment on a kind gives the
+/// layout of its `args`. `"$e"` prints it as `EXPLAIN` does (`a@0 + 1`), `e.sql()` as tree plans do (`a + 1`).
+/// Evaluation is in package `exec`.
+namespace phys
+
+@derive(Eq, Hash)
+pub struct PhysExpr {
+    pub kind: PhysKind
+    pub args: Vec<PhysExpr> = []
+    /// The type of the result.
+    pub data_type: col.DataType
+    pub nullable: bool = true
+}
+
+@derive(Eq, Hash)
+pub enum PhysKind {
+    /// Column `index` of the input.
+    Column { name: str, index: u64 }
+    /// A column that the plan's output no longer has. It never equals anything and cannot be evaluated.
+    UnknownColumn(str)
+    Literal(expr.Literal)
+    /// `args`: [left, right]
+    Binary { op: expr.Operator, fail_on_overflow: bool }
+    /// `args`: [e, pattern]
+    Like { negated: bool, case_insensitive: bool }
+    /// `args`: [e], as for the next three.
+    Not
+    IsNull
+    IsNotNull
+    Negative
+    /// `args`: [base?, when, then, when, then, .., else?]
+    Case { has_base: bool, has_else: bool }
+    /// `args`: [e]. The target is `data_type`.
+    Cast
+    TryCast
+    /// `args`: [e, items..]. `null_aware` is off in filters made at run time.
+    InList { negated: bool }
+    /// `args`: the arguments. `field` is the result's field, as the function planned it.
+    ScalarFn { func: expr.FuncRef, field: Box<col.Field> }
+    /// `args`: the arguments; those that are functions have the kind `Lambda`.
+    HigherOrderFn { func: expr.FuncRef, field: Box<col.Field> }
+    /// `args`: [body]. In the body, column `i` below `captures` is a captured input column and
+    /// parameter `k` is a `LambdaVar`.
+    Lambda { params: Vec<str> }
+    LambdaVar { name: str, index: u64 }
+    /// The value of uncorrelated subquery `index` of the enclosing `ScalarSubqueryExec`.
+    ScalarSubquery { index: u64 }
+    /// A predicate that an operator fills in while the query runs. `args`: the columns it is about, in terms
+    /// of the plan node that holds the expression. Until it is filled in it is true.
+    DynamicFilter { id: u64 }
+    /// `hash(args) % n = partition`, made at run time for partitioned joins.
+    HashPartition { n: u64 }
+}
+
+/// Direction of a sort key. The same as `expr.SortOrder`, as Arrow writes it.
+@derive(Copy, Eq, Hash)
+pub struct SortOptions { pub descending: bool = false, pub nulls_first: bool = true }
+
+/// An expression to sort by.
+@derive(Eq, Hash)
+pub struct SortKey { pub expr: PhysExpr, pub options: SortOptions }
+
+/// An expression with its output name.
+@derive(Eq, Hash)
+pub struct NamedExpr { pub expr: PhysExpr, pub name: str }
+
+/// Column `index` of `schema`.
+pub fn PhysExpr.col(schema: col.Schema, index: u64) -> PhysExpr {
+    let f: view col.Field = schema.fields[index]
+    PhysExpr {
+        kind: .Column { name: f.name.clone(), index }
+        data_type: f.data_type.clone()
+        nullable: f.nullable
+    }
+}
+
+/// A constant.
+pub fn PhysExpr.lit(move value: col.Scalar) -> PhysExpr {
+    let t = value.data_type.clone()
+    let nullable = value.value is .Null
+    PhysExpr { kind: .Literal(expr.Literal { value: move value }), data_type: move t, nullable }
+}
+
+/// `true` or `false`.
+pub fn PhysExpr.bool(b: bool) -> PhysExpr { PhysExpr.lit(col.Scalar { data_type: .Boolean, value: .Bool(b) }) }
+
+/// `l op r` with a boolean result: comparisons, `AND` and `OR`.
+pub fn PhysExpr.predicate(move l: PhysExpr, op: expr.Operator, move r: PhysExpr) -> PhysExpr {
+    let nullable = if op is .IsDistinctFrom | .IsNotDistinctFrom { false } else { l.nullable || r.nullable }
+    let args: Vec<PhysExpr> = Vec.with_capacity(2)
+    args.push(move l)
+    args.push(move r)
+    PhysExpr { kind: .Binary { op, fail_on_overflow: false }, args, data_type: .Boolean, nullable }
+}
+
+/// The position, if the expression is a column.
+pub fn PhysExpr.as_column(e: PhysExpr) -> Option<u64> {
+    match e.kind {
+        .Column { index, .. } => .Some(index)
+        _ => .None
+    }
+}
+
+/// The value, if the expression is a constant.
+pub fn PhysExpr.as_literal(e: view PhysExpr) -> Option<view col.Scalar> from { e } { e.kind.as_literal() }
+
+/// See `PhysExpr.as_literal`.
+pub fn PhysKind.as_literal(k: view PhysKind) -> Option<view col.Scalar> from { k } {
+    match k {
+        .Literal(l) => .Some(l.value)
+        _ => .None
+    }
+}
+
+/// Take the expression out, leaving a constant.
+pub fn PhysExpr.take(mut e: PhysExpr) -> PhysExpr { std.mem.replace(mut e, PhysExpr.bool(false)) }
+
+/// Whether `f` holds for some expression of the tree.
+pub fn PhysExpr.any(e: PhysExpr, f: PhysExpr -> bool) -> bool {
+    if f(e) { return true }
+    for a in e.args { if a.any(f) { return true } }
+    false
+}
+
+/// Call `f` on every expression of the tree, parents first.
+pub fn PhysExpr.visit(e: PhysExpr, f: PhysExpr -> ()) {
+    f(e)
+    for a in e.args { a.visit(f) }
+}
+
+/// Rewrite the tree in place, children first.
+pub fn PhysExpr.rewrite_up(mut e: PhysExpr, f: (mut PhysExpr) -> ()) {
+    for a in mut e.args { a.rewrite_up(f) }
+    f(mut e)
+}
+
+/// Add the positions of the input columns the tree reads that `out` does not have.
+pub fn PhysExpr.push_columns(e: PhysExpr, mut out: Vec<u64>) {
+    if e.kind is .Column { index, .. } {
+        if !out.contains(index) { out.push(index) }
+    }
+    for a in e.args { a.push_columns(mut out) }
+}
+
+/// The positions of the input columns the tree reads, ascending.
+pub fn PhysExpr.columns(e: PhysExpr) -> Vec<u64> {
+    let out: Vec<u64> = []
+    e.push_columns(mut out)
+    out.sort()
+    out
+}
+
+/// Split at top-level `AND`s.
+pub fn PhysExpr.split_and(e: PhysExpr) -> Vec<PhysExpr> {
+    let out: Vec<PhysExpr> = []
+    e.push_conjuncts(mut out)
+    out
+}
+
+/// See `split_and`.
+pub fn PhysExpr.push_conjuncts(e: PhysExpr, mut out: Vec<PhysExpr>) {
+    if e.kind is .Binary { op, .. } && op is .And {
+        e.args[0].push_conjuncts(mut out)
+        e.args[1].push_conjuncts(mut out)
+    } else {
+        out.push(e.clone())
+    }
+}
+
+/// Join with `AND`, left to right; `true` for no expressions.
+pub fn PhysExpr.join_and(move es: Vec<PhysExpr>) -> PhysExpr {
+    let acc: Option<PhysExpr> = .None
+    for e in move es {
+        let prev = std.mem.replace(mut acc, .None)
+        acc = match move prev {
+            .None => .Some(e)
+            .Some(a) => .Some(PhysExpr.predicate(a, .And, e))
+        }
+    }
+    match move acc {
+        .Some(a) => a
+        .None => PhysExpr.bool(true)
+    }
+}
+
+/// The options with both directions turned around.
+pub fn SortOptions.reversed(o: SortOptions) -> SortOptions {
+    SortOptions { descending: !o.descending, nulls_first: !o.nulls_first }
+}

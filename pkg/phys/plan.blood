@@ -1,0 +1,259 @@
+/// Physical plans.
+///
+/// A `PhysicalPlan` is a node plus its inputs, like `expr.LogicalPlan`. Make one with `PhysicalPlan.new`,
+/// which derives the properties. Nodes have DataFusion's names and displays. `exec` runs the same tree.
+namespace phys
+
+pub struct PhysicalPlan {
+    pub node: PhysNode
+    pub inputs: Vec<PhysicalPlan> = []
+    /// The output columns.
+    pub schema: col.Schema
+    pub props: Properties
+}
+
+/// The comment on a variant says which inputs it has, when that is not one.
+pub enum PhysNode {
+    /// No input. `DataSourceExec`, `StreamingTableExec` or `LazyMemoryExec`, depending on the source.
+    Scan(ScanSource)
+    /// No input, no rows.
+    Empty
+    /// No input, one row in each partition, and no columns or null ones.
+    PlaceholderRow { partitions: u64 }
+    Projection { exprs: Vec<NamedExpr> }
+    /// `projection`: positions in the input.
+    Filter { predicate: PhysExpr, projection: Option<Vec<u64>>, fetch: Option<u64>, selectivity: u8 }
+    Aggregate(Aggregate)
+    Sort(Sort)
+    /// `prefix`: how many leading keys the input is already sorted by.
+    PartialSort { keys: Vec<SortKey>, prefix: u64, fetch: Option<u64>, preserve_partitioning: bool }
+    SortPreservingMerge { keys: Vec<SortKey>, fetch: Option<u64> }
+    PartitionedTopK(PartitionedTopK)
+    CoalescePartitions { fetch: Option<u64> }
+    Repartition { partitioning: Partitioning, preserve_order: bool }
+    GlobalLimit { skip: u64, fetch: Option<u64> }
+    LocalLimit { fetch: u64 }
+    /// Inputs: left (the build side), right (the probe side).
+    HashJoin(HashJoin)
+    /// Inputs: left, right.
+    CrossJoin
+    /// Inputs: left (buffered), right.
+    NestedLoopJoin { join_type: expr.JoinType, filter: Option<JoinFilter>, projection: Option<Vec<u64>> }
+    /// Inputs: left, right, both sorted by their keys.
+    SortMergeJoin(SortMergeJoin)
+    /// Inputs: left, right. One inequality between the sides.
+    PiecewiseMergeJoin {
+        left: PhysExpr
+        op: expr.Operator
+        right: PhysExpr
+        join_type: expr.JoinType
+        descending: bool
+    }
+    /// Inputs: left, right. Both may be unbounded.
+    SymmetricHashJoin {
+        on: Vec<(PhysExpr, PhysExpr)>
+        filter: Option<JoinFilter>
+        join_type: expr.JoinType
+        null_equals_null: bool
+        partitioned: bool
+    }
+    /// Inputs: left, right.
+    AsOfJoin {
+        on: Vec<(PhysExpr, PhysExpr)>
+        match_left: PhysExpr
+        match_op: expr.Operator
+        match_right: PhysExpr
+        projection: Option<Vec<u64>>
+    }
+    /// Two or more inputs.
+    Union
+    /// Two or more inputs, partitioned the same way.
+    Interleave
+    /// `WindowAggExec`: the output is the input's columns, then one per expression.
+    WindowAgg { exprs: Vec<WindowExpr>, partition_keys: Vec<PhysExpr> }
+    /// `BoundedWindowAggExec`: the same with bounded memory.
+    BoundedWindowAgg { exprs: Vec<WindowExpr>, mode: InputOrderMode, partition_keys: Vec<PhysExpr> }
+    Unnest(Unnest)
+    /// Inputs: static term, recursive term.
+    RecursiveQuery { name: str, distinct: bool }
+    /// No input. The rows of the last iteration of the enclosing `RecursiveQuery` of this name.
+    WorkTable { name: str }
+    /// Inputs: the CTE, then the plan that reads it.
+    MaterializedCte { id: u64, name: str }
+    /// No input.
+    MaterializedCteScan { id: u64, name: str, projection: Option<Vec<u64>> }
+    /// Inputs: the main plan, then the subqueries by index, each with at most one row and one column.
+    ScalarSubquery
+    /// The output is the input's columns, then one per expression.
+    AsyncFunc { exprs: Vec<NamedExpr> }
+    Buffer { capacity: u64 }
+    Cooperative
+    /// Used only while optimizing: what the query as a whole must keep.
+    OutputRequirement { order: Option<Vec<SortKey>>, single_partition: bool, fetch: Option<u64> }
+    /// Writes its input. The engine runs the input and does the writing.
+    DataSink { display: str }
+    /// No input. `DELETE` and `UPDATE` of tables in memory, done by the engine.
+    MemDelete { table: u64, predicates: Vec<PhysExpr> }
+    MemUpdate { table: u64, assignments: Vec<(str, PhysExpr)>, predicates: Vec<PhysExpr> }
+    /// `EXPLAIN ANALYZE`.
+    Analyze { verbose: bool, show_statistics: bool }
+    /// No input. `EXPLAIN`: plan type and plan text.
+    Explain { rows: Vec<(str, str)> }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum AggregateMode { Partial, Final, FinalPartitioned, Single, SinglePartitioned, PartialReduce }
+
+/// How the input's order relates to a set of keys.
+@derive(Eq, Hash)
+pub enum InputOrderMode {
+    Linear
+    /// Positions of the keys that a prefix of the order covers.
+    PartiallySorted(Vec<u64>)
+    Sorted
+}
+
+/// The output is the group columns, `__grouping_id` if there are grouping sets, then the aggregates:
+/// results, or state columns when the mode is `Partial` or `PartialReduce`.
+pub struct Aggregate {
+    pub mode: AggregateMode
+    pub group: GroupBy
+    pub aggs: Vec<AggExpr>
+    pub order_mode: InputOrderMode = .Linear
+    /// Stop after this many groups.
+    pub limit: Option<u64> = .None
+    /// With `limit`, keep the groups with the greatest (`true`) or least value of the only `min` or `max`,
+    /// or of the only group column if there are no aggregates.
+    pub limit_descending: Option<bool> = .None
+    /// The schema of the rows before any aggregation: what the aggregates' arguments refer to, even when
+    /// `mode` is final.
+    pub input_schema: col.Schema
+}
+
+pub struct GroupBy {
+    pub exprs: Vec<NamedExpr>
+    /// Typed nulls to put in place of the expressions that a grouping set leaves out.
+    pub null_exprs: Vec<NamedExpr> = []
+    /// One per grouping set: `true` where the expression is replaced by null. A single set of all `false`
+    /// for a plain `GROUP BY`.
+    pub sets: Vec<Vec<bool>>
+    pub has_grouping_set: bool = false
+}
+
+/// One aggregate call.
+pub struct AggExpr {
+    pub func: expr.FuncRef
+    pub args: Vec<PhysExpr>
+    pub arg_fields: Vec<col.Field>
+    pub return_field: col.Field
+    /// The output column's name, which is also how the call prints.
+    pub name: str
+    /// How tree plans print the call.
+    pub human_display: str = ""
+    pub order_by: Vec<SortKey> = []
+    pub distinct: bool = false
+    pub ignore_nulls: bool = false
+    /// Whether an optimizer rule replaced the function by its reverse.
+    pub reversed: bool = false
+    pub filter: Option<PhysExpr> = .None
+}
+
+pub struct Sort {
+    pub keys: Vec<SortKey>
+    pub fetch: Option<u64> = .None
+    pub preserve_partitioning: bool = false
+    /// Leading keys that the input is already sorted by, kept only together with `fetch`.
+    pub common_prefix: Vec<SortKey> = []
+    /// The dynamic filter that a top-k sort fills in.
+    pub dynamic_filter: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+pub enum RankKind { RowNumber, Rank, DenseRank }
+
+/// The first `fetch` ranks of each partition. The first `partition_len` keys are the partition's.
+pub struct PartitionedTopK {
+    pub kind: RankKind
+    pub keys: Vec<SortKey>
+    pub partition_len: u64
+    pub fetch: u64
+    /// The column to add with the rank, if the query needs it.
+    pub rank_field: Option<col.Field> = .None
+}
+
+@derive(Copy, Eq)
+pub enum PartitionMode { Partitioned, CollectLeft, Auto }
+
+/// The output is the left columns, then the right ones, or one side for semi and anti joins, or one side and
+/// a boolean `mark` for mark joins; then `projection` picks from those.
+pub struct HashJoin {
+    /// Left expression, right expression.
+    pub on: Vec<(PhysExpr, PhysExpr)>
+    pub filter: Option<JoinFilter> = .None
+    pub join_type: expr.JoinType
+    pub mode: PartitionMode
+    pub projection: Option<Vec<u64>> = .None
+    pub null_equals_null: bool = false
+    pub null_aware: bool = false
+    pub null_aware_value_keys: u64 = 0
+    pub fetch: Option<u64> = .None
+    /// The dynamic filter over the right side that the build fills in.
+    pub dynamic_filter: Option<u64> = .None
+}
+
+pub struct SortMergeJoin {
+    pub on: Vec<(PhysExpr, PhysExpr)>
+    pub filter: Option<JoinFilter> = .None
+    pub join_type: expr.JoinType
+    /// One per key.
+    pub options: Vec<SortOptions>
+    pub null_equals_null: bool = false
+    pub null_aware: bool = false
+    pub projection: Option<Vec<u64>> = .None
+}
+
+@derive(Copy, Eq, Hash)
+pub enum JoinSide { Left, Right }
+
+/// A join condition besides the equal keys. `expr` reads an intermediate batch whose column `i` is column
+/// `columns[i].1` of side `columns[i].0`.
+pub struct JoinFilter {
+    pub expr: PhysExpr
+    pub columns: Vec<(JoinSide, u64)>
+    pub schema: col.Schema
+}
+
+/// One window function call. The node's inputs are sorted by `partition_by`, then `order_by`.
+pub struct WindowExpr {
+    pub call: WindowCall
+    pub name: str
+    pub field: col.Field
+    pub partition_by: Vec<PhysExpr>
+    pub order_by: Vec<SortKey>
+    pub frame: expr.WindowFrame
+}
+
+pub enum WindowCall {
+    Aggregate(AggExpr)
+    Function { func: expr.FuncRef, args: Vec<PhysExpr>, ignore_nulls: bool, reversed: bool }
+}
+
+pub struct Unnest {
+    /// Input column and depth of each list to unnest.
+    pub lists: Vec<(u64, u64)>
+    /// Input positions of the struct columns to spread over their fields.
+    pub structs: Vec<u64>
+    pub preserve_nulls: bool = true
+}
+
+/// Take the plan out, leaving an empty relation.
+pub fn PhysicalPlan.take(mut p: PhysicalPlan) -> PhysicalPlan {
+    std.mem.replace(mut p, PhysicalPlan {
+        node: .Empty
+        schema: col.Schema { fields: [] }
+        props: Properties { partitioning: .Unknown(1) }
+    })
+}
+
+/// The number of partitions of the output.
+pub fn PhysicalPlan.partitions(p: PhysicalPlan) -> u64 { p.props.partitioning.count() }

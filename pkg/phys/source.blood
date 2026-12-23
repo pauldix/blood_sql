@@ -1,0 +1,160 @@
+/// Sources: what the planner is told about a table, and what a scan node says to the executor.
+///
+/// The engine describes every table that a logical plan reads with a `TableInfo` (plain data, no callbacks)
+/// and gives the planner a `Tables`. The planner pushes projection, filters, limit and ordering into a
+/// `ScanSource`. At run time `exec` turns each partition of a `ScanSource` into morsels. A new kind of
+/// table is a new variant of both enums here and of the reader in package `exec`.
+namespace phys
+
+/// Everything planning needs to know about one table.
+pub struct TableInfo {
+    /// The `expr.TableSource.id`.
+    pub id: u64
+    /// File columns, then partition columns.
+    pub schema: col.Schema
+    pub kind: TableInfoKind
+    pub statistics: Statistics
+    /// Orders that the rows of every partition have. Positions refer to `schema`.
+    pub orderings: Vec<Vec<SortKey>> = []
+    pub constraints: Vec<expr.Constraint> = []
+}
+
+pub enum TableInfoKind {
+    /// Batches in memory: the size of each batch of each partition.
+    Memory { partitions: Vec<Vec<BatchSize>> }
+    Files(FileTable)
+    /// `generate_series`, `range` and other table functions: the function's constant arguments.
+    Function { func: expr.FuncRef, args: Vec<col.Scalar> }
+    /// Batches that the engine makes when the scan starts, such as `information_schema`. The executor asks
+    /// for them by the table's id, as for `Memory`.
+    Streaming { partitions: u64, infinite: bool }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BatchSize { pub rows: u64, pub bytes: u64 }
+
+/// A table made of files of one format.
+pub struct FileTable {
+    pub format: FileFormat
+    /// One group per partition, before the planner redistributes them.
+    pub groups: Vec<Vec<FilePart>>
+    /// How many columns at the end of the schema come from the path (`a=1/b=2/`).
+    pub n_partition_cols: u64 = 0
+}
+
+@derive(Eq, Hash)
+pub enum FileFormat {
+    Parquet(ParquetScan)
+    Csv(CsvScan)
+    Json(JsonScan)
+    /// Arrow IPC: `stream` for the streaming format.
+    Arrow { stream: bool }
+}
+
+/// Options for reading Parquet; the names are DataFusion's.
+@derive(Eq, Hash)
+pub struct ParquetScan {
+    pub pushdown_filters: bool = false
+    pub pruning: bool = true
+    pub enable_page_index: bool = true
+    pub bloom_filter_on_read: bool = true
+    pub binary_as_string: bool = false
+    pub coerce_int96: Option<col.TimeUnit> = .None
+}
+
+@derive(Eq, Hash)
+pub struct CsvScan {
+    pub has_header: bool = true
+    pub delimiter: u8 = ','
+    pub quote: u8 = '"'
+    pub terminator: Option<u8> = .None
+    pub escape: Option<u8> = .None
+    pub comment: Option<u8> = .None
+    pub newlines_in_values: bool = false
+    pub truncated_rows: bool = false
+    pub null_regex: Option<str> = .None
+    pub compression: Compression = .None
+}
+
+@derive(Eq, Hash)
+pub struct JsonScan { pub newline_delimited: bool = true, pub compression: Compression = .None }
+
+@derive(Copy, Eq, Hash)
+pub enum Compression { None, Gzip, Bzip2, Xz, Zstd }
+
+/// A file, or a byte range of one.
+pub struct FilePart {
+    /// The path as plans show it: without the leading `/`.
+    pub location: str
+    /// The path to open.
+    pub path: str
+    pub size: u64
+    pub range: Option<ByteRange> = .None
+    /// Values of the partition columns.
+    pub partition_values: Vec<col.Scalar> = []
+    /// Of all the table's columns.
+    pub statistics: Option<Statistics> = .None
+}
+
+@derive(Copy, Eq, Hash)
+pub struct ByteRange { pub start: u64, pub end: u64 }
+
+/// The tables of a query, looked up by `expr.TableSource.id`.
+pub struct Tables { pub items: Vec<TableInfo> }
+
+/// The table with this id.
+pub fn Tables.find(t: view Tables, id: u64) -> Option<view TableInfo> from { t } {
+    for i in 0..t.items.len() { if t.items[i].id == id { return .Some(t.items[i]) } }
+    .None
+}
+
+/// What a `DataSourceExec`, `StreamingTableExec` or `LazyMemoryExec` reads. The plan node has the output
+/// schema; `projection` gives its columns as positions in the table's schema.
+pub enum ScanSource {
+    /// Batches of table `table`. Partition `p` reads the batches `partitions[p]`, in that order.
+    Memory(MemoryScan)
+    /// `VALUES`: one partition, one batch. The rows have as many expressions as the schema has columns.
+    Values { rows: Vec<Vec<PhysExpr>> }
+    Files(FileScan)
+    /// One series, `include_end` for `generate_series` and not for `range`. `args`: start, end, step.
+    Function { func: expr.FuncRef, args: Vec<col.Scalar>, projection: Option<Vec<u64>>, fetch: Option<u64> }
+    Streaming { table: u64, partitions: u64, projection: Vec<u64>, infinite: bool, fetch: Option<u64> }
+}
+
+pub struct MemoryScan {
+    pub table: u64
+    pub partitions: Vec<Vec<BatchRef>>
+    pub projection: Vec<u64>
+    pub fetch: Option<u64> = .None
+    /// Orders of the output, in terms of the output schema.
+    pub orderings: Vec<Vec<SortKey>> = []
+    pub constraints: Vec<expr.Constraint> = []
+}
+
+/// Batch `batch` of partition `partition` of a table in memory.
+@derive(Copy, Eq)
+pub struct BatchRef { pub partition: u64, pub batch: u64, pub size: BatchSize }
+
+pub struct FileScan {
+    pub table: u64
+    pub format: FileFormat
+    pub groups: Vec<Vec<FilePart>>
+    /// The table's schema: file columns, then partition columns.
+    pub table_schema: col.Schema
+    pub n_partition_cols: u64 = 0
+    /// The output columns, in terms of the table's schema. Plain columns are read directly; others, such
+    /// as `get_field(s, 'a')`, are computed by the scan.
+    pub projection: Vec<NamedExpr>
+    /// A filter in terms of the table's schema. The scan must apply it to every row only when
+    /// `filter_exact`; otherwise it may use it to skip data.
+    pub predicate: Option<PhysExpr> = .None
+    pub filter_exact: bool = false
+    pub limit: Option<u64> = .None
+    /// Whether the rows must come in file order, so that work stealing between groups is not allowed.
+    pub preserve_order: bool = false
+    pub orderings: Vec<Vec<SortKey>> = []
+    pub constraints: Vec<expr.Constraint> = []
+    pub output_partitioning: Option<Partitioning> = .None
+    pub reverse_row_groups: bool = false
+    pub statistics: Statistics
+}
