@@ -1,0 +1,561 @@
+/// Hash joins and nested loop joins.
+///
+/// The left input is the build side. Its rows are kept in one batch, a `GroupTable` numbers their distinct keys,
+/// and `rows[starts[g]..starts[g + 1]]` are the rows with key `g`. When all keys differ, group `g` is row
+/// `g` and the two arrays are not needed. Large build sides are divided by hash into parts with a table each,
+/// which are built in parallel; the part of a probe row follows from its hash.
+///
+/// The right input streams through. Joins that put out build rows without a match, or only those with one,
+/// mark the matches and do so after the last probe row.
+namespace exec
+
+/// A join as the executor sees it; `left` is the build side.
+pub struct JoinSpec {
+    pub join_type: expr.JoinType
+    pub right_keys: Vec<view phys.PhysExpr>
+    pub filter: Option<view phys.JoinFilter>
+    pub projection: Option<[u64]>
+    pub null_equals_null: bool
+    /// `NOT IN`: a comparison with a null is not known to differ. The outer rows are the left ones, or the
+    /// right ones for `RightAnti`.
+    pub null_aware: bool
+    /// How many of the first keys are the compared values; the others say which rows are compared at all.
+    pub value_keys: u64
+    pub left_types: Vec<col.DataType>
+    pub right_types: Vec<col.DataType>
+}
+
+/// The build side of a hash join.
+pub struct JoinBuild {
+    pub batch: col.Batch
+    parts: Vec<BuildPart>
+    /// `hash >> shift` is the part, unless there is only one.
+    shift: u64
+    /// For `NOT IN`.
+    nulls: Option<NullIndex>
+}
+
+/// What a `NOT IN` join knows about nulls on its build side.
+struct NullIndex {
+    /// Only one key and no filter: it is enough to know whether there are nulls.
+    simple: bool
+    /// Build rows whose first key is null, if there are any.
+    null_keys: Option<col.Bits>
+    values: Vec<col.Column>
+    /// The build rows by the keys that are not compared values. `.None` without such keys.
+    scope: Option<BuildPart>
+}
+
+struct BuildPart {
+    table: GroupTable
+    /// Empty when group `g` is row `g`.
+    starts: Vec<u32>
+    rows: Vec<u32>
+}
+
+/// Rows without a null in any key column, or `.None` for all.
+priv fn valid_keys(keys: [view col.Column]) -> Option<col.Bits> {
+    let acc: Option<col.Bits> = .None
+    for k in keys { acc = col.union_nulls(acc, k.nulls) }
+    acc
+}
+
+const PARALLEL_BUILD_ROWS: u64 = 100000
+
+/// Index the build side by its keys.
+pub fn JoinBuild.new(move batch: col.Batch, left_keys: [view phys.PhysExpr], spec: JoinSpec, env: Env)
+    -> JoinBuild needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let made: Vec<col.Column> = {
+        let c = Chunk.borrow(batch)
+        let cx = env.eval_cx()
+        let st = EvalState.new()
+        let out: Vec<col.Column> = []
+        for k in left_keys { out.push(eval_column(k, c, cx, mut st)?) }
+        out
+    }
+    let keys = column_refs(made)
+    let valid: Option<col.Bits> = if spec.null_equals_null { .None } else { valid_keys(keys) }
+    let nulls: Option<NullIndex> = if spec.null_aware { .Some(null_index(made, spec)?) } else { .None }
+    let types: Vec<col.DataType> = [k.data_type.clone() for k in made]
+    let nullable: Vec<bool> = [k.nulls.is_some() for k in made]
+    let n: u64 = batch.len
+    if n < PARALLEL_BUILD_ROWS || env.workers == 1 {
+        let part = build_part(types, nullable, keys, valid, .None)?
+        return JoinBuild { batch: move batch, parts: [part], shift: 0, nulls }
+    }
+    // Divide the rows by hash, then index each part on its own.
+    let bits: u64 = 4
+    let shift: u64 = 64 - bits
+    let hashes: Vec<u64> = Vec.filled(n, 0u64)
+    col.hash_columns(keys, mut hashes)
+    let lists: Vec<Vec<u32>> = []
+    for _ in 0..(1u64 << bits) { lists.push(Vec.with_capacity((n >> bits) + (n >> (bits + 3)))) }
+    for i in 0..n {
+        if valid is .Some(v) && !v.get(i) { continue }
+        lists[hashes[i] >> shift].push(i.to_u32())
+    }
+    let done: Vec<Result<BuildPart, expr.SqlError>> = std.tasks.par_map_dynamic(lists, 1, { rows =>
+        build_rows(types, nullable, made, rows)
+    })
+    let parts: Vec<BuildPart> = []
+    for d in move done {
+        match move d {
+            .Ok(p) => parts.push(p)
+            .Err(e) => { fail e }
+        }
+    }
+    JoinBuild { batch: move batch, parts, shift, nulls }
+}
+
+priv fn null_index(keys: [col.Column], spec: JoinSpec) -> NullIndex fails { expr.SqlError } {
+    let scope: Option<BuildPart> = .None
+    if keys.len() > spec.value_keys {
+        let rest: Vec<view col.Column> = []
+        for i in spec.value_keys..keys.len() { let k: view col.Column = keys[i]; rest.push(k) }
+        let types: Vec<col.DataType> = [keys[i].data_type.clone() for i in spec.value_keys..keys.len()]
+        let nullable: Vec<bool> = [true for _ in types]
+        scope = .Some(build_part(types, nullable, rest, valid_keys(rest), .None)?)
+    }
+    NullIndex {
+        simple: keys.len() == 1 && spec.filter.is_none()
+        null_keys: match keys[0].nulls {
+            .Some(v) => if v.all() { .None } else { .Some(v.not()) }
+            .None => .None
+        }
+        values: [keys[i].clone() for i in 0..spec.value_keys]
+        scope
+    }
+}
+
+priv fn build_rows(types: [col.DataType], nullable: [bool], keys: [col.Column], rows: [u32])
+    -> Result<BuildPart, expr.SqlError> {
+    let mine: Vec<col.Column> = [k.take(rows) for k in keys]
+    .Ok((try build_part(types, nullable, column_refs(mine), .None, .Some(rows)))?)
+}
+
+/// Index some rows. `rows` are their positions in the build batch, if not 0, 1, 2, ..
+priv fn build_part(
+    types: [col.DataType], nullable: [bool], keys: [view col.Column], valid: Option<col.Bits>, rows: Option<[u32]>,
+) -> BuildPart fails { expr.SqlError } {
+    let table = GroupTable.new(types, nullable)
+    let n: u64 = if keys.len() > 0 { keys[0].len } else { 0 }
+    let ids: Vec<u32> = Vec.filled(n, NO_GROUP)
+    let positions: Vec<u32> = []
+    if valid is .Some(v) {
+        // Null keys match nothing: index the others only.
+        let some = v.indices()
+        let kept: Vec<col.Column> = [k.take(some) for k in keys]
+        let got: Vec<u32> = Vec.filled(some.len(), 0u32)
+        table.assign(column_refs(kept), mut got)?
+        ids = got
+        positions = some
+    } else {
+        table.assign(keys, mut ids)?
+        if rows is .Some(r) { positions = r.to_vec() }
+    }
+    let identity = positions.len() == 0
+    if identity && table.len == ids.len() { return BuildPart { table, starts: [], rows: [] } }
+    // Counting sort of the rows by group, which keeps their order within a group.
+    let starts: Vec<u32> = Vec.filled(table.len + 1, 0u32)
+    for g in ids { starts[g.to_u64() + 1] += 1 }
+    for g in 0..table.len { starts[g + 1] += starts[g] }
+    let at = starts.clone()
+    let sorted: Vec<u32> = Vec.filled(ids.len(), 0u32)
+    for i in 0..ids.len() {
+        let g: u64 = ids[i].to_u64()
+        sorted[at[g].to_u64()] = if identity { i.to_u32() } else { positions[i] }
+        at[g] += 1
+    }
+    BuildPart { table, starts, rows: sorted }
+}
+
+/// Which probe rows meet which build rows.
+struct Pairs {
+    build: Vec<u32> = []
+    probe: Vec<u32> = []
+}
+
+/// Add the pairs of one part. `rows` are the probe rows that `groups` is about, if not all.
+@overflow(wrap)
+priv fn add_pairs(p: BuildPart, groups: [u32], rows: Option<[u32]>, mut out: Pairs) {
+    let unique = p.starts.len() == 0
+    for i in 0..groups.len() {
+        if groups[i] == NO_GROUP { continue }
+        let r: u32 = match rows {
+            .Some(rs) => rs[i]
+            .None => i.to_u32()
+        }
+        if unique {
+            out.build.push(groups[i])
+            out.probe.push(r)
+        } else {
+            let g: u64 = groups[i].to_u64()
+            for k in p.starts[g].to_u64()..p.starts[g + 1].to_u64() {
+                out.build.push(p.rows[k])
+                out.probe.push(r)
+            }
+        }
+    }
+}
+
+/// All pairs with equal keys, by probe row and then by build row.
+priv fn find_pairs(b: JoinBuild, keys: [view col.Column], n: u64, null_equals_null: bool, mut l: Local) -> Pairs
+    fails { expr.SqlError } {
+    let out = Pairs {}
+    let valid: Option<col.Bits> = if null_equals_null { .None } else { valid_keys(keys) }
+    let groups: Vec<u32> = Vec.filled(n, NO_GROUP)
+    if b.parts.len() == 1 {
+        b.parts[0].table.lookup(keys, mut l.lookup, mut groups)?
+        if valid is .Some(v) { for i in 0..n { if !v.get(i) { groups[i] = NO_GROUP } } }
+        out.build.reserve(n)
+        out.probe.reserve(n)
+        add_pairs(b.parts[0], groups, .None, mut out)
+        return out
+    }
+    let hashes: Vec<u64> = Vec.filled(n, 0u64)
+    col.hash_columns(keys, mut hashes)
+    let lists: Vec<Vec<u32>> = []
+    for _ in 0..b.parts.len() { lists.push([]) }
+    for i in 0..n {
+        if valid is .Some(v) && !v.get(i) { continue }
+        lists[hashes[i] >> b.shift].push(i.to_u32())
+    }
+    // Look each part up, then go through the probe rows in order again.
+    let part_of: Vec<u32> = Vec.filled(n, 0u32)
+    for p in 0..b.parts.len() {
+        if lists[p].len() == 0 { continue }
+        let mine: Vec<col.Column> = [k.take(lists[p]) for k in keys]
+        let got: Vec<u32> = Vec.filled(lists[p].len(), 0u32)
+        b.parts[p].table.lookup(column_refs(mine), mut l.lookup, mut got)?
+        for i in 0..got.len() {
+            groups[lists[p][i].to_u64()] = got[i]
+            part_of[lists[p][i].to_u64()] = p.to_u32()
+        }
+    }
+    for i in 0..n {
+        if groups[i] == NO_GROUP { continue }
+        let p: view BuildPart = b.parts[part_of[i].to_u64()]
+        let g: u64 = groups[i].to_u64()
+        for k in p.starts[g].to_u64()..p.starts[g + 1].to_u64() {
+            out.build.push(p.rows[k])
+            out.probe.push(i.to_u32())
+        }
+    }
+    out
+}
+
+/// Keep the pairs for which the join filter is true.
+priv fn filter_pairs(f: phys.JoinFilter, build: col.Batch, c: Chunk, move ps: Pairs, cx: EvalCx, mut l: Local) -> Pairs
+    fails { expr.SqlError } {
+    if ps.build.len() == 0 { return ps }
+    let columns: Vec<col.Column> = []
+    for (side, i) in f.columns {
+        columns.push(match side {
+            .Left => build.columns[i].take(ps.build)
+            .Right => c.col(i).take(ps.probe)
+        })
+    }
+    let both = Chunk.own(move columns, ps.build.len())
+    let keep = eval_filter(f.expr, both, cx, mut l.eval)?
+    if keep.all() { return ps }
+    let some = keep.indices()
+    Pairs { build: [ps.build[i.to_u64()] for i in some], probe: [ps.probe[i.to_u64()] for i in some] }
+}
+
+/// Probe one chunk and push what comes out.
+pub fn probe_push(
+    at: u64, move c: Chunk, j: JoinSpec, b: JoinBuild, slot: u64, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local,
+) fails { expr.SqlError } {
+    let made: Vec<col.Datum> = []
+    for k in j.right_keys { made.push(eval(k, c, cx, mut l.eval)?) }
+    let expanded: Vec<col.Column> = []
+    for d in made { if c.arg(d) is .Scalar(s) { expanded.push(s.to_column(c.len) catch { e => fail col_error(e) }) } }
+    let keys: Vec<view col.Column> = []
+    let next: u64 = 0
+    for i in 0..made.len() {
+        match c.arg(made[i]) {
+            .Column(x) => { let k: view col.Column = x; keys.push(k) }
+            .Scalar(_) => {
+                let k: view col.Column = expanded[next]
+                keys.push(k)
+                next += 1
+            }
+        }
+    }
+    let ps = find_pairs(b, keys, c.len, j.null_equals_null, mut l)?
+    if j.filter is .Some(f) { ps = filter_pairs(f, b.batch, c, move ps, cx, mut l)? }
+    if b.nulls is .Some(x) {
+        if j.join_type is .RightAnti {
+            // The probe rows are the outer ones: drop those that match or might.
+            let drop = col.Bits.filled(c.len, false)
+            for r in ps.probe { drop.set(r.to_u64(), true) }
+            if x.simple {
+                if x.null_keys.is_some() { return }
+                if b.batch.len > 0 { for i in 0..c.len { if keys[0].is_null(i) { drop.set(i, true) } } }
+            } else {
+                let maybe = unknown_pairs(x, j, b.batch, keys, c, cx, mut l)?
+                for r in maybe.probe { drop.set(r.to_u64(), true) }
+            }
+            let rows = drop.not().indices()
+            if rows.len() > 0 { push(at, c.take(rows, j.projection), ops, sink, cx, mut l)? }
+            return
+        }
+        l.marks[slot].any_row = true
+        if x.simple {
+            if keys[0].null_count() > 0 { l.marks[slot].any_null = true }
+        } else {
+            let maybe = unknown_pairs(x, j, b.batch, keys, c, cx, mut l)?
+            for r in maybe.build { l.marks[slot].unknown.set(r.to_u64(), true) }
+        }
+    }
+    emit_pairs(at, c, j, b.batch, move ps, slot, ops, sink, cx, mut l)?
+}
+
+/// The pairs that a `NOT IN` compares with a null result: the other keys are equal, the filter is true, no
+/// pair of values differs and some value is null.
+priv fn unknown_pairs(
+    x: NullIndex, j: JoinSpec, build: col.Batch, keys: [view col.Column], c: Chunk, cx: EvalCx, mut l: Local,
+) -> Pairs fails { expr.SqlError } {
+    let ps = Pairs {}
+    let probe_null: Vec<bool> = Vec.filled(c.len, false)
+    for k in 0..x.values.len() { for i in 0..c.len { if keys[k].is_null(i) { probe_null[i] = true } } }
+    let build_null: Vec<bool> = Vec.filled(build.len, false)
+    for v in x.values { if v.nulls is .Some(ok) { for i in 0..build.len { if !ok.get(i) { build_null[i] = true } } } }
+    let with_null: Vec<u32> = [i.to_u32() for i in 0..build.len if build_null[i]]
+    match x.scope {
+        .None => for i in 0..c.len {
+            if probe_null[i] {
+                for r in 0..build.len {
+                    ps.build.push(r.to_u32())
+                    ps.probe.push(i.to_u32())
+                }
+            } else {
+                for r in with_null {
+                    ps.build.push(r)
+                    ps.probe.push(i.to_u32())
+                }
+            }
+        }
+        .Some(p) => {
+            let rest: Vec<view col.Column> = []
+            for i in x.values.len()..keys.len() { let k: view col.Column = keys[i]; rest.push(k) }
+            let groups: Vec<u32> = Vec.filled(c.len, NO_GROUP)
+            p.table.lookup(rest, mut l.lookup, mut groups)?
+            if valid_keys(rest) is .Some(ok) { for i in 0..c.len { if !ok.get(i) { groups[i] = NO_GROUP } } }
+            let all = Pairs {}
+            add_pairs(p, groups, .None, mut all)
+            for i in 0..all.build.len() {
+                if probe_null[all.probe[i].to_u64()] || build_null[all.build[i].to_u64()] {
+                    ps.build.push(all.build[i])
+                    ps.probe.push(all.probe[i])
+                }
+            }
+        }
+    }
+    // A pair of values that are both known and differ settles it.
+    let out = Pairs {}
+    for i in 0..ps.build.len() {
+        let a: u64 = ps.build[i].to_u64()
+        let b: u64 = ps.probe[i].to_u64()
+        let open = true
+        for k in 0..x.values.len() {
+            let v: view col.Column = x.values[k]
+            if !v.is_null(a) && !keys[k].is_null(b) && !v.eq_rows(a, keys[k], b) { open = false }
+        }
+        if open {
+            out.build.push(ps.build[i])
+            out.probe.push(ps.probe[i])
+        }
+    }
+    if j.filter is .Some(f) { return filter_pairs(f, build, c, move out, cx, mut l)? }
+    out
+}
+
+/// After the last probe row: work out for which build rows a simple `NOT IN` is null.
+pub fn JoinBuild.settle_nulls(b: JoinBuild, j: JoinSpec, mut m: Marks) {
+    let .Some(x) = b.nulls else { return }
+    if !x.simple || !marks_build(j.join_type) { return }
+    if m.any_null {
+        m.unknown = m.matched.not()
+    } else if m.any_row && x.null_keys is .Some(k) {
+        m.unknown = k.clone()
+    }
+}
+
+/// Rows in one output chunk of a join, about.
+const JOIN_CHUNK: u64 = 32768
+
+/// Put out what the join type wants of a chunk's pairs, which are in the order of the probe rows.
+priv fn emit_pairs(
+    at: u64, c: Chunk, j: JoinSpec, build: col.Batch, move ps: Pairs, slot: u64, ops: [Op], sink: Sink, cx: EvalCx,
+    mut l: Local,
+) fails { expr.SqlError } {
+    if marks_build(j.join_type) { for r in ps.build { l.marks[slot].matched.set(r.to_u64(), true) } }
+    match j.join_type {
+        .LeftSemi | .LeftAnti | .LeftMark => {}
+        .RightSemi | .RightAnti => {
+            let hit = col.Bits.filled(c.len, false)
+            for r in ps.probe { hit.set(r.to_u64(), true) }
+            let rows = if j.join_type is .RightSemi { hit.indices() } else { hit.not().indices() }
+            if rows.len() == 0 { return }
+            push(at, c.take(rows, j.projection), ops, sink, cx, mut l)?
+        }
+        .RightMark => {
+            let hit = col.Bits.filled(c.len, false)
+            for r in ps.probe { hit.set(r.to_u64(), true) }
+            let columns: Vec<col.Column> = []
+            for i in 0..c.width() { columns.push(c.col(i).to_owned()) }
+            columns.push(col.Column { data_type: .Boolean, len: c.len, nulls: .None, data: .Bool(hit) })
+            let out = Chunk.own(move columns, c.len)
+            if j.projection is .Some(p) { out.select(p) }
+            push(at, move out, ops, sink, cx, mut l)?
+        }
+        .Inner | .Left => push_pairs(at, c, j, build, ps.build, ps.probe, ops, sink, cx, mut l)?
+        .Right | .Full => {
+            // Probe rows without a match go where their matches would have been.
+            let bs: Vec<u32> = Vec.with_capacity(ps.build.len() + c.len)
+            let rs: Vec<u32> = Vec.with_capacity(ps.build.len() + c.len)
+            let k: u64 = 0
+            for i in 0..c.len {
+                if k < ps.probe.len() && ps.probe[k].to_u64() == i {
+                    while k < ps.probe.len() && ps.probe[k].to_u64() == i {
+                        bs.push(ps.build[k])
+                        rs.push(ps.probe[k])
+                        k += 1
+                    }
+                } else {
+                    bs.push(col.NULL_ROW)
+                    rs.push(i.to_u32())
+                }
+            }
+            push_pairs(at, c, j, build, bs, rs, ops, sink, cx, mut l)?
+        }
+    }
+}
+
+/// Join types whose result depends on which build rows had a match.
+pub fn marks_build(t: expr.JoinType) -> bool { t is .Left | .Full | .LeftSemi | .LeftAnti | .LeftMark }
+
+/// Put out joined rows, in pieces.
+priv fn push_pairs(
+    at: u64, c: Chunk, j: JoinSpec, build: col.Batch, bs: [u32], rs: [u32], ops: [Op], sink: Sink, cx: EvalCx,
+    mut l: Local,
+) fails { expr.SqlError } {
+    let nulls = j.join_type is .Right | .Full
+    let left: u64 = build.columns.len()
+    let from: u64 = 0
+    while from < bs.len() {
+        let to: u64 = std.num.min(from + JOIN_CHUNK, bs.len())
+        let b: [u32] = bs[from..to]
+        let r: [u32] = rs[from..to]
+        // Every probe row once and in order: borrow the probe columns.
+        let same = from == 0 && to == bs.len() && is_identity(r, c.len)
+        let columns: Vec<col.Column> = []
+        let width: u64 = match j.projection {
+            .Some(p) => p.len()
+            .None => left + c.width()
+        }
+        let refs: Vec<ColRef> = []
+        for k in 0..width {
+            let i: u64 = match j.projection {
+                .Some(p) => p[k]
+                .None => k
+            }
+            if i < left {
+                refs.push(ColRef { own: true, at: columns.len().to_u32() })
+                columns.push(if nulls { build.columns[i].take_or_null(b) } else { build.columns[i].take(b) })
+            } else if same && !c.cols[i - left].own {
+                refs.push(c.cols[i - left])
+            } else {
+                refs.push(ColRef { own: true, at: columns.len().to_u32() })
+                columns.push(if same { c.col(i - left).to_owned() } else { c.col(i - left).take(r) })
+            }
+        }
+        push(at, Chunk { base: c.base, own: move columns, cols: refs, len: to - from }, ops, sink, cx, mut l)?
+        from = to
+    }
+}
+
+priv fn is_identity(rows: [u32], n: u64) -> bool {
+    if rows.len() != n { return false }
+    for i in 0..n { if rows[i].to_u64() != i { return false } }
+    true
+}
+
+/// The rows that a join puts out after the last probe row, in terms of its output.
+pub fn join_tail(j: JoinSpec, build: col.Batch, m: Marks) -> Option<col.Batch> fails { expr.SqlError } {
+    let rows: Vec<u32> = match j.join_type {
+        .Left | .Full => m.matched.not().indices()
+        .LeftAnti => (if j.null_aware { m.matched.or(m.unknown).not() } else { m.matched.not() }).indices()
+        .LeftSemi => m.matched.indices()
+        .LeftMark => col.identity(build.len)
+        _ => { return .None }
+    }
+    if rows.len() == 0 { return .None }
+    let left: u64 = build.columns.len()
+    let all: Vec<u64> = match j.projection {
+        .Some(p) => p.to_vec()
+        .None => {
+            let width: u64 = left + match j.join_type {
+                .Left | .Full => j.right_types.len()
+                .LeftMark => 1
+                _ => 0
+            }
+            [i for i in 0..width]
+        }
+    }
+    let columns: Vec<col.Column> = []
+    for i in all {
+        if i < left {
+            columns.push(build.columns[i].take(rows))
+        } else if j.join_type is .LeftMark {
+            let nulls: Option<col.Bits> = if j.null_aware { m.matched.or(m.unknown.not()).into_nulls() } else { .None }
+            columns.push(col.Column { data_type: .Boolean, len: build.len, nulls, data: .Bool(m.matched.clone()) })
+        } else {
+            columns.push(col.Column.new_null(j.right_types[i - left].clone(), rows.len()))
+        }
+    }
+    .Some(col.Batch { columns, len: rows.len() })
+}
+
+/// Pairs that a nested loop looks at in one go.
+const NESTED_PAIRS: u64 = 16384
+
+/// Pair a chunk with every build row: for each build row, all probe rows.
+pub fn nested_push(
+    at: u64, move c: Chunk, j: JoinSpec, build: col.Batch, slot: u64, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local,
+) fails { expr.SqlError } {
+    let streams = j.join_type is .Inner | .Left | .LeftSemi | .LeftAnti | .LeftMark
+    let hit = if streams { col.Bits.filled(0, false) } else { col.Bits.filled(c.len, false) }
+    let b: u64 = 0
+    while b < build.len {
+        let k: u64 = std.num.max(1, NESTED_PAIRS / c.len)
+        let end: u64 = std.num.min(b + k, build.len)
+        let ps = Pairs { build: Vec.with_capacity((end - b) * c.len), probe: Vec.with_capacity((end - b) * c.len) }
+        for r in b..end {
+            for i in 0..c.len {
+                ps.build.push(r.to_u32())
+                ps.probe.push(i.to_u32())
+            }
+        }
+        if j.filter is .Some(f) { ps = filter_pairs(f, build, c, move ps, cx, mut l)? }
+        if marks_build(j.join_type) { for r in ps.build { l.marks[slot].matched.set(r.to_u64(), true) } }
+        if !streams { for r in ps.probe { hit.set(r.to_u64(), true) } }
+        if j.join_type is .Inner | .Left | .Right | .Full {
+            push_pairs(at, c, j, build, ps.build, ps.probe, ops, sink, cx, mut l)?
+        }
+        b = end
+    }
+    if streams { return }
+    // The probe rows that are left.
+    let ps = match j.join_type {
+        .Right | .Full => {
+            let rows = hit.not().indices()
+            let none: Vec<u32> = Vec.filled(rows.len(), col.NULL_ROW)
+            push_pairs(at, c, j, build, none, rows, ops, sink, cx, mut l)?
+            return
+        }
+        _ => Pairs { build: [], probe: hit.indices() }
+    }
+    emit_pairs(at, c, j, build, move ps, slot, ops, sink, cx, mut l)?
+}

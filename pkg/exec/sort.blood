@@ -1,0 +1,288 @@
+/// Sorting and top-k.
+///
+/// Every row gets a 64-bit prefix that orders like the first sort key, nulls and direction included. Rows are
+/// sorted by the prefix, and only rows with equal prefixes are compared by their columns, and in the end by
+/// position, so the order is total and stable. Workers sort runs, which are then merged in pairs, also in
+/// parallel.
+namespace exec
+
+/// What sorting moves around.
+@derive(Copy)
+pub struct SortRow { pub prefix: u64, pub row: u32 }
+
+/// The columns to compare when prefixes are equal.
+pub struct SortKeys {
+    pub columns: Vec<col.Column>
+    pub options: Vec<col.SortOptions>
+    /// The prefix says all there is to say about the first key.
+    exact: bool
+}
+
+pub fn sort_options(o: phys.SortOptions) -> col.SortOptions {
+    col.SortOptions { descending: o.descending, nulls_first: o.nulls_first }
+}
+
+/// Evaluate the keys of a chunk.
+pub fn SortKeys.eval(keys: [phys.SortKey], c: Chunk, cx: EvalCx, mut st: EvalState) -> SortKeys
+    fails { expr.SqlError } {
+    let columns: Vec<col.Column> = []
+    let options: Vec<col.SortOptions> = []
+    for k in keys {
+        columns.push(eval_column(k.expr, c, cx, mut st)?)
+        options.push(sort_options(k.options))
+    }
+    SortKeys.new(move columns, move options)
+}
+
+pub fn SortKeys.new(move columns: Vec<col.Column>, move options: Vec<col.SortOptions>) -> SortKeys {
+    let exact = columns.len() > 0 && exact_prefix(columns[0])
+    SortKeys { columns, options, exact }
+}
+
+/// Whether different values of the column always have different prefixes.
+priv fn exact_prefix(c: col.Column) -> bool {
+    match c.data {
+        .Null | .Bool(_) | .I8(_) | .I16(_) | .I32(_) | .U8(_) | .U16(_) | .U32(_) | .F16(_) | .F32(_) => true
+        // One bit is lost to the nulls.
+        .I64(_) | .U64(_) | .F64(_) => c.nulls.is_none()
+        _ => false
+    }
+}
+
+const SIGN: u64 = 0x8000_0000_0000_0000
+
+@inline(always)
+priv fn prefix_each<T: std.Copy + std.Storable>(v: [T], mut out: [u64], f: T -> u64) {
+    let n: u64 = out.len()
+    let xs: [T] = v[0..n]
+    for i in 0..n { out[i] = f(xs[i]) }
+}
+
+/// The first eight bytes, as a big-endian number.
+@inline @overflow(wrap)
+priv fn bytes_prefix(b: [u8]) -> u64 {
+    if b.len() >= 8 { return std.bytes.load_u64_le(b, 0).swap_bytes() }
+    let x: u64 = 0
+    for i in 0..8u64 { x = (x << 8) | (if i < b.len() { b[i].to_u64() } else { 0 }) }
+    x
+}
+
+/// Prefixes of the first key.
+@overflow(wrap)
+pub fn SortKeys.prefixes(k: SortKeys) -> Vec<u64> {
+    if k.columns.len() == 0 { return [] }
+    let c: view col.Column = k.columns[0]
+    let o: col.SortOptions = k.options[0]
+    let out: Vec<u64> = Vec.filled(c.len, 0u64)
+    match c.data {
+        .Bool(b) => for i in 0..c.len { if b.get(i) { out[i] = 2 } }
+        .I8(v) => prefix_each(v, mut out) { x => (x.to_i64().to_u64() ^ SIGN) >> 1 }
+        .I16(v) => prefix_each(v, mut out) { x => (x.to_i64().to_u64() ^ SIGN) >> 1 }
+        .I32(v) => prefix_each(v, mut out) { x => (x.to_i64() + 0x8000_0000).to_u64() << 2 }
+        .I64(v) => prefix_each(v, mut out) { x => x.to_u64() ^ SIGN }
+        .U8(v) => prefix_each(v, mut out) { x => x.to_u64() << 2 }
+        .U16(v) => prefix_each(v, mut out) { x => x.to_u64() << 2 }
+        .U32(v) => prefix_each(v, mut out) { x => x.to_u64() << 2 }
+        .U64(v) => prefix_each(v, mut out) { x => x }
+        .F16(v) => prefix_each(v, mut out) { x => (col.f32_key(x.to_f32()).to_i64() + 0x8000_0000).to_u64() << 2 }
+        .F32(v) => prefix_each(v, mut out) { x => (col.f32_key(x).to_i64() + 0x8000_0000).to_u64() << 2 }
+        .F64(v) => prefix_each(v, mut out) { x => col.f64_key(x).to_u64() ^ SIGN }
+        .I128(v) => prefix_each(v, mut out) { x => x.hi.to_u64() ^ SIGN }
+        .I256(v) => prefix_each(v, mut out) { x => x.w3.to_u64() ^ SIGN }
+        .MonthDayNano(v) => prefix_each(v, mut out) { x => (x.months.to_i64() + 0x8000_0000).to_u64() << 2 }
+        .DayTime(v) => prefix_each(v, mut out) { x => (x.days.to_i64() + 0x8000_0000).to_u64() << 2 }
+        .Bytes(b) => for i in 0..c.len { out[i] = bytes_prefix(b.row(i)) }
+        // Nested and encoded columns are compared by value only.
+        _ => {}
+    }
+    if o.descending { for x in mut out { x = ~x } }
+    if c.nulls is .Some(b) {
+        // The top bit separates nulls from values.
+        let null_first = o.nulls_first
+        for i in 0..c.len {
+            out[i] = if b.get(i) {
+                if null_first { (out[i] >> 1) | SIGN } else { out[i] >> 1 }
+            } else if null_first { 0 } else { std.u64.MAX }
+        }
+    }
+    out
+}
+
+/// Compare two rows whose prefixes are equal.
+@inline
+priv fn SortKeys.tie(k: SortKeys, a: u32, b: u32) -> Ordering {
+    let i: u64 = if k.exact { 1 } else { 0 }
+    while i < k.columns.len() {
+        let c: view col.Column = k.columns[i]
+        match c.cmp_rows(a.to_u64(), c, b.to_u64(), k.options[i]) {
+            .Equal => {}
+            other => { return other }
+        }
+        i += 1
+    }
+    a.cmp(b)
+}
+
+/// The order of two rows.
+@inline
+pub fn SortKeys.cmp(k: SortKeys, a: SortRow, b: SortRow) -> Ordering {
+    if a.prefix != b.prefix { return if a.prefix < b.prefix { .Less } else { .Greater } }
+    k.tie(a.row, b.row)
+}
+
+/// Rows that one worker sorts at a time.
+const SORT_RUN: u64 = 65536
+
+/// The row numbers in sorted order.
+pub fn sort_rows(k: SortKeys, n: u64, env: Env) -> Vec<u32> needs { std.tasks.Tasks } {
+    if k.columns.len() == 0 { return col.identity(n) }
+    let prefix = k.prefixes()
+    let rows: Vec<SortRow> = Vec.with_capacity(n)
+    for i in 0..n { rows.push(SortRow { prefix: prefix[i], row: i.to_u32() }) }
+    let sorted = true
+    for i in 1..n {
+        if k.cmp(rows[i - 1], rows[i]) is .Greater {
+            sorted = false
+            break
+        }
+    }
+    if sorted { return col.identity(n) }
+    if n <= SORT_RUN || env.workers == 1 {
+        rows.sort_unstable_by { a, b => k.cmp(a, b) }
+        return [r.row for r in rows]
+    }
+    let run: u64 = std.num.max(SORT_RUN, (n + env.workers - 1) / env.workers)
+    std.tasks.par_for_chunks_mut(mut rows, run, { _, mut part =>
+        std.slice.sort_unstable_by(mut part) { a, b => k.cmp(a, b) }
+    })
+    let len: u64 = run
+    let other: Vec<SortRow> = Vec.filled(n, SortRow { prefix: 0, row: 0 })
+    while len < n {
+        let width: u64 = len * 2
+        std.tasks.par_for_chunks_mut(mut other, width, { at, mut out => merge_runs(k, rows, at * width, len, mut out) })
+        std.mem.swap(mut rows, mut other)
+        len = width
+    }
+    [r.row for r in rows]
+}
+
+/// Merge the runs `src[from..from + len]` and the one after it.
+priv fn merge_runs(k: SortKeys, src: [SortRow], from: u64, len: u64, mut out: [SortRow]) {
+    let mid: u64 = std.num.min(from + len, src.len())
+    let end: u64 = std.num.min(from + 2 * len, src.len())
+    let i: u64 = from
+    let j: u64 = mid
+    for o in 0..out.len() {
+        let left = if i >= mid { false } else if j >= end { true } else { !(k.cmp(src[j], src[i]) is .Less) }
+        if left {
+            out[o] = src[i]
+            i += 1
+        } else {
+            out[o] = src[j]
+            j += 1
+        }
+    }
+}
+
+/// Sort batches by keys, and keep the first `fetch` rows.
+pub fn sort_batches(move bs: Vec<col.Batch>, keys: [phys.SortKey], fetch: Option<u64>, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    if bs.len() == 0 { return bs }
+    let all = concat_all(move bs)?
+    let order: Vec<u32> = {
+        let c = Chunk.borrow(all)
+        let cx = env.eval_cx()
+        let st = EvalState.new()
+        let k = SortKeys.eval(keys, c, cx, mut st)?
+        sort_rows(k, all.len, env)
+    }
+    let n: u64 = std.num.min(all.len, fetch ?? all.len)
+    if n == 0 { return [] }
+    let picks: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < n {
+        picks.push((at, std.num.min(at + MORSEL_ROWS, n)))
+        at += MORSEL_ROWS
+    }
+    std.tasks.par_map_dynamic(picks, 1, { p => all.take(order.view_of()[p.0..p.1]) })
+}
+
+/// One worker's best rows for a top-k.
+pub struct TopKLocal {
+    k: u64
+    kept: Vec<col.Batch> = []
+    rows: u64 = 0
+    /// Rows with a greater prefix cannot be among the best.
+    limit: u64 = 0xffff_ffff_ffff_ffff
+    seqs: Vec<u64> = []
+}
+
+pub fn TopKLocal.new(k: u64) -> TopKLocal { TopKLocal { k } }
+
+/// Offer the rows of a chunk.
+pub fn TopKLocal.push(mut t: TopKLocal, keys: [phys.SortKey], k: u64, c: Chunk, seq: u64, cx: EvalCx, mut st: EvalState)
+    fails { expr.SqlError } {
+    if k == 0 { return }
+    let ks = SortKeys.eval(keys[0..1], c, cx, mut st)?
+    let prefix = ks.prefixes()
+    let rows: Vec<u32> = []
+    for i in 0..c.len { if prefix[i] <= t.limit { rows.push(i.to_u32()) } }
+    if rows.len() == 0 { return }
+    let part = c.take(rows, .None)
+    let b = part.into_batch()
+    // Where the row came from decides between equal rows.
+    let from: Vec<u64> = Vec.with_capacity(rows.len())
+    for r in rows { from.push((seq << 32) + r.to_u64()) }
+    b.columns.push(col.Column.new(.UInt64, .None, .U64(from)))
+    t.rows += b.len
+    t.kept.push(b)
+    if t.rows > std.num.max(k * 2, 16384) || (t.limit == std.u64.MAX && t.rows >= k * 2) { t.shrink(keys, k, cx, mut st)? }
+}
+
+/// Throw away all but the best `k` rows.
+priv fn TopKLocal.shrink(mut t: TopKLocal, keys: [phys.SortKey], k: u64, cx: EvalCx, mut st: EvalState)
+    fails { expr.SqlError } {
+    let kept = std.mem.replace(mut t.kept, [])
+    let best = best_rows(move kept, keys, k, cx, mut st)?
+    t.rows = best.len
+    if best.len == k {
+        let last = Chunk.borrow(best)
+        let ks = SortKeys.eval(keys[0..1], last, cx, mut st)?
+        // The prefix of a batch without nulls is on another scale than that of a batch with nulls.
+        t.limit = if keys[0].expr.nullable { std.u64.MAX } else { ks.prefixes()[k - 1] }
+    }
+    t.kept.push(best)
+}
+
+/// The first `k` rows in the order of the keys and then of the last column.
+priv fn best_rows(move bs: Vec<col.Batch>, keys: [phys.SortKey], k: u64, cx: EvalCx, mut st: EvalState) -> col.Batch
+    fails { expr.SqlError } {
+    let all = concat_all(move bs)?
+    let c = Chunk.borrow(all)
+    let ks = SortKeys.eval(keys, c, cx, mut st)?
+    ks.columns.push(all.columns[all.columns.len() - 1].clone())
+    ks.options.push(col.SortOptions { descending: false, nulls_first: false })
+    let prefix = ks.prefixes()
+    let rows: Vec<SortRow> = Vec.with_capacity(all.len)
+    for i in 0..all.len { rows.push(SortRow { prefix: prefix[i], row: i.to_u32() }) }
+    rows.sort_unstable_by { a, b => ks.cmp(a, b) }
+    let n: u64 = std.num.min(k, all.len)
+    let picks: Vec<u32> = [rows[i].row for i in 0..n]
+    all.take(picks)
+}
+
+/// The best rows of all workers.
+pub fn finish_topk(move locals: Vec<TopKLocal>, keys: [phys.SortKey], k: u64, env: Env) -> Vec<col.Batch>
+    fails { expr.SqlError } {
+    let bs: Vec<col.Batch> = []
+    for l in move locals {
+        let TopKLocal { kept, .. } = move l
+        for b in move kept { bs.push(b) }
+    }
+    if bs.len() == 0 { return [] }
+    let cx = env.eval_cx()
+    let st = EvalState.new()
+    let best = best_rows(move bs, keys, k, cx, mut st)?
+    let _ = best.columns.try_pop()
+    [best]
+}

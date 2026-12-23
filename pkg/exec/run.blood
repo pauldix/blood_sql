@@ -1,0 +1,755 @@
+/// The walk over a plan: pipelines are assembled here. See `pipeline.blood`.
+namespace exec
+
+/// Run a plan and return its rows. The schema is `plan.schema`. Provide `std.tasks.PoolTasks` to use all
+/// cores; the first error, in the order a single thread would meet it, stops the query.
+pub fn collect(plan: phys.PhysicalPlan, cx: ExecContext) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let env = Env { cx, workers: std.num.max(1, std.tasks.Tasks.width()), subqueries: [] }
+    rows_of(plan, env, .None)?
+}
+
+/// All rows of a plan, or the first `need`, in order.
+pub fn rows_of(plan: phys.PhysicalPlan, env: Env, need: Option<u64>) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    if need is .Some(0) { return [] }
+    match plan.node {
+        // Breakers whose result needs no pass through a sink.
+        .Sort(s) => { return limit_batches(sort_node(plan, s.keys, min_fetch(s.fetch, need), env)?, 0, need) }
+        .Aggregate(a) => { return limit_batches(aggregate_node(plan, a, env)?, 0, need) }
+        .GlobalLimit { skip, fetch } => {
+            let want = min_fetch(fetch, need)
+            let from = rows_of(plan.inputs[0], env, plus(want, skip))?
+            return limit_batches(move from, skip, want)
+        }
+        _ => {}
+    }
+    let sink: Sink = .Collect { need }
+    let run = Run.new(env, sink)?
+    drive(plan, env, [], sink, mut run)?
+    let out = run.into_batches()
+    if need is .None { return out }
+    limit_batches(move out, 0, need)
+}
+
+priv fn min_fetch(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}
+
+priv fn plus(a: Option<u64>, b: u64) -> Option<u64> {
+    match a {
+        .Some(x) => .Some(x.saturating_add(b))
+        .None => .None
+    }
+}
+
+/// `ops` with one more step in front.
+priv fn with_op(ops: view [Op], move op: Op) -> Vec<Op> from { ops, op } {
+    let out: Vec<Op> = ops.to_vec()
+    out.push(op)
+    out
+}
+
+/// Send the rows of a plan through the steps into the sink.
+pub fn drive(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    if run.finished { return }
+    match plan.node {
+        .Scan(s) => scan(plan, s, env, ops, sink, mut run)?
+        .Empty => {}
+        .PlaceholderRow { partitions } => {
+            let columns: Vec<col.Column> = [col.Column.new_null(f.data_type.clone(), partitions) for f in plan.schema.fields]
+            send([col.Batch { columns, len: partitions }], env, ops, sink, mut run)?
+        }
+        .Projection { exprs } => drive(plan.inputs[0], env, with_op(ops, .Project { exprs }), sink, mut run)?
+        .Filter { predicate, projection, fetch, .. } => {
+            if fetch is .Some(_) {
+                let got: Vec<col.Batch> = {
+                    let inner: Sink = .Collect { need: fetch }
+                    let own = Run.new(env, inner)?
+                    let none: Vec<Op> = []
+                    drive(plan.inputs[0], env, with_op(none.view_of(), .Filter { predicate, projection }), inner, mut own)?
+                    own.into_batches()
+                }
+                send(limit_batches(move got, 0, fetch), env, ops, sink, mut run)?
+                return
+            }
+            drive(plan.inputs[0], env, with_op(ops, .Filter { predicate, projection }), sink, mut run)?
+        }
+        .Sort(_) | .Aggregate(_) | .GlobalLimit { .. } => send(rows_of(plan, env, .None)?, env, ops, sink, mut run)?
+        .PartialSort { keys, fetch, .. } => send(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
+        .SortPreservingMerge { keys, fetch } => {
+            if plan.inputs[0].node is .Sort(s) && fetch is .None {
+                drive(plan.inputs[0], env, ops, sink, mut run)?
+                return
+            }
+            send(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
+        }
+        .CoalescePartitions { fetch } | .OutputRequirement { fetch, .. } => {
+            if fetch is .Some(_) {
+                send(rows_of(plan.inputs[0], env, fetch)?, env, ops, sink, mut run)?
+            } else {
+                drive(plan.inputs[0], env, ops, sink, mut run)?
+            }
+        }
+        // There is one stream of rows, so nothing has to be repartitioned. The limit that counts is above.
+        .Repartition { .. } | .LocalLimit { .. } | .Buffer { .. } | .Cooperative =>
+            drive(plan.inputs[0], env, ops, sink, mut run)?
+        .HashJoin(j) => {
+            if j.fetch is .Some(_) {
+                let got: Vec<col.Batch> = {
+                    let inner: Sink = .Collect { need: j.fetch }
+                    let own = Run.new(env, inner)?
+                    hash_join(plan, j, env, [], inner, mut own)?
+                    own.into_batches()
+                }
+                send(limit_batches(move got, 0, j.fetch), env, ops, sink, mut run)?
+                return
+            }
+            hash_join(plan, j, env, ops, sink, mut run)?
+        }
+        .CrossJoin => nested_join(plan, .Inner, .None, .None, env, ops, sink, mut run)?
+        .NestedLoopJoin { join_type, filter, projection } => {
+            let f = filter_of(filter)
+            let p: Option<[u64]> = match projection {
+                .Some(x) => .Some(x)
+                .None => .None
+            }
+            nested_join(plan, join_type, f, p, env, ops, sink, mut run)?
+        }
+        .SortMergeJoin(j) => sort_merge_join(plan, j, env, ops, sink, mut run)?
+        .SymmetricHashJoin { on, filter, join_type, null_equals_null, .. } => {
+            let f = filter_of(filter)
+            let left: Vec<view phys.PhysExpr> = []
+            let right: Vec<view phys.PhysExpr> = []
+            for i in 0..on.len() {
+                let l: view phys.PhysExpr = on[i].0
+                let r: view phys.PhysExpr = on[i].1
+                left.push(l)
+                right.push(r)
+            }
+            let spec = JoinSpec {
+                join_type, right_keys: right, filter: f, projection: .None, null_equals_null, null_aware: false
+                value_keys: 0, left_types: types_of(plan.inputs[0]), right_types: types_of(plan.inputs[1])
+            }
+            equi_join(plan.inputs[0], plan.inputs[1], left, spec, env, ops, sink, mut run)?
+        }
+        .PiecewiseMergeJoin { left, op, right, join_type, .. } => {
+            // Correct for any sizes; fast ones wait for the merge.
+            let all: Vec<(phys.JoinSide, u64)> = []
+            for i in 0..plan.inputs[0].schema.fields.len() { all.push((.Left, i)) }
+            for i in 0..plan.inputs[1].schema.fields.len() { all.push((.Right, i)) }
+            let shift: u64 = plan.inputs[0].schema.fields.len()
+            let r = right.clone()
+            r.rewrite_up { mut e => if e.kind is .Column { index, name } {
+                e.kind = .Column { index: index + shift, name: name.clone() }
+            } }
+            let f = phys.JoinFilter {
+                expr: phys.PhysExpr.predicate(left.clone(), op, move r), columns: all, schema: col.Schema { fields: [] }
+            }
+            nested_join(plan, join_type, .Some(f), .None, env, ops, sink, mut run)?
+        }
+        .Union | .Interleave => {
+            for p in plan.inputs { drive(p, env, ops, sink, mut run)? }
+        }
+        .Unnest(u) => drive(plan.inputs[0], env, with_op(ops, .Unnest { spec: u, schema: plan.schema }), sink, mut run)?
+        .WindowAgg { exprs, .. } | .BoundedWindowAgg { exprs, .. } =>
+            send(window_node(plan, exprs, env)?, env, ops, sink, mut run)?
+        .RecursiveQuery { name, distinct } => send(recursive_node(plan, name, distinct, env)?, env, ops, sink, mut run)?
+        .WorkTable { name } => {
+            let i: u64 = env.work_tables.len()
+            // The innermost of that name.
+            while i > 0 {
+                i -= 1
+                if env.work_tables[i].name == name {
+                    run_source(.Batches { batches: env.work_tables[i].batches, columns: .None }, ops, sink, env, mut run)?
+                    return
+                }
+            }
+            fail expr.SqlError.Internal("Unexpected empty work table.")
+        }
+        .MaterializedCte { id, .. } => {
+            let rows = rows_of(plan.inputs[0], env, .None)?
+            let inner = env.nested()
+            inner.ctes.push(NumberedBatches { id, batches: rows })
+            drive(plan.inputs[1], inner, ops, sink, mut run)?
+        }
+        .MaterializedCteScan { id, projection, .. } => {
+            for i in 0..env.ctes.len() {
+                if env.ctes[i].id != id { continue }
+                let columns: Option<[u64]> = match projection {
+                    .Some(p) => .Some(p)
+                    .None => .None
+                }
+                run_source(.Batches { batches: env.ctes[i].batches, columns }, ops, sink, env, mut run)?
+                return
+            }
+            fail expr.SqlError.Internal("materialized CTE $id was not run")
+        }
+        .ScalarSubquery => {
+            let values: Vec<col.Scalar> = []
+            for i in 1..plan.inputs.len() { values.push(subquery_value(plan.inputs[i], env)?) }
+            let inner = env.nested()
+            inner.subqueries = values
+            drive(plan.inputs[0], inner, ops, sink, mut run)?
+        }
+        .AsyncFunc { exprs } => {
+            let all: Vec<phys.NamedExpr> = []
+            let s: view col.Schema = plan.inputs[0].schema
+            for i in 0..s.fields.len() {
+                all.push(phys.NamedExpr { expr: phys.PhysExpr.col(s, i), name: s.fields[i].name.clone() })
+            }
+            for e in exprs { all.push(e.clone()) }
+            drive(plan.inputs[0], env, with_op(ops, .Project { exprs: all }), sink, mut run)?
+        }
+        .Explain { rows } => {
+            let kinds = col.Builder.new(.Utf8, rows.len())
+            let plans = col.Builder.new(.Utf8, rows.len())
+            for (k, p) in rows {
+                kinds.push_str(k) catch { e => fail col_error(e) }
+                plans.push_str(p) catch { e => fail col_error(e) }
+            }
+            send([col.Batch { columns: [kinds.finish(), plans.finish()], len: rows.len() }], env, ops, sink, mut run)?
+        }
+        .PartitionedTopK(_) => { fail expr.SqlError.NotImplemented("PartitionedTopK") }
+        .AsOfJoin { .. } => { fail expr.SqlError.NotImplemented("ASOF JOIN") }
+        .DataSink { .. } | .MemDelete { .. } | .MemUpdate { .. } | .Analyze { .. } =>
+            { fail expr.SqlError.Internal("the engine runs this statement itself") }
+    }
+}
+
+/// The filter, if there is one.
+priv fn filter_of(o: view Option<phys.JoinFilter>) -> Option<view phys.JoinFilter> from { o } {
+    match o {
+        .Some(f) => .Some(f)
+        .None => .None
+    }
+}
+
+/// Another scope with the same contents.
+priv fn Env.nested(e: view Env) -> Env from { e } {
+    let work: Vec<NamedBatches> = []
+    for i in 0..e.work_tables.len() { let t: NamedBatches = e.work_tables[i]; work.push(t) }
+    let ctes: Vec<NumberedBatches> = []
+    for i in 0..e.ctes.len() { let t: NumberedBatches = e.ctes[i]; ctes.push(t) }
+    Env { cx: e.cx, workers: e.workers, subqueries: e.subqueries, work_tables: work, ctes }
+}
+
+/// Send finished rows on.
+priv fn send(batches: [col.Batch], env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    run_source(.Batches { batches, columns: .None }, ops, sink, env, mut run)?
+}
+
+priv fn types_of(p: phys.PhysicalPlan) -> Vec<col.DataType> { [f.data_type.clone() for f in p.schema.fields] }
+
+// ---- sources
+
+priv fn scan(plan: phys.PhysicalPlan, s: phys.ScanSource, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    match s {
+        .Memory(m) => {
+            let picks: Vec<phys.BatchRef> = []
+            for p in m.partitions { for b in p { picks.push(b) } }
+            memory_scan(m.table, picks, m.projection, m.fetch, env, ops, sink, mut run)?
+        }
+        .Streaming { table, projection, fetch, .. } => {
+            let .Some(t) = env.cx.table(table) else { fail expr.SqlError.Internal("table $table is not in the context") }
+            let picks: Vec<phys.BatchRef> = []
+            for p in 0..t.partitions.len() {
+                for b in 0..t.partitions[p].len() {
+                    picks.push(phys.BatchRef { partition: p, batch: b, size: phys.BatchSize { rows: t.partitions[p][b].len, bytes: 0 } })
+                }
+            }
+            memory_scan(table, picks, projection, fetch, env, ops, sink, mut run)?
+        }
+        .Values { rows } => {
+            let one = Chunk { base: .None, own: [], cols: [], len: 1 }
+            let cx = env.eval_cx()
+            let st = EvalState.new()
+            let columns: Vec<col.Column> = []
+            for k in 0..plan.schema.fields.len() {
+                let b = col.Builder.new(plan.schema.fields[k].data_type.clone(), rows.len())
+                for r in rows {
+                    let v = eval_column(r[k], one, cx, mut st)?
+                    b.push_from(v, 0) catch { e => fail col_error(e) }
+                }
+                columns.push(b.finish())
+            }
+            send([col.Batch { columns, len: rows.len() }], env, ops, sink, mut run)?
+        }
+        .Function { args, fetch, func: f, .. } => {
+            let include_end = env.cx.registry.tables[f.id.to_u64()].name == "generate_series"
+            let made = series(args, include_end, plan.schema, fetch)?
+            send(made, env, ops, sink, mut run)?
+        }
+        .Files(_) => { fail expr.SqlError.NotImplemented("reading files") }
+    }
+}
+
+priv fn memory_scan(
+    table: u64, picks: [phys.BatchRef], projection: [u64], fetch: Option<u64>, env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let .Some(t) = env.cx.table(table) else { fail expr.SqlError.Internal("table $table is not in the context") }
+    let source: Source = .Table { table: t, picks, columns: projection }
+    if fetch is .Some(_) {
+        let inner: Sink = .Collect { need: fetch }
+        let own = Run.new(env, inner)?
+        run_source(source, [], inner, env, mut own)?
+        send(limit_batches(own.into_batches(), 0, fetch), env, ops, sink, mut run)?
+        return
+    }
+    run_source(source, ops, sink, env, mut run)?
+}
+
+/// The integers of `generate_series` and `range`.
+priv fn series(args: [col.Scalar], include_end: bool, schema: col.Schema, fetch: Option<u64>)
+    -> Vec<col.Batch> fails { expr.SqlError } {
+    let nums: Vec<i64> = []
+    for a in args {
+        match a.value {
+            .Int(x) => nums.push(x)
+            .Null => { return [] }
+            _ => { fail expr.SqlError.NotImplemented("a series of ${a.data_type}") }
+        }
+    }
+    let (start, end, step): (i64, i64, i64) = match nums.len() {
+        1 => (0, nums[0], 1)
+        2 => (nums[0], nums[1], 1)
+        _ => (nums[0], nums[1], nums[2])
+    }
+    if step == 0 { fail expr.SqlError.Plan("Step cannot be zero") }
+    let left: u64 = fetch ?? std.u64.MAX
+    let out: Vec<col.Batch> = []
+    let now: Vec<i64> = []
+    let x: i64 = start
+    while left > 0 {
+        let past = if step > 0 { if include_end { x > end } else { x >= end } } else if include_end { x < end } else { x <= end }
+        if past { break }
+        now.push(x)
+        left -= 1
+        if now.len() == MORSEL_ROWS { out.push(series_batch(std.mem.replace(mut now, []), schema)) }
+        x = x.checked_add(step) catch { _ => break }
+    }
+    if now.len() > 0 { out.push(series_batch(move now, schema)) }
+    out
+}
+
+priv fn series_batch(move v: Vec<i64>, schema: col.Schema) -> col.Batch {
+    let n: u64 = v.len()
+    if schema.fields.len() == 0 { return col.Batch { columns: [], len: n } }
+    col.Batch { columns: [col.Column.new(schema.fields[0].data_type.clone(), .None, .I64(v))], len: n }
+}
+
+// ---- breakers
+
+/// Rows that a top-k keeps at most; above that, everything is sorted.
+const TOPK_MAX: u64 = 100000
+
+priv fn sort_node(plan: phys.PhysicalPlan, keys: [phys.SortKey], fetch: Option<u64>, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    if fetch is .Some(k) && k <= TOPK_MAX && keys.len() > 0 {
+        if k == 0 { return [] }
+        let sink: Sink = .TopK { keys, k }
+        let run = Run.new(env, sink)?
+        drive(plan.inputs[0], env, [], sink, mut run)?
+        let locals: Vec<TopKLocal> = []
+        for l in mut run.locals { if l.topk.try_pop() is .Some(t) { locals.push(t) } }
+        return finish_topk(move locals, keys, k, env)?
+    }
+    sort_batches(rows_of(plan.inputs[0], env, .None)?, keys, fetch, env)?
+}
+
+/// The partial aggregation that a final one completes, if only exchanges are between them.
+priv fn partial_below(p: view phys.PhysicalPlan) -> Option<view phys.PhysicalPlan> from { p } {
+    match p.node {
+        .Aggregate(a) => if a.mode is .Partial { .Some(p) } else { .None }
+        .Repartition { .. } | .CoalescePartitions { .. } | .SortPreservingMerge { .. } | .Sort(_) | .Cooperative =>
+            partial_below(p.inputs[0])
+        _ => .None
+    }
+}
+
+priv fn aggregate_node(plan: phys.PhysicalPlan, a: phys.Aggregate, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let is_final = a.mode is .Final | .FinalPartitioned
+    let ordered = !(a.order_mode is .Linear)
+    if is_final {
+        if partial_below(plan.inputs[0]) is .Some(below) && below.node is .Aggregate(part) {
+            let p = agg_plan(part, part.group, false, false, ordered, plan.schema, env)?
+            return run_aggregate(p, below.inputs[0], env)?
+        }
+    }
+    let from_state = is_final || a.mode is .PartialReduce
+    let p = agg_plan(a, a.group, from_state, a.mode is .Partial | .PartialReduce, ordered, plan.schema, env)?
+    run_aggregate(p, plan.inputs[0], env)?
+}
+
+priv fn run_aggregate(p: AggPlan, input: phys.PhysicalPlan, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let sink: Sink = .Aggregate { spec: p }
+    let run = Run.new(env, sink)?
+    drive(input, env, [], sink, mut run)?
+    let locals: Vec<AggLocal> = []
+    for l in mut run.locals { if l.agg.try_pop() is .Some(x) { locals.push(x) } }
+    finish_agg(p, move locals, env)?
+}
+
+priv fn agg_plan(
+    a: view phys.Aggregate, group: view phys.GroupBy, from_state: bool, to_state: bool, keep_order: bool,
+    schema: view col.Schema, env: Env,
+) -> AggPlan from { a, group, schema } fails { expr.SqlError } {
+    let key_types: Vec<col.DataType> = [g.expr.data_type.clone() for g in group.exprs]
+    let key_nullable: Vec<bool> = [g.expr.nullable || group.has_grouping_set for g in group.exprs]
+    let n_group: u64 = key_types.len()
+    if group.has_grouping_set {
+        key_types.push(schema.fields[n_group].data_type.clone())
+        key_nullable.push(false)
+    }
+    let at: u64 = key_types.len()
+    let state_at: Vec<u64> = []
+    let state_len: Vec<u64> = []
+    let specs: Vec<func.AggSpec> = []
+    for x in a.aggs {
+        let d = env.cx.registry.aggregate_def(x.func)
+        let order_fields: Vec<col.Field> = [col.Field.new("", k.expr.data_type.clone(), k.expr.nullable) for k in x.order_by]
+        let n: u64 = state_count(d, x, order_fields)?
+        state_at.push(at)
+        state_len.push(n)
+        at += n
+        specs.push(func.AggSpec {
+            code: d.code
+            name: x.name.clone()
+            arg_fields: x.arg_fields.clone()
+            return_field: x.return_field.clone()
+            distinct: x.distinct
+            ignore_nulls: x.ignore_nulls
+            order_fields
+            order: [sort_options(k.options) for k in x.order_by]
+            constants: constant_args(x.args)
+        })
+    }
+    AggPlan {
+        group, aggs: a.aggs, from_state, state_at, state_len, to_state, key_types, key_nullable, specs, n_group, keep_order, schema
+    }
+}
+
+/// The arguments that are constants.
+priv fn constant_args(args: [phys.PhysExpr]) -> Vec<Option<col.Scalar>> {
+    let out: Vec<Option<col.Scalar>> = []
+    for e in args {
+        if e.as_literal() is .Some(s) { out.push(.Some(s.to_owned())) } else { out.push(.None) }
+    }
+    out
+}
+
+priv fn state_count(d: expr.AggregateDef, x: phys.AggExpr, order_fields: [col.Field]) -> u64 fails { expr.SqlError } {
+    match d.state_fields {
+        .Some(f) => {
+            match f(x.name, x.arg_fields, x.distinct, order_fields) {
+                .Ok(fields) => fields.len()
+                .Err(e) => { fail e.clone() }
+            }
+        }
+        .None => 1 + order_fields.len()
+    }
+}
+
+priv fn window_node(plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let rows = rows_of(plan.inputs[0], env, .None)?
+    if rows.len() == 0 || exprs.len() == 0 { return rows }
+    // The expressions of a node share PARTITION BY and ORDER BY.
+    let keys: Vec<phys.SortKey> = []
+    let w: view phys.WindowExpr = exprs[0]
+    let sorted: Vec<(phys.PhysExpr, phys.SortOptions)> = []
+    // The input is sorted by the partition columns, but the plan does not say in which direction: only equal
+    // keys have to be adjacent.
+    let all = concat_all(move rows)?
+    let made: Vec<col.Column> = {
+        let c = Chunk.borrow(all)
+        let cx = env.eval_cx()
+        let st = EvalState.new()
+        let part: Vec<col.Column> = []
+        for e in w.partition_by { part.push(eval_column(e, c, cx, mut st)?) }
+        let order: Vec<col.Column> = []
+        for k in w.order_by { order.push(eval_column(k.expr, c, cx, mut st)?) }
+        let options: Vec<col.SortOptions> = [sort_options(k.options) for k in w.order_by]
+        let layout = func.WindowLayout.new(column_refs(part), column_refs(order), options, all.len)
+        let out: Vec<col.Column> = []
+        for x in exprs { out.push(window_call(x, c, layout, env, mut st)?) }
+        out
+    }
+    for m in move made { all.columns.push(m) }
+    [all]
+}
+
+priv fn window_call(x: phys.WindowExpr, c: Chunk, layout: func.WindowLayout, env: Env, mut st: EvalState) -> col.Column
+    fails { expr.SqlError } {
+    let cx = env.eval_cx()
+    let vals: Vec<col.Datum> = []
+    let filter: Option<col.Bits> = .None
+    let call: func.WindowCallSpec = match x.call {
+        .Aggregate(a) => {
+            for e in a.args { vals.push(eval(e, c, cx, mut st)?) }
+            for k in a.order_by { vals.push(eval(k.expr, c, cx, mut st)?) }
+            if a.filter is .Some(f) { filter = .Some(eval_filter(f, c, cx, mut st)?) }
+            .Aggregate(func.AggSpec {
+                code: env.cx.registry.aggregate_def(a.func).code
+                name: a.name.clone()
+                arg_fields: a.arg_fields.clone()
+                return_field: a.return_field.clone()
+                distinct: a.distinct
+                ignore_nulls: a.ignore_nulls
+                order_fields: [col.Field.new("", k.expr.data_type.clone(), k.expr.nullable) for k in a.order_by]
+                order: [sort_options(k.options) for k in a.order_by]
+                constants: constant_args(a.args)
+            })
+        }
+        .Function { func: f, args, .. } => {
+            for e in args { vals.push(eval(e, c, cx, mut st)?) }
+            .Function { code: env.cx.registry.window_def(f).code }
+        }
+    }
+    let ignore_nulls = match x.call {
+        .Aggregate(a) => a.ignore_nulls
+        .Function { ignore_nulls: i, .. } => i
+    }
+    let args: Vec<col.Arg> = [c.arg(v) for v in vals]
+    func.eval_window(
+        func.WindowSpec { call, name: x.name.clone(), return_field: x.field.clone(), ignore_nulls, frame: x.frame.clone() },
+        layout,
+        func.WindowInput { args, filter: match filter {
+            .Some(b) => .Some(b)
+            .None => .None
+        } },
+    )?
+}
+
+/// The value of a scalar subquery.
+priv fn subquery_value(plan: phys.PhysicalPlan, env: Env) -> col.Scalar
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let rows = rows_of(plan, env, .Some(2))?
+    let n: u64 = 0
+    for b in rows { n += b.len }
+    if n > 1 { fail expr.SqlError.Execution("Scalar subquery returned more than one row") }
+    for b in rows { if b.len == 1 { return b.columns[0].scalar(0) } }
+    col.Scalar { data_type: plan.schema.fields[0].data_type.clone(), value: .Null }
+}
+
+/// `WITH RECURSIVE`: run the recursive term on the last rows until there are no new ones.
+priv fn recursive_node(plan: phys.PhysicalPlan, name: str, distinct: bool, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let types = types_of(plan)
+    let nullable: Vec<bool> = Vec.filled(types.len(), true)
+    let seen = GroupTable.new(types, nullable)
+    let out: Vec<col.Batch> = []
+    let last = rows_of(plan.inputs[0], env, .None)?
+    if distinct { last = new_rows(mut seen, move last)? }
+    loop {
+        let n: u64 = 0
+        for b in last { n += b.len }
+        if n == 0 { break }
+        // The step gets a copy: the checker takes what is put into a nested `Env` to live as long as `env`.
+        let next = recursive_step(plan.inputs[1], name, last.clone(), env)?
+        for b in move last { out.push(b) }
+        last = if distinct { new_rows(mut seen, move next)? } else { next }
+    }
+    out
+}
+
+priv fn recursive_step(term: phys.PhysicalPlan, name: str, move last: Vec<col.Batch>, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let inner = env.nested()
+    inner.work_tables.push(NamedBatches { name, batches: last })
+    rows_of(term, inner, .None)?
+}
+
+/// The rows that the table does not have yet, which are added to it.
+priv fn new_rows(mut seen: GroupTable, move bs: Vec<col.Batch>) -> Vec<col.Batch> fails { expr.SqlError } {
+    let out: Vec<col.Batch> = []
+    for b in move bs {
+        if b.len == 0 { continue }
+        let next: u64 = seen.len
+        let ids: Vec<u32> = Vec.filled(b.len, 0u32)
+        seen.assign(column_refs(b.columns), mut ids)?
+        let keep: Vec<u32> = []
+        for i in 0..ids.len() {
+            if ids[i].to_u64() == next {
+                keep.push(i.to_u32())
+                next += 1
+            }
+        }
+        if keep.len() == b.len { out.push(b) } else if keep.len() > 0 { out.push(b.take(keep)) }
+    }
+    out
+}
+
+// ---- joins
+
+priv fn hash_join(plan: phys.PhysicalPlan, j: phys.HashJoin, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let left: Vec<view phys.PhysExpr> = []
+    let right: Vec<view phys.PhysExpr> = []
+    for i in 0..j.on.len() {
+        let l: view phys.PhysExpr = j.on[i].0
+        let r: view phys.PhysExpr = j.on[i].1
+        left.push(l)
+        right.push(r)
+    }
+    let spec = JoinSpec {
+        join_type: j.join_type
+        right_keys: right
+        filter: filter_of(j.filter)
+        projection: match j.projection {
+            .Some(p) => .Some(p)
+            .None => .None
+        }
+        null_equals_null: j.null_equals_null
+        null_aware: j.null_aware
+        value_keys: if j.null_aware_value_keys == 0 { 1 } else { j.null_aware_value_keys }
+        left_types: types_of(plan.inputs[0])
+        right_types: types_of(plan.inputs[1])
+    }
+    equi_join(plan.inputs[0], plan.inputs[1], left, spec, env, ops, sink, mut run)?
+}
+
+/// One batch, with the right columns even if there are no rows.
+priv fn build_batch(plan: phys.PhysicalPlan, env: Env) -> col.Batch
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let rows = rows_of(plan, env, .None)?
+    if rows.len() == 0 { return col.Batch { columns: [empty_column(f.data_type) for f in plan.schema.fields], len: 0 } }
+    concat_all(move rows)?
+}
+
+/// Join with a hash table on `build`, whose columns are the join's left ones.
+priv fn equi_join(
+    build: phys.PhysicalPlan, probe: phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec, env: Env,
+    ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let b = JoinBuild.new(build_batch(build, env)?, left_keys, spec, env)?
+    // Without build rows most joins have no rows either.
+    if b.batch.len == 0 && spec.join_type is .Inner | .Left | .LeftSemi | .LeftAnti | .LeftMark | .RightSemi { return }
+    let slot = add_marks(spec, b.batch.len, mut run)
+    drive(probe, env, with_op(ops, .Probe { join: spec, build: b, slot }), sink, mut run)?
+    finish_join(spec, b.batch, .Some(b), slot, env, ops, sink, mut run)?
+}
+
+/// Give every worker a bitmap for the build rows, if the join type needs one.
+priv fn add_marks(spec: JoinSpec, n: u64, mut run: Run) -> u64 {
+    let len: u64 = if marks_build(spec.join_type) { n } else { 0 }
+    let slot: u64 = run.locals[0].marks.len()
+    for l in mut run.locals {
+        l.marks.push(Marks {
+            matched: col.Bits.filled(len, false)
+            unknown: col.Bits.filled(if spec.null_aware { len } else { 0 }, false)
+        })
+    }
+    slot
+}
+
+/// Put out the rows that depend on the whole probe side.
+priv fn finish_join(
+    spec: JoinSpec, build: col.Batch, index: Option<view JoinBuild>, slot: u64, env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let all: Option<Marks> = .None
+    for l in mut run.locals {
+        let .Some(m) = l.marks.try_pop() else { continue }
+        let prev = std.mem.replace(mut all, .None)
+        all = match move prev {
+            .None => .Some(m)
+            .Some(a) => .Some(Marks {
+                matched: a.matched.or(m.matched)
+                unknown: a.unknown.or(m.unknown)
+                any_row: a.any_row || m.any_row
+                any_null: a.any_null || m.any_null
+            })
+        }
+    }
+    if run.finished { return }
+    let .Some(m) = all else { return }
+    if spec.null_aware && index is .Some(b) { b.settle_nulls(spec, mut m) }
+    if join_tail(spec, build, m)? is .Some(t) { send([t], env, ops, sink, mut run)? }
+}
+
+priv fn nested_join(
+    plan: phys.PhysicalPlan, join_type: expr.JoinType, filter: Option<view phys.JoinFilter>, projection: Option<[u64]>,
+    env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let build = build_batch(plan.inputs[0], env)?
+    if build.len == 0 && join_type is .Inner | .Left | .LeftSemi | .LeftAnti | .LeftMark | .RightSemi { return }
+    let spec = JoinSpec {
+        join_type, right_keys: [], filter, projection, null_equals_null: false, null_aware: false, value_keys: 0
+        left_types: types_of(plan.inputs[0]), right_types: types_of(plan.inputs[1])
+    }
+    let slot = add_marks(spec, build.len, mut run)
+    drive(plan.inputs[1], env, with_op(ops, .Nested { join: spec, build, slot }), sink, mut run)?
+    finish_join(spec, build, .None, slot, env, ops, sink, mut run)?
+}
+
+/// A sort-merge join puts its rows out in the order of the streamed side: the left one, or the right one for
+/// right joins. A hash join that probes with that side gives the same rows in the same order.
+priv fn sort_merge_join(plan: phys.PhysicalPlan, j: phys.SortMergeJoin, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let left: Vec<view phys.PhysExpr> = []
+    let right: Vec<view phys.PhysExpr> = []
+    for i in 0..j.on.len() {
+        let l: view phys.PhysExpr = j.on[i].0
+        let r: view phys.PhysExpr = j.on[i].1
+        left.push(l)
+        right.push(r)
+    }
+    let filter = filter_of(j.filter)
+    let projection: Option<[u64]> = match j.projection {
+        .Some(p) => .Some(p)
+        .None => .None
+    }
+    let lt = types_of(plan.inputs[0])
+    let rt = types_of(plan.inputs[1])
+    if j.join_type is .Right | .RightSemi | .RightAnti | .RightMark | .Full {
+        let spec = JoinSpec {
+            join_type: j.join_type, right_keys: right, filter, projection, null_equals_null: j.null_equals_null
+            null_aware: j.null_aware, value_keys: 1, left_types: lt, right_types: rt
+        }
+        equi_join(plan.inputs[0], plan.inputs[1], left, spec, env, ops, sink, mut run)?
+        return
+    }
+    // Swap the sides, and put the columns back in place.
+    let swapped: expr.JoinType = match j.join_type {
+        .Left => .Right
+        .LeftSemi => .RightSemi
+        .LeftAnti => .RightAnti
+        .LeftMark => .RightMark
+        _ => .Inner
+    }
+    let n_left: u64 = lt.len()
+    let n_right: u64 = rt.len()
+    let order: Vec<u64> = match j.join_type {
+        .Inner | .Left => [if i < n_left { n_right + i } else { i - n_left } for i in 0..n_left + n_right]
+        .LeftMark => [i for i in 0..n_left + 1]
+        _ => [i for i in 0..n_left]
+    }
+    let columns: Vec<u64> = match projection {
+        .Some(p) => [order[i] for i in p]
+        .None => order
+    }
+    let flipped: Option<phys.JoinFilter> = match filter {
+        .Some(f) => .Some(phys.JoinFilter {
+            expr: f.expr.clone()
+            columns: [(flip_side(s), i) for (s, i) in f.columns]
+            schema: f.schema.clone()
+        })
+        .None => .None
+    }
+    let spec = JoinSpec {
+        join_type: swapped, right_keys: left
+        filter: filter_of(flipped)
+        projection: .Some(columns), null_equals_null: j.null_equals_null, null_aware: j.null_aware, value_keys: 1
+        left_types: rt, right_types: lt
+    }
+    equi_join(plan.inputs[1], plan.inputs[0], right, spec, env, ops, sink, mut run)?
+}
+
+priv fn flip_side(s: phys.JoinSide) -> phys.JoinSide { if s is .Left { .Right } else { .Left } }

@@ -25,3 +25,25 @@
 `phys.PhysExpr` and `phys.PhysicalPlan` have the shape of `expr.Expr` and `expr.LogicalPlan`: a kind or node plus
 a flat list of children. The comments on the variants of `PhysNode` say what the inputs are and which columns come
 out.
+
+## Which plan nodes run
+
+The contract between `phys` and `exec`. Keep it current: ask before planning a node that is not listed as running.
+
+| Node | State |
+|---|---|
+| `Scan` of `Memory` and `Values`, `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with mode `Single`, `PlaceholderRow` | runs, tested |
+| `HashJoin` | runs; tested for all join types but the mark joins; `null_aware` untested |
+| `Aggregate` with other modes and with grouping sets, `Empty`, `Scan` of `Streaming`, `CoalescePartitions`, `SortPreservingMerge`, `Repartition`, `LocalLimit`, `OutputRequirement`, `Buffer`, `Cooperative`, `PartialSort`, `CrossJoin`, `NestedLoopJoin`, `SortMergeJoin`, `SymmetricHashJoin`, `PiecewiseMergeJoin`, `Union`, `Interleave`, `Unnest`, `RecursiveQuery`, `WorkTable`, `MaterializedCte`, `MaterializedCteScan`, `ScalarSubquery`, `AsyncFunc`, `Explain`, `WindowAgg`, `BoundedWindowAgg` | written, no test yet |
+| `Scan` of `Function` | integers only, no test yet |
+| `Scan` of `Files`, `PartitionedTopK`, `AsOfJoin` | not implemented |
+| `DataSink`, `MemDelete`, `MemUpdate`, `Analyze` | the engine's |
+
+Things that a planner should know:
+
+- The executor has one ordered stream of rows and divides the work itself. Partition counts in a plan change
+  what `EXPLAIN` shows, not how it runs.
+- A `Final` aggregation above a `Partial` one, with only exchanges or sorts between them, runs as one.
+- `Aggregate.limit`, `dynamic_filter` and `DynamicFilter` expressions are ignored: a limit must still be above.
+- Workers cannot read the registry, whose function pointers are not `Shareable`. What evaluation needs is in the
+  expression: `PhysKind.ScalarFn.code`.

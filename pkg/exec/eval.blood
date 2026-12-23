@@ -1,81 +1,70 @@
 /// Evaluation of physical expressions over chunks.
 namespace exec
 
-/// What expressions may read besides their input.
+/// What expressions may read besides their input. Workers share it, so it cannot have the registry, whose
+/// function pointers are not `Shareable`: the planner puts what evaluation needs into the expressions.
 pub struct EvalCx {
-    pub registry: view expr.Registry
     pub config: view expr.PlanConfig
     /// Values of the uncorrelated subqueries, by index.
     pub subqueries: [col.Scalar]
 }
 
+/// Buffers and compiled patterns that evaluation keeps between batches: one per worker.
+pub struct EvalState { cache: func.OpCache }
+
+/// Empty buffers.
+pub fn EvalState.new() -> EvalState { EvalState { cache: func.OpCache.new() } }
+
 /// The error for a failure of a `col` kernel.
 pub fn col_error(e: col.Error) -> expr.SqlError { expr.SqlError.from_col(e) }
 
 /// Evaluate over all rows. The result is a scalar if it does not depend on the row.
-pub fn eval(e: phys.PhysExpr, c: Chunk, cx: EvalCx) -> col.Datum fails { expr.SqlError } {
+pub fn eval(e: phys.PhysExpr, c: Chunk, cx: EvalCx, mut st: EvalState) -> col.Datum fails { expr.SqlError } {
     match e.kind {
         .Column { index, .. } => .Input(index)
         .Literal(l) => .Scalar(l.value.clone())
         .Binary { op, fail_on_overflow } => {
-            if op is .And | .Or { return eval_logic(op is .And, e, c, cx)? }
-            let l = eval(e.args[0], c, cx)?
-            let r = eval(e.args[1], c, cx)?
-            eval_binary(op, c.arg(l), c.arg(r), c.len, e.data_type, fail_on_overflow, cx)?
+            if op is .And | .Or { return eval_logic(op is .And, e, c, cx, mut st)? }
+            let l = eval(e.args[0], c, cx, mut st)?
+            let r = eval(e.args[1], c, cx, mut st)?
+            func.eval_binary(op, c.arg(l), c.arg(r), c.len, fail_on_overflow, mut st.cache)?
         }
         .Not => {
-            let v = eval(e.args[0], c, cx)?
-            match c.arg(v) {
-                .Scalar(s) => .Scalar(col.Scalar {
-                    data_type: .Boolean
-                    value: match s.value {
-                        .Bool(b) => .Bool(!b)
-                        _ => .Null
-                    }
-                })
-                .Column(x) => .Column(col.Column {
-                    data_type: .Boolean
-                    len: x.len
-                    nulls: x.nulls.clone()
-                    data: match x.data {
-                        .Bool(b) => .Bool(b.not())
-                        _ => { fail expr.SqlError.Internal("NOT needs a boolean") }
-                    }
-                })
-            }
+            let v = eval(e.args[0], c, cx, mut st)?
+            func.eval_unary(.Not, c.arg(v))?
         }
         .IsNull => {
-            let v = eval(e.args[0], c, cx)?
+            let v = eval(e.args[0], c, cx, mut st)?
             null_test(c.arg(v), c.len, true)
         }
         .IsNotNull => {
-            let v = eval(e.args[0], c, cx)?
+            let v = eval(e.args[0], c, cx, mut st)?
             null_test(c.arg(v), c.len, false)
         }
         .Negative => {
-            let v = eval(e.args[0], c, cx)?
-            kernel_negate(c.arg(v), c.len, e.data_type)?
+            let v = eval(e.args[0], c, cx, mut st)?
+            func.eval_unary(.Negative, c.arg(v))?
         }
         .Cast => {
-            let v = eval(e.args[0], c, cx)?
-            kernel_cast(move v, c, e.data_type, false, cx)?
+            let v = eval(e.args[0], c, cx, mut st)?
+            func.cast(c.arg(v), e.data_type, false)?
         }
         .TryCast => {
-            let v = eval(e.args[0], c, cx)?
-            kernel_cast(move v, c, e.data_type, true, cx)?
+            let v = eval(e.args[0], c, cx, mut st)?
+            func.cast(c.arg(v), e.data_type, true)?
         }
         .Like { negated, case_insensitive } => {
-            let l = eval(e.args[0], c, cx)?
-            let r = eval(e.args[1], c, cx)?
-            kernel_like(c.arg(l), c.arg(r), c.len, negated, case_insensitive)?
+            let l = eval(e.args[0], c, cx, mut st)?
+            let r = eval(e.args[1], c, cx, mut st)?
+            func.eval_binary(like_operator(negated, case_insensitive), c.arg(l), c.arg(r), c.len, false, mut st.cache)?
         }
-        .Case { has_base, has_else } => eval_case(e, has_base, has_else, c, cx)?
-        .InList { negated } => eval_in_list(e, negated, c, cx)?
-        .ScalarFn { func: f, field, arg_fields } => {
+        .Case { has_base, has_else } => eval_case(e, has_base, has_else, c, cx, mut st)?
+        .InList { negated } => eval_in_list(e, negated, c, cx, mut st)?
+        .ScalarFn { code, field, arg_fields, .. } => {
             let vals: Vec<col.Datum> = []
-            for a in e.args { vals.push(eval(a, c, cx)?) }
+            for a in e.args { vals.push(eval(a, c, cx, mut st)?) }
             let args: Vec<col.Arg> = [c.arg(v) for v in vals]
-            func.eval_scalar(cx.registry.scalar_def(f), func.EvalArgs {
+            func.eval_code(code.family, code.code, func.EvalArgs {
                 args: move args
                 rows: c.len
                 arg_fields
@@ -93,8 +82,8 @@ pub fn eval(e: phys.PhysExpr, c: Chunk, cx: EvalCx) -> col.Datum fails { expr.Sq
 }
 
 /// Evaluate to a column of `c.len` rows that the caller owns.
-pub fn eval_column(e: phys.PhysExpr, c: Chunk, cx: EvalCx) -> col.Column fails { expr.SqlError } {
-    let d = eval(e, c, cx)?
+pub fn eval_column(e: phys.PhysExpr, c: Chunk, cx: EvalCx, mut st: EvalState) -> col.Column fails { expr.SqlError } {
+    let d = eval(e, c, cx, mut st)?
     datum_column(move d, c)?
 }
 
@@ -108,8 +97,8 @@ pub fn datum_column(move d: col.Datum, c: Chunk) -> col.Column fails { expr.SqlE
 }
 
 /// The rows for which a predicate is true, not false or null.
-pub fn eval_filter(e: phys.PhysExpr, c: Chunk, cx: EvalCx) -> col.Bits fails { expr.SqlError } {
-    let d = eval(e, c, cx)?
+pub fn eval_filter(e: phys.PhysExpr, c: Chunk, cx: EvalCx, mut st: EvalState) -> col.Bits fails { expr.SqlError } {
+    let d = eval(e, c, cx, mut st)?
     truth(c.arg(d), c.len)?
 }
 
@@ -149,11 +138,11 @@ priv fn tri(a: col.Arg, n: u64) -> Tri fails { expr.SqlError } {
 
 /// `AND` and `OR` with SQL's three-valued logic. The right side is evaluated only for rows that the left
 /// side does not decide, when those are few, so that it cannot fail for the others.
-priv fn eval_logic(is_and: bool, e: phys.PhysExpr, c: Chunk, cx: EvalCx) -> col.Datum fails { expr.SqlError } {
-    let l = eval(e.args[0], c, cx)?
+priv fn eval_logic(is_and: bool, e: phys.PhysExpr, c: Chunk, cx: EvalCx, mut st: EvalState) -> col.Datum fails { expr.SqlError } {
+    let l = eval(e.args[0], c, cx, mut st)?
     if c.arg(l) is .Scalar(s) && s.value is .Bool(b) {
         if b != is_and { return .Scalar(s.to_owned()) }
-        return eval(e.args[1], c, cx)?
+        return eval(e.args[1], c, cx, mut st)?
     }
     let lt = tri(c.arg(l), c.len)?
     // Rows where the left side already gives the answer.
@@ -163,7 +152,7 @@ priv fn eval_logic(is_and: bool, e: phys.PhysExpr, c: Chunk, cx: EvalCx) -> col.
     if open * 5 <= c.len {
         let rows = decided.not().indices()
         let sub = c.take(rows, .None)
-        let r = eval(e.args[1], sub, cx)?
+        let r = eval(e.args[1], sub, cx, mut st)?
         let rt = tri(sub.arg(r), rows.len())?
         let yes = col.Bits.filled(c.len, !is_and)
         let no = col.Bits.filled(c.len, is_and)
@@ -173,7 +162,7 @@ priv fn eval_logic(is_and: bool, e: phys.PhysExpr, c: Chunk, cx: EvalCx) -> col.
         }
         return logic_result(is_and, lt, Tri { yes, no }, c.len)
     }
-    let r = eval(e.args[1], c, cx)?
+    let r = eval(e.args[1], c, cx, mut st)?
     let rt = tri(c.arg(r), c.len)?
     logic_result(is_and, lt, rt, c.len)
 }
@@ -186,11 +175,11 @@ priv fn logic_result(is_and: bool, l: Tri, r: Tri, n: u64) -> col.Datum {
 }
 
 /// `CASE`. Each branch is evaluated only for the rows that take it.
-priv fn eval_case(e: phys.PhysExpr, has_base: bool, has_else: bool, c: Chunk, cx: EvalCx) -> col.Datum
+priv fn eval_case(e: phys.PhysExpr, has_base: bool, has_else: bool, c: Chunk, cx: EvalCx, mut st: EvalState) -> col.Datum
     fails { expr.SqlError } {
     let first: u64 = if has_base { 1 } else { 0 }
     let pairs: u64 = (e.args.len() - first) / 2
-    let base: Option<col.Column> = if has_base { .Some(eval_column(e.args[0], c, cx)?) } else { .None }
+    let base: Option<col.Column> = if has_base { .Some(eval_column(e.args[0], c, cx, mut st)?) } else { .None }
     // For each row, the part that has its value and the position there. Part 0 is a single null.
     let part: Vec<u32> = Vec.filled(c.len, 0u32)
     let at: Vec<u32> = Vec.filled(c.len, 0u32)
@@ -200,26 +189,26 @@ priv fn eval_case(e: phys.PhysExpr, has_base: bool, has_else: bool, c: Chunk, cx
         if open.len() == 0 { break }
         let all = open.len() == c.len
         let hit: col.Bits = if all {
-            case_hits(e.args[first + 2 * p], base, c, cx)?
+            case_hits(e.args[first + 2 * p], base, c, cx, mut st)?
         } else {
             let sub = c.take(open, .None)
             let b: Option<col.Column> = match base {
                 .Some(x) => .Some(x.take(open))
                 .None => .None
             }
-            case_hits(e.args[first + 2 * p], b, sub, cx)?
+            case_hits(e.args[first + 2 * p], b, sub, cx, mut st)?
         }
         if !hit.any() { continue }
         let rows: Vec<u32> = []
         let rest: Vec<u32> = []
         for k in 0..open.len() { if hit.get(k) { rows.push(open[k]) } else { rest.push(open[k]) } }
-        parts.push(eval_rows(e.args[first + 2 * p + 1], rows, c, cx)?)
+        parts.push(eval_rows(e.args[first + 2 * p + 1], rows, c, cx, mut st)?)
         place(rows, parts.len() - 1, mut part, mut at)
         if rows.len() == c.len { return .Column(retype(parts.pop() ?? parts[0].clone(), e.data_type)) }
         open = move rest
     }
     if has_else && open.len() > 0 {
-        parts.push(eval_rows(e.args[e.args.len() - 1], open, c, cx)?)
+        parts.push(eval_rows(e.args[e.args.len() - 1], open, c, cx, mut st)?)
         place(open, parts.len() - 1, mut part, mut at)
         if open.len() == c.len { return .Column(retype(parts.pop() ?? parts[0].clone(), e.data_type)) }
     }
@@ -238,9 +227,9 @@ priv fn place(rows: [u32], p: u64, mut part: [u32], mut at: [u32]) {
     }
 }
 
-priv fn case_hits(when: phys.PhysExpr, base: Option<col.Column>, c: Chunk, cx: EvalCx) -> col.Bits
+priv fn case_hits(when: phys.PhysExpr, base: Option<col.Column>, c: Chunk, cx: EvalCx, mut st: EvalState) -> col.Bits
     fails { expr.SqlError } {
-    let w = eval(when, c, cx)?
+    let w = eval(when, c, cx, mut st)?
     match base {
         .None => truth(c.arg(w), c.len)?
         .Some(b) => {
@@ -251,13 +240,13 @@ priv fn case_hits(when: phys.PhysExpr, base: Option<col.Column>, c: Chunk, cx: E
 }
 
 /// Evaluate for some of the rows.
-priv fn eval_rows(e: phys.PhysExpr, rows: [u32], c: Chunk, cx: EvalCx) -> col.Column fails { expr.SqlError } {
-    if rows.len() == c.len { return eval_column(e, c, cx)? }
+priv fn eval_rows(e: phys.PhysExpr, rows: [u32], c: Chunk, cx: EvalCx, mut st: EvalState) -> col.Column fails { expr.SqlError } {
+    if rows.len() == c.len { return eval_column(e, c, cx, mut st)? }
     if e.kind is .Column { index, .. } { return c.col(index).take(rows) }
     let need = e.columns()
     if need.len() == 0 {
         let none = Chunk { base: .None, own: [], cols: [], len: rows.len() }
-        return eval_column(e, none, cx)?
+        return eval_column(e, none, cx, mut st)?
     }
     // Keep the positions: the columns that are not needed stay as they are and are not looked at.
     let sub = Chunk { base: c.base, own: [], cols: c.cols.clone(), len: rows.len() }
@@ -265,7 +254,7 @@ priv fn eval_rows(e: phys.PhysExpr, rows: [u32], c: Chunk, cx: EvalCx) -> col.Co
         sub.own.push(c.col(i).take(rows))
         sub.cols[i] = ColRef { own: true, at: (sub.own.len() - 1).to_u32() }
     }
-    eval_column(e, sub, cx)?
+    eval_column(e, sub, cx, mut st)?
 }
 
 /// Row `i` is row `at[i]` of `parts[part[i]]`.
@@ -289,11 +278,11 @@ pub fn interleave(t: col.DataType, parts: [col.Column], part: [u32], at: [u32]) 
 }
 
 /// `IN` with SQL's nulls: no match is null when the list has a null.
-priv fn eval_in_list(e: phys.PhysExpr, negated: bool, c: Chunk, cx: EvalCx) -> col.Datum fails { expr.SqlError } {
-    let v = eval(e.args[0], c, cx)?
+priv fn eval_in_list(e: phys.PhysExpr, negated: bool, c: Chunk, cx: EvalCx, mut st: EvalState) -> col.Datum fails { expr.SqlError } {
+    let v = eval(e.args[0], c, cx, mut st)?
     let acc: Option<Tri> = .None
     for i in 1..e.args.len() {
-        let item = eval(e.args[i], c, cx)?
+        let item = eval(e.args[i], c, cx, mut st)?
         let eq = col.compare(.Eq, c.arg(v), c.arg(item), c.len) catch { x => fail col_error(x) }
         let t = tri(.Column(eq), c.len)?
         let prev = std.mem.replace(mut acc, .None)

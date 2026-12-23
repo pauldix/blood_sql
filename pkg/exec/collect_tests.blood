@@ -1,0 +1,224 @@
+/// Whole plans over tables in memory, on all cores.
+namespace exec
+
+priv fn schema_of(names: [str], t: col.DataType) -> col.Schema {
+    col.Schema { fields: [col.Field.new(n, t.clone(), true) for n in names] }
+}
+
+/// `k = i % groups` and `v = i` for `n` rows, in batches of `batch` rows. Every tenth `k` is null.
+priv fn numbers(n: u64, groups: u64, batch: u64) -> MemTable {
+    let batches: Vec<col.Batch> = []
+    let at: u64 = 0
+    while at < n {
+        let end: u64 = std.num.min(at + batch, n)
+        let k: Vec<i64> = [(i % groups).to_i64() for i in at..end]
+        let v: Vec<i64> = [i.to_i64() for i in at..end]
+        let ok: Vec<bool> = [i % 10 != 9 for i in at..end]
+        batches.push(col.Batch {
+            columns: [col.Column.new(.Int64, .Some(col.Bits.from_bools(ok)), .I64(k)), col.Column.new(.Int64, .None, .I64(v))]
+            len: end - at
+        })
+        at = end
+    }
+    MemTable { schema: schema_of(["k", "v"], .Int64), partitions: [batches] }
+}
+
+priv fn scan_of(t: MemTable) -> phys.PhysicalPlan {
+    let refs: Vec<phys.BatchRef> = []
+    for i in 0..t.partitions[0].len() {
+        refs.push(phys.BatchRef { partition: 0, batch: i, size: phys.BatchSize { rows: t.partitions[0][i].len, bytes: 0 } })
+    }
+    phys.PhysicalPlan.new(.Scan(.Memory(phys.MemoryScan { table: 1, partitions: [refs], projection: [0, 1] })), [], t.schema.clone())
+}
+
+priv fn int(n: i64) -> phys.PhysExpr { phys.PhysExpr.lit(col.Scalar { data_type: .Int64, value: .Int(n) }) }
+
+priv fn run_test(p: phys.PhysicalPlan, t: MemTable) -> col.Batch
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let cx = ExecContext { registry, config, options, tables: [TableRef { id: 1, table: t }] }
+    let rows = collect(p, cx)?
+    if rows.len() == 0 { return col.Batch { columns: [empty_column(f.data_type) for f in p.schema.fields], len: 0 } }
+    concat_all(move rows)?
+}
+
+priv fn values_of(c: col.Column) -> Vec<Option<i64>> {
+    let out: Vec<Option<i64>> = []
+    for i in 0..c.len {
+        out.push(match c.value(i) {
+            .Int(x) => .Some(x)
+            _ => .None
+        })
+    }
+    out
+}
+
+/// `sum(v), count(v)` by `k`.
+priv fn grouped(move input: phys.PhysicalPlan, registry: expr.Registry) -> phys.PhysicalPlan {
+    let s = input.schema.clone()
+    let k = phys.PhysExpr.col(s, 0)
+    let aggs: Vec<phys.AggExpr> = []
+    let names: Vec<str> = ["sum", "count"]
+    for i in 0..2 {
+        let name: str = names[i].clone()
+        let v = phys.PhysExpr.col(s, 1)
+        aggs.push(phys.AggExpr {
+            func: registry.aggregate(name) ?? expr.FuncRef { id: 0, name: "" }
+            arg_fields: [phys.arg_field(v)], args: [v], return_field: col.Field.new(name, .Int64, true), name
+        })
+    }
+    phys.PhysicalPlan.new(.Aggregate(phys.Aggregate {
+        mode: .Single, group: phys.GroupBy { exprs: [phys.NamedExpr { expr: k, name: "k" }], sets: [[false]] }, aggs
+        input_schema: s
+    }), [input], schema_of(["k", "sum", "count"], .Int64))
+}
+
+priv fn sorted_by(move input: phys.PhysicalPlan, column: u64, descending: bool, fetch: Option<u64>) -> phys.PhysicalPlan {
+    let s = input.schema.clone()
+    let key = phys.SortKey { expr: phys.PhysExpr.col(s, column), options: phys.SortOptions { descending, nulls_first: false } }
+    phys.PhysicalPlan.new(.Sort(phys.Sort { keys: [key], fetch }), [input], s)
+}
+
+priv fn filtered(move input: phys.PhysicalPlan, move e: phys.PhysExpr) -> phys.PhysicalPlan {
+    let s = input.schema.clone()
+    phys.PhysicalPlan.new(.Filter { predicate: e, projection: .None, fetch: .None, selectivity: 20 }, [input], s)
+}
+
+priv fn joined(move l: phys.PhysicalPlan, move r: phys.PhysicalPlan, t: expr.JoinType, names: [str]) -> phys.PhysicalPlan {
+    let on: Vec<(phys.PhysExpr, phys.PhysExpr)> = [(phys.PhysExpr.col(l.schema, 0), phys.PhysExpr.col(r.schema, 0))]
+    phys.PhysicalPlan.new(
+        .HashJoin(phys.HashJoin { on, join_type: t, mode: .CollectLeft }), [l, r], schema_of(names, .Int64),
+    )
+}
+
+test "scan, filter, projection and limit keep the order" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_streaming()? } }
+
+priv fn check_streaming() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let t = numbers(100000, 7, 1000)
+    let f = filtered(scan_of(t), phys.PhysExpr.predicate(phys.PhysExpr.col(t.schema, 1), .GtEq, int(50000)))
+    let sum = phys.binary(phys.PhysExpr.col(t.schema, 1), .Plus, int(1), false)?
+    let p = phys.PhysicalPlan.new(.Projection { exprs: [phys.NamedExpr { expr: sum, name: "x" }] }, [f], schema_of(["x"], .Int64))
+    let l = phys.PhysicalPlan.new(.GlobalLimit { skip: 10, fetch: .Some(3000) }, [p], schema_of(["x"], .Int64))
+    let b = run_test(l, t)?
+    assert b.len == 3000
+    let got = values_of(b.columns[0])
+    for i in 0..3000 { assert got[i] == .Some(50011 + i.to_i64()) }
+}
+
+test "hash aggregation, few groups and many" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_aggregation()? } }
+
+priv fn check_aggregation() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    // The second case makes the workers divide their groups, the third makes them stop looking keys up.
+    for (n, groups) in [(100000u64, 7u64), (400000, 150000), (300000, 300000)] {
+        let t = numbers(n, groups, 5000)
+        let b = run_test(sorted_by(grouped(scan_of(t), registry), 0, false, .None), t)?
+        let sums: Vec<i64> = Vec.filled(groups + 1, 0i64)
+        let counts: Vec<i64> = Vec.filled(groups + 1, 0i64)
+        for i in 0..n {
+            let g: u64 = if i % 10 == 9 { groups } else { i % groups }
+            sums[g] += i.to_i64()
+            counts[g] += 1
+        }
+        let k = values_of(b.columns[0])
+        let s = values_of(b.columns[1])
+        let c = values_of(b.columns[2])
+        let at: u64 = 0
+        for g in 0..groups + 1 {
+            if counts[g] == 0 { continue }
+            assert k[at] == (if g == groups { .None } else { .Some(g.to_i64()) })
+            assert s[at] == .Some(sums[g])
+            assert c[at] == .Some(counts[g])
+            at += 1
+        }
+        assert at == b.len
+    }
+}
+
+test "sort and top-k" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_sort()? } }
+
+priv fn check_sort() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let t = numbers(300000, 1000, 4096)
+    let all = run_test(sorted_by(scan_of(t), 1, true, .None), t)?
+    let v = values_of(all.columns[1])
+    assert all.len == 300000
+    for i in 0..v.len() { assert v[i] == .Some(299999 - i.to_i64()) }
+    // Equal keys keep the input's order, also in a top-k, with nulls last.
+    let full = run_test(sorted_by(scan_of(t), 0, false, .None), t)?
+    let top = run_test(sorted_by(scan_of(t), 0, false, .Some(500)), t)?
+    assert top.len == 500
+    let a = values_of(full.columns[1])
+    let b = values_of(top.columns[1])
+    for i in 0..500 { assert a[i] == b[i] }
+    assert values_of(full.columns[0])[299999] == .None
+}
+
+test "hash joins of all types agree with a nested loop" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_joins()? } }
+
+priv fn check_joins() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let small = 60u64
+    let types: Vec<expr.JoinType> = [.Inner, .Left, .Right, .Full, .LeftSemi, .LeftAnti, .RightSemi, .RightAnti]
+    // The same table on both sides, cut to v < 60 on the left and 30 <= v < 200 on the right.
+    let t = numbers(1000, 40, 64)
+    let v = phys.PhysExpr.col(t.schema, 1)
+    for jt in types {
+        let l = filtered(scan_of(t), phys.PhysExpr.predicate(v.clone(), .Lt, int(60)))
+        let r = filtered(filtered(scan_of(t), phys.PhysExpr.predicate(v.clone(), .GtEq, int(30))), phys.PhysExpr.predicate(v.clone(), .Lt, int(200)))
+        let names: Vec<str> = if jt is .LeftSemi | .LeftAnti | .RightSemi | .RightAnti { ["k", "v"] } else { ["k", "v", "k2", "v2"] }
+        let b = run_test(joined(l, r, jt, names), t)?
+        let want: Vec<str> = []
+        let hit: Vec<bool> = Vec.filled(1000, false)
+        for i in 0..small {
+            let any = false
+            for j in 30..200u64 {
+                if i % 10 == 9 || j % 10 == 9 || i % 40 != j % 40 { continue }
+                any = true
+                hit[j] = true
+                if !(jt is .LeftSemi | .LeftAnti | .RightSemi | .RightAnti) { want.push("$i-$j") }
+            }
+            if !any && jt is .Left | .Full { want.push("$i-") }
+            if any && jt is .LeftSemi { want.push("$i") }
+            if !any && jt is .LeftAnti { want.push("$i") }
+        }
+        for j in 30..200u64 {
+            if !hit[j] && jt is .Right | .Full { want.push("-$j") }
+            if hit[j] && jt is .RightSemi { want.push("$j") }
+            if !hit[j] && jt is .RightAnti { want.push("$j") }
+        }
+        let got: Vec<str> = []
+        let x = values_of(b.columns[1])
+        for i in 0..b.len {
+            let left: str = match x[i] { .Some(n) => "$n", .None => "" }
+            if b.columns.len() == 2 {
+                got.push(left)
+                continue
+            }
+            let y: str = match values_of(b.columns[3])[i] { .Some(n) => "$n", .None => "" }
+            got.push("$left-$y")
+        }
+        want.sort()
+        got.sort()
+        assert got == want
+    }
+}
+
+test "SELECT 1 and VALUES through the planner" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_planner()? } }
+
+priv fn check_planner() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let tables = phys.Tables { items: [] }
+    let none = MemTable { schema: schema_of([], .Int64), partitions: [] }
+    let s = expr.DFSchema.from_schema(schema_of(["x"], .Int64), .None)
+    let one = expr.LogicalPlan { node: .Projection { exprs: [expr.Expr.int(1)] }, inputs: [expr.LogicalPlan.empty(true)], own_schema: s }
+    let p = phys.plan(one, phys.PlanContext { registry, config, options, tables })?
+    assert values_of(run_test(p, none)?.columns[0]) == [.Some(1)]
+    let s2 = expr.DFSchema.from_schema(schema_of(["x"], .Int64), .None)
+    let rows: Vec<Vec<expr.Expr>> = [[expr.Expr.int(5)], [expr.Expr.null(.Int64)], [expr.Expr.int(7)]]
+    let v = expr.LogicalPlan { node: .Values { rows }, own_schema: s2 }
+    let q = phys.plan(v, phys.PlanContext { registry, config, options, tables })?
+    assert values_of(run_test(q, none)?.columns[0]) == [.Some(5), .None, .Some(7)]
+}

@@ -1,0 +1,411 @@
+/// Pipelines: a source that hands out morsels, a chain of streaming steps, and a sink.
+///
+/// `run` walks a plan from the sink towards the source. Streaming nodes add an `Op`; a node that needs all its
+/// input first (a pipeline breaker) is computed on its own and becomes a source. When the walk reaches a
+/// source, workers take morsels from it and push chunks through the steps into their own `Local`; the node that
+/// started the run merges the locals. A build side lives in the stack frame of its join and is lent to the
+/// workers.
+///
+/// Morsels are numbered in the order of the source. The number goes with the output, so results come back in
+/// that order whichever worker made them.
+namespace exec
+
+/// What a query's operators can reach. A nested scope copies it and adds what it lends.
+pub struct Env {
+    pub cx: view ExecContext
+    pub workers: u64
+    /// Values of the enclosing `ScalarSubqueryExec`.
+    pub subqueries: [col.Scalar]
+    /// Rows of the last iteration, by the name of the recursive query.
+    pub work_tables: Vec<NamedBatches> = []
+    /// Rows of materialized CTEs, by id.
+    pub ctes: Vec<NumberedBatches> = []
+}
+
+@derive(Copy)
+pub struct NamedBatches { pub name: view str, pub batches: [col.Batch] }
+
+@derive(Copy)
+pub struct NumberedBatches { pub id: u64, pub batches: [col.Batch] }
+
+/// A streaming step. Steps borrow from the plan and from build sides.
+@derive(Copy)
+pub enum Op {
+    Filter { predicate: view phys.PhysExpr, projection: view Option<Vec<u64>> }
+    Project { exprs: [phys.NamedExpr] }
+    /// Choose columns.
+    Select { columns: [u64] }
+    /// Look rows up in a build side. `slot` numbers the join's `Local.matched`.
+    Probe { join: view JoinSpec, build: view JoinBuild, slot: u64 }
+    /// Pair every row with every build row.
+    Nested { join: view JoinSpec, build: view col.Batch, slot: u64 }
+    Unnest { spec: view phys.Unnest, schema: view col.Schema }
+}
+
+/// Where morsels come from.
+@derive(Copy)
+pub enum Source {
+    /// One morsel per batch, or more for large ones.
+    Batches { batches: [col.Batch], columns: Option<[u64]> }
+    /// Parts of a table in memory: `picks` are the batches to read, in order.
+    Table { table: view MemTable, picks: [phys.BatchRef], columns: [u64] }
+    /// `n` rows without columns.
+    Rows { n: u64 }
+}
+
+/// What the workers do with the rows.
+@derive(Copy)
+pub enum Sink {
+    /// Keep them. With `need`, only the first so many rows are wanted.
+    Collect { need: Option<u64> }
+    Aggregate { spec: view AggPlan }
+    TopK { keys: [phys.SortKey], k: u64 }
+    /// Only count them.
+    Count
+}
+
+/// A batch and the morsel it came from.
+pub struct Tagged { pub seq: u64, pub batch: col.Batch }
+
+/// One worker's state. It lives across the sources of a run.
+pub struct Local {
+    pub seq: u64 = 0
+    /// Rows collected from the current morsel.
+    pub morsel_rows: u64 = 0
+    pub rows: u64 = 0
+    pub batches: Vec<Tagged> = []
+    /// One if the sink is `Aggregate`.
+    pub agg: Vec<AggLocal> = []
+    pub topk: Vec<TopKLocal> = []
+    /// Per join with a `slot`: what this worker found out about the build rows.
+    pub marks: Vec<Marks> = []
+    pub lookup: LookupBuffers = LookupBuffers {}
+    pub eval: EvalState = EvalState.new()
+    pub error: Option<expr.SqlError> = .None
+    pub error_seq: u64 = 0
+}
+
+/// What probing tells about the build side of one join.
+pub struct Marks {
+    /// Build rows with a match.
+    pub matched: col.Bits
+    /// For `NOT IN`: build rows for which some comparison is null.
+    pub unknown: col.Bits
+    /// For `NOT IN`: whether there was any probe row, and one with a null key.
+    pub any_row: bool = false
+    pub any_null: bool = false
+}
+
+/// The state of a run: the workers' locals and the next morsel number.
+pub struct Run {
+    pub locals: Vec<Local>
+    pub seq: u64 = 0
+    /// Set when no more morsels are needed.
+    pub finished: bool = false
+}
+
+/// Rows per morsel when a batch is cut up.
+pub const MORSEL_ROWS: u64 = 16384
+
+/// What the workers of one source share.
+struct Shared {
+    next: std.sync.Atomic<u64>
+    /// Morsels from this one on are not needed.
+    stop: std.sync.Atomic<u64>
+}
+
+pub fn Env.eval_cx(e: view Env) -> EvalCx from { e } {
+    EvalCx { config: e.cx.config, subqueries: e.subqueries }
+}
+
+/// A run for this sink with one local per worker.
+pub fn Run.new(env: Env, sink: Sink) -> Run fails { expr.SqlError } {
+    let locals: Vec<Local> = []
+    for _ in 0..env.workers {
+        let l = Local {}
+        if sink is .Aggregate { spec } { l.agg.push(AggLocal.new(spec)?) }
+        if sink is .TopK { k, .. } { l.topk.push(TopKLocal.new(k)) }
+        locals.push(l)
+    }
+    Run { locals }
+}
+
+/// The pieces that a source is handed out in: batch and row range.
+@derive(Copy)
+struct Morsel { batch: u64, from: u64, to: u64 }
+
+priv fn cut(sizes: [u64]) -> Vec<Morsel> {
+    let out: Vec<Morsel> = []
+    for b in 0..sizes.len() {
+        let n: u64 = sizes[b]
+        if n <= MORSEL_ROWS * 2 {
+            if n > 0 { out.push(Morsel { batch: b, from: 0, to: n }) }
+            continue
+        }
+        let at: u64 = 0
+        while at < n {
+            let end: u64 = std.num.min(at + MORSEL_ROWS, n)
+            out.push(Morsel { batch: b, from: at, to: end })
+            at = end
+        }
+    }
+    out
+}
+
+/// Push all morsels of a source through the steps into the sink.
+pub fn run_source(source: Source, ops: [Op], sink: Sink, env: Env, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    if run.finished { return }
+    let sizes: Vec<u64> = match source {
+        .Batches { batches, .. } => [b.len for b in batches]
+        .Table { table, picks, .. } => [table.partitions[p.partition][p.batch].len for p in picks]
+        .Rows { n } => [n]
+    }
+    let morsels = cut(sizes)
+    if morsels.len() == 0 { return }
+    // Workers get only this: the registry holds function pointers, which cannot be shared between tasks.
+    let cx = env.eval_cx()
+    let shared = Shared { next: std.sync.Atomic.new(0), stop: std.sync.Atomic.new(morsels.len()) }
+    let base: u64 = run.seq
+    let progress = std.sync.Mutex.new(Progress { rows: Vec.filled(morsels.len(), .None) })
+    if run.locals.len() == 1 || morsels.len() == 1 {
+        work(mut run.locals[0], source, morsels, ops, sink, cx, base, shared, progress)
+    } else {
+        std.tasks.par_for_chunks_mut(mut run.locals, 1, { _, mut l =>
+            work(mut l[0], source, morsels, ops, sink, cx, base, shared, progress)
+        })
+    }
+    let p = std.sync.Mutex.into_inner(move progress)
+    run.seq = base + morsels.len()
+    // The error of the first morsel that failed is the one a single thread would have met.
+    let first: Option<u64> = .None
+    for i in 0..run.locals.len() {
+        if run.locals[i].error.is_some() {
+            if first is .Some(j) && run.locals[j].error_seq <= run.locals[i].error_seq { continue }
+            first = .Some(i)
+        }
+    }
+    if first is .Some(i) {
+        if std.mem.replace(mut run.locals[i].error, .None) is .Some(e) { fail e }
+    }
+    if sink is .Collect { need } && need is .Some(n) {
+        if run.locals.len() > 0 && p.prefix_rows + collected_before(run, base) >= n { run.finished = true }
+    }
+}
+
+/// Rows that earlier sources of the run gave.
+priv fn collected_before(run: Run, seq: u64) -> u64 {
+    let n: u64 = 0
+    for l in run.locals { for t in l.batches { if t.seq < seq { n += t.batch.len } } }
+    n
+}
+
+/// How many rows each finished morsel gave, for stopping early at a limit.
+struct Progress {
+    rows: Vec<Option<u64>>
+    /// All morsels before `prefix` are finished, and gave `prefix_rows` rows.
+    prefix: u64 = 0
+    prefix_rows: u64 = 0
+}
+
+priv fn work(
+    mut l: Local, source: Source, morsels: [Morsel], ops: [Op], sink: Sink, cx: EvalCx, base: u64,
+    shared: Shared, progress: std.sync.Mutex<Progress>,
+) needs { std.tasks.Tasks, std.sys.Fs } {
+    loop {
+        let i: u64 = shared.next.fetch_add(1, .Relaxed)
+        if i >= shared.stop.load(.Relaxed) || i >= morsels.len() { break }
+        l.seq = base + i
+        l.morsel_rows = 0
+        run_morsel(mut l, source, morsels[i], ops, sink, cx) catch {
+            e => {
+                if l.error.is_none() || l.seq < l.error_seq {
+                    l.error = .Some(e)
+                    l.error_seq = l.seq
+                }
+                stop_at(shared, i)
+                break
+            }
+        }
+        if sink is .Collect { need } && need is .Some(n) {
+            let got: u64 = l.morsel_rows
+            let enough: Option<u64> = progress.with { mut p => note_done(mut p, i, got, n) }
+            if enough is .Some(k) { stop_at(shared, k) }
+        }
+    }
+}
+
+priv fn stop_at(shared: Shared, i: u64) {
+    let now: u64 = shared.stop.load(.Relaxed)
+    while i < now {
+        let (seen, ok) = shared.stop.compare_exchange(now, i, .Relaxed, .Relaxed)
+        if ok { break }
+        now = seen
+    }
+}
+
+/// Record a finished morsel. The answer is the first morsel that is not needed, once that is known.
+priv fn note_done(mut p: Progress, i: u64, rows: u64, need: u64) -> Option<u64> {
+    p.rows[i] = .Some(rows)
+    while p.prefix < p.rows.len() {
+        if p.prefix_rows >= need { break }
+        let .Some(r) = p.rows[p.prefix] else { break }
+        p.prefix_rows += r
+        p.prefix += 1
+    }
+    if p.prefix_rows >= need { .Some(p.prefix) } else { .None }
+}
+
+priv fn run_morsel(mut l: Local, source: Source, m: Morsel, ops: [Op], sink: Sink, cx: EvalCx)
+    needs { std.sys.Fs } fails { expr.SqlError } {
+    match source {
+        .Rows { .. } => {
+            push(ops.len(), Chunk { base: .None, own: [], cols: [], len: m.to - m.from }, ops, sink, cx, mut l)?
+        }
+        .Batches { batches, columns } => {
+            let b: view col.Batch = batches[m.batch]
+            let c = match columns {
+                .Some(cs) => Chunk.project(b, cs)
+                .None => Chunk.borrow(b)
+            }
+            push_range(move c, m, ops, sink, cx, mut l)?
+        }
+        .Table { table, picks, columns } => {
+            let p: phys.BatchRef = picks[m.batch]
+            let b: view col.Batch = table.partitions[p.partition][p.batch]
+            push_range(Chunk.project(b, columns), m, ops, sink, cx, mut l)?
+        }
+    }
+}
+
+priv fn push_range(move c: Chunk, m: Morsel, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local)
+    fails { expr.SqlError } {
+    if m.from == 0 && m.to == c.len {
+        push(ops.len(), move c, ops, sink, cx, mut l)?
+        return
+    }
+    let columns: Vec<col.Column> = []
+    for i in 0..c.width() { columns.push(c.col(i).slice(m.from, m.to - m.from)) }
+    push(ops.len(), Chunk.own(move columns, m.to - m.from), ops, sink, cx, mut l)?
+}
+
+/// Push a chunk through the steps `at - 1`, .., 0 and into the sink. (Step 0 is the last.)
+pub fn push(at: u64, move c: Chunk, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local) fails { expr.SqlError } {
+    if c.len == 0 { return }
+    if at == 0 {
+        sink_push(sink, move c, cx, mut l)?
+        return
+    }
+    let i: u64 = at - 1
+    match ops[i] {
+        .Filter { predicate, projection } => {
+            let keep = eval_filter(predicate, c, cx, mut l.eval)?
+            let n: u64 = keep.count()
+            if n == 0 { return }
+            if n == c.len {
+                if projection is .Some(cs) { c.select(cs) }
+                push(i, move c, ops, sink, cx, mut l)?
+                return
+            }
+            let rows = keep.indices()
+            let out = match projection {
+                .Some(cs) => c.take_columns(rows, .Some(cs))
+                .None => c.take_columns(rows, .None)
+            }
+            push(i, Chunk.own(move out, rows.len()), ops, sink, cx, mut l)?
+        }
+        .Project { exprs } => {
+            let cols: Vec<ColRef> = Vec.with_capacity(exprs.len())
+            let made: Vec<col.Column> = []
+            let first: u64 = c.own.len()
+            for e in exprs {
+                match move eval(e.expr, c, cx, mut l.eval)? {
+                    .Input(k) => cols.push(c.cols[k])
+                    .Column(x) => {
+                        cols.push(ColRef { own: true, at: (first + made.len()).to_u32() })
+                        made.push(x)
+                    }
+                    .Scalar(s) => {
+                        cols.push(ColRef { own: true, at: (first + made.len()).to_u32() })
+                        made.push(s.to_column(c.len) catch { x => fail col_error(x) })
+                    }
+                }
+            }
+            for x in move made { c.own.push(x) }
+            c.cols = move cols
+            push(i, move c, ops, sink, cx, mut l)?
+        }
+        .Select { columns } => {
+            c.select(columns)
+            push(i, move c, ops, sink, cx, mut l)?
+        }
+        .Probe { join, build, slot } => probe_push(i, move c, join, build, slot, ops, sink, cx, mut l)?
+        .Nested { join, build, slot } => nested_push(i, move c, join, build, slot, ops, sink, cx, mut l)?
+        .Unnest { spec, schema } => {
+            let col.Batch { columns, len } = unnest_chunk(c, spec, schema)?
+            push(i, Chunk.own(move columns, len), ops, sink, cx, mut l)?
+        }
+    }
+}
+
+priv fn sink_push(sink: Sink, move c: Chunk, cx: EvalCx, mut l: Local) fails { expr.SqlError } {
+    match sink {
+        .Collect { need } => {
+            if need is .Some(n) {
+                if l.morsel_rows >= n { return }
+                if l.morsel_rows + c.len > n {
+                    let cut = c.head(n - l.morsel_rows)
+                    l.morsel_rows = n
+                    l.batches.push(Tagged { seq: l.seq, batch: cut.into_batch() })
+                    return
+                }
+            }
+            l.morsel_rows += c.len
+            l.batches.push(Tagged { seq: l.seq, batch: c.into_batch() })
+        }
+        .Aggregate { spec } => {
+            l.agg[0].push(spec, c, l.seq, cx, mut l.eval)?
+        }
+        .TopK { keys, k } => {
+            l.topk[0].push(keys, k, c, l.seq, cx, mut l.eval)?
+        }
+        .Count => { l.rows += c.len }
+    }
+}
+
+/// The collected batches in the order of their morsels.
+pub fn Run.into_batches(move run: Run) -> Vec<col.Batch> {
+    let Run { locals, .. } = move run
+    let all: Vec<Tagged> = []
+    for l in move locals {
+        let Local { batches, .. } = move l
+        all.append_move(move batches)
+    }
+    // Stable, so that the batches of one morsel, which one worker made, stay in order.
+    all.sort_by { a, b => a.seq.cmp(b.seq) }
+    let out: Vec<col.Batch> = Vec.with_capacity(all.len())
+    for t in move all {
+        let Tagged { batch, .. } = move t
+        out.push(batch)
+    }
+    out
+}
+
+/// Cut a list of batches down to rows `skip..skip + fetch`.
+pub fn limit_batches(move bs: Vec<col.Batch>, skip: u64, fetch: Option<u64>) -> Vec<col.Batch> {
+    let out: Vec<col.Batch> = []
+    let to_skip: u64 = skip
+    let left: u64 = fetch ?? std.u64.MAX
+    for b in move bs {
+        if left == 0 { break }
+        if b.len <= to_skip {
+            to_skip -= b.len
+            continue
+        }
+        let n: u64 = std.num.min(b.len - to_skip, left)
+        left -= n
+        if to_skip == 0 && n == b.len { out.push(b) } else { out.push(b.slice(to_skip, n)) }
+        to_skip = 0
+    }
+    out
+}

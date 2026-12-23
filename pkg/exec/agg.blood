@@ -1,0 +1,432 @@
+/// Hash aggregation.
+///
+/// Every worker groups its own rows in a table that stays small enough for the cache. When there are more
+/// groups than that, the worker divides what it has among partitions by the hash of the key, as partial states,
+/// and starts again. If hardly any rows shared a group, it stops looking them up and only divides them.
+/// At the end the tables are merged into one, or, if some worker had to divide, all partitions are merged
+/// independently and in parallel.
+namespace exec
+
+/// An aggregation as the executor sees it.
+pub struct AggPlan {
+    pub group: view phys.GroupBy
+    pub aggs: [phys.AggExpr]
+    /// The input has partial states instead of arguments, at these positions.
+    pub from_state: bool
+    /// Position of each aggregate's first state column.
+    pub state_at: Vec<u64>
+    /// How many state columns each aggregate has.
+    pub state_len: Vec<u64>
+    /// Put out partial states.
+    pub to_state: bool
+    pub key_types: Vec<col.DataType>
+    pub key_nullable: Vec<bool>
+    pub specs: Vec<func.AggSpec>
+    /// Number of group expressions. With grouping sets the keys have the grouping id too.
+    pub n_group: u64
+    /// Groups must come out in the order in which they first appeared.
+    pub keep_order: bool
+    pub schema: view col.Schema
+}
+
+/// Groups that one worker keeps before it divides them.
+const LOCAL_GROUPS: u64 = 65536
+const PARTITION_BITS: u64 = 6
+const PARTITIONS: u64 = 64
+
+/// One worker's groups.
+pub struct AggLocal {
+    table: GroupTable
+    accs: Vec<func.Accumulator>
+    /// Where each group first appeared: morsel and row.
+    first: Vec<u64> = []
+    /// Rows seen since the table was last empty.
+    rows: u64 = 0
+    /// Do not look keys up: every row is a group of its own.
+    skip: bool = false
+    /// The keys of those rows.
+    raw: Vec<col.Column> = []
+    raw_len: u64 = 0
+    divided: Vec<AggPart> = []
+    ids: Vec<u32> = []
+    last_seq: u64 = 0xffff_ffff_ffff_ffff
+    row_base: u64 = 0
+}
+
+/// Partial results of some groups of one partition.
+struct AggPart {
+    part: u64
+    keys: Vec<col.Column>
+    states: Vec<Vec<col.Column>>
+    first: Vec<u64>
+    len: u64
+}
+
+priv fn new_accs(specs: [func.AggSpec]) -> Vec<func.Accumulator> fails { expr.SqlError } {
+    let accs: Vec<func.Accumulator> = []
+    for s in specs { accs.push(func.Accumulator.new(s.clone())?) }
+    accs
+}
+
+pub fn AggLocal.new(p: AggPlan) -> AggLocal fails { expr.SqlError } {
+    AggLocal { table: GroupTable.new(p.key_types, p.key_nullable), accs: new_accs(p.specs)? }
+}
+
+/// The key columns of a chunk for one grouping set, with the grouping id last if there are grouping sets.
+priv fn group_keys(p: AggPlan, set: u64, exprs: [col.Datum], c: Chunk) -> Vec<col.Column> fails { expr.SqlError } {
+    let out: Vec<col.Column> = []
+    if p.group.has_grouping_set {
+        for k in 0..p.n_group {
+            if p.group.sets[set][k] {
+                out.push(col.Column.new_null(p.key_types[k].clone(), c.len))
+            } else {
+                out.push(arg_column(c.arg(exprs[k]), c.len)?)
+            }
+        }
+        out.push(grouping_id(p, set).to_column(c.len) catch { e => fail col_error(e) })
+    } else {
+        for k in 0..p.n_group { if exprs[k] is .Scalar(_) { out.push(arg_column(c.arg(exprs[k]), c.len)?) } }
+    }
+    out
+}
+
+/// The `__grouping_id` of a grouping set: a bit per group expression, the first one highest, set where the
+/// expression is left out. Repetitions of the same set are counted in the bits above.
+priv fn grouping_id(p: AggPlan, set: u64) -> col.Scalar {
+    let id: u64 = 0
+    for b in p.group.sets[set] { id = (id << 1) | (if b { 1 } else { 0 }) }
+    let earlier: u64 = 0
+    for s in 0..set { if p.group.sets[s] == p.group.sets[set] { earlier += 1 } }
+    if p.n_group < 64 { id |= earlier << p.n_group }
+    col.Scalar { data_type: p.key_types[p.n_group].clone(), value: .UInt(id) }
+}
+
+/// Add a chunk.
+pub fn AggLocal.push(mut l: AggLocal, p: AggPlan, c: Chunk, seq: u64, cx: EvalCx, mut st: EvalState)
+    fails { expr.SqlError } {
+    if seq != l.last_seq {
+        l.last_seq = seq
+        l.row_base = 0
+    }
+    let exprs: Vec<col.Datum> = []
+    for g in p.group.exprs { exprs.push(eval(g.expr, c, cx, mut st)?) }
+    // The arguments are the same for every grouping set.
+    let args: Vec<Vec<col.Datum>> = []
+    let filters: Vec<Option<col.Bits>> = []
+    if !p.from_state {
+        for a in p.aggs {
+            let ds: Vec<col.Datum> = []
+            for x in a.args { ds.push(eval(x, c, cx, mut st)?) }
+            for k in a.order_by { ds.push(eval(k.expr, c, cx, mut st)?) }
+            args.push(ds)
+            filters.push(match a.filter {
+                .Some(f) => .Some(eval_filter(f, c, cx, mut st)?)
+                .None => .None
+            })
+        }
+    }
+    for set in 0..p.group.sets.len() {
+        let made = group_keys(p, set, exprs, c)?
+        // Borrow plain columns, use the made ones for the rest.
+        let keys: Vec<view col.Column> = []
+        if p.group.has_grouping_set {
+            for i in 0..made.len() { let k: view col.Column = made[i]; keys.push(k) }
+        } else {
+            let next: u64 = 0
+            for i in 0..exprs.len() {
+                match c.arg(exprs[i]) {
+                    .Column(x) => { let k: view col.Column = x; keys.push(k) }
+                    .Scalar(_) => {
+                        let k: view col.Column = made[next]
+                        keys.push(k)
+                        next += 1
+                    }
+                }
+            }
+        }
+        l.add(p, keys, args, filters, c, seq)?
+    }
+    l.row_base += c.len
+}
+
+priv fn AggLocal.add(
+    mut l: AggLocal, p: AggPlan, keys: [view col.Column], args: [Vec<col.Datum>], filters: [Option<col.Bits>],
+    c: Chunk, seq: u64,
+) fails { expr.SqlError } {
+    let n: u64 = c.len
+    let ids = std.mem.replace(mut l.ids, [])
+    if ids.len() > n { ids.truncate(n) }
+    if ids.len() < n { ids = Vec.filled(n, 0u32) }
+    let before: u64 = l.groups()
+    if l.skip {
+        for i in 0..n { ids[i] = (before + i).to_u32() }
+        if l.raw.len() == 0 { l.raw = [empty_column(k.data_type) for k in keys] }
+        for k in 0..keys.len() { append_column(mut l.raw[k], keys[k])? }
+        l.raw_len += n
+    } else {
+        l.table.assign(keys, mut ids)?
+    }
+    let after: u64 = l.groups()
+    // Rows are in order, so a new group's first row is the first one with its number.
+    let at: u64 = (seq << 40) | l.row_base
+    if p.keep_order || after <= LOCAL_GROUPS { note_first(mut l.first, ids, after, at) }
+    for a in 0..l.accs.len() {
+        let one = p.key_types.len() == 0
+        let groups: func.GroupIds = if one { .One } else { .Ids(ids) }
+        if p.from_state {
+            let states: Vec<view col.Column> = []
+            for k in 0..p.state_len[a] {
+                let s: view col.Column = c.col(p.state_at[a] + k)
+                states.push(s)
+            }
+            l.accs[a].merge(states, groups, after)?
+        } else {
+            let xs: Vec<col.Arg> = [c.arg(d) for d in args[a]]
+            let input = func.AggInput { args: xs, to: n, groups, filter: match filters[a] {
+                .Some(b) => .Some(b)
+                .None => .None
+            } }
+            l.accs[a].update(input, after)?
+        }
+    }
+    l.rows += n
+    l.ids = move ids
+    if after >= LOCAL_GROUPS && p.key_types.len() > 0 {
+        // Barely fewer groups than rows: looking them up here is a waste.
+        let distinct = after * 10 >= l.rows * 8
+        l.divide(p)?
+        l.skip = distinct
+    }
+}
+
+priv fn AggLocal.groups(l: AggLocal) -> u64 { if l.skip { l.raw_len } else { l.table.len } }
+
+priv fn note_first(mut first: Vec<u64>, ids: [u32], groups: u64, at: u64) {
+    let next: u64 = first.len()
+    if next >= groups { return }
+    for i in 0..ids.len() {
+        if ids[i].to_u64() == next {
+            first.push(at + i)
+            next += 1
+            if next == groups { return }
+        }
+    }
+}
+
+/// Move all groups to partitions.
+priv fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
+    let n: u64 = l.groups()
+    if n == 0 { return }
+    let keys = if l.skip { std.mem.replace(mut l.raw, []) } else { l.table.take_keys() }
+    let hashes: Vec<u64> = Vec.filled(n, 0u64)
+    col.hash_columns(column_refs(keys), mut hashes)
+    l.raw_len = 0
+    let states: Vec<Vec<col.Column>> = []
+    for a in mut l.accs {
+        a.resize(n)
+        states.push(a.state(0, n)?)
+        a.clear()
+    }
+    let first = std.mem.replace(mut l.first, [])
+    let has_first = first.len() == n
+    // Rows by partition, with a counting sort.
+    let starts: Vec<u64> = Vec.filled(PARTITIONS + 1, 0u64)
+    for h in hashes { starts[(h >> (64 - PARTITION_BITS)) + 1] += 1 }
+    for q in 0..PARTITIONS { starts[q + 1] += starts[q] }
+    let at = starts.clone()
+    let rows: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0..n {
+        let q: u64 = hashes[i] >> (64 - PARTITION_BITS)
+        rows[at[q]] = i.to_u32()
+        at[q] += 1
+    }
+    for q in 0..PARTITIONS {
+        let mine: [u32] = rows.view_of()[starts[q]..starts[q + 1]]
+        if mine.len() == 0 { continue }
+        l.divided.push(AggPart {
+            part: q
+            keys: [k.take(mine) for k in keys]
+            states: [[s.take(mine) for s in a] for a in states]
+            first: if has_first { [first[r.to_u64()] for r in mine] } else { [] }
+            len: mine.len()
+        })
+    }
+    l.rows = 0
+}
+
+/// Groups that are complete.
+struct AggDone {
+    keys: Vec<col.Column>
+    accs: Vec<func.Accumulator>
+    first: Vec<u64>
+    len: u64
+}
+
+/// Merge all workers' groups and put out the result.
+pub fn finish_agg(p: AggPlan, move locals: Vec<AggLocal>, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let divided = false
+    let total: u64 = 0
+    for l in locals {
+        if l.divided.len() > 0 { divided = true }
+        total += l.groups()
+    }
+    if !divided && (total <= LOCAL_GROUPS || locals.len() == 1) {
+        let done = merge_small(p, move locals)?
+        return [agg_output(p, move done, false)?]
+    }
+    for l in mut locals { l.divide(p)? }
+    let parts: Vec<Vec<AggPart>> = []
+    for _ in 0..PARTITIONS { parts.push([]) }
+    for l in mut locals {
+        for d in move std.mem.replace(mut l.divided, []) {
+            let q: u64 = d.part
+            parts[q].push(d)
+        }
+    }
+    let results: Vec<Result<col.Batch, expr.SqlError>> = std.tasks.par_map_dynamic(parts, 1, { ps => merge_part(p, ps) })
+    let out: Vec<col.Batch> = []
+    for r in move results {
+        match move r {
+            .Ok(b) => if b.len > 0 { out.push(b) }
+            .Err(e) => { fail e }
+        }
+    }
+    if p.keep_order { return order_batches(p, move out)? }
+    out
+}
+
+
+
+priv fn merge_part(p: AggPlan, parts: [AggPart]) -> Result<col.Batch, expr.SqlError> { .Ok((try merge_part_rows(p, parts))?) }
+
+priv fn merge_part_rows(p: AggPlan, parts: [AggPart]) -> col.Batch fails { expr.SqlError } {
+    let table = GroupTable.new(p.key_types, p.key_nullable)
+    let accs = new_accs(p.specs)?
+    let first: Vec<u64> = []
+    for d in parts { add_part(mut table, mut accs, mut first, d.keys, d.states, d.first, d.len)? }
+    let n: u64 = table.len
+    let done = AggDone { keys: table.take_keys(), accs, first, len: n }
+    agg_output(p, move done, p.keep_order)?
+}
+
+/// Add partial results to a table.
+priv fn add_part(
+    mut table: GroupTable, mut accs: Vec<func.Accumulator>, mut first: Vec<u64>,
+    keys: [col.Column], states: [Vec<col.Column>], from: [u64], n: u64,
+) fails { expr.SqlError } {
+    if n == 0 { return }
+    let ids: Vec<u32> = Vec.filled(n, 0u32)
+    table.assign(column_refs(keys), mut ids)?
+    let groups: func.GroupIds = if keys.len() == 0 { .One } else { .Ids(ids) }
+    for a in 0..accs.len() { accs[a].merge(column_refs(states[a]), groups, table.len)? }
+    if from.len() == n {
+        while first.len() < table.len { first.push(std.u64.MAX) }
+        for i in 0..n {
+            let g: u64 = ids[i].to_u64()
+            if from[i] < first[g] { first[g] = from[i] }
+        }
+    }
+}
+
+priv fn merge_small(p: AggPlan, move locals: Vec<AggLocal>) -> AggDone fails { expr.SqlError } {
+    let used: Vec<AggLocal> = []
+    for l in move locals { if l.groups() > 0 { used.push(l) } }
+    if used.len() == 0 {
+        // Without keys there is a group even without rows.
+        let accs = new_accs(p.specs)?
+        let n: u64 = if p.key_types.len() == 0 { 1 } else { 0 }
+        for a in mut accs { a.resize(n) }
+        return AggDone { keys: [empty_column(t) for t in p.key_types], accs, first: [], len: n }
+    }
+    if used.len() > 1 {
+        // The worker that saw the first row goes first, which keeps more groups in place.
+        used.sort_by { a, b => a.first_at().cmp(b.first_at()) }
+    }
+    let rest: Vec<AggLocal> = []
+    let head: Option<AggLocal> = .None
+    for l in move used { if head.is_none() { head = .Some(l) } else { rest.push(l) } }
+    let .Some(h) = head else { fail expr.SqlError.Internal("no groups") }
+    let AggLocal { table, accs, first, .. } = move h
+    for l in mut rest {
+        let n: u64 = l.table.len
+        let keys = l.table.take_keys()
+        let states: Vec<Vec<col.Column>> = []
+        for k in 0..l.accs.len() { states.push(l.accs[k].state(0, n)?) }
+        add_part(mut table, mut accs, mut first, keys, states, l.first, n)?
+    }
+    let n: u64 = table.len
+    AggDone { keys: table.take_keys(), accs, first, len: n }
+}
+
+priv fn AggLocal.first_at(l: AggLocal) -> u64 { if l.first.len() > 0 { l.first[0] } else { std.u64.MAX } }
+
+/// The output batch: keys, then results or states. Groups are in order of first appearance if that is known.
+/// `with_first` adds a column that tells where each group first appeared.
+priv fn agg_output(p: AggPlan, move d: AggDone, with_first: bool) -> col.Batch fails { expr.SqlError } {
+    let n: u64 = d.len
+    let columns: Vec<col.Column> = []
+    let AggDone { keys, accs, first, .. } = move d
+    for k in move keys { columns.push(k) }
+    for a in mut accs {
+        a.resize(n)
+        if p.to_state {
+            for s in move a.state(0, n)? { columns.push(s) }
+        } else {
+            a.seal()?
+            columns.push(a.evaluate(0, n)?)
+        }
+    }
+    if with_first {
+        while first.len() < n { first.push(std.u64.MAX) }
+        columns.push(col.Column.new(.UInt64, .None, .U64(move first)))
+        return col.Batch { columns, len: n }
+    }
+    let sorted = true
+    if first.len() == n { for i in 1..first.len() { if first[i] < first[i - 1] { sorted = false } } }
+    if !sorted {
+        let order = col.identity(n)
+        order.sort_by { a, b => first[a.to_u64()].cmp(first[b.to_u64()]) }
+        let moved: Vec<col.Column> = [c.take(order) for c in columns]
+        columns = move moved
+    }
+    // The planner's types win where only the tag differs, as for time zones.
+    for i in 0..columns.len() {
+        if i < p.schema.fields.len() { columns[i].data_type = p.schema.fields[i].data_type.clone() }
+    }
+    col.Batch { columns, len: n }
+}
+
+/// Put the groups of all partitions in the order in which they first appeared, which the last column has.
+priv fn order_batches(p: AggPlan, move bs: Vec<col.Batch>) -> Vec<col.Batch> fails { expr.SqlError } {
+    if bs.len() == 0 { return bs }
+    let all = concat_all(move bs)?
+    let first: Vec<u64> = match all.columns[all.columns.len() - 1].data {
+        .U64(v) => v.clone()
+        _ => []
+    }
+    let order = col.identity(all.len)
+    order.sort_unstable_by { a, b => first[a.to_u64()].cmp(first[b.to_u64()]) }
+    let columns: Vec<col.Column> = []
+    for i in 0..all.columns.len() - 1 {
+        let c = all.columns[i].take(order)
+        if i < p.schema.fields.len() { c.data_type = p.schema.fields[i].data_type.clone() }
+        columns.push(c)
+    }
+    [col.Batch { columns, len: all.len }]
+}
+
+/// One batch with the rows of all.
+pub fn concat_all(move bs: Vec<col.Batch>) -> col.Batch fails { expr.SqlError } {
+    if bs.len() == 1 { if bs.try_pop() is .Some(b) { return b } }
+    if bs.len() == 0 { return col.Batch { columns: [], len: 0 } }
+    let columns: Vec<col.Column> = []
+    let n: u64 = 0
+    for b in bs { n += b.len }
+    for k in 0..bs[0].columns.len() {
+        let parts: Vec<view col.Column> = []
+        for i in 0..bs.len() { let c: view col.Column = bs[i].columns[k]; parts.push(c) }
+        columns.push(col.concat(bs[0].columns[k].data_type, parts) catch { e => fail col_error(e) })
+    }
+    col.Batch { columns, len: n }
+}

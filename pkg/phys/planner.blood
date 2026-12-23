@@ -1,4 +1,7 @@
 /// The physical planner: `LogicalPlan` to `PhysicalPlan`.
+///
+/// This first version gives a plan that runs, one node per logical node and one partition. DataFusion's
+/// optimizer rules come on top of it.
 namespace phys
 
 /// What planning reads besides the logical plan.
@@ -11,5 +14,436 @@ pub struct PlanContext {
 
 /// Plan and optimize a query. Statements that the engine runs itself (DDL, `SET`, ..) are an error here.
 pub fn plan(p: expr.LogicalPlan, cx: PlanContext) -> PhysicalPlan fails { expr.SqlError } {
-    fail expr.SqlError.NotImplemented("physical planning")
+    let l = Lowering { cx }
+    l.plan(p)?
+}
+
+/// A node, with the inputs' properties where they carry over.
+pub fn PhysicalPlan.new(move node: PhysNode, move inputs: Vec<PhysicalPlan>, move schema: col.Schema) -> PhysicalPlan {
+    PhysicalPlan { node, inputs, schema, props: Properties { partitioning: .Unknown(1) } }
+}
+
+/// Lower a query with a scope of its own for scalar subqueries.
+pub fn Lowering.plan(l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { expr.SqlError } {
+    let inner = Lowering { cx: l.cx }
+    let main = inner.node(p)?
+    let subs = std.mem.replace(mut inner.subqueries, [])
+    if subs.len() == 0 { return main }
+    let schema = main.schema.clone()
+    let inputs: Vec<PhysicalPlan> = [main]
+    for q in move subs { inputs.push(q) }
+    PhysicalPlan.new(.ScalarSubquery, move inputs, move schema)
+}
+
+priv fn Lowering.node(mut l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { expr.SqlError } {
+    let schema: col.Schema = p.schema().schema.clone()
+    match p.node {
+        .EmptyRelation { one_row } =>
+            PhysicalPlan.new(if one_row { .PlaceholderRow { partitions: 1 } } else { .Empty }, [], move schema)
+        .Values { rows } => {
+            let none = expr.DFSchema.empty()
+            let out: Vec<Vec<PhysExpr>> = []
+            for i in 0..rows.len() { out.push(l.exprs(rows[i], none)?) }
+            PhysicalPlan.new(.Scan(.Values { rows: out }), [], move schema)
+        }
+        .TableScan(t) => l.table_scan(t, p.schema())?
+        .Projection { exprs } => {
+            let input = l.node(p.inputs[0])?
+            let out = l.named(exprs, p.inputs[0].schema())?
+            PhysicalPlan.new(.Projection { exprs: out }, [input], move schema)
+        }
+        .Filter { predicate } => {
+            let input = l.node(p.inputs[0])?
+            let e = l.expr(predicate, p.inputs[0].schema())?
+            filter(move input, move e, l.cx)
+        }
+        .Sort { exprs, fetch } => {
+            let input = l.node(p.inputs[0])?
+            let keys = l.sort_keys(exprs, p.inputs[0].schema())?
+            PhysicalPlan.new(.Sort(Sort { keys, fetch }), [input], move schema)
+        }
+        .Limit { skip, fetch } => {
+            let input = l.node(p.inputs[0])?
+            let .Some(s) = expr.literal_skip(skip) else {
+                fail expr.SqlError.Plan("Unsupported OFFSET expression: ${shown(skip)}")
+            }
+            let .Some(f) = expr.literal_fetch(fetch) else {
+                fail expr.SqlError.Plan("Unsupported LIMIT expression: ${shown(fetch)}")
+            }
+            PhysicalPlan.new(.GlobalLimit { skip: s, fetch: f }, [input], move schema)
+        }
+        .Aggregate { group, aggr } => l.aggregate(p, group, aggr)?
+        .Distinct => {
+            let input = l.node(p.inputs[0])?
+            let exprs: Vec<NamedExpr> = []
+            for i in 0..schema.fields.len() {
+                exprs.push(NamedExpr { expr: PhysExpr.col(input.schema, i), name: schema.fields[i].name.clone() })
+            }
+            let set: Vec<bool> = Vec.filled(exprs.len(), false)
+            let input_schema = input.schema.clone()
+            PhysicalPlan.new(.Aggregate(Aggregate {
+                mode: .Single, group: GroupBy { exprs, sets: [set] }, aggs: [], input_schema
+            }), [input], move schema)
+        }
+        .Join(j) => l.join(p, j)?
+        .Union => {
+            let inputs: Vec<PhysicalPlan> = []
+            for i in 0..p.inputs.len() { inputs.push(l.node(p.inputs[i])?) }
+            PhysicalPlan.new(.Union, inputs, move schema)
+        }
+        .Window { exprs } => l.window(p, exprs)?
+        .SubqueryAlias { .. } | .Subquery { .. } | .Repartition(_) => {
+            let input = l.node(p.inputs[0])?
+            // The names may differ, the columns do not.
+            input
+        }
+        .Unnest(u) => {
+            let input = l.node(p.inputs[0])?
+            PhysicalPlan.new(.Unnest(Unnest {
+                lists: [(c.input_index, c.depth) for c in u.list_columns]
+                structs: u.struct_columns.clone()
+                preserve_nulls: u.options.preserve_nulls
+            }), [input], move schema)
+        }
+        .RecursiveQuery { name, distinct } => {
+            let a = l.node(p.inputs[0])?
+            let b = l.node(p.inputs[1])?
+            PhysicalPlan.new(.RecursiveQuery { name: name.clone(), distinct }, [a, b], move schema)
+        }
+        .MaterializedCte { id, name } => {
+            let a = l.node(p.inputs[0])?
+            let b = l.node(p.inputs[1])?
+            PhysicalPlan.new(.MaterializedCte { id, name: name.clone() }, [a, b], move schema)
+        }
+        .MaterializedCteScan { id, name, projection } =>
+            PhysicalPlan.new(.MaterializedCteScan { id, name: name.clone(), projection: projection.clone() }, [], move schema)
+        .AsOfJoin { .. } => { fail expr.SqlError.NotImplemented("ASOF JOIN") }
+        .DistinctOn { .. } => { fail expr.SqlError.NotImplemented("DISTINCT ON") }
+        .Explain { .. } | .Analyze { .. } => { fail expr.SqlError.NotImplemented("EXPLAIN") }
+        .Statement(_) | .Dml(_) | .Ddl(_) | .Copy(_) | .Show(_) =>
+            { fail expr.SqlError.NotImplemented("Unsupported logical plan: ${p.line()}") }
+    }
+}
+
+priv fn shown(e: Option<expr.Expr>) -> str {
+    match e {
+        .Some(x) => "$x"
+        .None => ""
+    }
+}
+
+priv fn filter(move input: PhysicalPlan, move predicate: PhysExpr, cx: PlanContext) -> PhysicalPlan {
+    let schema = input.schema.clone()
+    PhysicalPlan.new(.Filter {
+        predicate, projection: .None, fetch: .None, selectivity: cx.options.default_filter_selectivity
+    }, [input], move schema)
+}
+
+/// Lower expressions with their output names.
+priv fn Lowering.named(mut l: Lowering, es: [expr.Expr], s: expr.DFSchema) -> Vec<NamedExpr> fails { expr.SqlError } {
+    let out: Vec<NamedExpr> = []
+    for i in 0..es.len() { out.push(NamedExpr { expr: l.expr(es[i], s)?, name: es[i].physical_name() }) }
+    out
+}
+
+priv fn Lowering.sort_keys(mut l: Lowering, es: [expr.SortExpr], s: expr.DFSchema) -> Vec<SortKey> fails { expr.SqlError } {
+    let out: Vec<SortKey> = []
+    for i in 0..es.len() {
+        let options = SortOptions { descending: !es[i].asc, nulls_first: es[i].nulls_first }
+        out.push(SortKey { expr: l.expr(es[i].expr, s)?, options })
+    }
+    out
+}
+
+priv fn Lowering.table_scan(mut l: Lowering, t: expr.TableScan, out: expr.DFSchema) -> PhysicalPlan fails { expr.SqlError } {
+    let all: Vec<u64> = [i for i in 0..t.source.schema.fields.len()]
+    let wanted: Vec<u64> = match t.projection {
+        .Some(p) => p.clone()
+        .None => all.clone()
+    }
+    let .Some(info) = l.cx.tables.find(t.source.id) else {
+        // The rows of the last iteration of a recursive query.
+        let scan = PhysicalPlan.new(.WorkTable { name: t.name.table.clone() }, [], t.source.schema.clone())
+        return project(move scan, wanted, out.schema)
+    }
+    // Filters may read columns that the query does not want.
+    let filtered = t.filters.len() > 0
+    let columns: Vec<u64> = if filtered { all } else { wanted.clone() }
+    let schema: col.Schema = if filtered { t.source.schema.clone() } else { out.schema.clone() }
+    let fetch: Option<u64> = if filtered || t.skip.is_some() { .None } else { t.fetch }
+    let source: ScanSource = match info.kind {
+        .Memory { partitions } => {
+            let refs: Vec<Vec<BatchRef>> = []
+            for i in 0..partitions.len() {
+                let mine: Vec<BatchRef> = []
+                for b in 0..partitions[i].len() { mine.push(BatchRef { partition: i, batch: b, size: partitions[i][b] }) }
+                refs.push(mine)
+            }
+            .Memory(MemoryScan { table: info.id, partitions: refs, projection: columns, fetch })
+        }
+        .Streaming { partitions, infinite } => .Streaming { table: info.id, partitions, projection: columns, infinite, fetch }
+        .Function { func: f, args } => .Function { func: f.clone(), args: args.clone(), projection: .Some(columns), fetch }
+        .Files(f) => {
+            let projection: Vec<NamedExpr> = []
+            for c in columns {
+                projection.push(NamedExpr { expr: PhysExpr.col(info.schema, c), name: info.schema.fields[c].name.clone() })
+            }
+            let groups: Vec<Vec<FilePart>> = []
+            for g in f.groups { groups.push([x.clone() for x in g]) }
+            .Files(FileScan {
+                table: info.id, format: f.format.clone(), groups, table_schema: info.schema.clone()
+                n_partition_cols: f.n_partition_cols, projection, limit: fetch, statistics: info.statistics.clone()
+            })
+        }
+    }
+    let plan = PhysicalPlan.new(.Scan(source), [], move schema)
+    if filtered {
+        let full = expr.DFSchema.from_schema(t.source.schema, .Some(t.name.clone()))
+        let parts: Vec<PhysExpr> = []
+        for i in 0..t.filters.len() { parts.push(l.expr(t.filters[i], full)?) }
+        plan = filter(move plan, PhysExpr.join_and(move parts), l.cx)
+        plan = project(move plan, wanted, out.schema)
+    }
+    if (filtered && t.fetch.is_some()) || t.skip.is_some() {
+        let s = plan.schema.clone()
+        plan = PhysicalPlan.new(.GlobalLimit { skip: t.skip ?? 0, fetch: t.fetch }, [plan], move s)
+    }
+    plan
+}
+
+/// Choose columns, unless they are all there in order.
+priv fn project(move input: PhysicalPlan, columns: [u64], schema: col.Schema) -> PhysicalPlan {
+    let same = columns.len() == input.schema.fields.len()
+    for i in 0..columns.len() { if columns[i] != i { same = false } }
+    if same { return input }
+    let exprs: Vec<NamedExpr> = []
+    for i in columns { exprs.push(NamedExpr { expr: PhysExpr.col(input.schema, i), name: input.schema.fields[i].name.clone() }) }
+    PhysicalPlan.new(.Projection { exprs }, [input], schema.clone())
+}
+
+// ---- aggregation
+
+priv fn Lowering.aggregate(mut l: Lowering, p: expr.LogicalPlan, group: [expr.Expr], aggr: [expr.Expr]) -> PhysicalPlan
+    fails { expr.SqlError } {
+    let input = l.node(p.inputs[0])?
+    let s: view expr.DFSchema = p.inputs[0].schema()
+    let g = l.group_by(group, s)?
+    let schema = p.schema().schema.clone()
+    let first: u64 = g.exprs.len() + (if g.has_grouping_set { 1 } else { 0 })
+    let aggs: Vec<AggExpr> = []
+    for i in 0..aggr.len() { aggs.push(l.agg_expr(aggr[i], s, schema.fields[first + i])?) }
+    let input_schema = input.schema.clone()
+    PhysicalPlan.new(.Aggregate(Aggregate { mode: .Single, group: g, aggs, input_schema }), [input], move schema)
+}
+
+/// `GROUP BY`, with grouping sets spelled out.
+priv fn Lowering.group_by(mut l: Lowering, group: [expr.Expr], s: expr.DFSchema) -> GroupBy fails { expr.SqlError } {
+    let has_sets = group.len() == 1 && group[0].kind is .Rollup | .Cube | .GroupingSets { .. }
+    if !has_sets {
+        let exprs = l.named(group, s)?
+        let none: Vec<bool> = Vec.filled(exprs.len(), false)
+        return GroupBy { exprs, sets: [none] }
+    }
+    let e: view expr.Expr = group[0]
+    let exprs: Vec<NamedExpr> = []
+    let at: Vec<u64> = []
+    for k in 0..e.args.len() {
+        let x = NamedExpr { expr: l.expr(e.args[k], s)?, name: e.args[k].physical_name() }
+        let found: Option<u64> = .None
+        // Rollup and cube keep repeated expressions, grouping sets share them.
+        if e.kind is .GroupingSets { .. } { for i in 0..exprs.len() { if exprs[i] == x { found = .Some(i) } } }
+        match found {
+            .Some(i) => at.push(i)
+            .None => {
+                at.push(exprs.len())
+                exprs.push(x)
+            }
+        }
+    }
+    let n: u64 = exprs.len()
+    let sets: Vec<Vec<bool>> = []
+    match e.kind {
+        .Rollup => for total in 0..n + 1 { sets.push([i >= total for i in 0..n]) }
+        .Cube => {
+            sets.push(Vec.filled(n, false))
+            for k in 1..n + 1 { combinations(n, k, 0, [], mut sets) }
+        }
+        .GroupingSets { sizes } => {
+            let from: u64 = 0
+            for size in sizes {
+                let set: Vec<bool> = Vec.filled(n, true)
+                for i in from..from + size { set[at[i]] = false }
+                sets.push(set)
+                from += size
+            }
+        }
+        _ => {}
+    }
+    let nulls: Vec<NamedExpr> = []
+    for x in exprs {
+        nulls.push(NamedExpr {
+            expr: PhysExpr.lit(col.Scalar { data_type: x.expr.data_type.clone(), value: .Null }), name: x.name.clone()
+        })
+    }
+    GroupBy { exprs, null_exprs: nulls, sets, has_grouping_set: true }
+}
+
+/// All ways to set `k` of `n` places, the first places first.
+priv fn combinations(n: u64, k: u64, from: u64, chosen: [u64], mut out: Vec<Vec<bool>>) {
+    if k == 0 {
+        let set: Vec<bool> = Vec.filled(n, false)
+        for i in chosen { set[i] = true }
+        out.push(set)
+        return
+    }
+    for i in from..n {
+        let next: Vec<u64> = chosen.to_vec()
+        next.push(i)
+        combinations(n, k - 1, i + 1, next, mut out)
+    }
+}
+
+/// An aggregate call, whose output is `field`.
+priv fn Lowering.agg_expr(mut l: Lowering, e: expr.Expr, s: expr.DFSchema, field: col.Field) -> AggExpr
+    fails { expr.SqlError } {
+    let call: view expr.Expr = unalias(e)
+    let .AggregateFn(a) = call.kind else { fail expr.SqlError.Internal("Invalid aggregate expression '$e'") }
+    let (all, rest) = split_at(l.exprs(call.args, s)?, a.n_args)
+    let filter: Option<PhysExpr> = .None
+    let order_by: Vec<SortKey> = []
+    let k: u64 = 0
+    for x in move rest {
+        if a.has_filter && k == 0 {
+            filter = .Some(x)
+        } else {
+            let o: expr.SortOrder = a.order[k - (if a.has_filter { 1 } else { 0 })]
+            order_by.push(SortKey { expr: x, options: SortOptions { descending: !o.asc, nulls_first: o.nulls_first } })
+        }
+        k += 1
+    }
+    AggExpr {
+        func: a.func.clone()
+        arg_fields: [arg_field(x) for x in all]
+        args: all
+        return_field: field.clone()
+        name: e.physical_name()
+        human_display: call.human_display()
+        order_by
+        distinct: a.distinct
+        ignore_nulls: a.null_treatment is .Some(t) && t is .IgnoreNulls
+        filter
+    }
+}
+
+/// The first `n` expressions and the others.
+priv fn split_at(move es: Vec<PhysExpr>, n: u64) -> (Vec<PhysExpr>, Vec<PhysExpr>) {
+    let a: Vec<PhysExpr> = []
+    let b: Vec<PhysExpr> = []
+    for e in move es { if a.len() < n { a.push(e) } else { b.push(e) } }
+    (a, b)
+}
+
+/// The expression below its aliases.
+priv fn unalias(e: view expr.Expr) -> view expr.Expr from { e } {
+    if e.kind is .Alias(_) { return unalias(e.args[0]) }
+    e
+}
+
+// ---- windows
+
+priv fn Lowering.window(mut l: Lowering, p: expr.LogicalPlan, exprs: [expr.Expr]) -> PhysicalPlan fails { expr.SqlError } {
+    let input = l.node(p.inputs[0])?
+    let s: view expr.DFSchema = p.inputs[0].schema()
+    let schema = p.schema().schema.clone()
+    let n: u64 = input.schema.fields.len()
+    let out: Vec<WindowExpr> = []
+    for i in 0..exprs.len() { out.push(l.window_expr(exprs[i], s, schema.fields[n + i])?) }
+    let partition = out[0].partition_by.clone()
+    let keys: Vec<SortKey> = []
+    for e in partition { keys.push(SortKey { expr: e.clone(), options: SortOptions { descending: false, nulls_first: false } }) }
+    for k in out[0].order_by { keys.push(k.clone()) }
+    if keys.len() > 0 {
+        let sc = input.schema.clone()
+        input = PhysicalPlan.new(.Sort(Sort { keys }), [input], move sc)
+    }
+    PhysicalPlan.new(.WindowAgg { exprs: out, partition_keys: partition }, [input], move schema)
+}
+
+priv fn Lowering.window_expr(mut l: Lowering, e: expr.Expr, s: expr.DFSchema, field: col.Field) -> WindowExpr
+    fails { expr.SqlError } {
+    let call: view expr.Expr = unalias(e)
+    let .WindowFn(b) = call.kind else { fail expr.SqlError.Plan("Unable to create window expression: $e") }
+    let w: view expr.WindowInfo = b.view()
+    let (args, rest) = split_at(l.exprs(call.args, s)?, w.n_args)
+    let partition_by: Vec<PhysExpr> = []
+    let order_by: Vec<SortKey> = []
+    let filter: Option<PhysExpr> = .None
+    let k: u64 = 0
+    for x in move rest {
+        if k < w.n_partition {
+            partition_by.push(x)
+        } else if k < w.n_partition + w.order.len() {
+            let o: expr.SortOrder = w.order[k - w.n_partition]
+            order_by.push(SortKey { expr: x, options: SortOptions { descending: !o.asc, nulls_first: o.nulls_first } })
+        } else {
+            filter = .Some(x)
+        }
+        k += 1
+    }
+    let ignore_nulls = w.null_treatment is .Some(t) && t is .IgnoreNulls
+    let name = e.physical_name()
+    let call_kind: WindowCall = if w.is_aggregate {
+        .Aggregate(AggExpr {
+            func: w.func.clone(), arg_fields: [arg_field(x) for x in args], args, return_field: field.clone()
+            name: name.clone(), distinct: w.distinct, ignore_nulls, filter
+        })
+    } else {
+        .Function { func: w.func.clone(), args, ignore_nulls, reversed: false }
+    }
+    WindowExpr { call: call_kind, name, field: field.clone(), partition_by, order_by, frame: w.frame.clone() }
+}
+
+// ---- joins
+
+priv fn Lowering.join(mut l: Lowering, p: expr.LogicalPlan, j: expr.Join) -> PhysicalPlan fails { expr.SqlError } {
+    let left = l.node(p.inputs[0])?
+    let right = l.node(p.inputs[1])?
+    let ls: view expr.DFSchema = p.inputs[0].schema()
+    let rs: view expr.DFSchema = p.inputs[1].schema()
+    let schema = p.schema().schema.clone()
+    let filter: Option<JoinFilter> = .None
+    if j.filter is .Some(f) {
+        let fields = ls.qfields()
+        for q in move rs.qfields() { fields.push(q) }
+        let both = expr.DFSchema.new_unchecked(move fields, [])
+        filter = .Some(join_filter(l.expr(f, both)?, ls.len(), both.schema))
+    }
+    if j.on.len() == 0 {
+        if j.join_type is .Inner && filter.is_none() { return PhysicalPlan.new(.CrossJoin, [left, right], move schema) }
+        return PhysicalPlan.new(
+            .NestedLoopJoin { join_type: j.join_type, filter, projection: .None }, [left, right], move schema,
+        )
+    }
+    let on: Vec<(PhysExpr, PhysExpr)> = []
+    for i in 0..j.on.len() { on.push((l.expr(j.on[i].0, ls)?, l.expr(j.on[i].1, rs)?)) }
+    PhysicalPlan.new(.HashJoin(HashJoin {
+        on, filter, join_type: j.join_type, mode: .CollectLeft, null_equals_null: j.null_equals_null
+        null_aware: j.null_aware, null_aware_value_keys: j.null_aware_value_keys
+    }), [left, right], move schema)
+}
+
+/// A join condition over the columns that it reads: the left ones first.
+pub fn join_filter(move e: PhysExpr, n_left: u64, both: col.Schema) -> JoinFilter {
+    let used = e.columns()
+    e.rewrite_up { mut x =>
+        if x.kind is .Column { index, name } {
+            let at: u64 = used.index_of(index) ?? 0
+            x.kind = .Column { index: at, name: name.clone() }
+        }
+    }
+    JoinFilter {
+        expr: e
+        columns: [if i < n_left { (.Left, i) } else { (.Right, i - n_left) } for i in used]
+        schema: col.Schema { fields: [both.fields[i].clone() for i in used] }
+    }
 }

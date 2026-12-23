@@ -1,0 +1,164 @@
+/// Logical expressions to physical ones: columns become positions, functions get their result field.
+///
+/// The logical plan has coerced all operands, so the type of each node follows from its children.
+namespace phys
+
+/// What lowering needs, and the scalar subqueries that it finds. Their plans go to the inputs of a
+/// `ScalarSubqueryExec`, in this order.
+pub struct Lowering {
+    pub cx: view PlanContext
+    pub subqueries: Vec<PhysicalPlan> = []
+}
+
+/// Lower one expression over rows with this schema.
+pub fn Lowering.expr(mut l: Lowering, e: expr.Expr, s: expr.DFSchema) -> PhysExpr fails { expr.SqlError } {
+    match e.kind {
+        .Alias(_) => l.expr(e.args[0], s)?
+        .Column(c) => PhysExpr.col(s.schema, s.index_of(c)?)
+        .Literal(v) => PhysExpr.lit(v.value.clone())
+        .Binary(op) => {
+            let a = l.expr(e.args[0], s)?
+            let b = l.expr(e.args[1], s)?
+            binary(move a, op, move b, l.cx.config.enable_ansi_mode)?
+        }
+        .Like { negated, case_insensitive, escape } => {
+            if escape.len() > 0 && escape != "\\" {
+                fail expr.SqlError.Execution("LIKE does not support escape_char other than the backslash (\\)")
+            }
+            l.over(e, .Like { negated, case_insensitive }, .Boolean, s)?
+        }
+        .SimilarTo { negated, escape } => {
+            if escape.len() > 0 { fail expr.SqlError.Execution("SIMILAR TO does not support escape_char yet") }
+            let a = l.expr(e.args[0], s)?
+            let b = l.expr(e.args[1], s)?
+            binary(move a, if negated { .RegexNotMatch } else { .RegexMatch }, move b, false)?
+        }
+        .Not => l.over(e, .Not, .Boolean, s)?
+        .IsNull | .IsUnknown => l.null_test(e, true, s)?
+        .IsNotNull | .IsNotUnknown => l.null_test(e, false, s)?
+        .IsTrue => PhysExpr.predicate(l.expr(e.args[0], s)?, .IsNotDistinctFrom, PhysExpr.bool(true))
+        .IsNotTrue => PhysExpr.predicate(l.expr(e.args[0], s)?, .IsDistinctFrom, PhysExpr.bool(true))
+        .IsFalse => PhysExpr.predicate(l.expr(e.args[0], s)?, .IsNotDistinctFrom, PhysExpr.bool(false))
+        .IsNotFalse => PhysExpr.predicate(l.expr(e.args[0], s)?, .IsDistinctFrom, PhysExpr.bool(false))
+        .Negative => {
+            let a = l.expr(e.args[0], s)?
+            let t = a.data_type.clone()
+            let nullable = a.nullable
+            PhysExpr { kind: .Negative, args: [a], data_type: t, nullable }
+        }
+        .Between { negated } => {
+            let v = l.expr(e.args[0], s)?
+            let low = l.expr(e.args[1], s)?
+            let high = l.expr(e.args[2], s)?
+            if negated {
+                PhysExpr.predicate(PhysExpr.predicate(v.clone(), .Lt, low), .Or, PhysExpr.predicate(v, .Gt, high))
+            } else {
+                PhysExpr.predicate(PhysExpr.predicate(v.clone(), .GtEq, low), .And, PhysExpr.predicate(v, .LtEq, high))
+            }
+        }
+        .Case { has_base, has_else } => {
+            let args = l.exprs(e.args, s)?
+            // The type of the first result that has one.
+            let first: u64 = if has_base { 1 } else { 0 }
+            let pairs: u64 = (args.len() - first) / 2
+            let t: col.DataType = .Null
+            let nullable = !has_else || args[args.len() - 1].nullable
+            for p in 0..pairs {
+                let r: view PhysExpr = args[first + 2 * p + 1]
+                if t is .Null { t = r.data_type.clone() }
+                if r.nullable { nullable = true }
+            }
+            if t is .Null && has_else { t = args[args.len() - 1].data_type.clone() }
+            PhysExpr { kind: .Case { has_base, has_else }, args, data_type: t, nullable }
+        }
+        .Cast(f) => {
+            let a = l.expr(e.args[0], s)?
+            let t: view col.Field = f.view()
+            if a.data_type == t.data_type { return a }
+            let nullable = a.nullable
+            PhysExpr { kind: .Cast, args: [a], data_type: t.data_type.clone(), nullable }
+        }
+        .TryCast(f) => {
+            let a = l.expr(e.args[0], s)?
+            let t: view col.Field = f.view()
+            if a.data_type == t.data_type { return a }
+            PhysExpr { kind: .TryCast, args: [a], data_type: t.data_type.clone(), nullable: true }
+        }
+        .InList { negated } => l.over(e, .InList { negated }, .Boolean, s)?
+        .ScalarFn(f) => {
+            let args = l.exprs(e.args, s)?
+            l.call(f, move args)?
+        }
+        .ScalarSubquery(q) => {
+            let plan = l.plan(q.view().plan)?
+            let t = plan.schema.fields[0].data_type.clone()
+            l.subqueries.push(plan)
+            PhysExpr { kind: .ScalarSubquery { index: l.subqueries.len() - 1 }, data_type: t, nullable: true }
+        }
+        .Placeholder { id, .. } =>
+            { fail expr.SqlError.Execution("Placeholder '$id' was not provided a value for execution.") }
+        .HigherOrderFn(_) | .Lambda { .. } | .LambdaVar { .. } => { fail expr.SqlError.NotImplemented("higher-order functions") }
+        _ => { fail expr.SqlError.NotImplemented("Physical plan does not support logical expression $e") }
+    }
+}
+
+/// Lower several.
+pub fn Lowering.exprs(mut l: Lowering, es: [expr.Expr], s: expr.DFSchema) -> Vec<PhysExpr> fails { expr.SqlError } {
+    let out: Vec<PhysExpr> = Vec.with_capacity(es.len())
+    for i in 0..es.len() { out.push(l.expr(es[i], s)?) }
+    out
+}
+
+/// A node over the lowered children, null when one of them is.
+priv fn Lowering.over(mut l: Lowering, e: expr.Expr, move kind: PhysKind, move t: col.DataType, s: expr.DFSchema) -> PhysExpr
+    fails { expr.SqlError } {
+    let args = l.exprs(e.args, s)?
+    let nullable = false
+    for a in args { if a.nullable { nullable = true } }
+    PhysExpr { kind, args, data_type: t, nullable }
+}
+
+priv fn Lowering.null_test(mut l: Lowering, e: expr.Expr, want_null: bool, s: expr.DFSchema) -> PhysExpr fails { expr.SqlError } {
+    let a = l.expr(e.args[0], s)?
+    PhysExpr { kind: if want_null { .IsNull } else { .IsNotNull }, args: [a], data_type: .Boolean, nullable: false }
+}
+
+/// `a op b` with the type that the operands give.
+pub fn binary(move a: PhysExpr, op: expr.Operator, move b: PhysExpr, fail_on_overflow: bool) -> PhysExpr fails { expr.SqlError } {
+    if op.is_comparison() || op.is_logic() { return PhysExpr.predicate(move a, op, move b) }
+    let t = func.binary_result_type(op, a.data_type, b.data_type)?
+    let nullable = a.nullable || b.nullable
+    PhysExpr { kind: .Binary { op, fail_on_overflow }, args: [a, b], data_type: t, nullable }
+}
+
+/// The field of an expression that is an argument.
+pub fn arg_field(e: PhysExpr) -> col.Field {
+    let name: str = match e.kind {
+        .Column { name: n, .. } => n.clone()
+        _ => ""
+    }
+    col.Field.new(name, e.data_type.clone(), e.nullable)
+}
+
+/// A scalar function call.
+pub fn Lowering.call(l: Lowering, f: expr.FuncRef, move args: Vec<PhysExpr>) -> PhysExpr fails { expr.SqlError } {
+    let d: view expr.ScalarDef = l.cx.registry.scalar_def(f)
+    let arg_fields: Vec<col.Field> = [arg_field(a) for a in args]
+    let scalars: Vec<Option<col.Scalar>> = []
+    for a in args { if a.as_literal() is .Some(v) { scalars.push(.Some(v.to_owned())) } else { scalars.push(.None) } }
+    let field: col.Field = if d.return_field is .Some(h) {
+        match h(expr.ReturnArgs { fields: arg_fields.clone(), scalars }) {
+            .Ok(r) => r.clone()
+            .Err(e) => { fail e.clone() }
+        }
+    } else if d.return_type is .Some(h) {
+        let types: Vec<col.DataType> = [a.data_type.clone() for a in args]
+        match h(types) {
+            .Ok(t) => col.Field.new(d.name, t.clone(), true)
+            .Err(e) => { fail e.clone() }
+        }
+    } else { fail expr.SqlError.Internal("${d.name} has no result type") }
+    let t = field.data_type.clone()
+    let nullable = field.nullable
+    PhysExpr { kind: .ScalarFn { func: f.clone(), code: FnCode { family: d.family, code: d.code }, field: Box.new(field), arg_fields }, args, data_type: t, nullable }
+}
