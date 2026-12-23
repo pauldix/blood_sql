@@ -32,9 +32,9 @@ The contract between `phys` and `exec`. Keep it current: ask before planning a n
 
 | Node | State |
 |---|---|
-| `Scan` of `Memory` and `Values`, `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with mode `Single`, `PlaceholderRow` | runs, tested |
-| `HashJoin` | runs; tested for all join types but the mark joins; `null_aware` untested |
-| `Aggregate` with other modes and with grouping sets, `Empty`, `Scan` of `Streaming`, `CoalescePartitions`, `SortPreservingMerge`, `Repartition`, `LocalLimit`, `OutputRequirement`, `Buffer`, `Cooperative`, `PartialSort`, `CrossJoin`, `NestedLoopJoin`, `SortMergeJoin`, `SymmetricHashJoin`, `PiecewiseMergeJoin`, `Union`, `Interleave`, `Unnest`, `RecursiveQuery`, `WorkTable`, `MaterializedCte`, `MaterializedCteScan`, `ScalarSubquery`, `AsyncFunc`, `Explain`, `WindowAgg`, `BoundedWindowAgg` | written, no test yet |
+| `Scan` of `Memory` and `Values`, `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with modes `Single`, `Partial` and `Final`, `PlaceholderRow`, `CrossJoin`, `Union`, `RecursiveQuery`, `WorkTable` | runs, tested |
+| `HashJoin`, `NestedLoopJoin`, `SortMergeJoin` | run; tested for all join types but mark joins; `null_aware` tested for `HashJoin` with one key |
+| `Aggregate` with grouping sets, `Empty`, `Scan` of `Streaming`, `CoalescePartitions`, `SortPreservingMerge`, `Repartition`, `LocalLimit`, `OutputRequirement`, `Buffer`, `Cooperative`, `PartialSort`, `SymmetricHashJoin`, `PiecewiseMergeJoin`, `Interleave`, `Unnest`, `MaterializedCte`, `MaterializedCteScan`, `ScalarSubquery`, `AsyncFunc`, `Explain`, `WindowAgg`, `BoundedWindowAgg` | written, no test yet |
 | `Scan` of `Function` | integers only, no test yet |
 | `Scan` of `Files`, `PartitionedTopK`, `AsOfJoin` | not implemented |
 | `DataSink`, `MemDelete`, `MemUpdate`, `Analyze` | the engine's |

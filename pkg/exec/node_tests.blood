@@ -1,0 +1,152 @@
+/// The plan nodes that `collect_tests.blood` does not cover.
+namespace exec
+
+test "union, cross join and nested loop join" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_nested()? } }
+
+/// Rows of `numbers` with `from <= v < to`.
+priv fn between(t: MemTable, from: i64, to: i64) -> phys.PhysicalPlan {
+    let v = phys.PhysExpr.col(t.schema, 1)
+    let low = phys.PhysExpr.predicate(v.clone(), .GtEq, int(from))
+    filtered(scan_of(t), phys.PhysExpr.predicate(low, .And, phys.PhysExpr.predicate(v, .Lt, int(to))))
+}
+
+/// Column `i` of the result, sorted, with -1 for null.
+priv fn sorted_values(b: col.Batch, i: u64) -> Vec<i64> {
+    let out: Vec<i64> = [x ?? -1 for x in values_of(b.columns[i])]
+    out.sort()
+    out
+}
+
+priv fn check_nested() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let t = numbers(1000, 40, 64)
+    let u = run_test(phys.PhysicalPlan.new(.Union, [between(t, 0, 5), between(t, 500, 503)], schema_of(["k", "v"], .Int64)), t)?
+    assert values_of(u.columns[1]) == [.Some(0), .Some(1), .Some(2), .Some(3), .Some(4), .Some(500), .Some(501), .Some(502)]
+    let names: Vec<str> = ["a", "b", "c", "d"]
+    let c = run_test(phys.PhysicalPlan.new(.CrossJoin, [between(t, 0, 100), between(t, 0, 200)], schema_of(names, .Int64)), t)?
+    assert c.len == 20000
+    // v < v2, for every join type, with and without matches.
+    let types: Vec<expr.JoinType> = [.Inner, .Left, .Right, .Full, .LeftSemi, .LeftAnti, .RightSemi, .RightAnti]
+    let sizes: Vec<u64> = [3, 4, 4, 5, 2, 1, 2, 1]
+    for i in 0..types.len() {
+        // Left 10, 11, 12; right 10, 11, 12: pairs (10, 11), (10, 12), (11, 12).
+        let e = phys.PhysExpr.predicate(phys.PhysExpr.col(schema_of(["v", "w"], .Int64), 0), .Lt, phys.PhysExpr.col(schema_of(["v", "w"], .Int64), 1))
+        let f = phys.JoinFilter { expr: e, columns: [(.Left, 1), (.Right, 1)], schema: schema_of(["v", "w"], .Int64) }
+        let out: Vec<str> = if i < 4 { names.clone() } else { ["k", "v"] }
+        let p = phys.PhysicalPlan.new(
+            .NestedLoopJoin { join_type: types[i], filter: .Some(f), projection: .None },
+            [between(t, 10, 13), between(t, 10, 13)], schema_of(out, .Int64),
+        )
+        assert run_test(p, t)?.len == sizes[i]
+    }
+}
+
+test "sort-merge join keeps the order of the streamed side" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_merge_join()? } }
+
+priv fn merge_join(l: view MemTable, t: expr.JoinType, names: [str]) -> phys.PhysicalPlan {
+    let key = phys.PhysExpr.col(l.schema, 0)
+    phys.PhysicalPlan.new(.SortMergeJoin(phys.SortMergeJoin {
+        on: [(key.clone(), key.clone())], join_type: t, options: [phys.SortOptions { descending: false, nulls_first: false }]
+    }), [sorted_by(between(l, 0, 60), 0, false, .None), sorted_by(between(l, 30, 200), 0, false, .None)], schema_of(names, .Int64))
+}
+
+priv fn check_merge_join() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let t = numbers(1000, 40, 64)
+    for jt in [expr.JoinType.Inner, .Left, .Right, .Full] {
+        let names: Vec<str> = ["k", "v", "k2", "v2"]
+        let m = run_test(merge_join(t, jt, names), t)?
+        let h = run_test(joined(between(t, 0, 60), between(t, 30, 200), jt, names), t)?
+        assert m.len == h.len
+        for i in 0..4 { assert sorted_values(m, i) == sorted_values(h, i) }
+        if jt is .Inner {
+            let k = sorted_values(m, 0)
+            assert [x ?? -1 for x in values_of(m.columns[0])] == k
+        }
+    }
+    for jt in [expr.JoinType.LeftSemi, .LeftAnti] {
+        let names: Vec<str> = ["k", "v"]
+        let m = run_test(merge_join(t, jt, names), t)?
+        let h = run_test(joined(between(t, 0, 60), between(t, 30, 200), jt, names), t)?
+        assert sorted_values(m, 1) == sorted_values(h, 1)
+    }
+}
+
+test "NOT IN joins follow the rules for nulls" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_not_in()? } }
+
+priv fn not_in(move outer: phys.PhysicalPlan, move inner: phys.PhysicalPlan, t: expr.JoinType) -> phys.PhysicalPlan {
+    let on: Vec<(phys.PhysExpr, phys.PhysExpr)> = [(phys.PhysExpr.col(outer.schema, 0), phys.PhysExpr.col(inner.schema, 0))]
+    let j = phys.HashJoin { on, join_type: t, mode: .CollectLeft, null_aware: true, null_aware_value_keys: 1 }
+    let fields = schema_of(["k", "v"], .Int64)
+    if t is .LeftMark { fields.fields.push(col.Field.new("mark", .Boolean, true)) }
+    phys.PhysicalPlan.new(.HashJoin(j), [outer, inner], fields)
+}
+
+priv fn check_not_in() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    // k is null at v = 9, 19, ..; otherwise k = v % 40.
+    let t = numbers(1000, 40, 64)
+    // Outer 0..12, inner 3..6: a null outer key is dropped, 3, 4 and 5 match.
+    let a = run_test(not_in(between(t, 0, 12), between(t, 3, 6), .LeftAnti), t)?
+    assert sorted_values(a, 1) == [0, 1, 2, 6, 7, 8, 10, 11]
+    // A null among the inner keys: nothing is known to be missing.
+    assert run_test(not_in(between(t, 0, 12), between(t, 8, 11), .LeftAnti), t)?.len == 0
+    // No inner rows: everything is missing, the null key too.
+    assert run_test(not_in(between(t, 0, 12), between(t, 5, 5), .LeftAnti), t)?.len == 12
+    // The same with the sides swapped.
+    let swapped: Vec<(i64, i64, u64)> = [(3, 6, 8), (8, 11, 0), (5, 5, 12)]
+    for (from, to, n) in swapped { assert run_test(not_in(between(t, from, to), between(t, 0, 12), .RightAnti), t)?.len == n }
+    // Marks: true for a match, null where a null is involved, else false.
+    let m = run_test(not_in(between(t, 0, 12), between(t, 3, 6), .LeftMark), t)?
+    assert m.len == 12
+    for i in 0..12 {
+        let mark: Option<bool> = match m.columns[2].value(i) {
+            .Bool(x) => .Some(x)
+            _ => .None
+        }
+        assert mark == (if i == 9 { .None } else { .Some(i >= 3 && i < 6) })
+    }
+}
+
+test "recursive queries, with and without duplicates" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_recursion()? } }
+
+priv fn check_recursion() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let t = numbers(10, 40, 64)
+    let s = schema_of(["n"], .Int64)
+    for distinct in [false, true] {
+        // 1, 2, .. 50 by adding one, or by going round 0..6 until nothing is new.
+        let one = phys.PhysicalPlan.new(.Scan(.Values { rows: [[int(1)]] }), [], s.clone())
+        let work = phys.PhysicalPlan.new(.WorkTable { name: "r" }, [], s.clone())
+        let n = phys.PhysExpr.col(s, 0)
+        let next = phys.binary(n.clone(), .Plus, int(1), false)?
+        let e = if distinct { phys.binary(next, .Modulo, int(7), false)? } else { next }
+        let limit: i64 = if distinct { 1000 } else { 50 }
+        let step = phys.PhysicalPlan.new(
+            .Projection { exprs: [phys.NamedExpr { expr: e, name: "n" }] },
+            [filtered(work, phys.PhysExpr.predicate(n, .Lt, int(limit)))], s.clone(),
+        )
+        let p = phys.PhysicalPlan.new(.RecursiveQuery { name: "r", distinct }, [one, step], s.clone())
+        let got = sorted_values(run_test(p, t)?, 0)
+        assert got == (if distinct { [i for i in 0..7i64] } else { [i for i in 1..51i64] })
+    }
+}
+
+test "partial and final aggregation agree with a single one" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_two_phases()? } }
+
+priv fn check_two_phases() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let t = numbers(200000, 90000, 5000)
+    let single = run_test(sorted_by(grouped(scan_of(t), registry), 0, false, .None), t)?
+    for apart in [false, true] {
+        let partial = grouped(scan_of(t), registry)
+        if partial.node is .Aggregate(a) {
+            partial.node = .Aggregate(phys.Aggregate { mode: .Partial, group: a.group.clone(), aggs: a.aggs.clone(), input_schema: t.schema.clone() })
+        }
+        let final = grouped(scan_of(t), registry)
+        if final.node is .Aggregate(a) {
+            final.node = .Aggregate(phys.Aggregate { mode: .Final, group: a.group.clone(), aggs: a.aggs.clone(), input_schema: t.schema.clone() })
+        }
+        // With a limit in between that drops nothing, the two run apart.
+        let s = partial.schema.clone()
+        final.inputs = [if apart { phys.PhysicalPlan.new(.GlobalLimit { skip: 0, fetch: .None }, [partial], s) } else { partial }]
+        let two = run_test(sorted_by(final, 0, false, .None), t)?
+        for i in 0..3 { assert values_of(two.columns[i]) == values_of(single.columns[i]) }
+    }
+}
