@@ -13,6 +13,9 @@ Blood repo, plus `blood guide <topic>`. Blood is new: do not guess syntax, check
   anything that needs several GB. Never kill processes you did not start.
 - Work in your own clone. Commit small and often, `git pull --rebase` then push to `main`.
   Never force-push. `main` must always pass `blood check`.
+- Several agents share one scratchpad directory. Keep scratch files in a subdirectory named after your clone
+  (`scratchpad/<clone>/`), never source a script from outside it, and use `git -C ~/blood_sql_wt/<clone>` with
+  explicit paths in `git add`, so that a wrong working directory cannot commit someone else's work.
 - Stay in the packages you were given. If you need a change elsewhere, make it small and say so in the commit.
 
 ## Speed of work
