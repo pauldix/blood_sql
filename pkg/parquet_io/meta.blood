@@ -1,0 +1,670 @@
+/// Footer metadata: the file schema, row groups and column chunks.
+namespace parquet_io
+
+/// How values are stored on disk.
+@derive(Copy, Eq, Show)
+pub enum PhysicalType { Boolean, Int32, Int64, Int96, Float, Double, ByteArray, FixedLenByteArray }
+
+/// How often a schema node occurs under its parent.
+@derive(Copy, Eq, Show)
+pub enum Repetition { Required, Optional, Repeated }
+
+/// The unit of a time or timestamp.
+@derive(Copy, Eq, Show)
+pub enum Unit { Millis, Micros, Nanos }
+
+/// What values mean. Legacy converted types are folded into the same cases.
+@derive(Copy, Eq, Show)
+pub enum LogicalType {
+    None
+    String
+    Map
+    MapKeyValue
+    List
+    Enum
+    Decimal { precision: u32, scale: i32 }
+    Date
+    Time { unit: Unit, utc: bool }
+    Timestamp { unit: Unit, utc: bool }
+    Integer { bits: u32, signed: bool }
+    Null
+    Json
+    Bson
+    Uuid
+    Float16
+    Interval
+    Variant
+    Geometry
+    Geography
+}
+
+/// Page and chunk compression.
+@derive(Copy, Eq, Show)
+pub enum Codec { Uncompressed, Snappy, Gzip, Lzo, Brotli, Lz4, Zstd, Lz4Raw }
+
+/// How the values of a page are encoded.
+@derive(Copy, Eq, Show)
+pub enum Encoding {
+    Plain
+    PlainDictionary
+    Rle
+    BitPacked
+    DeltaBinaryPacked
+    DeltaLengthByteArray
+    DeltaByteArray
+    RleDictionary
+    ByteStreamSplit
+}
+
+/// One node of the schema tree, in depth-first order.
+pub struct SchemaElement {
+    pub name: str
+    pub repetition: Repetition = .Required
+    /// `.None` for a group.
+    pub physical: Option<PhysicalType> = .None
+    /// Width of a `FixedLenByteArray`.
+    pub type_length: u64 = 0
+    pub num_children: u64 = 0
+    pub logical: LogicalType = .None
+    pub field_id: Option<i32> = .None
+}
+
+/// Statistics of a column chunk or page. `min` and `max` point into the bytes they were parsed from.
+@derive(Copy)
+pub struct Statistics {
+    pub null_count: Option<u64> = .None
+    pub distinct_count: Option<u64> = .None
+    pub min: Option<Span> = .None
+    pub max: Option<Span> = .None
+    pub min_exact: bool = true
+    pub max_exact: bool = true
+    /// Only the deprecated `min`/`max` fields were present; their sort order is signed.
+    pub deprecated: bool = false
+}
+
+/// One column chunk of a row group.
+@derive(Copy)
+pub struct ColumnChunkMeta {
+    pub physical: PhysicalType = .Boolean
+    pub codec: Codec = .Uncompressed
+    /// Bit `1 << code` is set for each encoding used.
+    pub encodings: u32 = 0
+    /// The file's `encoding_stats` say that every data page is dictionary encoded.
+    pub all_pages_dictionary: bool = false
+    pub num_values: u64 = 0
+    pub total_uncompressed_size: u64 = 0
+    pub total_compressed_size: u64 = 0
+    pub data_page_offset: u64 = 0
+    pub dictionary_page_offset: Option<u64> = .None
+    pub stats: Statistics = Statistics {}
+    /// Statistics were present, possibly without any field.
+    pub has_stats: bool = false
+    pub bloom_filter: Option<Span> = .None
+    pub offset_index: Option<Span> = .None
+    pub column_index: Option<Span> = .None
+    priv has_meta: bool = false
+    /// The chunk is encrypted, or lives in another file. Reading it fails.
+    pub external: bool = false
+}
+
+/// A column a row group is sorted by.
+@derive(Copy, Eq, Show)
+pub struct SortingColumn {
+    pub column: u64
+    pub descending: bool = false
+    pub nulls_first: bool = false
+}
+
+/// One row group.
+pub struct RowGroupMeta {
+    pub num_rows: u64 = 0
+    pub total_byte_size: u64 = 0
+    pub total_compressed_size: Option<u64> = .None
+    /// One entry for each leaf column, in schema order.
+    pub columns: Vec<ColumnChunkMeta>
+    pub sorting: Vec<SortingColumn>
+}
+
+/// A key and its value from the footer.
+pub struct KeyValue {
+    pub key: str
+    pub value: Option<str> = .None
+}
+
+/// Everything in the footer. It owns its data, so it can be cached apart from the file.
+pub struct FileMeta {
+    pub version: i32 = 1
+    pub num_rows: u64 = 0
+    pub schema: Vec<SchemaElement>
+    pub row_groups: Vec<RowGroupMeta>
+    pub key_values: Vec<KeyValue>
+    pub created_by: Option<str> = .None
+    /// The footer defines the order of min and max for each leaf column.
+    pub column_orders: bool = false
+    /// The footer's Thrift bytes. Statistics spans point here.
+    pub footer: Vec<u8>
+}
+
+/// The bytes of a statistics value.
+pub fn FileMeta.bytes(m: FileMeta, s: Span) -> [u8] { m.footer.view_of()[s.at..s.at + s.len] }
+
+/// The value of a footer key.
+pub fn FileMeta.key_value(m: FileMeta, key: str) -> Option<view str> {
+    for kv in m.key_values {
+        if kv.key == key {
+            return match kv.value {
+                .Some(v) => .Some(v),
+                .None => .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn physical_of(code: i64) -> PhysicalType fails { Error } {
+    match code {
+        0 => .Boolean,
+        1 => .Int32,
+        2 => .Int64,
+        3 => .Int96,
+        4 => .Float,
+        5 => .Double,
+        6 => .ByteArray,
+        7 => .FixedLenByteArray,
+        _ => fail .Malformed("physical type"),
+    }
+}
+
+/// The Thrift code of a physical type.
+fn physical_code(t: PhysicalType) -> i32 {
+    match t {
+        .Boolean => 0,
+        .Int32 => 1,
+        .Int64 => 2,
+        .Int96 => 3,
+        .Float => 4,
+        .Double => 5,
+        .ByteArray => 6,
+        .FixedLenByteArray => 7,
+    }
+}
+
+priv fn codec_of(code: i64) -> Codec fails { Error } {
+    match code {
+        0 => .Uncompressed,
+        1 => .Snappy,
+        2 => .Gzip,
+        3 => .Lzo,
+        4 => .Brotli,
+        5 => .Lz4,
+        6 => .Zstd,
+        7 => .Lz4Raw,
+        _ => fail .Malformed("compression codec"),
+    }
+}
+
+fn codec_code(c: Codec) -> i32 {
+    match c {
+        .Uncompressed => 0,
+        .Snappy => 1,
+        .Gzip => 2,
+        .Lzo => 3,
+        .Brotli => 4,
+        .Lz4 => 5,
+        .Zstd => 6,
+        .Lz4Raw => 7,
+    }
+}
+
+fn encoding_of(code: i64) -> Encoding fails { Error } {
+    match code {
+        0 => .Plain,
+        2 => .PlainDictionary,
+        3 => .Rle,
+        4 => .BitPacked,
+        5 => .DeltaBinaryPacked,
+        6 => .DeltaLengthByteArray,
+        7 => .DeltaByteArray,
+        8 => .RleDictionary,
+        9 => .ByteStreamSplit,
+        _ => fail .Malformed("encoding"),
+    }
+}
+
+fn encoding_code(e: Encoding) -> i32 {
+    match e {
+        .Plain => 0,
+        .PlainDictionary => 2,
+        .Rle => 3,
+        .BitPacked => 4,
+        .DeltaBinaryPacked => 5,
+        .DeltaLengthByteArray => 6,
+        .DeltaByteArray => 7,
+        .RleDictionary => 8,
+        .ByteStreamSplit => 9,
+    }
+}
+
+/// Reads the footer of a whole Parquet file.
+pub fn read_metadata(file: [u8]) -> FileMeta fails { Error } {
+    let n: u64 = file.len()
+    if n < 12 { fail .Truncated("file is smaller than 12 bytes") }
+    let magic: u32 = std.bytes.load_u32_le(file, n - 4)
+    if magic == 0x4552_4150 { fail .Unsupported("encrypted footer") }
+    if magic != 0x3152_4150 { fail .Malformed("missing PAR1 magic at the end") }
+    let len: u64 = std.bytes.load_u32_le(file, n - 8).to_u64()
+    if len > n - 8 { fail .Truncated("footer length is larger than the file") }
+    if len > MAX_FOOTER { fail .TooLarge("footer") }
+    parse_metadata(file[n - 8 - len..n - 8])?
+}
+
+/// Reads footer Thrift bytes.
+pub fn parse_metadata(footer: [u8]) -> FileMeta fails { Error } {
+    let c: Cur = Cur.new(footer, 0)
+    let m: FileMeta = FileMeta {
+        schema: Vec.new(),
+        row_groups: Vec.new(),
+        key_values: Vec.new(),
+        footer: Vec.new(),
+    }
+    let last: i32 = 0
+    let seen_schema: bool = false
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { break }
+        if f.id == 1 && f.kind == T_I32 {
+            m.version = c.int()?.to_i32()
+        } else if f.id == 2 && f.kind == T_LIST {
+            let n: u64 = c.list_of(T_STRUCT)?
+            m.schema.reserve(n)
+            for _ in 0..n { m.schema.push(read_schema_element(mut c)?) }
+            seen_schema = true
+        } else if f.id == 3 && f.kind == T_I64 {
+            m.num_rows = c.count()?
+        } else if f.id == 4 && f.kind == T_LIST {
+            let n: u64 = c.list_of(T_STRUCT)?
+            for _ in 0..n { m.row_groups.push(read_row_group(mut c)?) }
+        } else if f.id == 5 && f.kind == T_LIST {
+            m.key_values = read_key_values(mut c)?
+        } else if f.id == 6 && f.kind == T_BINARY {
+            m.created_by = .Some(c.str()?)
+        } else if f.id == 7 && f.kind == T_LIST {
+            m.column_orders = true
+            let (k, n): (u8, u64) = c.list()?
+            for _ in 0..n { c.skip(k)? }
+        } else if f.id == 8 {
+            // A plaintext footer with encrypted columns: the metadata reads, the columns may not.
+            c.skip(f.kind)?
+        } else {
+            c.skip(f.kind)?
+        }
+    }
+    if !seen_schema || m.schema.len() == 0 { fail .Malformed("footer has no schema") }
+    m.footer = footer.to_vec()
+    m
+}
+
+priv fn read_key_values(mut c: Cur) -> Vec<KeyValue> fails { Error } {
+    let n: u64 = c.list_of(T_STRUCT)?
+    let out: Vec<KeyValue> = Vec.new()
+    for _ in 0..n {
+        let last: i32 = 0
+        let kv: KeyValue = KeyValue { key: "" }
+        loop {
+            let f: FieldHead = c.field(mut last)?
+            if f.kind == T_STOP { break }
+            if f.id == 1 && f.kind == T_BINARY { kv.key = c.str()? }
+            else if f.id == 2 && f.kind == T_BINARY { kv.value = .Some(c.str()?) }
+            else { c.skip(f.kind)? }
+        }
+        out.push(move kv)
+    }
+    out
+}
+
+priv fn read_schema_element(mut c: Cur) -> SchemaElement fails { Error } {
+    let e: SchemaElement = SchemaElement { name: "" }
+    let last: i32 = 0
+    let converted: Option<i64> = .None
+    let scale: i64 = 0
+    let precision: i64 = 0
+    let has_logical: bool = false
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { break }
+        if f.id == 1 && f.kind == T_I32 { e.physical = .Some(physical_of(c.int()?)?) }
+        else if f.id == 2 && f.kind == T_I32 { e.type_length = c.count()? }
+        else if f.id == 3 && f.kind == T_I32 {
+            e.repetition = match c.int()? {
+                0 => .Required,
+                1 => .Optional,
+                2 => .Repeated,
+                _ => fail .Malformed("repetition type"),
+            }
+        }
+        else if f.id == 4 && f.kind == T_BINARY { e.name = c.str()? }
+        else if f.id == 5 && f.kind == T_I32 { e.num_children = c.count()? }
+        else if f.id == 6 && f.kind == T_I32 { converted = .Some(c.int()?) }
+        else if f.id == 7 && f.kind == T_I32 { scale = c.int()? }
+        else if f.id == 8 && f.kind == T_I32 { precision = c.int()? }
+        else if f.id == 9 && f.kind == T_I32 { e.field_id = .Some(c.int()?.to_i32()) }
+        else if f.id == 10 && f.kind == T_STRUCT {
+            let l: LogicalType = read_logical(mut c)?
+            has_logical = l != .None
+            e.logical = l
+        }
+        else { c.skip(f.kind)? }
+    }
+    if !has_logical && converted is .Some(code) { e.logical = converted_type(code, precision, scale)? }
+    if e.logical is .Decimal { precision: p, scale: s } {
+        if p == 0 || p > 76 || s > p.to_i32() || s < -76 {
+            // Files in the wild carry broken decimal annotations on other types; keep the raw values.
+            e.logical = .None
+        }
+    }
+    // A group may claim zero children (an empty struct); a leaf always has a physical type.
+    if e.physical is .Some(_) && e.num_children > 0 { fail .Malformed("schema leaf with children") }
+    e
+}
+
+priv fn decimal_type(precision: i64, scale: i64) -> LogicalType {
+    let p: u32 = std.num.clamp(precision, 0, 1000).to_u32()
+    .Decimal { precision: p, scale: std.num.clamp(scale, -1000, 1000).to_i32() }
+}
+
+priv fn converted_type(code: i64, precision: i64, scale: i64) -> LogicalType fails { Error } {
+    match code {
+        0 => .String,
+        1 => .Map,
+        2 => .MapKeyValue,
+        3 => .List,
+        4 => .Enum,
+        5 => decimal_type(precision, scale),
+        6 => .Date,
+        7 => .Time { unit: .Millis, utc: true },
+        8 => .Time { unit: .Micros, utc: true },
+        9 => .Timestamp { unit: .Millis, utc: true },
+        10 => .Timestamp { unit: .Micros, utc: true },
+        11 => .Integer { bits: 8, signed: false },
+        12 => .Integer { bits: 16, signed: false },
+        13 => .Integer { bits: 32, signed: false },
+        14 => .Integer { bits: 64, signed: false },
+        15 => .Integer { bits: 8, signed: true },
+        16 => .Integer { bits: 16, signed: true },
+        17 => .Integer { bits: 32, signed: true },
+        18 => .Integer { bits: 64, signed: true },
+        19 => .Json,
+        20 => .Bson,
+        21 => .Interval,
+        _ => fail .Malformed("converted type"),
+    }
+}
+
+priv fn read_unit(mut c: Cur) -> Unit fails { Error } {
+    let last: i32 = 0
+    let u: Unit = .Millis
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { return u }
+        u = match f.id {
+            1 => .Millis,
+            2 => .Micros,
+            3 => .Nanos,
+            _ => fail .Malformed("time unit"),
+        }
+        c.skip(f.kind)?
+    }
+}
+
+/// Time and timestamp: `1: isAdjustedToUTC, 2: unit`.
+priv fn read_time(mut c: Cur) -> (Unit, bool) fails { Error } {
+    let last: i32 = 0
+    let unit: Unit = .Millis
+    let utc: bool = false
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { return (unit, utc) }
+        if f.id == 1 { utc = f.kind == T_TRUE }
+        if f.id == 2 && f.kind == T_STRUCT { unit = read_unit(mut c)? } else { c.skip(f.kind)? }
+    }
+}
+
+/// Integer and decimal: two small numbers or flags.
+priv fn read_pair(mut c: Cur) -> (i64, i64) fails { Error } {
+    let last: i32 = 0
+    let a: i64 = 0
+    let b: i64 = 0
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { return (a, b) }
+        let v: i64 = if f.kind == T_BYTE { c.u8()?.to_i64() }
+            else if f.kind == T_TRUE { 1 }
+            else if f.kind == T_FALSE { 0 }
+            else if f.kind == T_I32 { c.int()? }
+            else {
+                c.skip(f.kind)?
+                0
+            }
+        if f.id == 1 { a = v }
+        if f.id == 2 { b = v }
+    }
+}
+
+priv fn read_logical(mut c: Cur) -> LogicalType fails { Error } {
+    let last: i32 = 0
+    let t: LogicalType = .None
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { return t }
+        if f.kind != T_STRUCT {
+            c.skip(f.kind)?
+            continue
+        }
+        if f.id == 5 {
+            let (s, p): (i64, i64) = read_pair(mut c)?
+            t = decimal_type(p, s)
+        } else if f.id == 7 {
+            let (unit, utc): (Unit, bool) = read_time(mut c)?
+            t = .Time { unit, utc }
+        } else if f.id == 8 {
+            let (unit, utc): (Unit, bool) = read_time(mut c)?
+            t = .Timestamp { unit, utc }
+        } else if f.id == 10 {
+            let (bits, signed): (i64, i64) = read_pair(mut c)?
+            if bits != 8 && bits != 16 && bits != 32 && bits != 64 { fail .Malformed("integer bit width") }
+            t = .Integer { bits: bits.to_u32(), signed: signed == 1 }
+        } else {
+            t = match f.id {
+                1 => .String,
+                2 => .Map,
+                3 => .List,
+                4 => .Enum,
+                6 => .Date,
+                11 => .Null,
+                12 => .Json,
+                13 => .Bson,
+                14 => .Uuid,
+                15 => .Float16,
+                16 => .Variant,
+                17 => .Geometry,
+                18 => .Geography,
+                // A newer logical type: fall back to the physical type.
+                _ => .None,
+            }
+            c.skip(f.kind)?
+        }
+    }
+}
+
+priv fn read_row_group(mut c: Cur) -> RowGroupMeta fails { Error } {
+    let g: RowGroupMeta = RowGroupMeta { columns: Vec.new(), sorting: Vec.new() }
+    let last: i32 = 0
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { return g }
+        if f.id == 1 && f.kind == T_LIST {
+            let n: u64 = c.list_of(T_STRUCT)?
+            for _ in 0..n { g.columns.push(read_column_chunk(mut c)?) }
+        } else if f.id == 2 && f.kind == T_I64 {
+            // Some writers store junk here, so a negative size is not an error.
+            g.total_byte_size = std.num.max(c.int()?, 0).to_u64()
+        } else if f.id == 3 && f.kind == T_I64 {
+            g.num_rows = c.count()?
+        } else if f.id == 4 && f.kind == T_LIST {
+            let n: u64 = c.list_of(T_STRUCT)?
+            for _ in 0..n { g.sorting.push(read_sorting(mut c)?) }
+        } else if f.id == 6 && f.kind == T_I64 {
+            g.total_compressed_size = .Some(std.num.max(c.int()?, 0).to_u64())
+        } else {
+            c.skip(f.kind)?
+        }
+    }
+}
+
+priv fn read_sorting(mut c: Cur) -> SortingColumn fails { Error } {
+    let s: SortingColumn = SortingColumn { column: 0 }
+    let last: i32 = 0
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { return s }
+        if f.id == 1 && f.kind == T_I32 { s.column = c.count()? }
+        else if f.id == 2 { s.descending = f.kind == T_TRUE }
+        else if f.id == 3 { s.nulls_first = f.kind == T_TRUE }
+        else { c.skip(f.kind)? }
+    }
+}
+
+/// An optional `(offset, length)` pair where either part may be missing.
+priv fn range_of(offset: Option<u64>, length: Option<u64>) -> Option<Span> {
+    match offset {
+        .Some(at) => .Some(Span { at, len: length ?? 0 }),
+        .None => .None,
+    }
+}
+
+priv fn read_column_chunk(mut c: Cur) -> ColumnChunkMeta fails { Error } {
+    let m: ColumnChunkMeta = ColumnChunkMeta {}
+    let last: i32 = 0
+    let oi_at: Option<u64> = .None
+    let oi_len: Option<u64> = .None
+    let ci_at: Option<u64> = .None
+    let ci_len: Option<u64> = .None
+    let external: bool = false
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { break }
+        if f.id == 1 && f.kind == T_BINARY {
+            external = c.span()?.len > 0
+        } else if f.id == 3 && f.kind == T_STRUCT {
+            read_column_meta(mut c, mut m)?
+        } else if f.id == 4 && f.kind == T_I64 { oi_at = .Some(c.count()?) }
+        else if f.id == 5 && f.kind == T_I32 { oi_len = .Some(c.count()?) }
+        else if f.id == 6 && f.kind == T_I64 { ci_at = .Some(c.count()?) }
+        else if f.id == 7 && f.kind == T_I32 { ci_len = .Some(c.count()?) }
+        else if f.id == 8 {
+            external = true
+            c.skip(f.kind)?
+        } else { c.skip(f.kind)? }
+    }
+    m.offset_index = range_of(oi_at, oi_len)
+    m.column_index = range_of(ci_at, ci_len)
+    m.external = external
+    if !m.has_meta && !external { fail .Malformed("column chunk without metadata") }
+    m
+}
+
+priv fn read_column_meta(mut c: Cur, mut m: ColumnChunkMeta) fails { Error } {
+    let last: i32 = 0
+    let bloom_at: Option<u64> = .None
+    let bloom_len: Option<u64> = .None
+    m.has_meta = true
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { break }
+        if f.id == 1 && f.kind == T_I32 { m.physical = physical_of(c.int()?)? }
+        else if f.id == 2 && f.kind == T_LIST {
+            let n: u64 = c.list_of(T_I32)?
+            for _ in 0..n {
+                let e: i64 = c.int()?
+                // An unknown encoding matters only if a page uses it.
+                if e >= 0 && e < 32 { m.encodings |= 1u32 << e.to_u32() }
+            }
+        }
+        else if f.id == 4 && f.kind == T_I32 { m.codec = codec_of(c.int()?)? }
+        else if f.id == 5 && f.kind == T_I64 { m.num_values = c.count()? }
+        else if f.id == 6 && f.kind == T_I64 { m.total_uncompressed_size = c.count()? }
+        else if f.id == 7 && f.kind == T_I64 { m.total_compressed_size = c.count()? }
+        else if f.id == 9 && f.kind == T_I64 { m.data_page_offset = c.count()? }
+        else if f.id == 11 && f.kind == T_I64 { m.dictionary_page_offset = .Some(c.count()?) }
+        else if f.id == 12 && f.kind == T_STRUCT {
+            m.stats = read_statistics(mut c)?
+            m.has_stats = true
+        }
+        else if f.id == 13 && f.kind == T_LIST { m.all_pages_dictionary = read_encoding_stats(mut c)? }
+        else if f.id == 14 && f.kind == T_I64 { bloom_at = .Some(c.count()?) }
+        else if f.id == 15 && f.kind == T_I32 { bloom_len = .Some(c.count()?) }
+        else { c.skip(f.kind)? }
+    }
+    m.bloom_filter = range_of(bloom_at, bloom_len)
+}
+
+/// True if there is a data page and every data page is dictionary encoded.
+priv fn read_encoding_stats(mut c: Cur) -> bool fails { Error } {
+    let n: u64 = c.list_of(T_STRUCT)?
+    let data_pages: u64 = 0
+    let other: u64 = 0
+    for _ in 0..n {
+        let last: i32 = 0
+        let page: i64 = 0
+        let enc: i64 = 0
+        let count: i64 = 0
+        loop {
+            let f: FieldHead = c.field(mut last)?
+            if f.kind == T_STOP { break }
+            if f.kind != T_I32 {
+                c.skip(f.kind)?
+                continue
+            }
+            let v: i64 = c.int()?
+            if f.id == 1 { page = v } else if f.id == 2 { enc = v } else if f.id == 3 { count = v }
+        }
+        if (page == 0 || page == 3) && count > 0 {
+            data_pages += 1
+            if enc != 2 && enc != 8 { other += 1 }
+        }
+    }
+    data_pages > 0 && other == 0
+}
+
+fn read_statistics(mut c: Cur) -> Statistics fails { Error } {
+    let s: Statistics = Statistics {}
+    let old_min: Option<Span> = .None
+    let old_max: Option<Span> = .None
+    let last: i32 = 0
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { break }
+        if f.id == 1 && f.kind == T_BINARY { old_max = .Some(c.span()?) }
+        else if f.id == 2 && f.kind == T_BINARY { old_min = .Some(c.span()?) }
+        else if f.id == 3 && f.kind == T_I64 {
+            // Negative counts have been seen in the wild and mean "unknown".
+            let v: i64 = c.int()?
+            if v >= 0 { s.null_count = .Some(v.to_u64()) }
+        }
+        else if f.id == 4 && f.kind == T_I64 {
+            let v: i64 = c.int()?
+            if v >= 0 { s.distinct_count = .Some(v.to_u64()) }
+        }
+        else if f.id == 5 && f.kind == T_BINARY { s.max = .Some(c.span()?) }
+        else if f.id == 6 && f.kind == T_BINARY { s.min = .Some(c.span()?) }
+        else if f.id == 7 { s.max_exact = f.kind == T_TRUE }
+        else if f.id == 8 { s.min_exact = f.kind == T_TRUE }
+        else { c.skip(f.kind)? }
+    }
+    if s.min.is_none() && s.max.is_none() && (old_min.is_some() || old_max.is_some()) {
+        s.min = old_min
+        s.max = old_max
+        s.deprecated = true
+    }
+    s
+}

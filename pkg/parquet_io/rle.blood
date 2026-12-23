@@ -1,0 +1,191 @@
+/// The hybrid of run-length and bit-packed runs that levels, dictionary indexes and booleans use.
+namespace parquet_io
+
+/// A position in one hybrid stream. The bytes are passed to each call, because they may sit in a page
+/// buffer that the caller owns.
+@derive(Copy)
+struct Rle {
+    /// Next run header, and the end of the stream.
+    at: u64 = 0
+    end: u64 = 0
+    /// Bits in each value, 0 to 32.
+    bw: u64 = 0
+    /// Values left in the current run.
+    left: u64 = 0
+    packed: bool = false
+    /// The repeated value of a run-length run.
+    value: u32 = 0
+    /// Where the current bit-packed run starts, and the next value in it.
+    run_at: u64 = 0
+    run_pos: u64 = 0
+}
+
+fn Rle.new(at: u64, end: u64, bw: u64) -> Rle { Rle { at, end, bw } }
+
+/// Reads run headers until the current run has values.
+@inline
+fn Rle.need_run(mut r: Rle, d: [u8]) fails { Error } {
+    if r.left == 0 { next_run(mut r, d)? }
+}
+
+@overflow(wrap)
+priv fn next_run(mut r: Rle, d: [u8]) fails { Error } {
+    while r.left == 0 {
+        let c: Cur = Cur.new(d[0..r.end], r.at)
+        let h: u64 = c.uvarint()?
+        r.at = c.pos
+        if (h & 1) == 0 {
+            let bytes: u64 = (r.bw + 7) / 8
+            if bytes > r.end - r.at { fail .Truncated("run-length value") }
+            let v: u64 = 0
+            for k in 0..bytes { v |= d[r.at + k].to_u64() << (k * 8) }
+            if r.bw < 32 && (v >> r.bw) != 0 { fail .Malformed("run-length value is too wide") }
+            r.at += bytes
+            r.packed = false
+            r.value = v.to_u32()
+            r.left = h >> 1
+        } else {
+            let groups: u64 = h >> 1
+            if groups > MAX_PAGE_VALUES { fail .Malformed("bit-packed run length") }
+            let avail: u64 = r.end - r.at
+            let bytes: u64 = std.num.min(groups * r.bw, avail)
+            // Some writers cut the padding off the last run.
+            let n: u64 = if bytes == groups * r.bw { groups * 8 } else { bytes * 8 / r.bw }
+            if n == 0 { fail .Truncated("bit-packed run") }
+            r.packed = true
+            r.run_at = r.at
+            r.run_pos = 0
+            r.at += bytes
+            r.left = n
+        }
+    }
+}
+
+/// Reads `dst.len()` values.
+@overflow(wrap)
+fn Rle.read(mut r: Rle, d: [u8], mut dst: [u32]) fails { Error } {
+    let i: u64 = 0
+    let n: u64 = dst.len()
+    while i < n {
+        r.need_run(d)?
+        let k: u64 = std.num.min(n - i, r.left)
+        if r.packed {
+            unpack_u32(d[r.run_at..r.at], r.bw, r.run_pos, mut dst[i..i + k])
+            r.run_pos += k
+        } else {
+            std.slice.fill(mut dst[i..i + k], r.value)
+        }
+        r.left -= k
+        i += k
+    }
+}
+
+@overflow(wrap)
+fn Rle.skip(mut r: Rle, d: [u8], count: u64) fails { Error } {
+    let n: u64 = count
+    while n > 0 {
+        r.need_run(d)?
+        let k: u64 = std.num.min(n, r.left)
+        r.run_pos += k
+        r.left -= k
+        n -= k
+    }
+}
+
+/// Reads `n` one-bit values into `words` from bit `at`, where the bits must still be 0.
+/// Returns how many were 1.
+@overflow(wrap)
+fn Rle.read_bits(mut r: Rle, d: [u8], mut words: [u64], at: u64, n: u64) -> u64 fails { Error } {
+    let i: u64 = 0
+    let ones: u64 = 0
+    while i < n {
+        r.need_run(d)?
+        let k: u64 = std.num.min(n - i, r.left)
+        if r.packed {
+            ones += or_bits(mut words, at + i, d[r.run_at..r.at], r.run_pos, k)
+            r.run_pos += k
+        } else if r.value != 0 {
+            set_bits(mut words, at + i, k)
+            ones += k
+        }
+        r.left -= k
+        i += k
+    }
+    ones
+}
+
+/// Sets bits `at..at + n`.
+@overflow(wrap)
+fn set_bits(mut words: [u64], at: u64, n: u64) {
+    if n == 0 { return }
+    let end: u64 = at + n
+    let w0: u64 = at >> 6
+    let w1: u64 = (end - 1) >> 6
+    let first: u64 = std.u64.MAX << (at & 63)
+    let last: u64 = std.u64.MAX >> ((64 - (end & 63)) & 63)
+    if w0 == w1 {
+        words[w0] |= first & last
+        return
+    }
+    words[w0] |= first
+    for w in w0 + 1..w1 { words[w] = std.u64.MAX }
+    words[w1] |= last
+}
+
+/// 64 bits of `src` from bit `bit`; bits past the end are 0.
+@inline
+@overflow(wrap)
+fn load_bits(src: [u8], bit: u64) -> u64 {
+    let at: u64 = bit >> 3
+    let off: u64 = bit & 7
+    if at + 9 <= src.len() {
+        let lo: u64 = std.bytes.load_u64_le(src, at) >> off
+        if off == 0 { lo } else { lo | (src[at + 8].to_u64() << (64 - off)) }
+    } else {
+        let lo: u64 = load_tail(src, at) >> off
+        if off != 0 && at + 8 < src.len() { lo | (src[at + 8].to_u64() << (64 - off)) } else { lo }
+    }
+}
+
+/// Copies `n` bits of `src` from bit `from` to bit `at` of `words`, where they must be 0. Returns the
+/// number of ones.
+@overflow(wrap)
+fn or_bits(mut words: [u64], at: u64, src: [u8], from: u64, n: u64) -> u64 {
+    let i: u64 = 0
+    let ones: u64 = 0
+    while i < n {
+        let to: u64 = at + i
+        let off: u64 = to & 63
+        let k: u64 = std.num.min(64 - off, n - i)
+        let v: u64 = load_bits(src, from + i) & low_mask(k)
+        words[to >> 6] |= v << off
+        ones += v.popcount()
+        i += k
+    }
+    ones
+}
+
+/// Rewrites levels in the deprecated BIT_PACKED encoding (most significant bit first, no header) as one
+/// hybrid run, so that only one decoder is needed.
+@overflow(wrap)
+fn legacy_levels_to_hybrid(src: [u8], bw: u64, n: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let bytes: u64 = (n * bw + 7) / 8
+    if bytes > src.len() { fail .Truncated("bit-packed levels") }
+    out.clear()
+    let groups: u64 = (n + 7) / 8
+    push_uvarint(mut out, (groups << 1) | 1)
+    let base: u64 = out.len()
+    out.reserve(groups * bw)
+    for _ in 0..groups * bw { out.push(0) }
+    for i in 0..n {
+        for b in 0..bw {
+            let from: u64 = i * bw + b
+            if (src[from >> 3] >> (7 - (from & 7)).to_u8()) & 1 == 1 {
+                // Bit `b` counted from the top of the value is bit `bw - 1 - b`.
+                let to: u64 = i * bw + (bw - 1 - b)
+                out[base + (to >> 3)] |= 1u8 << (to & 7).to_u8()
+            }
+        }
+    }
+    bytes
+}

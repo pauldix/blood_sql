@@ -1,0 +1,275 @@
+/// Thrift compact protocol: a bounds-checked cursor for reading and a small writer.
+/// Adapted in part from Blood's `pkg/parquet` (MIT licence, see NOTICE).
+namespace parquet_io
+
+priv const T_STOP: u8 = 0
+priv const T_TRUE: u8 = 1
+priv const T_FALSE: u8 = 2
+priv const T_BYTE: u8 = 3
+priv const T_I16: u8 = 4
+priv const T_I32: u8 = 5
+priv const T_I64: u8 = 6
+priv const T_DOUBLE: u8 = 7
+priv const T_BINARY: u8 = 8
+priv const T_LIST: u8 = 9
+priv const T_SET: u8 = 10
+priv const T_MAP: u8 = 11
+priv const T_STRUCT: u8 = 12
+priv const T_UUID: u8 = 13
+
+/// A byte range inside the buffer that was parsed.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub at: u64 = 0
+    pub len: u64 = 0
+}
+
+/// A read position in Thrift compact bytes.
+@derive(Copy)
+struct Cur {
+    d: [u8]
+    pos: u64
+}
+
+/// One struct field header. `kind == T_STOP` ends the struct.
+@derive(Copy)
+struct FieldHead {
+    id: i32
+    kind: u8
+}
+
+@inline
+fn Cur.new(d: [u8], at: u64) -> Cur { Cur { d, pos: at } }
+
+@inline
+fn Cur.u8(mut c: Cur) -> u8 fails { Error } {
+    if c.pos >= c.d.len() { fail .Truncated("thrift") }
+    let b: u8 = c.d[c.pos]
+    c.pos += 1
+    b
+}
+
+/// An unsigned LEB128 number of at most ten bytes.
+@inline
+@overflow(wrap)
+fn Cur.uvarint(mut c: Cur) -> u64 fails { Error } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while shift < 70 {
+        let b: u8 = c.u8()?
+        v |= (b & 0x7f).to_u64() << shift
+        if b < 0x80 { return v }
+        shift += 7
+    }
+    fail .Malformed("varint is too long")
+}
+
+@inline
+@overflow(wrap)
+priv fn unzigzag(n: u64) -> i64 { ((n >> 1) ^ (0u64 - (n & 1))).to_i64() }
+
+@inline
+@overflow(wrap)
+priv fn zigzag(n: i64) -> u64 { ((n << 1) ^ (n >> 63)).to_u64() }
+
+@inline
+fn Cur.int(mut c: Cur) -> i64 fails { Error } { unzigzag(c.uvarint()?) }
+
+/// A signed number that must not be negative, such as a size or an offset.
+@inline
+fn Cur.count(mut c: Cur) -> u64 fails { Error } {
+    let v: i64 = c.int()?
+    if v < 0 { fail .Malformed("negative size or offset") }
+    v.to_u64()
+}
+
+fn Cur.span(mut c: Cur) -> Span fails { Error } {
+    let n: u64 = c.uvarint()?
+    if n > c.d.len() - c.pos { fail .Truncated("thrift string") }
+    let s: Span = Span { at: c.pos, len: n }
+    c.pos += n
+    s
+}
+
+fn Cur.str(mut c: Cur) -> str fails { Error } {
+    let s: Span = c.span()?
+    std.text.from_utf8_lossy(c.d[s.at..s.at + s.len])
+}
+
+@inline
+fn Cur.field(mut c: Cur, mut last: i32) -> FieldHead fails { Error } {
+    let b: u8 = c.u8()?
+    if b == T_STOP { return FieldHead { id: 0, kind: T_STOP } }
+    let delta: u8 = b >> 4
+    let id: i32 = if delta != 0 { last + delta.to_i32() } else {
+        let v: i64 = c.int()?
+        if v < 0 || v > 32767 { fail .Malformed("thrift field id") }
+        v.to_i32()
+    }
+    if id > 32767 { fail .Malformed("thrift field id") }
+    last = id
+    FieldHead { id, kind: b & 15 }
+}
+
+/// Reads a list or set header: the element kind and the element count.
+fn Cur.list(mut c: Cur) -> (u8, u64) fails { Error } {
+    let b: u8 = c.u8()?
+    let n: u64 = (b >> 4).to_u64()
+    if n == 15 { n = c.uvarint()? }
+    // Every element takes at least one byte, so a huge count is a lie.
+    if n > c.d.len() - c.pos { fail .Truncated("thrift list") }
+    (b & 15, n)
+}
+
+/// Reads a list header and requires its elements to be of `kind`.
+fn Cur.list_of(mut c: Cur, kind: u8) -> u64 fails { Error } {
+    let (k, n): (u8, u64) = c.list()?
+    if n > 0 && k != kind { fail .Malformed("thrift list element type") }
+    n
+}
+
+/// A bool inside a list is one byte; as a field it is in the header.
+fn Cur.list_bool(mut c: Cur) -> bool fails { Error } { c.u8()? == 1 }
+
+fn Cur.skip(mut c: Cur, kind: u8) fails { Error } {
+    if kind == T_TRUE || kind == T_FALSE { return }
+    skip_value(mut c, kind, 0)?
+}
+
+@inline
+priv fn skip_bytes(mut c: Cur, n: u64) fails { Error } {
+    if n > c.d.len() - c.pos { fail .Truncated("thrift") }
+    c.pos += n
+}
+
+priv fn skip_value(mut c: Cur, kind: u8, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail .Malformed("thrift nesting is too deep") }
+    if kind == T_TRUE || kind == T_FALSE || kind == T_BYTE {
+        skip_bytes(mut c, 1)?
+    } else if kind == T_I16 || kind == T_I32 || kind == T_I64 {
+        let _ = c.uvarint()?
+    } else if kind == T_DOUBLE {
+        skip_bytes(mut c, 8)?
+    } else if kind == T_UUID {
+        skip_bytes(mut c, 16)?
+    } else if kind == T_BINARY {
+        let _ = c.span()?
+    } else if kind == T_LIST || kind == T_SET {
+        let (k, n): (u8, u64) = c.list()?
+        for _ in 0..n { skip_value(mut c, k, depth + 1)? }
+    } else if kind == T_MAP {
+        let n: u64 = c.uvarint()?
+        if n > 0 {
+            if n > c.d.len() - c.pos { fail .Truncated("thrift map") }
+            let kv: u8 = c.u8()?
+            for _ in 0..n {
+                skip_value(mut c, kv >> 4, depth + 1)?
+                skip_value(mut c, kv & 15, depth + 1)?
+            }
+        }
+    } else if kind == T_STRUCT {
+        let last: i32 = 0
+        loop {
+            let f: FieldHead = c.field(mut last)?
+            if f.kind == T_STOP { return }
+            if f.kind != T_TRUE && f.kind != T_FALSE { skip_value(mut c, f.kind, depth + 1)? }
+        }
+    } else {
+        fail .Malformed("thrift type")
+    }
+}
+
+/// Writes Thrift compact structs into a byte vector. Fields must be written in rising id order.
+struct ThriftWriter {
+    out: Vec<u8>
+    last: Vec<i32>
+}
+
+fn ThriftWriter.new() -> ThriftWriter { ThriftWriter { out: Vec.new(), last: Vec.new() } }
+
+@overflow(wrap)
+fn push_uvarint(mut out: Vec<u8>, v: u64) {
+    let x: u64 = v
+    while x >= 0x80 {
+        out.push((x & 0x7f).to_u8() | 0x80)
+        x >>= 7
+    }
+    out.push(x.to_u8())
+}
+
+fn ThriftWriter.begin(mut w: ThriftWriter) { w.last.push(0) }
+
+fn ThriftWriter.end(mut w: ThriftWriter) {
+    w.out.push(T_STOP)
+    w.last.truncate(w.last.len() - 1)
+}
+
+fn ThriftWriter.head(mut w: ThriftWriter, id: i32, kind: u8) {
+    let top: u64 = w.last.len() - 1
+    let delta: i32 = id - w.last[top]
+    if delta > 0 && delta <= 15 {
+        w.out.push((delta.to_u8() << 4) | kind)
+    } else {
+        w.out.push(kind)
+        push_uvarint(mut w.out, zigzag(id.to_i64()))
+    }
+    w.last[top] = id
+}
+
+fn ThriftWriter.i32(mut w: ThriftWriter, id: i32, v: i32) {
+    w.head(id, T_I32)
+    push_uvarint(mut w.out, zigzag(v.to_i64()))
+}
+
+fn ThriftWriter.i64(mut w: ThriftWriter, id: i32, v: i64) {
+    w.head(id, T_I64)
+    push_uvarint(mut w.out, zigzag(v))
+}
+
+fn ThriftWriter.i16(mut w: ThriftWriter, id: i32, v: i32) {
+    w.head(id, T_I16)
+    push_uvarint(mut w.out, zigzag(v.to_i64()))
+}
+
+fn ThriftWriter.byte(mut w: ThriftWriter, id: i32, v: i8) {
+    w.head(id, T_BYTE)
+    w.out.push(v.to_u8())
+}
+
+fn ThriftWriter.bool(mut w: ThriftWriter, id: i32, v: bool) { w.head(id, if v { T_TRUE } else { T_FALSE }) }
+
+fn ThriftWriter.bytes(mut w: ThriftWriter, id: i32, v: [u8]) {
+    w.head(id, T_BINARY)
+    push_uvarint(mut w.out, v.len())
+    w.out.push_bytes(v)
+}
+
+/// Starts a struct field; finish it with `end`.
+fn ThriftWriter.struct_field(mut w: ThriftWriter, id: i32) {
+    w.head(id, T_STRUCT)
+    w.begin()
+}
+
+/// An empty struct, as the members of `LogicalType` use.
+fn ThriftWriter.empty_struct(mut w: ThriftWriter, id: i32) {
+    w.struct_field(id)
+    w.end()
+}
+
+/// Starts a list field. Write `n` elements with `elem_*`, or `begin`/`end` for structs.
+fn ThriftWriter.list(mut w: ThriftWriter, id: i32, kind: u8, n: u64) {
+    w.head(id, T_LIST)
+    if n < 15 {
+        w.out.push((n.to_u8() << 4) | kind)
+    } else {
+        w.out.push(0xf0 | kind)
+        push_uvarint(mut w.out, n)
+    }
+}
+
+fn ThriftWriter.elem_int(mut w: ThriftWriter, v: i64) { push_uvarint(mut w.out, zigzag(v)) }
+fn ThriftWriter.elem_bool(mut w: ThriftWriter, v: bool) { w.out.push(if v { 1u8 } else { 2u8 }) }
+fn ThriftWriter.elem_bytes(mut w: ThriftWriter, v: [u8]) {
+    push_uvarint(mut w.out, v.len())
+    w.out.push_bytes(v)
+}
