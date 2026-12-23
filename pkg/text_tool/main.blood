@@ -10,6 +10,9 @@ const USAGE: str = """
     text_tool csv-schema FILE [no-header]
     text_tool csv-dump FILE [no-header]          every value, one line for each column
     text_tool csv-copy FILE [no-header] [always|numeric|never|escape|formats]   reads it and writes it
+    text_tool json-schema FILE [array]
+    text_tool json-copy FILE [array] [nulls] [out-array] [coerce] [type N]   reads it, as type N of `samples`, and writes it
+    text_tool json-bench FILE PARTS
     text_tool csv-bench FILE DELIMITER PARTS [COLUMN...]   speed, with inferred types; `none` reads no column
 
     """
@@ -31,7 +34,8 @@ fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails 
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[1])) catch { _ => fail Stop { why: "cannot read ${args[1]}" } }
     let failure: Option<str> = .None
     try {
-        if args[0] == "csv-bench" { bench(map.view_of(), args)? } else { show(map.view_of(), args)? }
+        if args[0] == "csv-bench" { bench(map.view_of(), args)? }
+        else if args[0].starts_with("json") { json(map.view_of(), args)? } else { show(map.view_of(), args)? }
     } catch { Stop { why } => { failure = .Some(why.clone()) } }
     std.ReadMap.close(move map) catch { _ => () }
     if failure is .Some(why) { fail Stop { why: why.clone() } }
@@ -76,6 +80,74 @@ fn copy(data: [u8], schema: col.Schema, header: bool, args: Vec<str>, mut out: s
         let .Some(b) = next else { return }
         w.write(b, mut out) catch { e => fail stopped(e) }
     }
+}
+
+fn json(data: [u8], args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } fails { Stop } {
+    let format = text_io.JsonFormat { array: args.contains("array"), coerce_primitive: args.contains("coerce") }
+    let schema: col.Schema = col.Schema.new([])
+    if args.len() >= 4 && args[args.len() - 2] == "type" {
+        let k = std.text.parse_u64(args[args.len() - 1]) ?? 0
+        let all = samples()
+        schema = col.Schema.new([col.Field.new("v", all[k % all.len()].clone(), k < all.len())])
+    } else {
+        let found = text_io.infer_json(data, format, 1000) catch { e => fail stopped(e) }
+        schema = found.schema.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    if args[0] == "json-bench" {
+        let start = std.sys.Clock.now()
+        let rows: u64 = 0
+        for (from, to) in text_io.split_lines(data, 0, std.text.parse_u64(args[2]) ?? 1, .None) { rows += read_json(data[..to], from, schema, format, .None, mut out)? }
+        let ns = std.sys.Clock.now() - start
+        out.push_str("$rows rows, ${schema.fields.len()} columns, ${data.len() / 1_000_000} MB, ${ns / 1_000_000} ms, ${data.len() * 1000 / std.num.max(ns, 1)} MB/s\n")
+    } else if args[0] == "json-copy" {
+        let o = text_io.JsonOutput { array: args.contains("out-array"), explicit_nulls: args.contains("nulls") }
+        let _ = read_json(data, 0, schema, format, .Some(move o), mut out)?
+    } else {
+        for f in schema.fields { out.push_str("${f.name}: ${f.data_type}\n") }
+    }
+    std.sys.Stdio.write_out(out) catch { _ => () }
+}
+
+/// Reads the records from `data[from..]`, and writes them to `out` if there are `options` for that.
+fn read_json(data: [u8], from: u64, schema: col.Schema, format: text_io.JsonFormat, move options: Option<text_io.JsonOutput>, mut out: std.bytes.Bytes) -> u64 fails { Stop } {
+    let write = options.is_some()
+    let w = text_io.JsonWriter.new(schema, options ?? text_io.JsonOutput {})
+    let r = text_io.JsonReader.new(schema.clone(), format, if write { 1000 } else { 8192 }) catch { e => fail stopped(e) }
+    r.at = from
+    let rows: u64 = 0
+    loop {
+        let next = r.next(data, true) catch { e => fail stopped(e) }
+        let .Some(b) = next else { break }
+        rows += b.len
+        if write { w.write(b, mut out) catch { e => fail stopped(e) } }
+    }
+    if write { w.finish(mut out) }
+    rows
+}
+
+/// Types to try the reader with.
+fn samples() -> Vec<col.DataType> {
+    let utc: Option<str> = .Some("UTC")
+    let paris: Option<str> = .Some("Europe/Paris")
+    let run_ends = col.Field.new("run_ends", .Int32, false)
+    let pair: col.DataType = .Struct { fields: [col.Field.new("a", .Int64, true), col.Field.new("b", .Utf8, false)] }
+    let entries: col.DataType = .Struct { fields: [col.Field.new("key", .Utf8, false), col.Field.new("value", .Float64, true)] }
+    [
+        .Null, .Boolean, .Int8, .Int16, .Int32, .Int64, .UInt8, .UInt16, .UInt32, .UInt64, .Float16, .Float32, .Float64,
+        .Utf8, .LargeUtf8, .Utf8View, .Binary, .LargeBinary, .BinaryView, .FixedSizeBinary { size: 2 }, .Date32, .Date64,
+        .Time32 { unit: .Second }, .Time32 { unit: .Millisecond }, .Time64 { unit: .Microsecond }, .Time64 { unit: .Nanosecond },
+        .Timestamp { unit: .Second, tz: .None }, .Timestamp { unit: .Millisecond, tz: move utc },
+        .Timestamp { unit: .Microsecond, tz: move paris }, .Timestamp { unit: .Nanosecond, tz: .None },
+        .Duration { unit: .Second }, .Duration { unit: .Nanosecond }, .Decimal32 { precision: 9, scale: 2 }, .Decimal64 { precision: 18, scale: 4 },
+        .Decimal128 { precision: 38, scale: 10 }, .Decimal256 { precision: 76, scale: 20 }, .Decimal128 { precision: 5, scale: -2 },
+        col.DataType.list_of(.Int64), col.DataType.list_of(col.DataType.list_of(.Utf8)), .LargeList { item: std.Box.new(col.Field.new("item", .Float64, false)) },
+        .FixedSizeList { item: std.Box.new(col.Field.item(.Int32)), size: 2 }, .ListView { item: std.Box.new(col.Field.item(.Boolean)) },
+        pair.clone(), col.DataType.list_of(pair.clone()),
+        .Struct { fields: [col.Field.new("a", pair.clone(), true), col.Field.new("b", col.DataType.list_of(.Float64), true)] },
+        .Map { entries: std.Box.new(col.Field.new("entries", move entries, false)), sorted: false },
+        .RunEndEncoded { run_ends: std.Box.new(move run_ends), values: std.Box.new(col.Field.new("values", .Int64, true)) },
+    ]
 }
 
 fn show_value(v: col.Value) -> str {

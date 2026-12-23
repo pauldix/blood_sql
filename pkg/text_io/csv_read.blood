@@ -236,7 +236,7 @@ fn read_column(s: ColumnSource, t: col.DataType, mut clock: cal.TimestampParser,
             col.Column.new(.UInt64, move nulls, .U64(move v))
         }
         .Float16 => {
-            let (v, nulls) = read_plain(s, (0.0f32).to_f16(), name, mut flags, |x| match parse_float(x) { .Some(f) => .Some(f.to_f32().to_f16()), .None => .None })?
+            let (v, nulls) = read_plain(s, (0.0f32).to_f16(), name, mut flags, |x| match parse_float32(x) { .Some(f) => .Some(f.to_f16()), .None => .None })?
             col.Column.new(.Float16, move nulls, .F16(move v))
         }
         .Float32 => {
@@ -364,51 +364,14 @@ fn read_timestamps(s: ColumnSource, t: col.DataType, per_sec: i64, mut clock: ca
 /// A timestamp in any form that arrow-rs reads.
 fn slow_timestamp(t: [u8], per_sec: i64, mut p: cal.TimestampParser) -> i64 fails { cal.Error } {
     let text = col.text_of(t)
-    let x = p.parse(text)?
+    ticks_of(p.parse(text)?, per_sec)?
+}
+
+fn ticks_of(x: cal.DateTime, per_sec: i64) -> i64 fails { cal.Error } {
     if x.ticks(per_sec) is .Some(v) { return v }
     let out = std.bytes.Bytes.new()
     cal.push_rfc3339(mut out, x, 0)
     fail .Parse("${std.text.from_utf8_lossy(out)} would overflow 64-bit signed nanoseconds")
-}
-
-/// A decimal written as plain digits with at most one point, as an integer with `scale` digits after
-/// the point. `.None` when that needs more than 18 digits, or rounding.
-@inline
-@overflow(wrap)
-fn plain_decimal(t: [u8], scale: u64) -> Option<i64> {
-    let n = t.len()
-    if n == 0 || n > 19 || scale > 18 { return .None }
-    let from: u64 = if t[0] == '-' { 1 } else { 0 }
-    let point = from
-    while point < n && t[point] != '.' { point += 1 }
-    let whole: u64 = 0
-    if point > from {
-        let .Some(w) = parse_digits(t, from, point) else { return .None }
-        whole = w
-    }
-    let places = if point < n { n - point - 1 } else { 0 }
-    let fraction: u64 = 0
-    if places > 0 {
-        let .Some(f) = parse_digits(t, point + 1, n) else { return .None }
-        fraction = f
-    }
-    if places > scale || point - from + scale > 18 || point - from + places == 0 { return .None }
-    let v = (whole * POW10[scale] + fraction * POW10[scale - places]).to_i64()
-    .Some(if from == 1 { 0 - v } else { v })
-}
-
-const POW10: [u64; 19] = [
-    1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000,
-    1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000,
-    100_000_000_000_000_000, 1_000_000_000_000_000_000,
-]
-
-/// A decimal of any form, with the text of arrow-rs's errors.
-fn full_decimal(t: [u8], kind: col.DataType, precision: u8, scale: i8) -> col.I256 fails { Error } {
-    col.parse_decimal(t, precision, scale) catch {
-        col.Error.Overflow => fail .Parse("${debug_text(t)} does not fit in $kind")
-        _ => fail .Parse("Invalid decimal format: ${debug_text(t)}")
-    }
 }
 
 /// Text in double quotes, as Rust's `{:?}` prints it.
@@ -421,57 +384,15 @@ fn debug_text(t: [u8]) -> str {
 fn read_decimals(s: ColumnSource, t: col.DataType, precision: u8, scale: i8, mut flags: Vec<u8>) -> col.Column fails { Error } {
     let rows = s.records.rows
     let nulls: u64 = 0
-    let limit: i64 = if precision <= 18 { POW10[precision.to_u64()].to_i64() } else { std.i64.MAX }
-    let small: Vec<i64> = Vec.filled(rows, 0)
-    // Values past 18 digits, from the first one on.
-    let wide: Vec<col.I256> = []
+    let d = Decimals.new(rows, precision, scale)
     for r in 0..rows {
         let text = s.text(r)
-        if s.is_null(text) {
-            flags[r] = 0
-            nulls += 1
-            if !wide.is_empty() { wide[r] = col.I256.ZERO }
-            continue
-        }
-        if scale >= 0 && plain_decimal(text, scale.to_u64()) is .Some(v) {
-            if v < limit && v > -limit {
-                small[r] = v
-                if !wide.is_empty() { wide[r] = col.I256.from_i64(v) }
-                continue
-            }
-        }
-        let x = full_decimal(text, t, precision, scale) catch {
+        if s.is_null(text) { flags[r] = 0; nulls += 1; continue }
+        d.put(r, text, t) catch {
             e => { for i in 0..rows { flags[i] = 1 }; fail e }
         }
-        if x.to_i64() is .Some(v) { small[r] = v } else if wide.is_empty() {
-            wide = Vec.filled(rows, col.I256.ZERO)
-            for i in 0..r { wide[i] = col.I256.from_i64(small[i]) }
-        }
-        if !wide.is_empty() { wide[r] = x }
     }
-    let valid = nulls_of(mut flags, rows, nulls)
-    let data: col.ColumnData = match t {
-        .Decimal32 { .. } => {
-            let v: Vec<i32> = Vec.filled(rows, 0)
-            for i in 0..rows { v[i] = small[i].to_i32() }
-            .I32(move v)
-        }
-        .Decimal64 { .. } => .I64(move small)
-        .Decimal128 { .. } => {
-            let v: Vec<col.I128> = Vec.filled(rows, col.I128.ZERO)
-            if wide.is_empty() { for i in 0..rows { v[i] = col.I128.from_i64(small[i]) } }
-            else { for i in 0..rows { v[i] = wide[i].to_i128() ?? col.I128.ZERO } }
-            .I128(move v)
-        }
-        _ => {
-            if wide.is_empty() {
-                wide = Vec.filled(rows, col.I256.ZERO)
-                for i in 0..rows { wide[i] = col.I256.from_i64(small[i]) }
-            }
-            .I256(move wide)
-        }
-    }
-    col.Column.new(t.clone(), move valid, move data)
+    d.finish(t, nulls_of(mut flags, rows, nulls))
 }
 
 @overflow(wrap)

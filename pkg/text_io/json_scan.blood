@@ -1,0 +1,375 @@
+/// JSON text to a flat list of tokens, as lenient as arrow-json's `TapeDecoder`: a comma is only a blank,
+/// and records need nothing between them.
+namespace text_io
+
+const J_NULL: u8 = 0
+const J_TRUE: u8 = 1
+const J_FALSE: u8 = 2
+/// The text of a number, unchecked.
+const J_NUMBER: u8 = 3
+/// Text without escapes, straight from the input.
+const J_TEXT: u8 = 4
+/// Text that had escapes, in `extra`.
+const J_ESCAPED: u8 = 5
+const J_OBJECT: u8 = 6
+const J_LIST: u8 = 7
+
+/// The tokens of some records. An object is its token, then name and value tokens in turn; a list is
+/// its token, then the values.
+struct Tape {
+    kinds: Vec<u8>
+    /// For numbers and texts where they start, and in the high half where they end, relative to `base`;
+    /// for objects and lists the token after the last one inside.
+    vals: Vec<u64>
+    /// Tokens in use. Token 0 is a null that stands for every missing value.
+    len: u64
+    extra: Vec<u8>
+    /// The token of each record.
+    rows: Vec<u32>
+    base: u64
+    open: Vec<u32>
+}
+
+fn Tape.new() -> Tape { Tape { kinds: Vec.filled(1024, 0), vals: Vec.filled(1024, 0), len: 1, extra: [], rows: [], base: 0, open: [] } }
+
+fn Tape.clear(mut t: Tape, base: u64) {
+    t.len = 1
+    t.extra.clear()
+    t.rows.clear()
+    t.open.clear()
+    t.base = base
+}
+
+@inline(always)
+fn Tape.push(mut t: Tape, kind: u8, val: u64) {
+    if t.len == t.kinds.len() { t.grow() }
+    t.kinds[t.len] = kind
+    t.vals[t.len] = val
+    t.len += 1
+}
+
+@cold
+fn Tape.grow(mut t: Tape) {
+    let n = t.kinds.len()
+    let kinds: Vec<u8> = Vec.filled(n * 2, 0)
+    let vals: Vec<u64> = Vec.filled(n * 2, 0)
+    for i in 0..n { kinds[i] = t.kinds[i] }
+    for i in 0..n { vals[i] = t.vals[i] }
+    t.kinds = move kinds
+    t.vals = move vals
+}
+
+/// The text of a number, or of a string without its quotes and escapes.
+@inline(always)
+fn Tape.text(t: view Tape, data: [u8], i: u32) -> [u8] from { t, data } {
+    let v = t.vals[i.to_u64()]
+    let from = v & 0xffff_ffff
+    if t.kinds[i.to_u64()] == J_ESCAPED { t.extra[from..v >> 32] } else { data[t.base + from..t.base + (v >> 32)] }
+}
+
+/// The token after the value at `i`.
+@inline(always)
+fn Tape.after(t: Tape, i: u32) -> u32 { if t.kinds[i.to_u64()] >= J_OBJECT { t.vals[i.to_u64()].to_u32() } else { i + 1 } }
+
+/// The value at `i` as arrow-json's errors show it.
+fn Tape.show(t: Tape, data: [u8], i: u32, mut out: str) {
+    match t.kinds[i.to_u64()] {
+        0 => out.push("null")
+        1 => out.push("true")
+        2 => out.push("false")
+        3 => out.push(col.text_of(t.text(data, i)))
+        6 => {
+            out.push("{")
+            let at = i + 1
+            // arrow-json puts nothing between the fields.
+            while at < t.after(i) {
+                t.show(data, at, mut out)
+                out.push(": ")
+                t.show(data, at + 1, mut out)
+                at = t.after(at + 1)
+            }
+            out.push("}")
+        }
+        7 => {
+            out.push("[")
+            let at = i + 1
+            while at < t.after(i) {
+                if at > i + 1 { out.push(", ") }
+                t.show(data, at, mut out)
+                at = t.after(at)
+            }
+            out.push("]")
+        }
+        _ => {
+            out.push("\"")
+            out.push(col.text_of(t.text(data, i)))
+            out.push("\"")
+        }
+    }
+}
+
+@inline(always)
+fn is_blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' }
+
+/// How `scan_json` treats what is around the records.
+@derive(Copy, Eq)
+enum Between {
+    /// Blanks may be there.
+    Blanks
+    /// Commas too, and `]` ends the records.
+    Commas
+}
+
+/// How `scan_json` ended.
+@derive(Copy, Eq)
+enum JsonStop {
+    /// It has all wanted records, or there are no more in the text.
+    Done
+    /// It found the `]` after the last record, and `next` is behind it.
+    Closed
+}
+
+/// Scans up to `want` records from `data[from..]` into `t`. Gives where the next one starts. With `last`
+/// false a record that is cut off is left for later.
+fn scan_json(data: [u8], from: u64, want: u64, last: bool, between: Between, mut t: Tape) -> (u64, JsonStop) fails { Error } {
+    t.clear(from)
+    let n = data.len()
+    let at = from
+    while t.rows.len() < want {
+        while at < n && (is_blank(data[at]) || (data[at] == ',' && between is .Commas)) { at += 1 }
+        if at == n { break }
+        if data[at] == ']' && between is .Commas { return (at + 1, .Closed) }
+        let start = t.len
+        let cut: Inside = match scan_record(data, at, mut t)? {
+            .End(next) => {
+                if next - from >= 0xffff_ffff || t.len >= 0xffff_ffff { fail .Json("the records of one batch take more than 4 GiB") }
+                t.rows.push(start.to_u32())
+                at = next
+                continue
+            }
+            .Cut(what) => what,
+        }
+        if last { fail .Json("Truncated record whilst reading ${cut.name()}") }
+        t.len = start
+        break
+    }
+    (at, .Done)
+}
+
+@derive(Copy)
+enum Scanned {
+    End(u64)
+    /// The text ends inside this.
+    Cut(Inside)
+}
+
+@derive(Copy, Eq)
+enum Inside { Value, Number, Object, List, Colon, String, Escape, Unicode, Null, True, False }
+
+fn Inside.name(i: Inside) -> str {
+    match i {
+        .Value => "value", .Number => "number", .Object => "object", .List => "list", .Colon => "colon", .String => "string",
+        .Escape => "escape", .Unicode => "unicode literal", .Null => "null", .True => "true", .False => "false",
+    }
+}
+
+/// The byte as a character, the way Rust's `b as char` reads it.
+fn latin1(b: u8) -> str {
+    let c: Vec<u8> = []
+    push_char(mut c, b.to_u32())
+    col.text_of(c)
+}
+
+@cold
+fn unexpected(b: u8, what: str) -> Error { .Json("Encountered unexpected '${latin1(b)}' whilst $what") }
+
+@overflow(wrap)
+fn scan_record(data: [u8], from: u64, mut t: Tape) -> Scanned fails { Error } {
+    let n = data.len()
+    let base = t.base
+    let at = from
+    let value = true
+    // The innermost open object or list, and whether it is an object.
+    let inner: u64 = 0
+    let object = false
+    t.open.clear()
+    loop {
+        if value {
+            while at < n && is_blank(data[at]) { at += 1 }
+            if at >= n { return .Cut(.Value) }
+            let b = data[at]
+            if b == '"' {
+                at = match scan_string(data, at + 1, mut t)? { .End(e) => e, .Cut(w) => return .Cut(w) }
+            } else if b == '-' || b.wrapping_sub('0') < 10 {
+                let start = at
+                at += 1
+                while at < n && is_number_byte(data[at]) { at += 1 }
+                if at == n { return .Cut(.Number) }
+                t.push(J_NUMBER, (start - base) | ((at - base) << 32))
+            } else if b == '{' || b == '[' {
+                t.open.push(t.len.to_u32())
+                inner = t.len
+                object = b == '{'
+                t.push(if object { J_OBJECT } else { J_LIST }, 0)
+                at += 1
+                value = false
+                continue
+            } else {
+                let named: (str, u8) = match b {
+                    'n' => ("null", J_NULL), 't' => ("true", J_TRUE), 'f' => ("false", J_FALSE),
+                    _ => fail unexpected(b, "parsing value"),
+                }
+                let word = named.0
+                for i in 1..word.len() {
+                    if at + i >= n { return .Cut(if b == 'n' { .Null } else if b == 't' { .True } else { .False }) }
+                    if data[at + i] != word.byte(i) { fail unexpected(data[at + i], "parsing literal") }
+                }
+                at += word.len()
+                t.push(named.1, 0)
+            }
+            if t.open.is_empty() { return .End(at) }
+            value = false
+        }
+        while at < n && (is_blank(data[at]) || data[at] == ',') { at += 1 }
+        if at >= n { return .Cut(if object { .Object } else { .List }) }
+        let b = data[at]
+        if object && b == '"' {
+            at = match scan_string(data, at + 1, mut t)? { .End(e) => e, .Cut(w) => return .Cut(w) }
+            while at < n && is_blank(data[at]) { at += 1 }
+            if at >= n { return .Cut(.Colon) }
+            if data[at] != ':' { fail unexpected(data[at], "parsing colon") }
+            at += 1
+            value = true
+        } else if b == (if object { '}' } else { ']' }) {
+            t.vals[inner] = t.len
+            at += 1
+            t.open.truncate(t.open.len() - 1)
+            if t.open.is_empty() { return .End(at) }
+            inner = t.open[t.open.len() - 1].to_u64()
+            object = t.kinds[inner] == J_OBJECT
+        } else {
+            if object { fail unexpected(b, "parsing object") }
+            value = true
+        }
+    }
+}
+
+@inline(always)
+fn is_number_byte(b: u8) -> bool { b.wrapping_sub('0') < 10 || b == '.' || b == '-' || b == '+' || b == 'e' || b == 'E' }
+
+/// The next quote or backslash at or after `from`, or the end.
+@inline(always)
+@overflow(wrap)
+fn string_stop(data: [u8], from: u64) -> u64 {
+    let n = data.len()
+    let at = from
+    while at + 8 <= n {
+        let w = std.bytes.load_u64_le(data, at)
+        let q = w ^ 0x2222_2222_2222_2222
+        let s = w ^ 0x5c5c_5c5c_5c5c_5c5c
+        let hit = (((q - 0x0101_0101_0101_0101) & ~q) | ((s - 0x0101_0101_0101_0101) & ~s)) & 0x8080_8080_8080_8080
+        if hit != 0 { return at + (hit.trailing_zeros() >> 3) }
+        at += 8
+    }
+    while at < n && data[at] != '"' && data[at] != 92 { at += 1 }
+    at
+}
+
+/// Reads a string whose opening quote is just before `from`.
+@inline(always)
+@overflow(wrap)
+fn scan_string(data: [u8], from: u64, mut t: Tape) -> Scanned fails { Error } {
+    let at = string_stop(data, from)
+    if at < data.len() && data[at] == '"' {
+        t.push(J_TEXT, (from - t.base) | ((at - t.base) << 32))
+        return .End(at + 1)
+    }
+    scan_escaped(data, from, at, mut t)?
+}
+
+fn scan_escaped(data: [u8], from: u64, first: u64, mut t: Tape) -> Scanned fails { Error } {
+    let n = data.len()
+    let begin = t.extra.len()
+    let start = from
+    let at = first
+    loop {
+        col.append_slice(mut t.extra, data[start..at])
+        if at >= n { return .Cut(.String) }
+        if data[at] == '"' { break }
+        if at + 1 >= n { return .Cut(.Escape) }
+        let b = data[at + 1]
+        at += 2
+        match b {
+            '"' | 92 | '/' => t.extra.push(b)
+            'b' => t.extra.push(8)
+            'f' => t.extra.push(12)
+            'n' => t.extra.push('\n')
+            'r' => t.extra.push('\r')
+            't' => t.extra.push('\t')
+            'u' => {
+                if at + 4 > n { check_hex(data, at, n)?; return .Cut(.Unicode) }
+                let code = hex4(data, at)?
+                at += 4
+                if code >= 0xd800 && code < 0xe000 {
+                    if at < n && data[at] != 92 { fail unexpected(data[at], "parsing surrogate pair escape") }
+                    if at + 1 < n && data[at + 1] != 'u' { fail unexpected(data[at + 1], "parsing surrogate pair unicode") }
+                    if at + 6 > n { check_hex(data, at + 2, n)?; return .Cut(.Unicode) }
+                    let low = hex4(data, at + 2)?
+                    at += 6
+                    if code >= 0xdc00 || low < 0xdc00 || low >= 0xe000 {
+                        fail .Json("Invalid UTF-16 surrogate pair. High: ${hex_text(code)}, Low: ${hex_text(low)}")
+                    }
+                    push_char(mut t.extra, 0x1_0000 + ((code - 0xd800) << 10) + (low - 0xdc00))
+                } else { push_char(mut t.extra, code) }
+            }
+            _ => fail unexpected(b, "parsing escape sequence")
+        }
+        start = at
+        at = string_stop(data, at)
+    }
+    if t.extra.len() >= 0xffff_ffff { fail .Json("the records of one batch take more than 4 GiB") }
+    t.push(J_ESCAPED, begin | (t.extra.len() << 32))
+    .End(at + 1)
+}
+
+/// `0x` and at least two digits, as Rust's `{:#04X}`.
+fn hex_text(x: u32) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let places: u64 = if x >= 0x1000 { 4 } else if x >= 0x100 { 3 } else { 2 }
+    let s: str = "0x"
+    for k in 0..places {
+        let d = (x >> (4 * (places - 1 - k)).to_u32()).to_u64() & 15
+        s.push(digits[d..d + 1])
+    }
+    s
+}
+
+fn hex_digit(b: u8) -> Option<u32> {
+    if b.wrapping_sub('0') < 10 { return .Some((b - '0').to_u32()) }
+    let c = b | 32
+    if c.wrapping_sub('a') < 6 { .Some((c - 'a').to_u32() + 10) } else { .None }
+}
+
+fn hex4(data: [u8], at: u64) -> u32 fails { Error } {
+    check_hex(data, at, at + 4)?
+    let x: u32 = 0
+    for i in 0..4 { x = (x << 4) | (hex_digit(data[at + i]) ?? 0) }
+    x
+}
+
+fn check_hex(data: [u8], from: u64, to: u64) fails { Error } {
+    for i in from..to { if hex_digit(data[i]).is_none() { fail unexpected(data[i], "unicode escape") } }
+}
+
+/// Appends a character as UTF-8.
+fn push_char(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()); return }
+    if c < 0x800 { out.push((0xc0 | (c >> 6)).to_u8()) } else {
+        if c < 0x1_0000 { out.push((0xe0 | (c >> 12)).to_u8()) } else {
+            out.push((0xf0 | (c >> 18)).to_u8())
+            out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        }
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+    }
+    out.push((0x80 | (c & 63)).to_u8())
+}

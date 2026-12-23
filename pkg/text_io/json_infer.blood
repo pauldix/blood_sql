@@ -1,0 +1,326 @@
+/// Finding the schema of JSON records as arrow-json does.
+namespace text_io
+
+/// What is known about a value so far.
+enum Known {
+    Any
+    /// The types seen, a bit of `S_...` each, in order of appearance.
+    Scalar(Vec<u8>)
+    List(Box<Known>)
+    Object(Vec<KnownField>)
+}
+
+struct KnownField {
+    name: str
+    known: Known
+}
+
+const S_BOOL: u8 = 1
+const S_INT: u8 = 2
+const S_FLOAT: u8 = 3
+const S_TEXT: u8 = 4
+
+/// Infers the schema of JSON text from its first `max_records` records. All fields are nullable.
+///
+/// Unlike the reader, this wants one valid JSON object on each line, unless the text is an array.
+pub fn infer_json(data: [u8], format: JsonFormat, max_records: u64) -> Inferred fails { Error } {
+    let fields: Vec<KnownField> = []
+    let t = Tape.new()
+    let records: u64 = 0
+    let at: u64 = 0
+    let n = data.len()
+    let closed = !format.array
+    if format.array {
+        while at < n && data[at] != '[' { at += 1 }
+        at += 1
+    }
+    while records < max_records && at < n {
+        let end = if format.array { item_end(data, at) } else { line_end(data, at) }
+        let (from, to) = trim_line(data, at, end)
+        if format.array && end < n && data[end] == ']' { closed = true }
+        at = end + 1
+        if from < to {
+            if !std.bytes.is_valid_utf8(data[from..to]) { fail .Json("Failed to read JSON record: stream did not contain valid UTF-8") }
+            t.clear(from)
+            let root = parse_strict(data, from, to, mut t)?
+            if t.kinds[root.to_u64()] != J_OBJECT {
+                fail .Json("Expected JSON record to be an object, found ${debug_value(t, data, root)}")
+            }
+            learn_object(mut fields, t, data, root)?
+            records += 1
+        }
+        if format.array && closed { break }
+    }
+    let out: Vec<col.Field> = []
+    for f in fields { out.push(col.Field.new(f.name, type_of(f.known), true)) }
+    Inferred { schema: col.Schema.new(move out), records }
+}
+
+fn line_end(data: [u8], from: u64) -> u64 {
+    let at = from
+    while at < data.len() && data[at] != '\n' { at += 1 }
+    at
+}
+
+/// The comma or bracket after an item of the outer array, or the end.
+fn item_end(data: [u8], from: u64) -> u64 {
+    let depth: u64 = 0
+    let at = from
+    while at < data.len() {
+        match data[at] {
+            '"' => {
+                at += 1
+                while at < data.len() && data[at] != '"' { at += if data[at] == 92 { 2 } else { 1 } }
+            }
+            '{' | '[' => depth += 1
+            '}' => depth = if depth == 0 { 0 } else { depth - 1 }
+            ']' => { if depth == 0 { return at }; depth -= 1 }
+            ',' => if depth == 0 { return at }
+            _ => {}
+        }
+        at += 1
+    }
+    data.len()
+}
+
+fn trim_line(data: [u8], from: u64, to: u64) -> (u64, u64) {
+    let (a, b) = (from, to)
+    while a < b && is_ascii_space(data[a]) { a += 1 }
+    while b > a && is_ascii_space(data[b - 1]) { b -= 1 }
+    (a, b)
+}
+
+/// The fields of the object at `i` as (name, value) tokens. Of fields with the same name the last value
+/// counts, at the place of the first.
+fn fields_of(t: Tape, data: [u8], i: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let seen: Map<str, u64> = Map.new()
+    let x = i + 1
+    while x < t.after(i) {
+        let name = col.text_of(t.text(data, x))
+        match seen.lookup(name) {
+            .Some(k) => out[k] = (out[k].0, x + 1)
+            .None => { seen.insert(move name, out.len()); out.push((x, x + 1)) }
+        }
+        x = t.after(x + 1)
+    }
+    out
+}
+
+fn learn_object(mut fields: Vec<KnownField>, t: Tape, data: [u8], i: u32) fails { Error } {
+    let guess: u64 = 0
+    for (name, value) in fields_of(t, data, i) {
+        let text = t.text(data, name)
+        let k = guess
+        if k >= fields.len() || !same_name(fields[k].name, text) {
+            k = 0
+            while k < fields.len() && !same_name(fields[k].name, text) { k += 1 }
+        }
+        let new = k == fields.len()
+        if new { fields.push(KnownField { name: col.text_of(text), known: .Any }) }
+        guess = k + 1
+        learn_field(mut fields[k].known, t, data, value)?
+    }
+}
+
+fn same_name(a: str, b: [u8]) -> bool { let x: [u8] = a; x == b }
+
+/// Adds the value at `i` to what is known about its field.
+fn learn_field(mut k: Known, t: Tape, data: [u8], i: u32) fails { Error } {
+    if t.kinds[i.to_u64()] == J_NULL { return }
+    let old: Known = .Any
+    std.mem.swap(mut old, mut k)
+    k = learned(move old, t, data, i)?
+}
+
+fn learned(move k: Known, t: Tape, data: [u8], i: u32) -> Known fails { Error } {
+    match t.kinds[i.to_u64()] {
+        7 => {
+            let item = learn_items(t, data, i)?
+            match move k {
+                .Any => .List(std.Box.new(move item)),
+                .List(inner) => .List(std.Box.new(merged(inner.take(), move item)?)),
+                // A field with plain values and lists becomes a list, even when merging has made it one.
+                .Scalar(seen) => .List(std.Box.new(merged(.Scalar(move seen), move item)?)),
+                .Object(f) => fail .Json("Expected array json type, found: ${debug_known(.Object(move f))}"),
+            }
+        }
+        6 => match move k {
+            .Any => { let fields: Vec<KnownField> = []; learn_object(mut fields, t, data, i)?; .Object(move fields) }
+            .Object(f) => { let fields: Vec<KnownField> = move f; learn_object(mut fields, t, data, i)?; .Object(move fields) }
+            other => fail .Json("Expected object json type, found: ${debug_known(other)}")
+        }
+        _ => {
+            if k is .Object(_) { fail .Json("Expected scalar or scalar array JSON type, found: ${debug_known(k)}") }
+            merged(move k, .Scalar([scalar_of(t, data, i)]))?
+        }
+    }
+}
+
+fn scalar_of(t: Tape, data: [u8], i: u32) -> u8 {
+    match t.kinds[i.to_u64()] {
+        1 | 2 => S_BOOL
+        3 => {
+            let x = t.text(data, i)
+            // serde_json reads `-0` as a float.
+            if parse_int(x, std.i64.MIN, std.i64.MAX) is .Some(v) && !(v == 0 && x[0] == '-') { S_INT } else { S_FLOAT }
+        }
+        _ => S_TEXT
+    }
+}
+
+/// What the items of the list at `i` have in common. The first one decides between values, lists and objects.
+fn learn_items(t: Tape, data: [u8], i: u32) -> Known fails { Error } {
+    let end = t.after(i)
+    let x = i + 1
+    if x == end { return .Any }
+    match t.kinds[x.to_u64()] {
+        7 => {
+            let inner: Known = .Any
+            while x < end {
+                if t.kinds[x.to_u64()] != J_LIST { fail .Json("Got non array element in nested array: ${debug_value(t, data, x)}") }
+                inner = merged(move inner, learn_items(t, data, x)?)?
+                x = t.after(x)
+            }
+            .List(std.Box.new(move inner))
+        }
+        6 => {
+            let fields: Vec<KnownField> = []
+            while x < end {
+                if t.kinds[x.to_u64()] != J_OBJECT { fail .Json("Expected struct value for struct array, got: ${debug_value(t, data, x)}") }
+                learn_object(mut fields, t, data, x)?
+                x = t.after(x)
+            }
+            .Object(move fields)
+        }
+        _ => {
+            let seen: Vec<u8> = []
+            while x < end {
+                let kind = t.kinds[x.to_u64()]
+                if kind >= J_OBJECT { fail .Json("Expected scalar value for scalar array, got: ${debug_value(t, data, x)}") }
+                if kind != J_NULL {
+                    let s = scalar_of(t, data, x)
+                    if !seen.contains(s) { seen.push(s) }
+                }
+                x = t.after(x)
+            }
+            .Scalar(move seen)
+        }
+    }
+}
+
+fn merged(move a: Known, move b: Known) -> Known fails { Error } {
+    if b is .Any { return move a }
+    if a is .Any { return move b }
+    // Pairs can only be matched as borrowed, so the parts are copied. They are small.
+    match (a, b) {
+        (.List(x), .List(y)) => .List(std.Box.new(merged(x.get(), y.get())?))
+        (.Scalar(x), .Scalar(y)) => {
+            let seen: Vec<u8> = x.clone()
+            for s in y { if !seen.contains(s) { seen.push(s) } }
+            .Scalar(move seen)
+        }
+        (.Object(x), .Object(y)) => {
+            let fields: Vec<KnownField> = x.clone()
+            for f in y {
+                let k: u64 = 0
+                while k < fields.len() && fields[k].name != f.name { k += 1 }
+                if k == fields.len() { fields.push(f.clone()); continue }
+                let old: Known = .Any
+                std.mem.swap(mut old, mut fields[k].known)
+                fields[k].known = merged(move old, f.known.clone())?
+            }
+            .Object(move fields)
+        }
+        (.List(x), .Scalar(y)) => .List(std.Box.new(merged(x.get(), .Scalar(y.clone()))?))
+        (.Scalar(x), .List(y)) => .List(std.Box.new(merged(y.get(), .Scalar(x.clone()))?))
+        (x, y) => fail .Json("Incompatible type found during schema inference: ${debug_known(x)} v.s. ${debug_known(y)}")
+    }
+}
+
+fn type_of(k: Known) -> col.DataType {
+    match k {
+        .Any => .Null
+        .List(x) => col.DataType.list_of(type_of(x.view()))
+        .Object(fields) => {
+            let out: Vec<col.Field> = []
+            for f in fields { out.push(col.Field.new(f.name, type_of(f.known), true)) }
+            .Struct { fields: move out }
+        }
+        .Scalar(seen) => {
+            if seen.is_empty() || seen.contains(S_TEXT) { return .Utf8 }
+            if seen.contains(S_BOOL) { return if seen.len() == 1 { .Boolean } else { .Utf8 } }
+            if seen.contains(S_FLOAT) { .Float64 } else { .Int64 }
+        }
+    }
+}
+
+/// Rust's `{:?}` of arrow-json's `InferredType`, which its errors contain.
+fn debug_known(k: Known) -> str {
+    match k {
+        .Any => "Any"
+        .List(x) => "Array(${debug_known(x.view())})"
+        .Object(fields) => {
+            let s: str = "Object({"
+            for i in 0..fields.len() {
+                if i > 0 { s.push(", ") }
+                s.push("${debug_name(fields[i].name)}: ${debug_known(fields[i].known)}")
+            }
+            s.push("})")
+            s
+        }
+        .Scalar(seen) => {
+            let s: str = "Scalar({"
+            for i in 0..seen.len() {
+                if i > 0 { s.push(", ") }
+                s.push(match seen[i] { 1 => "Boolean", 2 => "Int64", 3 => "Float64", _ => "Utf8" })
+            }
+            s.push("})")
+            s
+        }
+    }
+}
+
+/// Rust's `{:?}` of a serde_json value.
+fn debug_value(t: Tape, data: [u8], i: u32) -> str {
+    match t.kinds[i.to_u64()] {
+        0 => "Null"
+        1 => "Bool(true)"
+        2 => "Bool(false)"
+        3 => {
+            let x = t.text(data, i)
+            if scalar_of(t, data, i) == S_INT || parse_uint(x, std.u64.MAX).is_some() { return "Number(${col.text_of(x)})" }
+            let out = std.bytes.Bytes.new()
+            col.push_f64(mut out, parse_float(x) ?? 0.0)
+            let shown: str = (move out).into_str_lossy()
+            // serde_json writes the sign of an exponent always.
+            for at in 0..shown.len() {
+                if shown.byte(at) == 'e' && shown.byte(at + 1) != '-' { return "Number(${shown[..at]}e+${shown[at + 1..]})" }
+            }
+            "Number($shown)"
+        }
+        6 => {
+            let s: str = "Object {"
+            let first = true
+            for (name, value) in fields_of(t, data, i) {
+                if !first { s.push(", ") }
+                first = false
+                s.push("${debug_text(t.text(data, name))}: ${debug_value(t, data, value)}")
+            }
+            s.push("}")
+            s
+        }
+        7 => {
+            let s: str = "Array ["
+            let x = i + 1
+            while x < t.after(i) {
+                if x > i + 1 { s.push(", ") }
+                s.push(debug_value(t, data, x))
+                x = t.after(x)
+            }
+            s.push("]")
+            s
+        }
+        _ => "String(${debug_text(t.text(data, i))})"
+    }
+}

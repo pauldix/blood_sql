@@ -1,0 +1,561 @@
+/// JSON records to batches, with the rules and errors of arrow-json.
+namespace text_io
+
+/// How the records are laid out and read.
+@derive(Copy)
+pub struct JsonFormat {
+    /// The text is one array of records, `[{...}, {...}]`, and not one record after the other.
+    pub array: bool = false,
+    /// Read numbers and booleans in text columns as text, instead of failing.
+    pub coerce_primitive: bool = false,
+}
+
+/// Reads JSON text into batches. It works like `CsvReader`: the text comes with each call to `next`.
+/// Fields that are not in the schema are skipped, so give it only the columns that are needed.
+///
+/// To read a file in parallel, cut it with `split_lines`, unless it is an array.
+pub struct JsonReader {
+    schema: col.Schema
+    format: JsonFormat
+    batch_size: u64
+    /// Where in the text the next record starts.
+    pub at: u64
+    /// For an array: whether the first `[` and the last `]` were read.
+    opened: bool
+    closed: bool
+    tape: Tape
+    clocks: Vec<Clock>
+}
+
+struct Clock {
+    zone: Option<str>
+    parser: cal.TimestampParser
+}
+
+/// A reader for records with the fields of `schema`.
+pub fn JsonReader.new(move schema: col.Schema, format: JsonFormat, batch_size: u64) -> JsonReader fails { Error } {
+    let clocks: Vec<Clock> = []
+    for f in schema.fields { prepare(f, mut clocks)? }
+    JsonReader { schema: move schema, format, batch_size, at: 0, opened: false, closed: false, tape: Tape.new(), clocks: move clocks }
+}
+
+/// Checks that `f` can be read, and collects the time zones.
+fn prepare(f: col.Field, mut clocks: Vec<Clock>) fails { Error } {
+    match f.data_type {
+        .Timestamp { tz, .. } => {
+            for c in clocks { if c.zone == tz { return } }
+            let zone = match tz {
+                .None => cal.Zone.utc(),
+                .Some(name) => cal.Zone.parse(name) catch { e => fail .Parse(cal_words(e)) },
+            }
+            clocks.push(Clock { zone: tz.clone(), parser: cal.TimestampParser.new(move zone) })
+        }
+        .List { item } | .LargeList { item } | .ListView { item } | .LargeListView { item } => prepare(item.view(), mut clocks)?
+        .FixedSizeList { item, .. } => prepare(item.view(), mut clocks)?
+        .Struct { fields } => { for x in fields { prepare(x, mut clocks)? } }
+        .Map { entries, sorted } => {
+            if sorted { fail .Missing("Decoding MapArray with sorted fields") }
+            prepare(entries.view(), mut clocks)?
+        }
+        .RunEndEncoded { values, .. } => prepare(values.view(), mut clocks)?
+        .Dictionary { .. } | .Union { .. } | .Interval { .. } => fail .Missing("Support for ${f.data_type} in JSON reader")
+        _ => {}
+    }
+}
+
+/// The next batch from `data`, starting at `r.at`. With `last` false more text may follow `data`,
+/// and `.None` means that it does not hold a complete record.
+pub fn JsonReader.next(mut r: JsonReader, data: [u8], last: bool) -> Option<col.Batch> fails { Error } {
+    if r.format.array && !r.opened && !r.open_array(data, last)? { return .None }
+    if r.closed { r.check_rest(data)?; return .None }
+    let between: Between = if r.format.array { .Commas } else { .Blanks }
+    let from = r.at
+    let (next, stop) = scan_json(data, from, r.batch_size, last, between, mut r.tape)?
+    r.at = next
+    if stop is .Closed { r.closed = true } else if r.format.array && last && r.tape.rows.len() < r.batch_size {
+        fail .Json("Incomplete JSON array: expected closing bracket ']'")
+    }
+    let rows = r.tape.rows.len()
+    if rows == 0 {
+        if r.closed { r.check_rest(data)? }
+        return .None
+    }
+    if !std.bytes.is_valid_utf8(data[from..next]) { fail .Json("Encountered non-UTF-8 data") }
+    let source = JsonSource { t: r.tape, data, coerce: r.format.coerce_primitive }
+    let (columns, _) = read_struct(source, r.schema.fields, false, r.tape.rows, mut r.clocks)?
+    .Some(col.Batch.new(move columns, rows))
+}
+
+/// Moves behind the `[` that opens the array. False if it is not there yet.
+fn JsonReader.open_array(mut r: JsonReader, data: [u8], last: bool) -> bool fails { Error } {
+    while r.at < data.len() && is_ascii_space(data[r.at]) { r.at += 1 }
+    if r.at == data.len() {
+        if last { fail .Json("Incomplete JSON array: expected closing bracket ']'") }
+        return false
+    }
+    if data[r.at] != '[' { fail .Json("Malformed JSON: unexpected leading content before '['") }
+    r.at += 1
+    r.opened = true
+    true
+}
+
+fn JsonReader.check_rest(mut r: JsonReader, data: [u8]) fails { Error } {
+    while r.at < data.len() {
+        if !is_ascii_space(data[r.at]) { fail .Json("Malformed JSON: unexpected trailing content after ']'") }
+        r.at += 1
+    }
+}
+
+/// The records of a batch.
+@derive(Copy)
+struct JsonSource {
+    t: view Tape
+    data: [u8]
+    coerce: bool
+}
+
+@inline(always)
+fn JsonSource.text(s: view JsonSource, i: u32) -> [u8] from { s } { s.t.text(s.data, i) }
+
+@inline(always)
+fn JsonSource.kind(s: JsonSource, i: u32) -> u8 { s.t.kinds[i.to_u64()] }
+
+/// The error for a value of the wrong kind.
+@cold
+fn JsonSource.expected(s: JsonSource, i: u32, what: str) -> Error {
+    let got: str = ""
+    s.t.show(s.data, i, mut got)
+    .Json("expected $what got $got")
+}
+
+/// The error for a number or text that does not fit its type.
+@cold
+fn JsonSource.bad(s: JsonSource, i: u32, t: col.DataType) -> Error {
+    let quote: str = if s.kind(i) == J_NUMBER { "" } else { "\"" }
+    .Json("failed to parse $quote${col.text_of(s.text(i))}$quote as $t")
+}
+
+/// The null bitmap for `flags`, where 1 is a valid row, if there are nulls.
+fn bits_of(flags: Vec<u8>, nulls: u64) -> Option<col.Bits> { if nulls == 0 { .None } else { .Some(col.Bits.from_bytes(flags)) } }
+
+/// The fields of the objects at `pos`, and which rows are null.
+@overflow(wrap)
+fn read_struct(s: JsonSource, fields: [col.Field], nullable: bool, pos: [u32], mut clocks: Vec<Clock>) -> (Vec<col.Column>, Option<col.Bits>) fails { Error } {
+    let rows = pos.len()
+    let width = fields.len()
+    let at: Vec<u32> = Vec.filled(rows * width, 0)
+    let flags: Vec<u8> = Vec.filled(rows, 1)
+    let nulls: u64 = 0
+    let index: Map<str, u64> = Map.new()
+    if width > 16 { for k in 0..width { if index.lookup(fields[k].name).is_none() { index.insert(fields[k].name.clone(), k) } } }
+    for r in 0..rows {
+        let i = pos[r]
+        let kind = s.kind(i)
+        if kind != J_OBJECT {
+            if kind != J_NULL || !nullable { fail s.expected(i, "{") }
+            flags[r] = 0
+            nulls += 1
+            continue
+        }
+        let end = s.t.after(i)
+        let x = i + 1
+        // Records usually have their fields in the order of the schema.
+        let guess: u64 = 0
+        while x < end {
+            let name = s.text(x)
+            let k = if guess < width && is_named(fields[guess], name) { guess } else { find_field(fields, index, name) }
+            if k < width {
+                at[k * rows + r] = x + 1
+                guess = k + 1
+            }
+            x = s.t.after(x + 1)
+        }
+    }
+    let out: Vec<col.Column> = Vec.with_capacity(width)
+    let valid = bits_of(flags, nulls)
+    for k in 0..width {
+        let f: view col.Field = fields[k]
+        let c = read_values(s, f.data_type, f.nullable || nullable, at[k * rows..(k + 1) * rows], mut clocks) catch {
+            Error.Json { what } => fail .Json("whilst decoding field '${f.name}': $what")
+            _ => ?
+        }
+        // Arrow does not count the rows of a `Null` column as nulls.
+        if !f.nullable && !(f.data_type is .Null) && c.nulls is .Some(b) && !covered(b, valid) {
+            fail .Json("Encountered unmasked nulls in non-nullable StructArray child: Field { ${debug_name(f.name)}: ${f.data_type} }")
+        }
+        out.push(move c)
+    }
+    (move out, move valid)
+}
+
+fn debug_name(name: str) -> str { debug_text(name) }
+
+/// Whether every null of a child is under a null of its parent.
+fn covered(child: col.Bits, parent: Option<col.Bits>) -> bool {
+    match parent {
+        .None => child.all(),
+        .Some(p) => p.and_not(child).count() == 0,
+    }
+}
+
+@inline(always)
+fn is_named(f: col.Field, name: [u8]) -> bool {
+    let b: [u8] = f.name
+    b.len() == name.len() && col.same_bytes(b, 0, name, 0, name.len())
+}
+
+/// The position of the first field with this name, or `u64.MAX`.
+fn find_field(fields: [col.Field], index: Map<str, u64>, name: [u8]) -> u64 {
+    if fields.len() > 16 { return index.lookup(col.text_of(name)) ?? std.u64.MAX }
+    for k in 0..fields.len() { if is_named(fields[k], name) { return k } }
+    std.u64.MAX
+}
+
+/// The values of type `t` at `pos`.
+fn read_values(s: JsonSource, t: col.DataType, nullable: bool, pos: [u32], mut clocks: Vec<Clock>) -> col.Column fails { Error } {
+    let rows = pos.len()
+    match t {
+        .Null => {
+            for i in pos { if s.kind(i) != J_NULL { fail s.expected(i, "null") } }
+            col.Column.new_null(.Null, rows)
+        }
+        .Boolean => {
+            let flags: Vec<u8> = Vec.filled(rows, 1)
+            let v: Vec<u8> = Vec.filled(rows, 0)
+            let nulls: u64 = 0
+            for r in 0..rows {
+                match s.kind(pos[r]) {
+                    0 => { flags[r] = 0; nulls += 1 }
+                    1 => v[r] = 1
+                    2 => {}
+                    _ => fail s.expected(pos[r], "boolean")
+                }
+            }
+            col.Column.new(.Boolean, bits_of(flags, nulls), .Bool(col.Bits.from_bytes(v)))
+        }
+        .Int8 => read_ints(s, t, pos, -128, 127)?
+        .Int16 => read_ints(s, t, pos, -32768, 32767)?
+        .Int32 | .Date32 | .Time32 { .. } => read_ints(s, t, pos, -2147483648, 2147483647)?
+        .Int64 | .Date64 | .Time64 { .. } | .Duration { .. } => read_ints(s, t, pos, std.i64.MIN, std.i64.MAX)?
+        .UInt8 => read_uints(s, t, pos, 0xff)?
+        .UInt16 => read_uints(s, t, pos, 0xffff)?
+        .UInt32 => read_uints(s, t, pos, 0xffff_ffff)?
+        .UInt64 => read_uints(s, t, pos, std.u64.MAX)?
+        .Float64 => {
+            let (v, nulls) = read_floats(s, t, pos, 0.0f64, |x| parse_float(x))?
+            col.Column.new(.Float64, move nulls, .F64(move v))
+        }
+        .Float32 => {
+            let (v, nulls) = read_floats(s, t, pos, 0.0f32, |x| parse_float32(x))?
+            col.Column.new(.Float32, move nulls, .F32(move v))
+        }
+        .Float16 => {
+            let (v, nulls) = read_floats(s, t, pos, (0.0f32).to_f16(), |x| match parse_float32(x) { .Some(f) => .Some(f.to_f16()), .None => .None })?
+            col.Column.new(.Float16, move nulls, .F16(move v))
+        }
+        .Timestamp { unit, tz } => {
+            for k in 0..clocks.len() {
+                if clocks[k].zone == tz { return read_times(s, t, pos, per_second(unit), mut clocks[k].parser)? }
+            }
+            fail .Invalid("a time zone was not prepared")
+        }
+        .Decimal32 { precision, scale } | .Decimal64 { precision, scale } | .Decimal128 { precision, scale } | .Decimal256 { precision, scale } => {
+            let d = Decimals.new(rows, precision, scale)
+            let flags: Vec<u8> = Vec.filled(rows, 1)
+            let nulls: u64 = 0
+            for r in 0..rows {
+                let i = pos[r]
+                match s.kind(i) {
+                    0 => { flags[r] = 0; nulls += 1 }
+                    3 | 4 | 5 => d.put(r, s.text(i), t)?
+                    _ => fail s.expected(i, "decimal")
+                }
+            }
+            (move d).finish(t, bits_of(flags, nulls))
+        }
+        .Utf8 | .LargeUtf8 | .Utf8View => read_strings(s, t, pos)?
+        .Binary | .LargeBinary | .BinaryView => read_hex(s, t, pos, .None)?
+        .FixedSizeBinary { size } => read_hex(s, t, pos, .Some(size))?
+        .List { item } | .LargeList { item } | .ListView { item } | .LargeListView { item } => read_list(s, t, item.view(), .None, nullable, pos, mut clocks)?
+        .FixedSizeList { item, size } => read_list(s, t, item.view(), .Some(size), nullable, pos, mut clocks)?
+        .Map { entries, .. } => read_map(s, t, entries.view(), nullable, pos, mut clocks)?
+        .Struct { fields } => {
+            let (kids, nulls) = read_struct(s, fields, nullable, pos, mut clocks)?
+            if kids.is_empty() { return struct_without_fields(t, move nulls, rows) }
+            col.Column.new(t.clone(), move nulls, .Struct(move kids))
+        }
+        .RunEndEncoded { run_ends, values } => read_runs(s, t, run_ends.view(), values.view(), nullable, pos, mut clocks)?
+        _ => fail .Missing("Support for $t in JSON reader")
+    }
+}
+
+/// `Column.new` takes the length from the data, and here there is none.
+fn struct_without_fields(t: col.DataType, move nulls: Option<col.Bits>, rows: u64) -> col.Column {
+    col.Column { data_type: t.clone(), len: rows, nulls: move nulls, data: .Struct([]) }
+}
+
+/// A JSON number as an integer: its fraction is cut off.
+@inline(always)
+fn number_to_int(x: [u8], min: i64, max: i64) -> Option<i64> {
+    if parse_int(x, min, max) is .Some(v) { return .Some(v) }
+    float_to_int(x, min, max)
+}
+
+@cold
+fn float_to_int(x: [u8], min: i64, max: i64) -> Option<i64> {
+    let f = (parse_float(x)?).trunc()
+    if !(f >= -9223372036854775808.0 && f < 9223372036854775808.0) { return .None }
+    let v = f.to_i64()
+    if v < min || v > max { .None } else { .Some(v) }
+}
+
+fn float_to_uint(x: [u8], max: u64) -> Option<u64> {
+    let f = (parse_float(x)?).trunc()
+    if !(f >= 0.0 && f < 18446744073709551616.0) { return .None }
+    let v = f.to_u64()
+    if v > max { .None } else { .Some(v) }
+}
+
+/// A JSON string as a value of an integer-like type.
+fn text_to_int(t: col.DataType, x: [u8], min: i64, max: i64) -> Option<i64> {
+    match t {
+        .Date32 => match parse_date(x) { .Some(d) => .Some(d.to_i64()), .None => .None },
+        .Date64 => parse_datetime64(x),
+        .Time32 { unit } | .Time64 { unit } => parse_clock(x, per_second(unit)),
+        _ => parse_int(x, min, max),
+    }
+}
+
+fn read_ints(s: JsonSource, t: col.DataType, pos: [u32], min: i64, max: i64) -> col.Column fails { Error } {
+    let rows = pos.len()
+    let v: Vec<i64> = Vec.filled(rows, 0)
+    let flags: Vec<u8> = Vec.filled(rows, 1)
+    let nulls: u64 = 0
+    for r in 0..rows {
+        let i = pos[r]
+        let x: Option<i64> = match s.kind(i) {
+            3 => number_to_int(s.text(i), min, max)
+            0 => { flags[r] = 0; nulls += 1; continue }
+            4 | 5 => text_to_int(t, s.text(i), min, max)
+            _ => fail s.expected(i, "primitive")
+        }
+        let .Some(y) = x else { fail s.bad(i, t) }
+        v[r] = y
+    }
+    let data: col.ColumnData = match t {
+        .Int8 => { let w: Vec<i8> = Vec.filled(rows, 0); for r in 0..rows { w[r] = v[r].to_i8() }; .I8(move w) }
+        .Int16 => { let w: Vec<i16> = Vec.filled(rows, 0); for r in 0..rows { w[r] = v[r].to_i16() }; .I16(move w) }
+        .Int32 | .Date32 | .Time32 { .. } => { let w: Vec<i32> = Vec.filled(rows, 0); for r in 0..rows { w[r] = v[r].to_i32() }; .I32(move w) }
+        _ => .I64(move v)
+    }
+    col.Column.new(t.clone(), bits_of(flags, nulls), move data)
+}
+
+fn read_uints(s: JsonSource, t: col.DataType, pos: [u32], max: u64) -> col.Column fails { Error } {
+    let rows = pos.len()
+    let v: Vec<u64> = Vec.filled(rows, 0)
+    let flags: Vec<u8> = Vec.filled(rows, 1)
+    let nulls: u64 = 0
+    for r in 0..rows {
+        let i = pos[r]
+        let kind = s.kind(i)
+        if kind == J_NULL { flags[r] = 0; nulls += 1; continue }
+        if kind < J_NUMBER || kind > J_ESCAPED { fail s.expected(i, "primitive") }
+        let x = parse_uint(s.text(i), max)
+        if x.is_none() && kind == J_NUMBER { x = float_to_uint(s.text(i), max) }
+        let .Some(y) = x else { fail s.bad(i, t) }
+        v[r] = y
+    }
+    let data: col.ColumnData = match t {
+        .UInt8 => { let w: Vec<u8> = Vec.filled(rows, 0); for r in 0..rows { w[r] = v[r].to_u8() }; .U8(move w) }
+        .UInt16 => { let w: Vec<u16> = Vec.filled(rows, 0); for r in 0..rows { w[r] = v[r].to_u16() }; .U16(move w) }
+        .UInt32 => { let w: Vec<u32> = Vec.filled(rows, 0); for r in 0..rows { w[r] = v[r].to_u32() }; .U32(move w) }
+        _ => .U64(move v)
+    }
+    col.Column.new(t.clone(), bits_of(flags, nulls), move data)
+}
+
+@inline(always)
+fn read_floats<T: std.Copy + std.Storable>(s: JsonSource, t: col.DataType, pos: [u32], zero: T, parse: [u8] -> Option<T>) -> (Vec<T>, Option<col.Bits>) fails { Error } {
+    let rows = pos.len()
+    let v: Vec<T> = Vec.filled(rows, zero.clone())
+    let flags: Vec<u8> = Vec.filled(rows, 1)
+    let nulls: u64 = 0
+    for r in 0..rows {
+        let i = pos[r]
+        let kind = s.kind(i)
+        if kind == J_NULL { flags[r] = 0; nulls += 1; continue }
+        if kind < J_NUMBER || kind > J_ESCAPED { fail s.expected(i, "primitive") }
+        let .Some(x) = parse(s.text(i)) else { fail s.bad(i, t) }
+        v[r] = x
+    }
+    (move v, bits_of(flags, nulls))
+}
+
+fn read_times(s: JsonSource, t: col.DataType, pos: [u32], per_sec: i64, mut clock: cal.TimestampParser) -> col.Column fails { Error } {
+    let rows = pos.len()
+    let v: Vec<i64> = Vec.filled(rows, 0)
+    let flags: Vec<u8> = Vec.filled(rows, 1)
+    let nulls: u64 = 0
+    let offset: Option<i64> = match clock.zone.fixed_offset() { .Some(o) => .Some(o.to_i64()), .None => .None }
+    for r in 0..rows {
+        let i = pos[r]
+        match s.kind(i) {
+            0 => { flags[r] = 0; nulls += 1 }
+            3 => {
+                let .Some(x) = number_to_int(s.text(i), std.i64.MIN, std.i64.MAX) else { fail s.bad(i, t) }
+                v[r] = x
+            }
+            4 | 5 => {
+                let text = s.text(i)
+                if offset is .Some(o) && plain_datetime(text) is .Some(x) {
+                    if cal.DateTime.ticks(cal.DateTime { secs: x.secs - o, nanos: x.nanos }, per_sec) is .Some(ticks) { v[r] = ticks; continue }
+                }
+                let x = clock.parse(col.text_of(text)) catch {
+                    e => fail .Json("failed to parse \"${col.text_of(text)}\" as $t: ${cal_text(e)}")
+                }
+                v[r] = ticks_of(x, per_sec) catch { e => fail .Parse(cal_words(e)) }
+            }
+            _ => fail s.expected(i, "primitive")
+        }
+    }
+    col.Column.new(t.clone(), bits_of(flags, nulls), .I64(move v))
+}
+
+/// The text of a string, or of any plain value when these are read as text.
+@inline(always)
+fn JsonSource.string(s: view JsonSource, i: u32) -> [u8] from { s } fails { Error } {
+    let kind = s.kind(i)
+    if kind == J_TEXT || kind == J_ESCAPED || (kind == J_NUMBER && s.coerce) { return s.text(i) }
+    if s.coerce && kind == J_TRUE { return "true" }
+    if s.coerce && kind == J_FALSE { return "false" }
+    fail s.expected(i, "string")
+}
+
+@overflow(wrap)
+fn read_strings(s: JsonSource, t: col.DataType, pos: [u32]) -> col.Column fails { Error } {
+    let rows = pos.len()
+    let offsets: Vec<u64> = Vec.filled(rows + 1, 0)
+    let flags: Vec<u8> = Vec.filled(rows, 1)
+    let nulls: u64 = 0
+    let total: u64 = 0
+    for r in 0..rows {
+        if s.kind(pos[r]) == J_NULL { flags[r] = 0; nulls += 1 } else { total += (s.string(pos[r])?).len() }
+        offsets[r + 1] = total
+    }
+    let bytes: Vec<u8> = Vec.filled(total, 0)
+    let out: [u8] = bytes.slice_mut(0, total)
+    for r in 0..rows {
+        let n = offsets[r + 1] - offsets[r]
+        if n != 0 { col.copy_bytes_loose(mut out, offsets[r], s.string(pos[r])?, 0, n) }
+    }
+    col.Column.new(t.clone(), bits_of(flags, nulls), .Bytes(col.BytesData { offsets: move offsets, bytes: move bytes }))
+}
+
+/// Binary values are written in hexadecimal digits.
+fn read_hex(s: JsonSource, t: col.DataType, pos: [u32], size: Option<u64>) -> col.Column fails { Error } {
+    let rows = pos.len()
+    let offsets: Vec<u64> = Vec.filled(rows + 1, 0)
+    let bytes: Vec<u8> = []
+    let flags: Vec<u8> = Vec.filled(rows, 1)
+    let nulls: u64 = 0
+    for r in 0..rows {
+        let i = pos[r]
+        match s.kind(i) {
+            0 => {
+                flags[r] = 0
+                nulls += 1
+                if size is .Some(n) { for _ in 0..n { bytes.push(0) } }
+            }
+            4 | 5 => {
+                let x = s.text(i)
+                // An odd last digit is a byte of its own.
+                for k in 0..(x.len() + 1) / 2 {
+                    let high = hex_of(x, 2 * k)?
+                    bytes.push(if 2 * k + 1 < x.len() { high << 4 | hex_of(x, 2 * k + 1)? } else { high })
+                }
+                if size is .Some(n) && bytes.len() - offsets[r] != n {
+                    fail .Invalid("Byte slice does not have the same length as FixedSizeBinaryBuilder value lengths")
+                }
+            }
+            _ => fail s.expected(i, "binary data encoded as string")
+        }
+        offsets[r + 1] = bytes.len()
+    }
+    col.Column.new(t.clone(), bits_of(flags, nulls), .Bytes(col.BytesData { offsets: move offsets, bytes: move bytes }))
+}
+
+fn hex_of(x: [u8], at: u64) -> u8 fails { Error } {
+    if hex_digit(x[at]) is .Some(d) { return d.to_u8() }
+    let digits: str = "0123456789abcdef"
+    let (h, l) = ((x[at] >> 4).to_u64(), (x[at] & 15).to_u64())
+    fail .Json("invalid hex encoding in binary data: invalid digit 0x${digits[h..h + 1]}${digits[l..l + 1]} at position $at")
+}
+
+fn read_list(s: JsonSource, t: col.DataType, item: col.Field, size: Option<u64>, nullable: bool, pos: [u32], mut clocks: Vec<Clock>) -> col.Column fails { Error } {
+    let rows = pos.len()
+    let offsets: Vec<u64> = Vec.filled(rows + 1, 0)
+    let flags: Vec<u8> = Vec.filled(rows, 1)
+    let nulls: u64 = 0
+    let inner: Vec<u32> = []
+    for r in 0..rows {
+        let i = pos[r]
+        let kind = s.kind(i)
+        if kind == J_LIST {
+            let end = s.t.after(i)
+            let x = i + 1
+            while x < end { inner.push(x); x = s.t.after(x) }
+            if size is .Some(n) && inner.len() - offsets[r] != n {
+                fail .Json("Incorrect number of elements for FixedSizeList, expected $n but got ${inner.len() - offsets[r]}")
+            }
+        } else if kind == J_NULL && nullable { flags[r] = 0; nulls += 1 } else { fail s.expected(i, "[") }
+        offsets[r + 1] = inner.len()
+    }
+    let items = read_values(s, item.data_type, item.nullable, inner, mut clocks)?
+    if !item.nullable && items.nulls.is_some() {
+        let kind: str = match t { .LargeList { .. } => "LargeListArray", .ListView { .. } => "ListViewArray", .LargeListView { .. } => "LargeListViewArray", .FixedSizeList { .. } => "FixedSizeListArray", _ => "ListArray" }
+        fail .Invalid("Non-nullable field of $kind ${debug_name(item.name)} cannot contain nulls")
+    }
+    col.Column.new(t.clone(), bits_of(flags, nulls), .List(col.ListData { offsets: move offsets, items: std.Box.new(move items) }))
+}
+
+fn read_map(s: JsonSource, t: col.DataType, entries: col.Field, nullable: bool, pos: [u32], mut clocks: Vec<Clock>) -> col.Column fails { Error } {
+    let .Struct { fields } = entries.data_type else { fail .Invalid("MapArray must contain struct with two fields, got ${entries.data_type}") }
+    if fields.len() != 2 { fail .Invalid("MapArray must contain struct with two fields, got ${entries.data_type}") }
+    let rows = pos.len()
+    let offsets: Vec<u64> = Vec.filled(rows + 1, 0)
+    let flags: Vec<u8> = Vec.filled(rows, 1)
+    let nulls: u64 = 0
+    let keys: Vec<u32> = []
+    let values: Vec<u32> = []
+    for r in 0..rows {
+        let i = pos[r]
+        let kind = s.kind(i)
+        if kind == J_OBJECT {
+            let end = s.t.after(i)
+            let x = i + 1
+            while x < end { keys.push(x); values.push(x + 1); x = s.t.after(x + 1) }
+        } else if kind == J_NULL && nullable { flags[r] = 0; nulls += 1 } else { fail s.expected(i, "{") }
+        offsets[r + 1] = keys.len()
+    }
+    let k = read_values(s, fields[0].data_type, fields[0].nullable, keys, mut clocks)?
+    let v = read_values(s, fields[1].data_type, fields[1].nullable, values, mut clocks)?
+    if !fields[1].nullable && v.nulls.is_some() {
+        fail .Invalid("Found unmasked nulls for non-nullable StructArray field ${debug_name(fields[1].name)}")
+    }
+    let pairs = col.Column.new(entries.data_type.clone(), .None, .Struct([move k, move v]))
+    col.Column.new(t.clone(), bits_of(flags, nulls), .List(col.ListData { offsets: move offsets, items: std.Box.new(move pairs) }))
+}
+
+fn read_runs(s: JsonSource, t: col.DataType, ends: col.Field, values: col.Field, nullable: bool, pos: [u32], mut clocks: Vec<Clock>) -> col.Column fails { Error } {
+    let flat = read_values(s, values.data_type, values.nullable && nullable, pos, mut clocks)?
+    if !(values.nullable && nullable) && flat.nulls.is_some() { fail .Json("Encountered nulls in non-nullable values of RunEndEncoded") }
+    let most: u64 = match ends.data_type { .Int16 => 32767, .Int32 => 2147483647, _ => std.i64.MAX.to_u64() }
+    let runs: Vec<u64> = []
+    let first: Vec<u32> = []
+    for r in 0..pos.len() {
+        if r > 0 && flat.eq_rows(r - 1, flat, r) { runs[runs.len() - 1] = r + 1 } else { runs.push(r + 1); first.push(r.to_u32()) }
+    }
+    if pos.len() > most { fail .Json("Run end value ${pos.len()} exceeds ${ends.data_type} range") }
+    col.Column.new(t.clone(), flat.nulls.clone(), .Run(col.RunData { ends: move runs, values: std.Box.new(flat.take(first)) }))
+}

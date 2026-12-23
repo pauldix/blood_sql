@@ -1,0 +1,123 @@
+/// Reading, inferring and writing whole small texts. The readers were also compared with arrow-rs on
+/// random files.
+namespace text_io
+
+fn csv_schema(text: str, format: CsvFormat) -> str fails { Error } { show_schema((infer_csv(text, format, 1000)?).schema) }
+
+fn json_schema(text: str) -> str fails { Error } { show_schema((infer_json(text, JsonFormat {}, 1000)?).schema) }
+
+fn show_schema(s: col.Schema) -> str {
+    let out: str = ""
+    for f in s.fields { if !out.is_empty() { out.push(" ") }; out.push("${f.name}:${f.data_type}") }
+    out
+}
+
+/// Reads CSV with its inferred schema and writes it again.
+fn csv_round(text: str, format: CsvFormat, move o: CsvOutput) -> str fails { Error } {
+    let schema = (infer_csv(text, format, 1000)?).schema.clone()
+    let r = CsvReader.new(schema.clone(), format.clone(), all_columns(schema), 2)?
+    let w = CsvWriter.new(move o)
+    let out = std.bytes.Bytes.new()
+    w.write_header(schema, mut out)
+    while true {
+        let next = r.next(text, true)?
+        let .Some(b) = next else { break }
+        w.write(b, mut out)?
+    }
+    out.into_str_lossy()
+}
+
+/// Reads JSON as `schema`, or the inferred one, and writes it again.
+fn json_round(text: str, move schema: Option<col.Schema>, format: JsonFormat, nulls: bool) -> str fails { Error } {
+    let s: col.Schema = match schema { .Some(x) => x.clone(), .None => (infer_json(text, format, 1000)?).schema.clone() }
+    let r = JsonReader.new(s.clone(), format, 2)?
+    let w = JsonWriter.new(s, JsonOutput { explicit_nulls: nulls, array: format.array })
+    let out = std.bytes.Bytes.new()
+    while true {
+        let next = r.next(text, true)?
+        let .Some(b) = next else { break }
+        w.write(b, mut out)?
+    }
+    w.finish(mut out)
+    out.into_str_lossy()
+}
+
+fn json_error(text: str, move schema: Option<col.Schema>) -> str {
+    try { json_round(text, move schema, JsonFormat {}, false)? } catch { e => e.message() }
+}
+
+fn one(move t: col.DataType, nullable: bool) -> Option<col.Schema> { .Some(col.Schema.new([col.Field.new("v", move t, nullable)])) }
+
+test "csv: types are inferred from all rows" {
+    assert csv_schema("a,b,c,d,e,f\n1,1.5,true,2024-01-02,2024-01-02T03:04:05,x\n2,3,false,2024-01-03,2024-01-02T03:04:06,\n", CsvFormat {})?
+        == "a:Int64 b:Float64 c:Boolean d:Date32 e:Timestamp(s) f:Utf8"
+    assert csv_schema("1,\n2,\n", CsvFormat { header: false })? == "column_1:Int64 column_2:Null"
+}
+
+test "csv: quotes, line breaks in values and nulls survive" {
+    let text = "a,b\n1,\"x,\"\"y\"\"\nz\"\n,\n3,w\n"
+    assert csv_round(text, CsvFormat {}, CsvOutput {})? == text
+    assert csv_round(text, CsvFormat {}, CsvOutput { quote_style: .Always, null: "-" })? == "\"a\",\"b\"\n\"1\",\"x,\"\"y\"\"\nz\"\n\"-\",\"-\"\n\"3\",\"w\"\n"
+}
+
+test "csv: bad values and lengths are errors with their line" {
+    let schema = col.Schema.new([col.Field.new("a", .Int64, true)])
+    let r = CsvReader.new(schema.clone(), CsvFormat {}, [0], 10)?
+    let why: str = try { let _ = r.next("a\n1\nx\n", true)?; "" } catch { e => e.message() }
+    assert why == "Parser error: Error while parsing value 'x' as type 'Int64' for column 0 at line 2. Row data: '[x]'"
+    let q = CsvReader.new(schema.clone(), CsvFormat {}, [0], 10)?
+    let short: str = try { let _ = q.next("a\n1\n1,2\n", true)?; "" } catch { e => e.message() }
+    assert short == "Csv error: incorrect number of fields for line 3, expected 1 got 2"
+}
+
+test "csv: a text in pieces reads as the whole" {
+    let text: str = ""
+    for i in 0..1000 { text.push("$i,${i * 7}\n") }
+    let schema = col.Schema.new([col.Field.new("a", .Int64, true), col.Field.new("b", .Int64, true)])
+    for parts in [1u64, 3, 16] {
+        let sum: i64 = 0
+        let rows: u64 = 0
+        for (from, to) in split_lines(text, 0, parts, .None) {
+            let r = CsvReader.new(schema.clone(), CsvFormat { header: false }, [1], 64)?
+            let whole: [u8] = text
+            while true {
+                let next = r.next(whole[from..to], true)?
+                let .Some(b) = next else { break }
+                rows += b.len
+                if b.columns[0].data is .I64(v) { for x in v { sum += x } }
+            }
+        }
+        assert rows == 1000 && sum == 3_496_500
+    }
+}
+
+test "json: types are inferred with nested ones" {
+    assert json_schema("{\"a\":1,\"b\":[1,2.5],\"c\":{\"d\":\"x\"}}\n{\"a\":null,\"e\":true,\"b\":[]}")?
+        == "a:Int64 b:List(Float64) c:Struct(\"d\": Utf8) e:Boolean"
+    assert json_schema("{\"a\":1}\n{\"a\":\"x\"}\n{\"a\":[1]}")? == "a:List(Utf8)"
+}
+
+test "json: nested values survive" {
+    let text = "{\"a\":1,\"b\":[1.5,null],\"c\":{\"d\":\"x\\n\\\"\"}}\n{\"b\":[],\"c\":{}}\n{\"a\":-3}\n"
+    assert json_round(text, .None, JsonFormat {}, false)? == text
+    assert json_round("[{\"a\":1}, {\"a\":null}]", .None, JsonFormat { array: true }, true)? == "[{\"a\":1},{\"a\":null}]"
+}
+
+test "json: escapes" {
+    assert json_round("{\"v\":\"\\u00e9\\ud83d\\ude00\\/\\u0001\"}", one(.Utf8, true), JsonFormat {}, false)? == "{\"v\":\"\u{e9}\u{1f600}/\\u0001\"}\n"
+}
+
+test "json: numbers and texts are converted" {
+    assert json_round("{\"v\":1.9}{\"v\":\"7\"}{\"v\":1e2}", one(.Int16, true), JsonFormat {}, false)? == "{\"v\":1}\n{\"v\":7}\n{\"v\":100}\n"
+    assert json_round("{\"v\":12.345}", one(.Decimal128 { precision: 10, scale: 2 }, true), JsonFormat {}, false)? == "{\"v\":12.35}\n"
+    assert json_round("{\"v\":1e10}{\"v\":0.000001}{\"v\":123456789.5}", one(.Float64, true), JsonFormat {}, false)? == "{\"v\":1.0e10}\n{\"v\":1.0e-6}\n{\"v\":123456789.5}\n"
+}
+
+test "json: errors" {
+    assert json_error("{\"v\":300}", one(.UInt8, true)) == "Json error: whilst decoding field 'v': failed to parse 300 as UInt8"
+    assert json_error("{\"v\":[1]}", one(.Int64, true)) == "Json error: whilst decoding field 'v': expected primitive got [1]"
+    assert json_error("{\"v\":null}", one(.Int64, false)) == "Json error: Encountered unmasked nulls in non-nullable StructArray child: Field { \"v\": Int64 }"
+    assert json_error("{\"v\":1", one(.Int64, true)) == "Json error: Truncated record whilst reading number"
+    assert json_error("{\"v\" 1}", one(.Int64, true)) == "Json error: Encountered unexpected '1' whilst parsing colon"
+    assert json_error("{\"v\":1,}", .None) == "Json error: Not valid JSON: trailing comma at line 1 column 8"
+}

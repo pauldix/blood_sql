@@ -1,0 +1,241 @@
+/// Batches to JSON records, as arrow-json writes them.
+namespace text_io
+
+/// How to write JSON. The defaults are DataFusion's.
+pub struct JsonOutput {
+    /// One array of records, and not a record on each line.
+    pub array: bool = false,
+    /// Write fields that are null, instead of leaving them out.
+    pub explicit_nulls: bool = false,
+}
+
+/// Writes batches as JSON. After the last batch call `finish`.
+pub struct JsonWriter {
+    options: JsonOutput
+    values: col.Formatter
+    names: Vec<Vec<u8>>
+    started: bool
+}
+
+/// A writer for batches with the columns of `schema`.
+pub fn JsonWriter.new(schema: col.Schema, move options: JsonOutput) -> JsonWriter {
+    let names: Vec<Vec<u8>> = []
+    for f in schema.fields { names.push(field_start(f.name)) }
+    JsonWriter { options: move options, names: move names, values: col.Formatter.new(col.FormatOptions { null: "null", iso_durations: true }), started: false }
+}
+
+/// `"name":`
+fn field_start(name: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_json_string(mut b, name)
+    b.push_byte(':')
+    b.into_vec()
+}
+
+/// Appends the rows of `batch`.
+pub fn JsonWriter.write(mut w: JsonWriter, batch: col.Batch, mut out: std.bytes.Bytes) fails { Error } {
+    for c in batch.columns { check_writable(c.data_type)? }
+    for r in 0..batch.len {
+        if w.options.array { out.push_byte(if w.started { ',' } else { '[' }) }
+        w.started = true
+        w.push_fields(mut out, batch.columns, .None, r)
+        if !w.options.array { out.push_byte('\n') }
+    }
+}
+
+/// Appends what comes after the last record.
+pub fn JsonWriter.finish(mut w: JsonWriter, mut out: std.bytes.Bytes) {
+    if !w.options.array { return }
+    if !w.started { out.push_byte('[') }
+    out.push_byte(']')
+}
+
+fn check_writable(t: col.DataType) fails { Error } {
+    match t {
+        .List { item } | .LargeList { item } | .ListView { item } | .LargeListView { item } => check_writable(item.view().data_type)?
+        .FixedSizeList { item, .. } => check_writable(item.view().data_type)?
+        .Struct { fields } => { for f in fields { check_writable(f.data_type)? } }
+        .Dictionary { value, .. } => check_writable(value.view())?
+        .RunEndEncoded { values, .. } => check_writable(values.view().data_type)?
+        .Map { entries, .. } => {
+            let .Struct { fields } = entries.view().data_type else { return }
+            if !fields[0].data_type.is_text() { fail .Json("Only UTF8 keys supported by JSON MapArray Writer: got ${fields[0].data_type}") }
+            check_writable(fields[1].data_type)?
+        }
+        .Union { .. } => fail .Json("Unsupported data type for JSON encoding: $t")
+        _ => {}
+    }
+}
+
+/// An object with row `r` of `columns`. `fields` names them; without it `w.names` does.
+fn JsonWriter.push_fields(mut w: JsonWriter, mut out: std.bytes.Bytes, columns: [col.Column], fields: Option<view Vec<col.Field>>, r: u64) {
+    out.push_byte('{')
+    let first = true
+    for k in 0..columns.len() {
+        let null = columns[k].is_null(r)
+        if null && !w.options.explicit_nulls { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        match fields {
+            .None => out.push_bytes(w.names[k])
+            .Some(f) => { push_json_string(mut out, f[k].name); out.push_byte(':') }
+        }
+        if null { out.push_str("null") } else { w.push_value(mut out, columns[k], r) }
+    }
+    out.push_byte('}')
+}
+
+/// Row `r` of `c`, which is not null.
+fn JsonWriter.push_value(mut w: JsonWriter, mut out: std.bytes.Bytes, c: col.Column, r: u64) {
+    match c.data {
+        .Bool(_) | .I8(_) | .I16(_) | .U8(_) | .U16(_) | .U32(_) | .U64(_) | .I128(_) | .I256(_) => w.values.push_or_error(mut out, c, r)
+        .I32(_) | .I64(_) => {
+            let plain = c.data_type is .Int32 | .Int64 | .Decimal32 { .. } | .Decimal64 { .. }
+            if !plain { out.push_byte('"') }
+            w.values.push_or_error(mut out, c, r)
+            if !plain { out.push_byte('"') }
+        }
+        .DayTime(_) | .MonthDayNano(_) => {
+            out.push_byte('"')
+            w.values.push_or_error(mut out, c, r)
+            out.push_byte('"')
+        }
+        .F16(v) => push_json_float(mut out, v[r].to_f64(), v[r].to_f32(), true)
+        .F32(v) => push_json_float(mut out, v[r].to_f64(), v[r], true)
+        .F64(v) => push_json_float(mut out, v[r], 0.0, false)
+        .Bytes(b) => if c.data_type.is_text() { push_json_bytes(mut out, b.row(r)) } else {
+            out.push_byte('"')
+            w.values.push_or_error(mut out, c, r)
+            out.push_byte('"')
+        }
+        .List(l) => {
+            if l.items.view().data is .Struct(kv) && c.data_type is .Map { .. } {
+                w.push_map(mut out, kv[0], kv[1], l.offsets[r], l.offsets[r + 1])
+                return
+            }
+            out.push_byte('[')
+            for i in l.offsets[r]..l.offsets[r + 1] {
+                if i > l.offsets[r] { out.push_byte(',') }
+                if l.items.view().is_null(i) { out.push_str("null") } else { w.push_value(mut out, l.items.view(), i) }
+            }
+            out.push_byte(']')
+        }
+        .Struct(kids) => {
+            let .Struct { fields } = c.data_type else { return }
+            w.push_fields(mut out, kids, .Some(fields), r)
+        }
+        .Dict(d) => w.push_value(mut out, d.values.view(), d.keys[r].to_u64())
+        .Run(x) => w.push_value(mut out, x.values.view(), x.find(r))
+        .Null | .Union(_) => out.push_str("null")
+    }
+}
+
+fn JsonWriter.push_map(mut w: JsonWriter, mut out: std.bytes.Bytes, keys: col.Column, values: col.Column, from: u64, to: u64) {
+    out.push_byte('{')
+    let first = true
+    for i in from..to {
+        let null = values.is_null(i)
+        if null && !w.options.explicit_nulls { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        w.push_value(mut out, keys, i)
+        out.push_byte(':')
+        if null { out.push_str("null") } else { w.push_value(mut out, values, i) }
+    }
+    out.push_byte('}')
+}
+
+fn push_json_string(mut out: std.bytes.Bytes, s: str) { let b: [u8] = s; push_json_bytes(mut out, b) }
+
+/// Text in quotes, with the escapes of serde_json.
+fn push_json_bytes(mut out: std.bytes.Bytes, t: [u8]) {
+    out.push_byte('"')
+    let from: u64 = 0
+    for i in 0..t.len() {
+        let b = t[i]
+        if b >= 32 && b != '"' && b != 92 { continue }
+        out.push_bytes(t[from..i])
+        from = i + 1
+        out.push_byte(92)
+        match b {
+            '"' | 92 => out.push_byte(b)
+            8 => out.push_byte('b')
+            9 => out.push_byte('t')
+            10 => out.push_byte('n')
+            12 => out.push_byte('f')
+            13 => out.push_byte('r')
+            _ => {
+                let digits: str = "0123456789abcdef"
+                out.push_str("u00")
+                out.push_byte(digits.byte((b >> 4).to_u64()))
+                out.push_byte(digits.byte((b & 15).to_u64()))
+            }
+        }
+    }
+    out.push_bytes(t[from..])
+    out.push_byte('"')
+}
+
+/// A float in the default format of the `lexical` crate: the shortest digits, an exponent from 1e10 on and
+/// below 1e-5. What JSON cannot say is `null`.
+fn push_json_float(mut out: std.bytes.Bytes, x: f64, narrow: f32, single: bool) {
+    if x != x || x == std.f64.INFINITY || x == -std.f64.INFINITY { out.push_str("null"); return }
+    let s: str = ""
+    if single { std.text.push_f32_shortest(mut s, narrow) } else { std.text.push_f64_shortest(mut s, x) }
+    // Take the text apart into digits and the exponent of the first one.
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    let t: [u8] = s
+    for i in 0..t.len() {
+        let b = t[i]
+        if b == '-' { out.push_byte(b); continue }
+        if b == '.' { seen_point = true; continue }
+        if b == 'e' { exponent = parse_int(t[i + 1..], -999, 999) ?? 0; break }
+        if digits.is_empty() && b == '0' { if seen_point { point -= 1 }; continue }
+        if !seen_point { point += 1 }
+        digits.push(b)
+    }
+    if digits.is_empty() { out.push_str("0.0"); return }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    let n = digits.len().to_i64()
+    let first = point + exponent - 1
+    away_from_zero(x.abs(), mut digits, n - first)
+    if first < -5 || first > 9 {
+        out.push_byte(digits[0])
+        out.push_byte('.')
+        if n == 1 { out.push_byte('0') } else { out.push_bytes(digits[1..]) }
+        out.push_byte('e')
+        out.push_i64(first)
+        return
+    }
+    if first < 0 {
+        out.push_str("0.")
+        for _ in 0..(-first - 1) { out.push_byte('0') }
+        out.push_bytes(digits)
+        return
+    }
+    for i in 0..std.num.max(n, first + 2) {
+        if i == first + 1 { out.push_byte('.') }
+        out.push_byte(if i < n { digits[i.to_u64()] } else { '0' })
+    }
+}
+
+/// When a float lies exactly between two shortest texts, Blood takes the even digit and `lexical` the
+/// larger one. The exact value has `places` decimals then, the last one a 5, and `digits` is it without the 5.
+fn away_from_zero(x: f64, mut digits: Vec<u8>, places: i64) {
+    if places < 1 || places > 40 { return }
+    // A number with exactly this many binary places has as many decimal ones.
+    let scaled = x
+    for _ in 1..places { scaled *= 2.0 }
+    if scaled == scaled.trunc() || scaled * 2.0 != (scaled * 2.0).trunc() { return }
+    let exact: str = std.text.fmt_f64_fixed(x, places.to_u64())
+    let e: Vec<u8> = []
+    for i in 0..exact.len() {
+        let b = exact.byte(i)
+        if b != '.' && (b != '0' || !e.is_empty()) { e.push(b) }
+    }
+    let n = digits.len()
+    if e.len() == n + 1 && e[n] == '5' && e[..n] == digits[..n] { digits[n - 1] += 1 }
+}
