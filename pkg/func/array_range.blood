@@ -1,0 +1,170 @@
+/// `range` and `generate_series` as lists, over integers, dates and timestamps.
+namespace func
+
+/// `range`, which leaves the stop out, and `generate_series`, which includes it.
+fn array_range(name: str, args: [ColArg], n: u64, data_type: col.DataType, inclusive: bool) -> col.Column fails { expr.SqlError } {
+    match args[0].col.data_type {
+        .Int64 => int_range(name, args, n, data_type, inclusive)?
+        .Date32 | .Date64 => date_range(name, args, n, data_type, inclusive)?
+        .Timestamp { .. } => timestamp_range(name, args, n, data_type, inclusive)?
+        _ => fail expr.SqlError.Internal("Signature failed to guard unknown input type for $name: ${args[0].col.data_type}")
+    }
+}
+
+/// The integers from `start` to `stop` by `step`. `args` are stop; start and stop; or all three.
+fn int_range(name: str, args: [ColArg], n: u64, data_type: col.DataType, inclusive: bool) -> col.Column fails { expr.SqlError } {
+    let valid: col.Bits = list_all_valid(args, n)
+    let offsets: Vec<u64> = Vec.with_capacity(n + 1)
+    offsets.push(0)
+    let out: Vec<i64> = []
+    let stop_at: u64 = if args.len() > 1 { 1 } else { 0 }
+    for i in 0..n {
+        if valid.get(i) {
+            let start: i64 = if args.len() > 1 { int_arg(args[0])?[i * args[0].step] } else { 0 }
+            let stop: i64 = int_arg(args[stop_at])?[i * args[stop_at].step]
+            let step: i64 = if args.len() > 2 { int_arg(args[2])?[i * args[2].step] } else { 1 }
+            if step == 0 { fail expr.SqlError.Execution("step can't be 0 for function $name(start [, stop, step])") }
+            let count: u64 = range_count(start, stop, step, inclusive)
+            let total: u64 = out.len() + std.num.min(count, 1u64 << 62)
+            if total > 2147483647 {
+                fail expr.SqlError.Execution(if count > 1u64 << 40 {
+                    "Range too large to materialize: failed to allocate $count elements: memory allocation failed because the computed capacity exceeded the collection's maximum"
+                } else {
+                    "Range too large to materialize: total elements $total exceeds i32::MAX"
+                })
+            }
+            out.reserve(count)
+            push_range(mut out, start, step, count)
+        }
+        offsets.push(out.len())
+    }
+    list_column(data_type, move offsets, .Some(move valid), col.Column.new(.Int64, .None, .I64(move out)))
+}
+
+/// How many numbers `start`, `start + step` .. there are up to `stop`, at most `u64`'s maximum.
+@overflow(wrap)
+fn range_count(start: i64, stop: i64, step: i64, inclusive: bool) -> u64 {
+    if (step > 0 && start > stop) || (step < 0 && start < stop) || (start == stop && !inclusive) { return 0 }
+    let distance: u64 = if step > 0 { stop.to_u64() - start.to_u64() } else { start.to_u64() - stop.to_u64() }
+    let size: u64 = if step > 0 { step.to_u64() } else { 0u64 - step.to_u64() }
+    let last: u64 = if inclusive { distance } else { distance - 1 }
+    let steps: u64 = last / size
+    if steps == 0xffff_ffff_ffff_ffff { steps } else { steps + 1 }
+}
+
+/// Append `count` numbers that are known to fit.
+@overflow(wrap)
+fn push_range(mut out: Vec<i64>, start: i64, step: i64, count: u64) {
+    let x: i64 = start
+    for _k in 0..count {
+        out.push(x)
+        x += step
+    }
+}
+
+/// Whether the interval goes back in time.
+fn span_is_negative(name: str, s: Span3) -> bool fails { expr.SqlError } {
+    let below: bool = s.months < 0 || s.days < 0 || s.nanos < 0
+    if below && (s.months > 0 || s.days > 0 || s.nanos > 0) {
+        fail expr.SqlError.Execution("Interval argument to $name must not have mixed signs")
+    }
+    below
+}
+
+fn bad_time(c: view col.Column) -> expr.SqlError { .Internal("expected dates or timestamps, got ${c.data_type}") }
+
+/// The days of a date column.
+fn date_days(c: view col.Column) -> Vec<i64> fails { expr.SqlError } {
+    match c.data {
+        .I32(v) => [x.to_i64() for x in v]
+        .I64(v) => [x / 86_400_000 for x in v]
+        _ => fail bad_time(c)
+    }
+}
+
+fn date_range(name: str, args: [ColArg], n: u64, data_type: col.DataType, inclusive: bool) -> col.Column fails { expr.SqlError } {
+    let valid: col.Bits = list_all_valid(args, n)
+    let starts: Vec<i64> = date_days(args[0].col)?
+    let stops: Vec<i64> = date_days(args[1].col)?
+    let steps: Vec<Span3> = spans(args[2].col)
+    let offsets: Vec<u64> = Vec.with_capacity(n + 1)
+    offsets.push(0)
+    let out: Vec<i32> = []
+    for i in 0..n {
+        if valid.get(i) {
+            let at: u64 = i * args[2].step
+            let step: Span3 = steps[at]
+            if step.months == 0 && step.days == 0 { fail expr.SqlError.Execution("Cannot generate date range less than 1 day.") }
+            let back: bool = span_is_negative(name, step)?
+            let stop: i64 = stops[i * args[1].step]
+            if !inclusive {
+                let .Some(before) = shift_day(stop, step, -1) else {
+                    let f: col.Formatter = col.Formatter.new(col.FormatOptions.new())
+                    let day: str = f.text(args[1].col, i * args[1].step)
+                    fail expr.SqlError.Execution("Cannot generate date range where stop $day - ${span_debug(args[2].col, at)}) overflows")
+                }
+                stop = before
+            }
+            let next: Option<i64> = .Some(starts[i * args[0].step])
+            while next is .Some(day) {
+                if if back { day < stop } else { day > stop } { break }
+                out.push(day.to_i32())
+                next = shift_day(day, step, 1)
+            }
+        }
+        offsets.push(out.len())
+    }
+    list_column(data_type, move offsets, .Some(move valid), col.Column.new(.Date32, .None, .I32(move out)))
+}
+
+/// Timestamps in nanoseconds. Those out of range become null, as in a cast.
+fn timestamp_nanos(c: view col.Column) -> col.Column fails { expr.SqlError } {
+    let .Timestamp { unit, tz } = c.data_type else { fail bad_time(c) }
+    let .I64(v) = c.data else { fail bad_time(c) }
+    if unit is .Nanosecond { return c.to_owned() }
+    let k: i64 = 1_000_000_000 / unit.per_second()
+    let b: col.Builder = col.Builder.new(.Timestamp { unit: .Nanosecond, tz: tz.clone() }, c.len)
+    for i in 0..c.len {
+        let fits: bool = !c.is_null(i) && v[i] <= std.i64.MAX / k && v[i] >= std.i64.MIN / k
+        if fits { list_try(try b.push_int(v[i] * k))? } else { b.push_null() }
+    }
+    b.finish()
+}
+
+fn timestamp_range(name: str, args: [ColArg], n: u64, data_type: col.DataType, inclusive: bool) -> col.Column fails { expr.SqlError } {
+    let from: col.Column = timestamp_nanos(args[0].col)?
+    let to: col.Column = timestamp_nanos(args[1].col)?
+    let valid: col.Bits = list_all_valid([ColArg { col: from, step: args[0].step }, ColArg { col: to, step: args[1].step }, args[2]], n)
+    let .Timestamp { tz, .. } = from.data_type else { fail bad_time(from) }
+    let zone: cal.Zone = parse_zone(tz)?
+    let steps: Vec<Span3> = spans(args[2].col)
+    let .I64(starts) = from.data else { fail bad_time(from) }
+    let .I64(stops) = to.data else { fail bad_time(to) }
+    let offsets: Vec<u64> = Vec.with_capacity(n + 1)
+    offsets.push(0)
+    let out: Vec<i64> = []
+    for i in 0..n {
+        if valid.get(i) {
+            let step: Span3 = steps[i * args[2].step]
+            if step.months == 0 && step.days == 0 && step.nanos == 0 {
+                fail expr.SqlError.Execution("Interval argument to $name must not be 0")
+            }
+            let back: bool = span_is_negative(name, step)?
+            push_timestamps(mut out, starts[i * args[0].step], stops[i * args[1].step], step, back, inclusive, zone)
+        }
+        offsets.push(out.len())
+    }
+    let items: col.Column = col.Column.new(from.data_type.clone(), .None, .I64(move out))
+    list_column(data_type, move offsets, .Some(move valid), move items)
+}
+
+/// Append `start`, `start + step`, .. up to `stop`. The series also ends where the next time does not exist.
+fn push_timestamps(mut out: Vec<i64>, start: i64, stop: i64, step: Span3, back: bool, inclusive: bool, zone: cal.Zone) {
+    let next: Option<i64> = .Some(start)
+    while next is .Some(t) {
+        if t == stop && !inclusive { break }
+        if if back { t < stop } else { t > stop } { break }
+        out.push(t)
+        next = shift_timestamp(t, step, 1, 1_000_000_000, zone)
+    }
+}
