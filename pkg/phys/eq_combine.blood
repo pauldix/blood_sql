@@ -1,0 +1,167 @@
+/// Equalities and orders of unions and joins.
+namespace phys
+
+/// What holds for the rows of all inputs. Every input has as many columns as `schema`.
+pub fn union_properties(inputs: [EqProperties], schema: col.Schema) -> EqProperties {
+    if inputs.len() == 0 { return EqProperties.new(schema) }
+    let all: Vec<EqProperties> = [p.renamed(schema) for p in inputs]
+    let groupings: Vec<Vec<PhysExpr>> = []
+    for p in all {
+        for g in p.groupings {
+            if has_grouping(groupings, g) { continue }
+            let ok = true
+            for q in all { if ok && !q.satisfies_grouping(g) { ok = false } }
+            if ok { groupings.push(g.clone()) }
+        }
+    }
+    let acc = all[0].clone()
+    for i in 1..all.len() { acc = union_two(acc, all[i]) }
+    for g in groupings { acc.add_grouping(g) }
+    acc
+}
+
+/// The same properties with the names and types of another schema.
+fn EqProperties.renamed(p: EqProperties, schema: col.Schema) -> EqProperties {
+    if p.schema == schema { return p.clone() }
+    let out = p.clone()
+    out.schema = schema.clone()
+    for c in mut out.group.classes { for e in mut c.exprs { e.rename_columns(schema) } }
+    for o in mut out.orders { for k in mut o { k.expr.rename_columns(schema) } }
+    for o in mut out.normal { for k in mut o { k.expr.rename_columns(schema) } }
+    for g in mut out.groupings { for e in mut g { e.rename_columns(schema) } }
+    for g in mut out.normal_groupings { for e in mut g { e.rename_columns(schema) } }
+    out
+}
+
+/// Take the names, types and nullability of columns from `schema`.
+pub fn PhysExpr.rename_columns(mut e: PhysExpr, schema: col.Schema) {
+    e.rewrite_up { x =>
+        if x.kind is .Column { index, .. } { if index < schema.fields.len() { x = PhysExpr.col(schema, index) } }
+    }
+}
+
+priv fn constant_in(cs: [(PhysExpr, ConstantKind)], e: PhysExpr) -> Option<ConstantKind> {
+    for c in cs { if c.0 == e { return .Some(c.1.clone()) } }
+    .None
+}
+
+priv fn union_two(l: EqProperties, r: EqProperties) -> EqProperties {
+    let lc = l.constants()
+    let rc = r.constants()
+    let constants: Vec<(PhysExpr, ConstantKind)> = []
+    for c in lc {
+        if constant_in(rc, c.0) is .Some(k) {
+            let known = c.1 is .Uniform(v) && v.is_some()
+            constants.push((c.0.clone(), if known && c.1 == k { k.clone() } else { ConstantKind.PerPartition }))
+        }
+    }
+    let orders: Vec<Vec<SortKey>> = []
+    add_common_orders(mut orders, l, lc, r, rc)
+    add_common_orders(mut orders, r, rc, l, lc)
+    let group = EqGroup {}
+    for c in l.group.classes {
+        for i in 0..c.exprs.len() {
+            let .Some(other) = r.group.find(c.exprs[i]) else { continue }
+            for j in i + 1..c.exprs.len() {
+                if r.group.classes[other].exprs.contains(c.exprs[j]) { group.add_equal(c.exprs[i].clone(), c.exprs[j].clone()) }
+            }
+        }
+    }
+    let out = EqProperties.new(l.schema)
+    for x in l.ranges {
+        for y in r.ranges { if x.0 == y.0 { if x.1.union(y.1) is .Some(u) { out.ranges.push((x.0, u.clone())) } } }
+    }
+    out.add_group(group)
+    out.add_constants(constants)
+    out.add_orders(orders)
+    out
+}
+
+/// Add the orders of `a`, as far as `b` has them too.
+priv fn add_common_orders(
+    mut out: Vec<Vec<SortKey>>, a: EqProperties, ac: [(PhysExpr, ConstantKind)], b: EqProperties, bc: [(PhysExpr, ConstantKind)]
+) {
+    for full in a.normal {
+        let o = full.clone()
+        while o.len() > 0 {
+            if b.satisfies(o) {
+                out.push(o.clone())
+                break
+            }
+            let found = false
+            if ac.len() > 0 {
+                for x in b.orders {
+                    let y = interleaved(o, ac, x, bc)
+                    if y.len() > 0 {
+                        out.push(y)
+                        found = true
+                    }
+                }
+            }
+            if found { break }
+            o.truncate(o.len() - 1)
+        }
+    }
+}
+
+/// An order that both sides have: their common keys, with keys of one side that are constant on the other.
+priv fn interleaved(a: [SortKey], ac: [(PhysExpr, ConstantKind)], b: [SortKey], bc: [(PhysExpr, ConstantKind)]) -> Vec<SortKey> {
+    let out: Vec<SortKey> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            push_key(mut out, a[i].clone())
+            i += 1
+            j += 1
+        } else if i < a.len() && constant_in(bc, a[i].expr).is_some() {
+            push_key(mut out, a[i].clone())
+            i += 1
+        } else if j < b.len() && constant_in(ac, b[j].expr).is_some() {
+            push_key(mut out, b[j].clone())
+            j += 1
+        } else { break }
+    }
+    out
+}
+
+/// What holds for a join's output before its own projection. `keeps_left` and `keeps_right` say whether rows
+/// come in the order of that side; at most one of them does.
+pub fn join_properties(
+    l: EqProperties, r: EqProperties, join_type: expr.JoinType, schema: col.Schema, keeps_left: bool, keeps_right: bool, on: [(PhysExpr, PhysExpr)]
+) -> EqProperties {
+    let n = l.schema.fields.len()
+    let out = EqProperties.new(schema)
+    out.add_group(l.group.join(r.group, join_type, n, on))
+    if join_type is .Inner {
+        for d in l.all_dependencies() { if !out.dependencies.contains(d) { out.dependencies.push(d.clone()) } }
+        for d in r.all_dependencies() {
+            let moved = ColumnDependency { source: [i + n for i in d.source], target: [i + n for i in d.target] }
+            if !out.dependencies.contains(moved) { out.dependencies.push(moved) }
+        }
+    }
+    if keeps_left { out.add_orders(l.orders) }
+    if keeps_right {
+        let both = join_type is .Inner | .Left | .Right | .Full
+        let orders: Vec<Vec<SortKey>> = [if both { shifted_keys(o, n) } else { o.clone() } for o in r.orders]
+        out.add_orders(orders)
+    }
+    out
+}
+
+/// The dependencies between columns, with those that unique keys give.
+priv fn EqProperties.all_dependencies(p: EqProperties) -> Vec<ColumnDependency> {
+    let out = p.dependencies.clone()
+    let n = p.schema.fields.len()
+    for c in p.constraints {
+        let (columns, primary): (Vec<u64>, bool) = match c {
+            .PrimaryKey(ix) => (ix.clone(), true)
+            .Unique(ix) => (ix.clone(), false)
+        }
+        let ok = columns.len() > 0
+        for i in columns { if i >= n || (!primary && p.schema.fields[i].nullable) { ok = false } }
+        let target: Vec<u64> = [i for i in 0..n if !columns.contains(i)]
+        if ok && target.len() > 0 { out.push(ColumnDependency { source: columns, target }) }
+    }
+    out
+}

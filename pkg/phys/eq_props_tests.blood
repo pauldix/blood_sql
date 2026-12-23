@@ -1,0 +1,133 @@
+namespace phys
+
+/// Columns a, b, c, .. of type Int64 that are not null.
+fn letters(n: u64) -> col.Schema {
+    let names: Vec<str> = ["a", "b", "c", "d", "e", "f"]
+    col.Schema.new([col.Field.new(names[i], .Int64, false) for i in 0..n])
+}
+
+fn column(name: str) -> PhysExpr {
+    let i = (name.byte(0) - 'a').to_u64()
+    PhysExpr { kind: .Column { name: name.clone(), index: i }, data_type: .Int64, nullable: false }
+}
+
+fn sum(l: PhysExpr, r: PhysExpr) -> PhysExpr {
+    PhysExpr { kind: .Binary { op: .Plus, fail_on_overflow: true }, args: [l.clone(), r.clone()], data_type: .Int64, nullable: false }
+}
+
+/// Sort keys from names; a leading `-` means descending.
+fn keys(names: str) -> Vec<SortKey> {
+    let out: Vec<SortKey> = []
+    for n in names.split(" ") {
+        if n.len() == 0 { continue }
+        let down = n.starts_with("-")
+        out.push(SortKey { expr: column(if down { n[1..n.len()].clone() } else { n.clone() }), options: SortOptions { descending: down, nulls_first: down } })
+    }
+    out
+}
+
+fn orders(texts: Vec<str>) -> Vec<Vec<SortKey>> { [keys(t) for t in texts] }
+
+fn key_text(k: SortKey) -> str {
+    let name = expr_name(k.expr)
+    if k.options.descending { "-$name" } else { name }
+}
+
+fn expr_name(e: PhysExpr) -> str {
+    match e.kind {
+        .Column { name, .. } => name.clone()
+        .Binary { .. } => "(${expr_name(e.args[0])}+${expr_name(e.args[1])})"
+        .Literal(l) => expr.scalar_text(l.value)
+        .Cast => "cast(${expr_name(e.args[0])})"
+        _ => "?"
+    }
+}
+
+fn order_text(o: [SortKey]) -> str {
+    let parts: Vec<str> = [key_text(k) for k in o]
+    std.text.join(parts, " ")
+}
+
+fn orders_text(os: [Vec<SortKey>]) -> str {
+    let parts: Vec<str> = [order_text(o) for o in os]
+    std.text.join(parts, " | ")
+}
+
+test "orders that follow from others are dropped" {
+    assert orders_text(order_class(orders(["a b", "a"]))) == "a b"
+    assert orders_text(order_class(orders(["a b c", "b c"]))) == "a | b c"
+    assert orders_text(order_class(orders(["a b", "b c"]))) == "a | b c"
+    assert orders_text(order_class(orders(["a", "a"]))) == "a"
+}
+
+test "a prefix, a constant and an equal column satisfy an order" {
+    let p = EqProperties.sorted(letters(5), orders(["a b", "c"]))
+    assert p.satisfies(keys("a"))
+    assert p.satisfies(keys("a b"))
+    assert p.satisfies(keys("a c b"))
+    assert p.satisfies(keys("c a b"))
+    assert !p.satisfies(keys("b"))
+    assert !p.satisfies(keys("-a"))
+    p.add_equal(column("a"), column("d"))
+    assert p.satisfies(keys("d b"))
+    assert p.satisfies(keys("d a b"))
+    p.add_constants([(column("a"), ConstantKind.Uniform(.None))])
+    assert p.satisfies(keys("b"))
+    assert p.satisfies(keys("-a b"))
+    assert order_text(p.sorted_by_prefix(keys("b e")).0) == "b"
+    assert !p.sorted_by_prefix(keys("b e")).1
+}
+
+test "longest order of a set of expressions" {
+    let p = EqProperties.sorted(letters(5), orders(["a b", "c d"]))
+    let (k, at) = p.longest_order([column("d"), column("c"), column("b"), column("e")])
+    assert order_text(k) == "c d"
+    assert at == [1, 0]
+    let (k2, _) = p.longest_order([column("b"), column("a")])
+    assert order_text(k2) == "a b"
+}
+
+test "expressions of sorted columns are sorted" {
+    let p = EqProperties.sorted(letters(3), orders(["a b", "c"]))
+    let e = sum(column("a"), column("c"))
+    assert p.expr_props(e).sort is .Ordered(_)
+    assert p.expr_props(sum(column("a"), column("b"))).sort is .Unordered
+    assert p.expr_props(PhysExpr.bool(true)).sort is .Singleton
+    p.add_equal(column("b"), e.clone())
+    assert p.satisfies(keys("b"))
+}
+
+test "projection keeps orders and equalities" {
+    let p = EqProperties.sorted(letters(4), orders(["a b", "c d"]))
+    let m = ProjectionMapping.of([
+        NamedExpr { expr: column("a"), name: "x" }
+        NamedExpr { expr: column("a"), name: "y" }
+        NamedExpr { expr: column("b"), name: "z" }
+        NamedExpr { expr: sum(column("a"), column("c")), name: "s" }
+        NamedExpr { expr: column("d"), name: "d" }
+    ])
+    let names: Vec<str> = ["x", "y", "z", "s", "d"]
+    let schema = col.Schema.new([col.Field.new(n, .Int64, false) for n in names])
+    let q = p.project(m, schema)
+    assert q.group.classes.len() == 1
+    assert orders_text(q.orders) == "s | y | x z"
+    assert order_text(q.output_order()) == "s x z"
+}
+
+test "orders of a union and of joins" {
+    let l = EqProperties.sorted(letters(3), orders(["a b", "c"]))
+    let r = EqProperties.sorted(letters(3), orders(["a c"]))
+    let u = union_properties([l.clone(), r.clone()], letters(3))
+    assert orders_text(u.orders) == "a c"
+    r.add_constants([(column("b"), ConstantKind.Uniform(.Some(col.Scalar { data_type: .Int64, value: .Int(1) })))])
+    let v = union_properties([l.clone(), r.clone()], letters(3))
+    assert orders_text(v.orders) == "a b | a c"
+    let on: Vec<(PhysExpr, PhysExpr)> = [(column("a"), column("a"))]
+    let six = letters(6)
+    let j = join_properties(l, r, .Inner, six, false, true, on)
+    assert orders_text(j.orders) == "a c"
+    assert j.satisfies([SortKey { expr: PhysExpr.col(six, 0), options: SortOptions { descending: false, nulls_first: false } }])
+    let k = join_properties(l, r, .Left, six, true, false, on)
+    assert k.group.classes.len() == 0
+    assert orders_text(k.orders) == "a b | c"
+}

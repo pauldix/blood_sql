@@ -1,0 +1,425 @@
+/// Carrying equalities and orders through a projection.
+namespace phys
+
+/// Where the expressions of a projection's input end up: each different source expression with the output
+/// expressions that have its value.
+pub struct ProjectionMapping { pub entries: Vec<MappingEntry> = [] }
+
+pub struct MappingEntry {
+    pub source: PhysExpr
+    /// Output columns with their positions.
+    pub targets: Vec<(PhysExpr, u64)>
+}
+
+/// The mapping of a list of expressions with output names.
+pub fn ProjectionMapping.of(exprs: [NamedExpr]) -> ProjectionMapping {
+    let m = ProjectionMapping {}
+    for i in 0..exprs.len() {
+        let e: view NamedExpr = exprs[i]
+        m.add(e.expr, PhysExpr { kind: .Column { name: e.name.clone(), index: i }, data_type: e.expr.data_type.clone(), nullable: e.expr.nullable }, i)
+    }
+    m
+}
+
+/// The mapping that keeps the columns `indices` of `schema`.
+pub fn ProjectionMapping.of_columns(indices: [u64], schema: col.Schema) -> ProjectionMapping {
+    let m = ProjectionMapping {}
+    for i in 0..indices.len() {
+        let source = PhysExpr.col(schema, indices[i])
+        let target = PhysExpr { kind: .Column { name: schema.fields[indices[i]].name.clone(), index: i }, data_type: source.data_type.clone(), nullable: source.nullable }
+        m.add(source, target, i)
+    }
+    m
+}
+
+fn ProjectionMapping.add(mut m: ProjectionMapping, source: PhysExpr, move target: PhysExpr, at: u64) {
+    match m.position(source) {
+        .Some(i) => m.entries[i].targets.push((move target, at))
+        .None => m.entries.push(MappingEntry { source: source.clone(), targets: [(move target, at)] })
+    }
+}
+
+fn ProjectionMapping.position(m: ProjectionMapping, e: PhysExpr) -> Option<u64> {
+    for i in 0..m.entries.len() { if m.entries[i].source == e { return .Some(i) } }
+    .None
+}
+
+/// The first output column that has the value of `e` itself.
+pub fn ProjectionMapping.direct(m: ProjectionMapping, e: PhysExpr) -> Option<PhysExpr> {
+    match m.position(e) {
+        .Some(i) => .Some(m.entries[i].targets[0].0.clone())
+        .None => .None
+    }
+}
+
+/// Mapping entries with the class of their source, as positions.
+priv fn EqGroup.mapped_classes(g: EqGroup, m: ProjectionMapping) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if g.classes.len() == 0 { return out }
+    for i in 0..m.entries.len() {
+        let s: view PhysExpr = m.entries[i].source
+        let c = g.find(s)
+        if c.is_none() && s.args.len() > 0 { c = g.find(g.normalize(s)) }
+        if c is .Some(k) { out.push((i, k)) }
+    }
+    out
+}
+
+/// What the projection's output has for an input expression: a column, or an expression made of columns.
+pub fn EqGroup.project_expr(g: EqGroup, m: ProjectionMapping, e: PhysExpr) -> Option<PhysExpr> {
+    if m.direct(e) is .Some(t) { return .Some(t.clone()) }
+    let tried: Vec<(u64, Option<PhysExpr>)> = []
+    g.project_indirect(m, g.mapped_classes(m), e, true, mut tried)
+}
+
+/// `tried` has the classes looked at so far, with what they gave.
+priv fn EqGroup.project_indirect(
+    g: EqGroup, m: ProjectionMapping, mapped: [(u64, u64)], e: PhysExpr, use_equal: bool, mut tried: Vec<(u64, Option<PhysExpr>)>
+) -> Option<PhysExpr> {
+    if e.kind is .Literal(_) | .ScalarSubquery { .. } { return .Some(e.clone()) }
+    if e.args.len() > 0 {
+        let args: Vec<PhysExpr> = []
+        for a in e.args {
+            let x = m.direct(a)
+            if x.is_none() { x = g.project_indirect(m, mapped, a, use_equal, mut tried) }
+            if move x is .Some(y) { args.push(y) } else { break }
+        }
+        if args.len() == e.args.len() {
+            return .Some(PhysExpr { kind: e.kind.clone(), args, data_type: e.data_type.clone(), nullable: e.nullable })
+        }
+    }
+    let class = g.find(e)
+    let .Some(c) = class else { return .None }
+    for x in mapped { if x.1 == c { return .Some(m.entries[x.0].targets[0].0.clone()) } }
+    if !use_equal { return .None }
+    for t in tried { if t.0 == c { return t.1.clone() } }
+    let slot = tried.len()
+    tried.push((c, .None))
+    for i in 0..g.classes[c].exprs.len() {
+        if g.classes[c].exprs[i] == e { continue }
+        if g.project_indirect(m, mapped, g.classes[c].exprs[i], use_equal, mut tried) is .Some(x) {
+            tried[slot] = (c, .Some(x.clone()))
+            return .Some(x.clone())
+        }
+    }
+    .None
+}
+
+/// The equalities of the projection's output.
+pub fn EqGroup.project(g: EqGroup, m: ProjectionMapping) -> EqGroup {
+    let mapped = g.mapped_classes(m)
+    let classes: Vec<EqClass> = []
+    for c in g.classes {
+        let members: Vec<PhysExpr> = []
+        for e in c.exprs { if g.project_expr(m, e) is .Some(x) { members.push(x.clone()) } }
+        let p = EqClass.of(members)
+        if p.constant.is_none() { p.constant = c.constant.clone() }
+        classes.push(p)
+    }
+    // Output columns with equal sources are equal, and so is the same expression computed from the output.
+    let grouped: Vec<(PhysExpr, EqClass)> = []
+    let constants: Vec<(PhysExpr, ConstantKind)> = []
+    for entry in m.entries {
+        if entry.source.is_volatile() { continue }
+        let indirect: Option<PhysExpr> = .None
+        if entry.source.args.len() > 0 {
+            let tried: Vec<(u64, Option<PhysExpr>)> = []
+            indirect = g.project_indirect(m, mapped, entry.source, false, mut tried)
+        }
+        let key = g.normalize(entry.source)
+        let at = grouped.len()
+        for i in 0..grouped.len() { if grouped[i].0 == key { at = i } }
+        if at == grouped.len() { grouped.push((key, EqClass {})) }
+        for t in entry.targets { grouped[at].1.push(t.0.clone()) }
+        if move indirect is .Some(x) { grouped[at].1.push(x) }
+        if g.constant_of(entry.source) is .Some(k) {
+            for t in entry.targets { constants.push((t.0.clone(), k.clone())) }
+        }
+    }
+    for x in move grouped {
+        let (_, c) = move x
+        classes.push(c)
+    }
+    let out = EqGroup.of(classes)
+    for c in move constants {
+        let (e, k) = move c
+        out.add_constant(e, k)
+    }
+    out
+}
+
+/// A sort key of the input with what the output has for it, and the keys that come before it in some order.
+priv struct KeyNode { key: SortKey, target: Option<SortKey>, before: Vec<SortKey> }
+
+/// Whether `part` occurs in `e`.
+fn PhysExpr.refers(e: PhysExpr, part: PhysExpr) -> bool { e.any { x => x == part } }
+
+/// The properties of the projection's output, whose schema is `schema`.
+pub fn EqProperties.project(p: EqProperties, m: ProjectionMapping, schema: col.Schema) -> EqProperties {
+    let out = EqProperties.new(schema)
+    out.group = p.group.project(m)
+    let (orders, ranges) = p.projected_orders(m, schema)
+    let normal: Vec<Vec<SortKey>> = [out.group.normalize_keys(o) for o in orders]
+    out.normal = order_class(normal)
+    out.orders = order_class(orders)
+    out.ranges = ranges
+    out.constraints = expr.project_constraints(p.constraints, source_columns(m))
+    out.dependencies = p.projected_dependencies(m)
+    for g in p.normal_groupings {
+        let exprs: Vec<PhysExpr> = []
+        for e in g { if p.group.project_expr(m, e) is .Some(x) { exprs.push(x.clone()) } }
+        if exprs.len() == g.len() { out.add_grouping(exprs) }
+    }
+    out
+}
+
+/// For each output column the input column it copies.
+priv fn source_columns(m: ProjectionMapping) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in m.entries {
+        let .Some(i) = e.source.as_column() else { continue }
+        for t in e.targets {
+            while out.len() <= t.1 { out.push(std.u64.MAX) }
+            out[t.1] = i
+        }
+    }
+    out
+}
+
+priv fn EqProperties.projected_dependencies(p: EqProperties, m: ProjectionMapping) -> Vec<ColumnDependency> {
+    let out: Vec<ColumnDependency> = []
+    for d in p.dependencies {
+        let source = p.projected_columns(m, d.source)
+        let target = p.projected_columns(m, d.target)
+        if source.len() == d.source.len() && target.len() > 0 { out.push(ColumnDependency { source, target }) }
+    }
+    out
+}
+
+priv fn EqProperties.projected_columns(p: EqProperties, m: ProjectionMapping, columns: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in columns {
+        if c >= p.schema.fields.len() { continue }
+        if p.group.project_expr(m, PhysExpr.col(p.schema, c)) is .Some(x) { if x.as_column() is .Some(i) { out.push(i) } }
+    }
+    out
+}
+
+/// The properties of `e` when only the given keys are sorted.
+fn EqProperties.props_under(p: EqProperties, e: PhysExpr, keys: [SortKey]) -> ExprProps {
+    for k in keys {
+        if k.expr == e {
+            return ExprProps { sort: .Ordered(k.options), range: if e.kind is .Column { .. } { p.range_of(e) } else { Interval.unbounded(e.data_type) }, strict: true }
+        }
+    }
+    if e.kind is .Column { .. } { return ExprProps { sort: .Unordered, range: p.range_of(e), strict: true } }
+    if e.args.len() == 0 { return e.props_from([]) }
+    let kids: Vec<ExprProps> = [p.props_under(a, keys) for a in e.args]
+    e.props_from(kids)
+}
+
+/// Whether `e` is sorted ascending whenever `source` is.
+pub fn EqProperties.follows_order_of(p: EqProperties, e: PhysExpr, source: PhysExpr) -> bool {
+    if e == source { return false }
+    let keys: Vec<SortKey> = [SortKey { expr: source.clone(), options: SortOptions {} }]
+    p.props_under(e, keys).sort == SortProperty.Ordered(SortOptions {})
+}
+
+/// Every way to pick one item from each list.
+priv fn choices<T: std.Clone>(lists: [Vec<T>]) -> Vec<Vec<T>> {
+    let out: Vec<Vec<T>> = [[]]
+    for l in lists {
+        let next: Vec<Vec<T>> = []
+        for o in out {
+            for x in l {
+                let row = o.clone()
+                row.push(x.clone())
+                next.push(row)
+            }
+        }
+        out = next
+    }
+    out
+}
+
+priv fn EqProperties.projected_orders(p: EqProperties, raw: ProjectionMapping, schema: col.Schema) -> (Vec<Vec<SortKey>>, Vec<(u64, Interval)>) {
+    let m = ProjectionMapping {}
+    for e in raw.entries {
+        if e.source.is_volatile() { continue }
+        // Later entries with the same normal form take the place of earlier ones.
+        let source = p.group.normalize(e.source)
+        match m.position(source) {
+            .Some(i) => m.entries[i].targets = e.targets.clone()
+            .None => m.entries.push(MappingEntry { source, targets: e.targets.clone() })
+        }
+    }
+    let nodes = p.key_nodes(m, p.substituted_orders(m))
+    let orders: Vec<Vec<SortKey>> = []
+    let ranges: Vec<(u64, Interval)> = []
+    for e in m.entries {
+        let noted = p.ranges.len() == 0
+        for keys in referred_keys(nodes, e.source) {
+            let x = p.props_under(e.source, keys)
+            if !noted {
+                noted = true
+                if expr.is_integer(x.range.data_type()) && !x.range.is_unbounded() {
+                    for t in e.targets {
+                        if t.1 < schema.fields.len() && schema.fields[t.1].data_type == x.range.data_type() { ranges.push((t.1, x.range.clone())) }
+                    }
+                }
+            }
+            if x.sort is .Ordered(options) {
+                let before = orders_before(nodes, keys)
+                for t in e.targets {
+                    let k = SortKey { expr: t.0.clone(), options }
+                    if before.len() == 0 { orders.push([k.clone()]) }
+                    for b in before {
+                        let o = b.clone()
+                        push_key(mut o, k.clone())
+                        orders.push(o)
+                    }
+                }
+            }
+        }
+    }
+    for n in nodes {
+        let before = prefix_orders(nodes, n.key)
+        if n.target is .Some(t) {
+            if before.len() == 0 { before.push([]) }
+            for i in 0..before.len() { push_key(mut before[i], t.clone()) }
+        }
+        for b in before { orders.push(b.clone()) }
+    }
+    (orders, ranges)
+}
+
+/// The known orders, and the same with keys replaced by projected expressions that sort alike.
+priv fn EqProperties.substituted_orders(p: EqProperties, m: ProjectionMapping) -> Vec<Vec<SortKey>> {
+    let all: Vec<Vec<SortKey>> = []
+    for o in p.normal {
+        let lists: Vec<Vec<SortKey>> = []
+        for k in o {
+            let list: Vec<SortKey> = []
+            for e in m.entries {
+                if e.source == k.expr || !e.source.refers(k.expr) { continue }
+                let x = p.props_under(e.source, [k.clone()])
+                if x.strict && x.sort == SortProperty.Ordered(k.options) { list.push(SortKey { expr: e.source.clone(), options: k.options }) }
+            }
+            list.push(k.clone())
+            lists.push(list)
+        }
+        for c in choices(lists) { all.push(c.clone()) }
+    }
+    order_class(all)
+}
+
+priv fn node_of(nodes: [KeyNode], k: SortKey) -> Option<u64> {
+    for i in 0..nodes.len() { if nodes[i].key == k { return .Some(i) } }
+    .None
+}
+
+priv fn EqProperties.key_nodes(p: EqProperties, m: ProjectionMapping, orders: [Vec<SortKey>]) -> Vec<KeyNode> {
+    let nodes: Vec<KeyNode> = []
+    for o in orders {
+        for i in 0..o.len() {
+            let target: Option<SortKey> = match p.group.project_expr(m, o[i].expr) {
+                .Some(x) => .Some(SortKey { expr: x.clone(), options: o[i].options })
+                .None => .None
+            }
+            let ok = target.is_some()
+            let used = ok
+            if !used { for e in m.entries { if e.source.refers(o[i].expr) { used = true } } }
+            if used {
+                let at = node_of(nodes, o[i]) ?? nodes.len()
+                if at == nodes.len() { nodes.push(KeyNode { key: o[i].clone(), target: move target, before: [] }) }
+                if i > 0 && !nodes[at].before.contains(o[i - 1]) { nodes[at].before.push(o[i - 1].clone()) }
+            }
+            if !ok { break }
+        }
+    }
+    nodes
+}
+
+/// Every choice of one direction for each sorted expression that `source` is made of.
+priv fn referred_keys(nodes: [KeyNode], source: PhysExpr) -> Vec<Vec<SortKey>> {
+    let lists: Vec<Vec<SortKey>> = []
+    for n in nodes {
+        if !source.refers(n.key.expr) { continue }
+        let at = lists.len()
+        for i in 0..lists.len() { if lists[i][0].expr == n.key.expr { at = i } }
+        if at == lists.len() { lists.push([]) }
+        lists[at].push(n.key.clone())
+    }
+    choices(lists)
+}
+
+/// The output orders in which `k` may come next.
+priv fn prefix_orders(nodes: [KeyNode], k: SortKey) -> Vec<Vec<SortKey>> {
+    let out: Vec<Vec<SortKey>> = []
+    let seen: Vec<(SortKey, SortKey)> = []
+    if node_of(nodes, k) is .Some(i) {
+        for b in nodes[i].before { for o in orders_to(nodes, b, mut seen) { out.push(o.clone()) } }
+    }
+    out
+}
+
+/// The output orders that end with `k`.
+priv fn orders_to(nodes: [KeyNode], k: SortKey, mut seen: Vec<(SortKey, SortKey)>) -> Vec<Vec<SortKey>> {
+    let out: Vec<Vec<SortKey>> = []
+    let .Some(i) = node_of(nodes, k) else { return out }
+    let target = nodes[i].target.clone()
+    let .Some(t) = target else { return out }
+    if nodes[i].before.len() == 0 {
+        out.push([t.clone()])
+        return out
+    }
+    for b in nodes[i].before {
+        let known = false
+        for s in seen { if s.0 == t && s.1 == b { known = true } }
+        if known { continue }
+        seen.push((t.clone(), b.clone()))
+        for o in orders_to(nodes, b, mut seen) {
+            let x = o.clone()
+            push_key(mut x, t.clone())
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// The output orders after which rows are sorted by all of `keys`.
+priv fn orders_before(nodes: [KeyNode], keys: [SortKey]) -> Vec<Vec<SortKey>> {
+    let lists: Vec<Vec<Vec<SortKey>>> = []
+    for k in keys {
+        let p = prefix_orders(nodes, k)
+        if p.len() > 0 { lists.push(p) }
+    }
+    let out: Vec<Vec<SortKey>> = []
+    if lists.len() == 0 { return out }
+    for c in choices(lists) {
+        for order in permutations(c.len()) {
+            let joined: Vec<SortKey> = []
+            for i in order { for k in c[i] { push_key(mut joined, k.clone()) } }
+            out.push(joined)
+        }
+    }
+    out
+}
+
+/// All orders of `0..n`, the smallest first.
+priv fn permutations(n: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[]]
+    for _ in 0..n {
+        let next: Vec<Vec<u64>> = []
+        for p in out {
+            for i in 0..n {
+                if p.contains(i) { continue }
+                let q = p.clone()
+                q.push(i)
+                next.push(q)
+            }
+        }
+        out = next
+    }
+    out
+}
