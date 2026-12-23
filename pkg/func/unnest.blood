@@ -1,0 +1,146 @@
+/// The rows that `UNNEST` makes: lists spread over rows, structs over columns.
+namespace func
+
+/// What becomes of a row whose lists are all null or empty.
+@derive(Eq, Copy)
+pub enum UnnestNulls {
+    /// A null list gives one row of null, an empty list none.
+    Preserve
+    /// Neither gives a row.
+    Drop
+    /// Both give one row of null.
+    PreserveAndExpandEmpty
+}
+
+/// How many rows each input row becomes: the longest of its lists at `level`. For the outermost lists only
+/// (every depth 1) this predicts the size of the output of `unnest_columns`, to cut the input into pieces.
+pub fn unnest_lengths(lists: [view col.Column], rows: u64, nulls: UnnestNulls) -> Vec<u64> fails { expr.SqlError } {
+    let out: Vec<u64> = Vec.filled(rows, 0)
+    let null_len: u64 = if nulls is .Drop { 0 } else { 1 }
+    let empty_len: u64 = if nulls is .PreserveAndExpandEmpty { 1 } else { 0 }
+    for c in lists {
+        if !expr.is_list(c.data_type) { fail not_unnestable(c) }
+        let .Some(l) = as_lists(c.data) else { fail expr.SqlError.Internal("a list without items") }
+        for i in 0..rows {
+            let len: u64 = l.offsets[i + 1] - l.offsets[i]
+            if len == 0 { len = if c.is_null(i) { null_len } else { empty_len } }
+            if len > out[i] { out[i] = len }
+        }
+    }
+    out
+}
+
+priv fn not_unnestable(c: view col.Column) -> expr.SqlError { .Execution("Invalid unnest datatype ${c.data_type}") }
+
+/// The items of the lists in a column, `lengths[i]` rows for row `i`, the missing ones null.
+priv fn unnest_items(c: view col.Column, lengths: [u64], total: u64) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(ColArg { col: c, step: 1 })?
+    let rows: Vec<u32> = Vec.with_capacity(total)
+    let padded: bool = false
+    for i in 0..lengths.len() {
+        for k in l.start(i)..l.end(i) { rows.push(k.to_u32()) }
+        for _ in l.len(i)..lengths[i] {
+            rows.push(col.NULL_ROW)
+            padded = true
+        }
+    }
+    if padded { l.items.take_or_null(rows) } else { l.items.take(rows) }
+}
+
+/// Unnest a batch of `rows` rows. `lists` has the position in `columns` and the depth of each list to unnest;
+/// a column may occur with several depths, and its results take its place in that order. All of them share the
+/// output rows: shorter lists are filled up with nulls. Afterwards the struct columns at `structs` (positions in
+/// that result) give way to their fields. `.None` if no row comes out.
+pub fn unnest_columns(
+    columns: [view col.Column], rows: u64, lists: [(u64, u64)], structs: [u64], nulls: UnnestNulls,
+) -> Option<Vec<col.Column>> fails { expr.SqlError } {
+    let deepest: u64 = 0
+    for x in lists { deepest = std.num.max(deepest, x.1) }
+    let results: Vec<col.Column> = [col.Column.new_null(.Null, 0) for _x in lists]
+    // The columns after the previous level; `columns` itself before the first.
+    let now: Vec<col.Column> = []
+    let n: u64 = rows
+    // From the innermost call outwards: `unnest(unnest(x))` starts with depth 2.
+    for down in 0..deepest {
+        let level: u64 = deepest - down
+        let inputs: Vec<view col.Column> = []
+        for k in 0..lists.len() {
+            if lists[k].1 < level { continue }
+            let c: view col.Column = if lists[k].1 == level { before(now, columns, lists[k].0) } else { results[k] }
+            inputs.push(c)
+        }
+        let lengths: Vec<u64> = unnest_lengths(inputs, n, nulls)?
+        let total: u64 = 0
+        for x in lengths { total += x }
+        if total == 0 { return .None }
+        let made: Vec<col.Column> = []
+        for c in inputs { made.push(unnest_items(c, lengths, total)?) }
+        let repeat: Vec<u32> = Vec.with_capacity(total)
+        for i in 0..n { for _ in 0..lengths[i] { repeat.push(i.to_u32()) } }
+        let next: Vec<col.Column> = []
+        for i in 0..columns.len() {
+            next.push(if needed_above(lists, i, level) { before(now, columns, i).take(repeat) } else { col.Column.new_null(.Null, total) })
+        }
+        let at: u64 = 0
+        for c in move made {
+            while lists[at].1 < level { at += 1 }
+            results[at] = c
+            at += 1
+        }
+        now = move next
+        n = total
+    }
+    if n == 0 { return .None }
+    if deepest == 0 { now = [c.to_owned() for c in columns] }
+    .Some(spread_structs(unnested_order(move now, move results, lists), structs))
+}
+
+priv fn before(now: [col.Column], columns: [view col.Column], i: u64) -> view col.Column from { now, columns } {
+    if now.len() > 0 { now[i] } else { columns[i] }
+}
+
+/// Whether column `i` is still read after `level`: it is not a list to unnest, or one of a lower depth.
+priv fn needed_above(lists: [(u64, u64)], i: u64, level: u64) -> bool {
+    let unnested: bool = false
+    for x in lists {
+        if x.0 != i { continue }
+        if x.1 < level { return true }
+        unnested = true
+    }
+    !unnested
+}
+
+/// The columns with each unnested one replaced by its results.
+priv fn unnested_order(move now: Vec<col.Column>, move results: Vec<col.Column>, lists: [(u64, u64)]) -> Vec<col.Column> {
+    let out: Vec<col.Column> = []
+    let i: u64 = 0
+    for c in move now {
+        let replaced: bool = false
+        for k in 0..lists.len() {
+            if lists[k].0 == i {
+                out.push(std.mem.replace(mut results[k], col.Column.new_null(.Null, 0)))
+                replaced = true
+            }
+        }
+        if !replaced { out.push(c) }
+        i += 1
+    }
+    out
+}
+
+/// The columns with each struct at `structs` replaced by its fields, which are null where the struct is.
+priv fn spread_structs(move columns: Vec<col.Column>, structs: [u64]) -> Vec<col.Column> {
+    if structs.len() == 0 { return columns }
+    let out: Vec<col.Column> = []
+    for i in 0..columns.len() {
+        let c: view col.Column = columns[i]
+        let spread: bool = false
+        for x in structs { if x == i { spread = true } }
+        if spread && as_struct(c.data) is .Some(kids) {
+            for k in 0..kids.len() { out.push(under(kids[k].clone(), c.nulls)) }
+        } else {
+            out.push(c.to_owned())
+        }
+    }
+    out
+}
