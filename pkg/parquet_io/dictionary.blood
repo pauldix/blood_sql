@@ -17,20 +17,38 @@ priv fn mix(x: u64) -> u64 {
     y ^ (y >> 32)
 }
 
-/// A hash of a short text.
+/// Like `mix`, but keeps 63 bits, without mapping two inputs below 2^59 to one output.
+@inline(always)
+@overflow(wrap)
+priv fn mix_short(x: u64) -> u64 {
+    let m: u64 = (1u64 << 63) - 1
+    let y: u64 = (x * 0x9e37_79b9_7f4a_7c15) & m
+    y ^ (y >> 32)
+}
+
+/// The `n` bytes at `from`, fewer than 8, as a little-endian number.
+@inline(always)
+@overflow(wrap)
+fn short_word(text: [u8], from: u64, n: u64) -> u64 {
+    if from + 8 <= text.len() { std.bytes.load_u64_le(text, from) & ((1u64 << (n * 8)) - 1) }
+    else { load_tail(text[from..from + n], 0) }
+}
+
+/// A hash of a text.
 @inline
 @overflow(wrap)
-priv fn hash_text(x: [u8]) -> u64 {
-    let n: u64 = x.len()
-    if n < 8 { return mix(load_tail(x, 0) ^ (n << 56)) }
-    if n > 64 { return std.hash.xxh64(x, 0) }
+priv fn hash_text(text: [u8], from: u64, n: u64) -> u64 {
+    if n < 8 { return mix_short(short_word(text, from, n) | (n << 56)) }
+    let x: [u8] = text[from..from + n]
+    // The top bit tells long texts from short ones.
+    if n > 64 { return std.hash.xxh64(x, 0) | 1u64 << 63 }
     let h: u64 = n
     let i: u64 = 0
     while i + 8 <= n {
         h = mix(h ^ std.bytes.load_u64_le(x, i))
         i += 8
     }
-    mix(h ^ std.bytes.load_u64_le(x, n - 8))
+    mix(h ^ std.bytes.load_u64_le(x, n - 8)) | 1u64 << 63
 }
 
 /// A table from hash to code, plus one; 0 is an empty place.
@@ -40,6 +58,15 @@ priv struct Table {
 }
 
 priv fn Table.new(size: u64) -> Table { Table { slots: Vec.filled(size, 0u32), mask: size - 1 } }
+
+/// After this many values, a column with mostly different ones is given up on.
+priv const TRIAL: u64 = 32_768
+
+/// Whether a dictionary of `found` values among the first `i` of `n` will clearly not fit.
+@inline(always)
+priv fn hopeless(i: u64, n: u64, found: u64, size: u64, limit: u64) -> bool {
+    i == TRIAL && found * 2 > i && size.to_f64() / i.to_f64() * n.to_f64() > limit.to_f64() * 2.0
+}
 
 /// Collects distinct values until the dictionary page would be larger than `limit`.
 fn find_distinct(s: Stored, limit: u64) -> Dictionary {
@@ -57,6 +84,7 @@ priv fn distinct4(xs: [u32], limit: u64) -> Dictionary {
     let t: Table = Table.new(1024)
     for i in 0..xs.len() {
         let x: u32 = xs[i]
+        if hopeless(i, xs.len(), vals.len(), vals.len() * 4, limit) { break }
         let h: u64 = mix(x.to_u64()) & t.mask
         while t.slots[h] != 0 && vals[t.slots[h].to_u64() - 1] != x { h = (h + 1) & t.mask }
         if t.slots[h] == 0 {
@@ -82,6 +110,7 @@ priv fn distinct8(xs: [u64], limit: u64) -> Dictionary {
     let t: Table = Table.new(1024)
     for i in 0..xs.len() {
         let x: u64 = xs[i]
+        if hopeless(i, xs.len(), vals.len(), vals.len() * 8, limit) { break }
         let h: u64 = mix(x) & t.mask
         while t.slots[h] != 0 && vals[t.slots[h].to_u64() - 1] != x { h = (h + 1) & t.mask }
         if t.slots[h] == 0 {
@@ -114,13 +143,15 @@ priv fn distinct_text(s: Stored, limit: u64) -> Dictionary {
     let t: Table = Table.new(1024)
     let extra: u64 = if s.physical == .ByteArray { 4 } else { 0 }
     for i in 0..s.len {
+        if hopeless(i, s.len, d.firsts.len(), d.size, limit) { break }
         let x: [u8] = s.row(i)
-        let full: u64 = hash_text(x)
+        let full: u64 = hash_text(s.bytes, if s.physical == .ByteArray { s.offsets[i] } else { i * s.width }, x.len())
         let h: u64 = full & t.mask
         let found: bool = false
         while t.slots[h] != 0 {
             let k: u64 = t.slots[h].to_u64() - 1
-            if hashes[k] == full && std.slice.eq(s.row(d.firsts[k].to_u64()), x) {
+            // Texts under 8 bytes have different hashes when they differ.
+            if hashes[k] == full && (x.len() < 8 || std.slice.eq(s.row(d.firsts[k].to_u64()), x)) {
                 found = true
                 break
             }
