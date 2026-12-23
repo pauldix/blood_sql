@@ -1,0 +1,133 @@
+/// What the physical planner is told about the tables of a query.
+namespace engine
+
+/// Describe a table. Files are listed, and the footers of Parquet files read, each time.
+fn Session.table_info(s: Session, t: Table) -> phys.TableInfo needs { std.sys.Fs } fails { expr.SqlError } {
+    if t.listing is .Some(l) { return file_info(s.config, t, l)? }
+    if t.storage is .Memory { return memory_info(t) }
+    fail expr.SqlError.Internal("table ${t.name} has no rows of its own")
+}
+
+/// A table in memory.
+priv fn memory_info(t: Table) -> phys.TableInfo {
+    let partitions: Vec<Vec<phys.BatchSize>> = []
+    let total: u64 = 0
+    for p in t.rows.partitions {
+        let sizes: Vec<phys.BatchSize> = []
+        for b in p {
+            sizes.push(phys.BatchSize { rows: b.len, bytes: 0 })
+            total += b.len
+        }
+        partitions.push(sizes)
+    }
+    let statistics = phys.Statistics.unknown(t.source.schema.fields.len())
+    statistics.num_rows = .Exact(total)
+    phys.TableInfo {
+        id: t.source.id
+        schema: t.source.schema.clone()
+        kind: .Memory { partitions }
+        statistics
+        constraints: t.source.constraints.clone()
+    }
+}
+
+/// A table over files.
+priv fn file_info(c: Config, t: Table, l: Listing) -> phys.TableInfo needs { std.sys.Fs } fails { expr.SqlError } {
+    let schema: col.Schema = t.source.schema.clone()
+    let files = list_parts(c, l, schema.fields.len())?
+    let statistics = phys.Statistics.unknown(schema.fields.len())
+    let total: u64 = 0
+    let known = c.flag("execution.collect_statistics")
+    for f in files {
+        if f.statistics is .Some(st) && st.num_rows is .Exact(n) { total += n } else { known = false }
+    }
+    if known { statistics.num_rows = .Exact(total) }
+    let groups = split_files(move files, c.num("execution.target_partitions"))
+    phys.TableInfo {
+        id: t.source.id
+        schema
+        orderings: file_orders(t, groups)
+        kind: .Files(phys.FileTable { format: l.options.scan_format(c), groups, n_partition_cols: l.partitions.len() })
+        statistics
+        constraints: t.source.constraints.clone()
+    }
+}
+
+/// The files of all locations, each once, sorted by path. Empty files and files that are not in the
+/// directories of all partition columns are left out.
+fn list_parts(c: Config, l: Listing, n_columns: u64) -> Vec<phys.FilePart>
+    needs { std.sys.Fs } fails { expr.SqlError } {
+    let ignore = c.flag("execution.listing_table_ignore_subdirectory")
+    let strict = c.flag("execution.listing_table_strict_partitions")
+    let null_name = c.text("execution.listing_table_hive_default_partition_name")
+    let collect = c.flag("execution.collect_statistics") && l.options.kind is .Parquet
+    let names: Vec<str> = [p.name.clone() for p in l.partitions]
+    let out: Vec<phys.FilePart> = []
+    let seen: Set<str> = Set.new()
+    for at in l.locations {
+        for f in at.list(l.extension, ignore)? {
+            if f.size == 0 || seen.contains(f.path) { continue }
+            if strict { check_strict_partitions(at, f.path, names)? }
+            let .Some(texts) = partition_texts(at, f.path, names) else { continue }
+            let _ = seen.insert(f.path.clone())
+            let values: Vec<col.Scalar> = []
+            for i in 0..texts.len() { values.push(partition_value(texts[i], l.partitions[i].data_type, null_name)?) }
+            let statistics: Option<phys.Statistics> = .None
+            if collect {
+                // The rows are known for certain from the footer; bounds of columns are not used yet.
+                let st = phys.Statistics.unknown(n_columns)
+                st.num_rows = .Exact(open_parquet(f.path, parquet_schema_options(l.options))?.meta.num_rows)
+                statistics = .Some(st)
+            }
+            out.push(phys.FilePart {
+                location: f.path[1..].clone()
+                path: f.path.clone()
+                size: f.size
+                partition_values: values
+                statistics
+            })
+        }
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+/// A directory's value as a constant of the partition column's type.
+priv fn partition_value(text: str, t: col.DataType, null_name: str) -> col.Scalar fails { expr.SqlError } {
+    if !null_name.is_empty() && text == null_name { return col.Scalar.null(t.clone()) }
+    func.cast_scalar(col.Scalar.new(.Utf8, .Str(text.clone())), t, false)?
+}
+
+/// Divide the files into at most `n` groups of equal length; only the last may be shorter.
+fn split_files(move files: Vec<phys.FilePart>, n: u64) -> Vec<Vec<phys.FilePart>> {
+    if files.len() == 0 || n == 0 { return [] }
+    let size = (files.len() + n - 1) / n
+    let out: Vec<Vec<phys.FilePart>> = []
+    for f in move files {
+        if out.len() == 0 || out[out.len() - 1].len() == size { out.push([]) }
+        let last = out.len() - 1
+        out[last].push(f)
+    }
+    out
+}
+
+/// The orders of `WITH ORDER` that hold for every group. Nothing says that one file continues the order of
+/// the file before it, so there are none if a group has several files.
+priv fn file_orders(t: Table, groups: [Vec<phys.FilePart>]) -> Vec<Vec<phys.SortKey>> {
+    for g in groups { if g.len() > 1 { return [] } }
+    let out: Vec<Vec<phys.SortKey>> = []
+    for keys in t.orders {
+        let order: Vec<phys.SortKey> = []
+        for k in keys {
+            // Only a prefix of plain columns is used.
+            let .Column(c) = k.expr.kind else { break }
+            let .Some(i) = t.source.schema.index_of(c.name) else { break }
+            order.push(phys.SortKey {
+                expr: phys.PhysExpr.col(t.source.schema, i)
+                options: phys.SortOptions { descending: !k.asc, nulls_first: k.nulls_first }
+            })
+        }
+        if order.len() > 0 { out.push(order) }
+    }
+    out
+}

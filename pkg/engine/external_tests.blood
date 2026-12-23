@@ -1,0 +1,104 @@
+namespace engine
+
+priv fn external(dir: str, move partitions: Vec<str>, move options: Vec<(str, str)>) -> expr.CreateExternalTable {
+    expr.CreateExternalTable {
+        name: expr.TableRef.bare("t")
+        locations: [dir.clone()]
+        file_type: "CSV"
+        partition_cols: move partitions
+        options: move options
+    }
+}
+
+priv fn create(mut s: Session, move c: expr.CreateExternalTable, declared: col.Schema) -> str needs { std.sys.Fs } {
+    try {
+        s.create_external(move c, declared)?
+        ""
+    } catch { e => "$e" }
+}
+
+priv fn check_external(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/a=1/b=x")?
+    std.sys.Fs.make_dir_all("$root/a=2/b=y z")?
+    std.sys.Fs.write("$root/a=1/b=x/1.csv", csv_bytes("v\n1\n"))?
+    std.sys.Fs.write("$root/a=2/b=y z/2.csv", csv_bytes("v\n2\n"))?
+    let declared = col.Schema.new([col.Field.new("v", .Int64, true), col.Field.new("a", .Int32, false), text_field("b", true)])
+    let s = Session.new(4, root)
+    assert create(mut s, external("$root/", ["a", "b"], []), declared) == ""
+    let t: view Table = s.catalog.tables[0]
+    let names: Vec<str> = [f.name.clone() for f in t.source.schema.fields]
+    assert names == ["v", "a", "b"] && t.source.schema.fields[1].nullable
+    assert create(mut s, external("$root/", [], []), declared) == "Execution error: External table 't' already exists"
+
+    let s = Session.new(4, root)
+    let swapped = create(mut s, external("$root/", ["b", "a"], []), declared)
+    assert swapped == "Error during planning: Inferred partitions to be [\"a\", \"b\"], but got [\"b\", \"a\"]"
+    let file = create(mut s, external("$root/a=1/b=x/1.csv", ["a"], []), declared)
+    assert file.contains("Can't create a partitioned table backed by a single file")
+    let empty = create(mut s, external("$root/none/", [], []), col.Schema.new([]))
+    assert empty.starts_with("Error during planning: No files found at file://") && empty.contains("Cannot infer schema")
+    let option = create(mut s, external("$root/", [], [("format.nope", "1")]), declared)
+    assert option.contains("Config value \"nope\" not found on CsvOptions")
+
+    let l = Location { path: "$root/" }
+    let files = (try l.list(".csv", true)).ok() ?? []
+    assert files.len() == 2 && files[0].size == 4
+    assert partition_texts(l, files[1].path, ["a", "b"]) == .Some(["2", "y z"])
+    assert partition_texts(l, files[1].path, ["b", "a"]).is_none()
+}
+
+priv fn check_listing(root: str) needs { std.sys.Fs } fails { std.sys.IoError, expr.SqlError } {
+    for d in ["a=1", "a=2", "a=__HIVE_DEFAULT_PARTITION__", "b=1", "other"] {
+        std.sys.Fs.make_dir_all("$root/$d")?
+        std.sys.Fs.write("$root/$d/f.csv", csv_bytes("v\n1\n"))?
+    }
+    std.sys.Fs.write("$root/a=1/empty.csv", [])?
+    let s = Session.new(2, root)
+    let declared = col.Schema.new([col.Field.new("v", .Int64, true), col.Field.new("a", .Int32, true)])
+    let l = Listing {
+        locations: [Location { path: "$root/" }]
+        options: FormatOptions.new(.Csv, s.config)
+        extension: ""
+        partitions: [declared.fields[1].clone()]
+    }
+    let parts = list_parts(s.config, l, 2)?
+    // `b=1` has no value for `a`, `other` is a subdirectory, and the empty file has no rows.
+    assert parts.len() == 3
+    assert parts[0].partition_values[0].value is .Int(1) && parts[1].partition_values[0].value is .Int(2)
+    assert parts[2].partition_values[0].is_null()
+    let groups = split_files(move parts, 2)
+    assert groups.len() == 2 && groups[0].len() == 2 && groups[1].len() == 1
+    s.config.set("datafusion.execution.listing_table_strict_partitions", "true")?
+    let strict = try { "${list_parts(s.config, l, 2)?.len()}" } catch { e => "$e" }
+    assert strict.contains("directory 'b=1' does not match partition column 'a'")
+}
+
+priv fn check_single_file() needs { std.sys.Fs } fails { std.sys.IoError, expr.SqlError } {
+    std.sys.Fs.make_dir_all("/data")?
+    std.sys.Fs.write("/data/f.csv", csv_bytes("v\n1\n"))?
+    let s = Session.new(4, "/")
+    let declared = col.Schema.new([col.Field.new("v", .Int64, true)])
+    assert create(mut s, external("data/f.csv", [], []), declared) == ""
+    let info = s.table_info(s.catalog.tables[0])?
+    assert info.kind is .Files(f) && f.groups.len() == 1 && f.groups[0][0].path == "/data/f.csv"
+    // Nobody has counted the lines of a CSV file.
+    assert info.statistics.num_rows is .Absent
+}
+
+test "a table over one file" {
+    provide { std.sys.MemFs() } { check_single_file()? }
+}
+
+test "files of a table with a partition column" {
+    provide { std.sys.MemFs() } { check_listing("/data")? }
+}
+
+priv fn csv_bytes(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_str(s)
+    v
+}
+
+test "external tables" {
+    provide { std.sys.MemFs() } { check_external("/data")? }
+}

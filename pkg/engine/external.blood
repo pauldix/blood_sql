@@ -1,0 +1,206 @@
+/// Tables over files: `CREATE EXTERNAL TABLE`, and what the planner is told about their files.
+namespace engine
+
+/// The files of a table and how to read them.
+pub struct Listing {
+    pub locations: Vec<Location>
+    pub options: FormatOptions
+    /// Only files whose names end like this belong to the table.
+    pub extension: str
+    /// Columns whose values are in the directory names. They come last in the table's schema.
+    pub partitions: Vec<col.Field>
+}
+
+/// `CREATE EXTERNAL TABLE`. `declared` are the columns in the statement, none if they are to be inferred.
+fn Session.create_external(mut s: Session, move c: expr.CreateExternalTable, declared: col.Schema)
+    needs { std.sys.Fs } fails { expr.SqlError } {
+    if c.temporary { fail expr.SqlError.NotImplemented("Temporary tables not supported") }
+    let r = s.resolve(c.name)
+    let old = s.catalog.find(r)
+    if old.is_some() {
+        if c.if_not_exists && c.or_replace {
+            fail expr.SqlError.Execution("'IF NOT EXISTS' cannot coexist with 'REPLACE'")
+        }
+        if c.if_not_exists { return }
+        if !c.or_replace { fail expr.SqlError.Execution("External table '${c.name}' already exists") }
+    }
+    if std.text.ascii_lower_str(c.file_type) == "avro" { fail expr.SqlError.NotImplemented("Avro files") }
+    let .Some(kind) = FileKind.named(c.file_type) else {
+        fail expr.SqlError.Execution("Unable to find factory for ${c.file_type}")
+    }
+    if c.unbounded { fail expr.SqlError.NotImplemented("unbounded external tables") }
+    let options = FormatOptions.new(kind, s.config)
+    options.apply(c.options)?
+    let (schema, listing) = s.open_listing(c, move options, declared)?
+    if old is .Some(i) { s.catalog.remove(i) }
+    // DataFusion says `.Exact` for filters on partition columns, because it prunes the files by them. Until
+    // that is done here the filter has to stay in the plan, or rows that it excludes would be returned.
+    let source = expr.TableSource {
+        id: s.catalog.fresh_id()
+        schema: schema.clone()
+        constraints: c.constraints.clone()
+        defaults: c.defaults.clone()
+        filter_pushdown: .Inexact
+        definition: c.definition.clone()
+    }
+    s.catalog.add(Table {
+        catalog: r.catalog.clone() ?? ""
+        schema: r.schema.clone() ?? ""
+        name: r.table.clone()
+        source
+        storage: .Files
+        rows: exec.MemTable { schema, partitions: [] }
+        orders: c.order_exprs.clone()
+        listing: .Some(move listing)
+    })?
+}
+
+/// The table's schema and files.
+priv fn Session.open_listing(
+    s: Session, c: expr.CreateExternalTable, move options: FormatOptions, declared: col.Schema
+) -> (col.Schema, Listing) needs { std.sys.Fs } fails { expr.SqlError } {
+    let ignore = s.config.flag("execution.listing_table_ignore_subdirectory")
+    let locations: Vec<Location> = []
+    for text in c.locations {
+        let l = Location.parse(text, s.base_dir)?
+        for k in locations {
+            if k.path == l.path && glob_text(k) == glob_text(l) {
+                fail expr.SqlError.Plan("Duplicate location '${l.url()}' in CREATE EXTERNAL TABLE")
+            }
+        }
+        locations.push(move l)
+    }
+    if locations.len() == 0 { fail expr.SqlError.Plan("CREATE EXTERNAL TABLE requires at least one location") }
+    let single = locations.len() == 1 && !locations[0].is_collection()
+    let extension: str = if single { file_extension(c.locations[0]) } else { "" }
+    let infer = declared.fields.len() == 0
+
+    let names: Vec<str> = c.partition_cols.clone()
+    if infer && names.len() == 0 && s.config.flag("execution.listing_table_factory_infer_partitions") {
+        names = infer_partitions(locations[0], locations[0].list(extension, ignore)?, [])?
+    }
+    let partitions: Vec<col.Field> = []
+    let own: Vec<col.Field> = []
+    for n in names {
+        if infer {
+            partitions.push(col.Field.new(n, col.DataType.dict_of(.UInt16, .Utf8), true))
+            continue
+        }
+        let .Some(i) = declared.index_of(n) else {
+            let known: Vec<str> = [f.name.clone() for f in declared.fields]
+            fail expr.SqlError.Arrow(
+                "Schema error: Unable to get field named \"$n\". Valid fields: ${quoted_list(known)}"
+            )
+        }
+        partitions.push(col.Field.new(n, declared.fields[i].data_type.clone(), true))
+    }
+    for f in declared.fields { if !names.contains(f.name) { own.push(f.clone()) } }
+    for l in locations { if names.len() > 0 { validate_partitions(l, l.list(extension, ignore)?, names)? } }
+
+    let schema = col.Schema { fields: own, metadata: declared.metadata.clone() }
+    if infer {
+        let pattern = Glob.parse("*.${if options.kind is .Csv | .Json { options.extension() } else { std.text.lower(c.file_type) }}")?
+        let first: Option<col.Schema> = .None
+        for l in mut locations {
+            if l.is_collection() && l.glob.is_none() { l.glob = .Some(pattern.clone()) }
+            let found = l.list(extension, ignore)?
+            if found.len() == 0 {
+                fail expr.SqlError.Plan(
+                    "No files found at ${l.url()}. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table."
+                )
+            }
+            let one = infer_schema(options, found)?
+            if first is .Some(f) && !same_fields(f, one) {
+                fail expr.SqlError.Plan(
+                    "All locations of a CREATE EXTERNAL TABLE must have the same schema, but schema inferred from '${l.url()}' differs from schema inferred from '${locations[0].url()}'"
+                )
+            }
+            if first.is_none() { first = .Some(one) }
+        }
+        schema = first ?? schema
+        schema.fields.retain { f => !names.contains(f.name) }
+        check_order_columns(c.order_exprs, schema)?
+    }
+    for p in partitions { schema.fields.push(p.clone()) }
+    (schema, Listing { locations, options, extension, partitions })
+}
+
+priv fn glob_text(l: Location) -> str {
+    if l.glob is .Some(g) { g.text.clone() } else { "" }
+}
+
+/// `.gz` for `a/b.csv.gz`.
+priv fn file_extension(path: str) -> str {
+    let parts = split_text(path, '/')
+    let name: str = parts[parts.len() - 1].clone()
+    let pieces = split_text(name, '.')
+    if pieces.len() < 2 || (pieces.len() == 2 && pieces[0].is_empty()) { return "" }
+    ".${pieces[pieces.len() - 1]}"
+}
+
+priv fn same_fields(a: col.Schema, b: col.Schema) -> bool {
+    if a.fields.len() != b.fields.len() { return false }
+    for i in 0..a.fields.len() {
+        let x: view col.Field = a.fields[i]
+        let y: view col.Field = b.fields[i]
+        if x.name != y.name || x.data_type != y.data_type || x.nullable != y.nullable { return false }
+    }
+    true
+}
+
+priv fn check_order_columns(orders: [Vec<expr.SortExpr>], schema: col.Schema) fails { expr.SqlError } {
+    let df = expr.DFSchema.from_schema(schema, .None)
+    for keys in orders {
+        for k in keys {
+            for c in k.expr.column_refs() {
+                if !df.has_column(c) { fail expr.SqlError.Plan("Column $c is not in schema") }
+            }
+        }
+    }
+}
+
+/// The schema of all files together.
+priv fn infer_schema(o: FormatOptions, files: [FoundFile]) -> col.Schema needs { std.sys.Fs } fails { expr.SqlError } {
+    if !(o.kind is .Parquet) { fail expr.SqlError.NotImplemented("inferring the schema of ${o.kind.extension()} files") }
+    let opts = parquet_schema_options(o)
+    let schemas: Vec<col.Schema> = []
+    for f in files {
+        if f.size == 0 { continue }
+        let info = open_parquet(f.path, opts)?
+        try { check_unique_names(info.schema.schema)? } catch {
+            e => { fail e.clone().context("Error when processing Parquet file ${f.path[1..]}") }
+        }
+        schemas.push(info.schema.schema.clone())
+    }
+    merge_schemas(schemas, !o.flag("skip_metadata", true))?
+}
+
+/// How the types of Parquet files are chosen.
+pub fn parquet_schema_options(o: FormatOptions) -> parquet_io.SchemaOptions {
+    let unit: col.TimeUnit = match o.scan_format(Config.new(1)) {
+        .Parquet(p) => p.coerce_int96 ?? .Nanosecond
+        _ => .Nanosecond
+    }
+    parquet_io.SchemaOptions {
+        view_types: o.flag("schema_force_view_types", true)
+        binary_as_string: o.flag("binary_as_string", false)
+        int96_unit: unit
+    }
+}
+
+/// Read the footer of a Parquet file.
+fn open_parquet(path: str, opts: parquet_io.SchemaOptions) -> parquet_io.ParquetFile
+    needs { std.sys.Fs } fails { expr.SqlError } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { e => { fail io_error(e, path) } }
+    let opened = try parquet_io.open(map.view_of(), opts)
+    // Failing to unmap a file that was only read loses nothing.
+    let _ = try map.close()
+    match move opened { .Ok(f) => f, .Err(e) => { fail parquet_error(e) } }
+}
+
+/// An error of package `parquet_io`, without the prefix that `SqlError` adds.
+pub fn parquet_error(e: parquet_io.Error) -> expr.SqlError {
+    let m = e.message()
+    let prefix = "Parquet error: "
+    .Parquet(if m.starts_with(prefix) { m[prefix.len()..].clone() } else { m })
+}
