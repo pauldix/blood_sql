@@ -1,0 +1,262 @@
+/// The argument and result types of binary operators.
+namespace expr
+
+/// What the operands of a binary operator are cast to, and what it returns.
+pub struct BinaryTypes {
+    pub left: col.DataType
+    pub right: col.DataType
+    pub result: col.DataType
+}
+
+priv fn uniform_types(t: col.DataType) -> BinaryTypes { BinaryTypes { left: t.clone(), right: t.clone(), result: t.clone() } }
+
+priv fn comparison_types(t: col.DataType) -> BinaryTypes { BinaryTypes { left: t.clone(), right: t.clone(), result: .Boolean } }
+
+/// The types for `l op r`.
+pub fn binary_types(l: col.DataType, op: Operator, r: col.DataType) -> BinaryTypes fails { SqlError } {
+    binary_types_in_zone(l, op, r, .None)?
+}
+
+/// Like `binary_types`, where `zone` is the session's time zone for timestamps without one.
+pub fn binary_types_in_zone(l: col.DataType, op: Operator, r: col.DataType, zone: Option<str>) -> BinaryTypes fails { SqlError } {
+    if l is .Null && r is .Null && op.is_numerical() { return uniform_types(.Int64) }
+    if null_type(l, r) is .Some(t) {
+        if op.is_numerical() && !is_temporal(t) {
+            match try arithmetic_type(t, op, t) {
+                .Ok(result) => return BinaryTypes { left: t.clone(), right: t.clone(), result }
+                .Err(e) => fail SqlError.Plan("Cannot get result type for arithmetic operation $t ${op.sql()} $t: ${arrow_text(e)}")
+            }
+        }
+        return operator_types(t, op, t, l, r, zone)?
+    }
+    operator_types(l, op, r, l, r, zone)?
+}
+
+/// The message of an Arrow error without DataFusion's prefix.
+priv fn arrow_text(e: SqlError) -> str { e.message() }
+
+/// `l0` and `r0` are the types before nulls took the other side's type; messages name them.
+priv fn operator_types(l: col.DataType, op: Operator, r: col.DataType, l0: col.DataType, r0: col.DataType, zone: Option<str>) -> BinaryTypes fails { SqlError } {
+    let what: str = "$l0 ${op.sql()} $r0"
+    match op {
+        .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq | .IsDistinctFrom | .IsNotDistinctFrom => {
+            if common(l, r, .Compare, zone) is .Some(t) { return comparison_types(t) }
+            fail SqlError.Plan("Cannot infer common argument type for comparison operation $what")
+        }
+        .And | .Or => {
+            if l is .Boolean | .Null && r is .Boolean | .Null { return uniform_types(.Boolean) }
+            fail SqlError.Plan("Cannot infer common argument type for logical boolean operation $what")
+        }
+        .RegexMatch | .RegexIMatch | .RegexNotMatch | .RegexNotIMatch | .LikeMatch | .ILikeMatch | .NotLikeMatch | .NotILikeMatch => {
+            if regex_type(l, r) is .Some(t) { return comparison_types(t) }
+            fail SqlError.Plan("Cannot infer common argument type for regex operation $what")
+        }
+        .BitwiseAnd | .BitwiseOr | .BitwiseXor | .BitwiseShiftRight | .BitwiseShiftLeft => {
+            if bitwise_type(l, r) is .Some(t) { return uniform_types(t) }
+            fail SqlError.Plan("Cannot infer common type for bitwise operation $what")
+        }
+        .StringConcat => {
+            if concat_types(l, r) is .Some(t) { return t }
+            fail SqlError.Plan("Cannot infer common string type for string concat operation $what")
+        }
+        .Overlap => {
+            if list_type(l, r, .Compare, .None) is .Some(t) { return comparison_types(t) }
+            fail SqlError.Plan("Cannot infer common array type for overlap operation $what")
+        }
+        .AtArrow | .ArrowAt => {
+            if same_storage_type(l, r) { return comparison_types(l) }
+            if like_type(l, r) is .Some(t) { return comparison_types(t) }
+            fail SqlError.Plan("Cannot infer common argument type for operation $what")
+        }
+        .AtAt => {
+            if like_type(l, r) is .Some(t) { return comparison_types(t) }
+            fail SqlError.Plan("Cannot infer common argument type for AtAt operation $what")
+        }
+        .Plus | .Minus | .Multiply | .Divide | .Modulo => math_types(l, op, r, what, zone)?
+        .Colon => BinaryTypes { left: l.clone(), right: r.clone(), result: l.clone() }
+        _ => fail SqlError.NotImplemented("Operator ${op.sql()} is not yet supported")
+    }
+}
+
+priv fn math_types(l: col.DataType, op: Operator, r: col.DataType, what: str, zone: Option<str>) -> BinaryTypes fails { SqlError } {
+    if op is .Minus && l == r && l is .Date32 | .Date64 { return BinaryTypes { left: l.clone(), right: r.clone(), result: .Int64 } }
+    let time_left = l is .Time32 { .. } | .Time64 { .. }
+    let time_right = r is .Time32 { .. } | .Time64 { .. }
+    let span: col.DataType = .Interval { unit: .MonthDayNano }
+    if op is .Plus | .Minus && time_left && r is .Interval { .. } { return BinaryTypes { left: l.clone(), right: span, result: l.clone() } }
+    if op is .Plus && time_right && l is .Interval { .. } { return BinaryTypes { left: span, right: r.clone(), result: r.clone() } }
+    if op is .Minus && l is .Timestamp { tz: a, .. } && r is .Timestamp { tz: b, .. } {
+        if a.is_some() != b.is_some() {
+            let t: Option<col.DataType> = zoned_timestamps(l, r, zone)
+            if t.is_none() { t = temporal_same_zone(l, r) }
+            if t is .Some(c) { return temporal_result(c, op, c, "$c ${op.sql()} $c")? }
+        }
+    }
+    if (try arithmetic_type(l, op, r)) is .Ok(result) { return BinaryTypes { left: l.clone(), right: r.clone(), result } }
+    if temporal_math(l, r) is .Some(p) { return temporal_result(p.0, op, p.1, what)? }
+    if temporal_same_zone(l, r) is .Some(c) { return temporal_result(c, op, c, "$c ${op.sql()} $c")? }
+    if decimal_math(l, r) is .Some(p) {
+        match try arithmetic_type(p.0, op, p.1) {
+            .Ok(result) => return BinaryTypes { left: p.0.clone(), right: p.1.clone(), result }
+            .Err(e) => fail SqlError.Plan("Cannot get result type for decimal operation $what: ${arrow_text(e)}")
+        }
+    }
+    if math_numeric(l, r) is .Some(t) { return uniform_types(t) }
+    fail SqlError.Plan("Cannot coerce arithmetic expression $what to valid types")
+}
+
+priv fn temporal_result(l: col.DataType, op: Operator, r: col.DataType, what: str) -> BinaryTypes fails { SqlError } {
+    match try arithmetic_type(l, op, r) {
+        .Ok(result) => BinaryTypes { left: l.clone(), right: r.clone(), result }
+        .Err(e) => fail SqlError.Plan("Cannot get result type for temporal operation $what: ${arrow_text(e)}")
+    }
+}
+
+/// A dictionary's or run-end encoded type's value type, else the type itself.
+pub fn plain_type(t: col.DataType) -> col.DataType {
+    match t {
+        .Dictionary { value, .. } => plain_type(value.view())
+        .RunEndEncoded { values, .. } => plain_type(values.view().data_type)
+        _ => t.clone()
+    }
+}
+
+/// Decimals of one kind keep their own precision and scale. An integer becomes a decimal.
+priv fn decimal_math(l0: col.DataType, r0: col.DataType) -> Option<(col.DataType, col.DataType)> {
+    let l = plain_type(l0)
+    let r = plain_type(r0)
+    if l is .Null && is_decimal(r) { return .Some((r.clone(), r.clone())) }
+    if r is .Null && is_decimal(l) { return .Some((l.clone(), l.clone())) }
+    if is_decimal(l) && is_decimal(r) {
+        if decimal_bits(l) == decimal_bits(r) { return .Some((l, r)) }
+        let .Some(t) = wider_mixed_decimal(l, r) else { return .None }
+        return .Some((t.clone(), t.clone()))
+    }
+    if is_decimal(l) && is_integer(r) { return decimal_integer_math(l, r) }
+    if is_integer(l) && is_decimal(r) {
+        let .Some(p) = decimal_integer_math(r, l) else { return .None }
+        return .Some((p.1.clone(), p.0.clone()))
+    }
+    .None
+}
+
+priv fn decimal_integer_math(d: col.DataType, i: col.DataType) -> Option<(col.DataType, col.DataType)> {
+    let .Some((p, s)) = decimal_parts(d) else { return .None }
+    let digits = integer_digits(i)
+    let bits = decimal_kind(decimal_bits(d), std.num.max(p, digits))
+    if bits == 0 { return .None }
+    .Some((decimal_of(bits, p, s), decimal_of(bits, digits, 0)))
+}
+
+priv fn math_numeric(l0: col.DataType, r0: col.DataType) -> Option<col.DataType> {
+    let l = plain_type(l0)
+    let r = plain_type(r0)
+    if !(is_numeric(l) || is_numeric(r)) || !(is_numeric(l) || l is .Null) || !(is_numeric(r) || r is .Null) { return .None }
+    plain_numeric(l, r)
+}
+
+/// Operands that arrow computes with directly: dates with intervals, timestamps with durations.
+priv fn temporal_math(l: col.DataType, r: col.DataType) -> Option<(col.DataType, col.DataType)> {
+    let span: col.DataType = .Interval { unit: .MonthDayNano }
+    let date_left = l is .Date32 | .Date64
+    let date_right = r is .Date32 | .Date64
+    let time_left = l is .Time32 { .. } | .Time64 { .. }
+    let time_right = r is .Time32 { .. } | .Time64 { .. }
+    if date_left && is_integer(r) { return .Some((l.clone(), span)) }
+    if date_right && is_integer(l) { return .Some((span, r.clone())) }
+    if date_left && time_right { return .Some((timestamp(.Nanosecond, .None), .Duration { unit: .Nanosecond })) }
+    if time_left && date_right { return .Some((.Duration { unit: .Nanosecond }, timestamp(.Nanosecond, .None))) }
+    if l is .Timestamp { unit, .. } && r is .Duration { .. } { return .Some((l.clone(), .Duration { unit })) }
+    if r is .Timestamp { unit, .. } && l is .Duration { .. } { return .Some((.Duration { unit }, r.clone())) }
+    let interval_left = l is .Interval { .. }
+    let interval_right = r is .Interval { .. }
+    if (time_left && (time_right || interval_right)) || (interval_left && time_right) { return .Some((span.clone(), span.clone())) }
+    if interval_left && (is_integer(r) || is_float(r)) { return .Some((span.clone(), span.clone())) }
+    if interval_right && (is_integer(l) || is_float(l)) { return .Some((span.clone(), span.clone())) }
+    .None
+}
+
+priv fn bitwise_type(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    let a = plain_type(l)
+    let b = plain_type(r)
+    if !(is_numeric(a) || is_numeric(b)) || !(is_numeric(a) || a is .Null) || !(is_numeric(b) || b is .Null) { return .None }
+    if l == r && (is_integer(l) || (l is .Dictionary { value: v, .. } && is_integer(v.view()))) { return .Some(l.clone()) }
+    let either: Vec<col.DataType> = [l.clone(), r.clone()]
+    if either.contains(.UInt64) { return .Some(.UInt64) }
+    if either.contains(.Int64) { return .Some(.Int64) }
+    if is_integer(l) || is_integer(r) { return plain_numeric(if is_integer(l) { l } else { r }, if is_integer(r) { r } else { l }) }
+    .None
+}
+
+priv fn concat_types(l: col.DataType, r: col.DataType) -> Option<BinaryTypes> {
+    if string_type(l, r) is .Some(t) { return .Some(uniform_types(t)) }
+    if l is .FixedSizeBinary { size: a } && r is .FixedSizeBinary { size: b } {
+        return .Some(BinaryTypes { left: l.clone(), right: r.clone(), result: .FixedSizeBinary { size: a + b } })
+    }
+    let bytes_left = l is .Binary | .LargeBinary | .BinaryView | .FixedSizeBinary { .. }
+    let bytes_right = r is .Binary | .LargeBinary | .BinaryView | .FixedSizeBinary { .. }
+    if bytes_left && bytes_right {
+        let a: col.DataType = if l is .FixedSizeBinary { .. } { .Binary } else { l.clone() }
+        let b: col.DataType = if r is .FixedSizeBinary { .. } { .Binary } else { r.clone() }
+        let .Some(t) = binary_bytes(a, b) else { return .None }
+        return .Some(uniform_types(t))
+    }
+    let kinds: Vec<col.DataType> = [.Utf8View, .Utf8, .LargeUtf8]
+    for k in kinds {
+        if l == k || r == k {
+            let other = if l == k { r.clone() } else { l.clone() }
+            return if can_cast(other, k) { .Some(uniform_types(k)) } else { .None }
+        }
+    }
+    if l is .Dictionary { value: a, .. } && r is .Dictionary { value: b, .. } {
+        if string_type(a.view(), b.view()) is .Some(t) { return .Some(uniform_types(t)) }
+    }
+    .None
+}
+
+/// The one type for the values of an array or the results of `CASE`-like functions.
+pub fn resolve_types(ts: [col.DataType]) -> Option<col.DataType> {
+    if ts.len() == 0 { return .None }
+    let same = true
+    let nulls = true
+    for t in ts {
+        if t != ts[0] { same = false }
+        if !(t is .Null) { nulls = false }
+    }
+    if same { return .Some(ts[0].clone()) }
+    if nulls { return .Some(.Utf8View) }
+    let seen: u8 = 0
+    for t in ts {
+        if t is .Null { continue }
+        let c = category(t)
+        if c == 0 { return .None }
+        if c != 1 {
+            if seen != 0 && seen != c { return .None }
+            seen = c
+        }
+    }
+    let out: Option<col.DataType> = .None
+    for t in ts {
+        if t is .Null { continue }
+        if out is .Some(o) {
+            let next = common(t, o, .Resolve, .None)
+            if next.is_none() { return .None }
+            out = next
+        } else {
+            out = .Some(t.clone())
+        }
+    }
+    out
+}
+
+/// 0 for types that take no part, 1 for text, else one number per family of types.
+priv fn category(t: col.DataType) -> u8 {
+    let p = plain_type(t)
+    if is_numeric(p) { return 2 }
+    if p is .Boolean { return 3 }
+    if p is .List { .. } | .FixedSizeList { .. } | .LargeList { .. } { return 4 }
+    if is_string(p) || p is .Null { return 1 }
+    if is_temporal(p) { return 5 }
+    if p is .Map { .. } | .Struct { .. } | .Union { .. } { return 6 }
+    0
+}

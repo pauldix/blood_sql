@@ -1,0 +1,465 @@
+/// The common type of two or more types, as DataFusion's `type_coercion/binary.rs` finds it.
+namespace expr
+
+/// Who asks for the common type. Nested types use the same rule for their parts.
+@derive(Copy, Eq)
+priv enum Rule { Compare, Union, Resolve, Like, Regex }
+
+/// The type to compare values of types `l` and `r` in.
+pub fn comparison_type(l: col.DataType, r: col.DataType) -> Option<col.DataType> { common(l, r, .Compare, .None) }
+
+/// Like `comparison_type`. A timestamp without time zone is read in the session's zone when compared
+/// with one that has a zone.
+pub fn comparison_type_in_zone(l: col.DataType, r: col.DataType, zone: Option<str>) -> Option<col.DataType> {
+    if (try binary_types_in_zone(l, .Eq, r, zone)) is .Ok(t) { return .Some(t.left) }
+    .None
+}
+
+/// The column type for `UNION` of columns of types `l` and `r`. Text wins over numbers.
+pub fn union_type(l: col.DataType, r: col.DataType) -> Option<col.DataType> { common(l, r, .Union, .None) }
+
+/// The type for `LIKE`.
+pub fn like_type(l: col.DataType, r: col.DataType) -> Option<col.DataType> { common(l, r, .Like, .None) }
+
+/// The type for regular expression operators.
+pub fn regex_type(l: col.DataType, r: col.DataType) -> Option<col.DataType> { common(l, r, .Regex, .None) }
+
+priv fn common(l: col.DataType, r: col.DataType, rule: Rule, zone: Option<str>) -> Option<col.DataType> {
+    match rule {
+        .Compare => {
+            if zoned_timestamps(l, r, zone) is .Some(t) { return .Some(t) }
+            if same_storage_type(l, r) { return .Some(l.clone()) }
+        }
+        .Union => if same_storage_type(l, r) { return .Some(l.clone()) }
+        .Resolve => {
+            if l == r { return .Some(l.clone()) }
+            return resolve_pair(l, r)
+        }
+        .Like => {
+            if string_type(l, r) is .Some(t) { return .Some(t) }
+            if binary_to_string(l, r) is .Some(t) { return .Some(t) }
+            if encoded(l, r, false, rule, zone) is .Some(t) { return .Some(t) }
+            if regex_null(l, r) is .Some(t) { return .Some(t) }
+            return null_type(l, r)
+        }
+        .Regex => {
+            if string_type(l, r) is .Some(t) { return .Some(t) }
+            if encoded(l, r, false, rule, zone) is .Some(t) { return .Some(t) }
+            return regex_null(l, r)
+        }
+    }
+    if numeric_type(l, r) is .Some(t) { return .Some(t) }
+    if encoded(l, r, true, rule, zone) is .Some(t) { return .Some(t) }
+    if temporal_any_zone(l, r) is .Some(t) { return .Some(t) }
+    if string_type(l, r) is .Some(t) { return .Some(t) }
+    if list_type(l, r, rule, zone) is .Some(t) { return .Some(t) }
+    if null_type(l, r) is .Some(t) { return .Some(t) }
+    if is_numeric(l) && is_string(r) { return .Some(if rule is .Union { r.clone() } else { l.clone() }) }
+    if is_string(l) && is_numeric(r) { return .Some(if rule is .Union { l.clone() } else { r.clone() }) }
+    if string_temporal(l, r) is .Some(t) { return .Some(t) }
+    if string_temporal(r, l) is .Some(t) { return .Some(t) }
+    if binary_bytes(l, r) is .Some(t) { return .Some(t) }
+    if struct_type(l, r, rule, zone) is .Some(t) { return .Some(t) }
+    if map_type(l, r, rule, zone) is .Some(t) { return .Some(t) }
+    if rule is .Compare {
+        if l is .Union { fields, .. } { return union_member(fields, r) }
+        if r is .Union { fields, .. } { return union_member(fields, l) }
+    }
+    .None
+}
+
+priv fn union_member(fields: [col.UnionField], other: col.DataType) -> Option<col.DataType> {
+    for f in fields { if can_cast(f.field.data_type, other) { return .Some(other.clone()) } }
+    .None
+}
+
+/// The pairwise step of `type_union_resolution`: keeps dictionaries, and picks the first of the rules.
+priv fn resolve_pair(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    if l is .Dictionary { key: k, value: v } {
+        if r is .Dictionary { key: k2, value: v2 } {
+            let .Some(key) = common(k.view(), k2.view(), .Resolve, .None) else { return .None }
+            let .Some(value) = common(v.view(), v2.view(), .Resolve, .None) else { return .None }
+            return .Some(.Dictionary { key: Box.new(key), value: Box.new(value) })
+        }
+        return resolve_dictionary(k.view(), v.view(), r)
+    }
+    if r is .Dictionary { key: k, value: v } { return resolve_dictionary(k.view(), v.view(), l) }
+    if l is .RunEndEncoded { run_ends: a, values: v } {
+        if r is .RunEndEncoded { run_ends: b, values: w } {
+            let .Some(run) = common(a.view().data_type, b.view().data_type, .Resolve, .None) else { return .None }
+            let .Some(value) = common(v.view().data_type, w.view().data_type, .Resolve, .None) else { return .None }
+            return .Some(.RunEndEncoded { run_ends: Box.new(retyped(a.view(), run)), values: Box.new(retyped(v.view(), value)) })
+        }
+        return resolve_runs(a.view(), v.view(), r)
+    }
+    if r is .RunEndEncoded { run_ends: a, values: v } { return resolve_runs(a.view(), v.view(), l) }
+    if l is .Struct { fields: a } && r is .Struct { fields: b } {
+        if a.len() != b.len() { return .None }
+        let out: Vec<col.Field> = []
+        for i in 0..a.len() {
+            let t: Option<col.DataType> = .None
+            for g in b { if t.is_none() && g.name == a[i].name { t = common(a[i].data_type, g.data_type, .Resolve, .None) } }
+            let .Some(x) = t else { return .None }
+            out.push(joined_field(x, a[i], b[i]))
+        }
+        return .Some(.Struct { fields: out })
+    }
+    if numeric_type(l, r) is .Some(t) { return .Some(t) }
+    if list_type(l, r, .Resolve, .None) is .Some(t) { return .Some(t) }
+    if map_type(l, r, .Resolve, .None) is .Some(t) { return .Some(t) }
+    if temporal_any_zone(l, r) is .Some(t) { return .Some(t) }
+    if string_type(l, r) is .Some(t) { return .Some(t) }
+    if null_type(l, r) is .Some(t) { return .Some(t) }
+    if is_numeric(l) && is_string(r) { return .Some(l.clone()) }
+    if is_string(l) && is_numeric(r) { return .Some(r.clone()) }
+    binary_bytes(l, r)
+}
+
+priv fn resolve_dictionary(key: col.DataType, value: col.DataType, other: col.DataType) -> Option<col.DataType> {
+    match common(value, other, .Resolve, .None) {
+        .Some(t) => if t is .Utf8View { .Some(.Utf8View) } else { .Some(.Dictionary { key: Box.new(key.clone()), value: Box.new(t) }) }
+        .None => .None
+    }
+}
+
+priv fn resolve_runs(run: col.Field, value: col.Field, other: col.DataType) -> Option<col.DataType> {
+    let .Some(t) = common(value.data_type, other, .Resolve, .None) else { return .None }
+    .Some(.RunEndEncoded { run_ends: Box.new(run.clone()), values: Box.new(retyped(value, t)) })
+}
+
+/// The field with another type.
+pub fn retyped(f: col.Field, move t: col.DataType) -> col.Field {
+    col.Field { name: f.name.clone(), data_type: move t, nullable: f.nullable, metadata: f.metadata.clone() }
+}
+
+priv fn joined_field(move t: col.DataType, a: col.Field, b: col.Field) -> col.Field {
+    col.Field { name: a.name.clone(), data_type: move t, nullable: a.nullable || b.nullable }
+}
+
+/// Whether both have the same physical type and the same struct field names.
+pub fn same_storage_type(l: col.DataType, r: col.DataType) -> bool { equals_datatype(l, r) && same_names(l, r) }
+
+priv fn same_names(l: col.DataType, r: col.DataType) -> bool {
+    match l {
+        .Struct { fields: a } => match r {
+            .Struct { fields: b } => {
+                if a.len() != b.len() { return false }
+                for i in 0..a.len() { if a[i].name != b[i].name || !same_names(a[i].data_type, b[i].data_type) { return false } }
+                true
+            }
+            _ => true
+        }
+        .Map { entries: a, .. } => {
+            if r is .Map { entries: b, .. } && a.view().data_type is .Struct { fields: x } && b.view().data_type is .Struct { fields: y } {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() { if !same_names(x[i].data_type, y[i].data_type) { return false } }
+            }
+            true
+        }
+        .Dictionary { value: a, .. } => if r is .Dictionary { value: b, .. } { same_names(a.view(), b.view()) } else { true }
+        .RunEndEncoded { values: a, .. } => {
+            if r is .RunEndEncoded { values: b, .. } { same_names(a.view().data_type, b.view().data_type) } else { true }
+        }
+        _ => {
+            if list_item(l) is .Some(a) && list_item(r) is .Some(b) { return same_names(a.data_type, b.data_type) }
+            true
+        }
+    }
+}
+
+/// When exactly one side has a time zone, and the session has one: both in the session's zone.
+priv fn zoned_timestamps(l: col.DataType, r: col.DataType, zone: Option<str>) -> Option<col.DataType> {
+    if zone is .None { return .None }
+    if l is .Timestamp { unit: a, tz: x } && r is .Timestamp { unit: b, tz: y } {
+        if x.is_some() != y.is_some() { return .Some(timestamp(finer(a, b), zone.clone())) }
+    }
+    .None
+}
+
+/// The finer of two units.
+pub fn finer(a: col.TimeUnit, b: col.TimeUnit) -> col.TimeUnit {
+    if a is .Nanosecond || b is .Nanosecond { return .Nanosecond }
+    if a is .Microsecond || b is .Microsecond { return .Microsecond }
+    if a is .Millisecond || b is .Millisecond { return .Millisecond }
+    .Second
+}
+
+/// Dictionaries and run-end encoded values take part as their values. With `keep`, the encoding stays when
+/// the other side has the value type.
+priv fn encoded(l: col.DataType, r: col.DataType, keep: bool, rule: Rule, zone: Option<str>) -> Option<col.DataType> {
+    if l is .Dictionary { value: v, .. } {
+        if r is .Dictionary { value: w, .. } { return common(v.view(), w.view(), rule, zone) }
+        if keep && v.view() == r { return .Some(l.clone()) }
+        if common(v.view(), r, rule, zone) is .Some(t) { return .Some(t) }
+    } else if r is .Dictionary { value: v, .. } {
+        if keep && v.view() == l { return .Some(r.clone()) }
+        if common(l, v.view(), rule, zone) is .Some(t) { return .Some(t) }
+    }
+    if l is .RunEndEncoded { values: v, .. } {
+        if r is .RunEndEncoded { values: w, .. } { return common(v.view().data_type, w.view().data_type, rule, zone) }
+        if keep && v.view().data_type == r { return .Some(l.clone()) }
+        return common(v.view().data_type, r, rule, zone)
+    }
+    if r is .RunEndEncoded { values: v, .. } {
+        if keep && v.view().data_type == l { return .Some(r.clone()) }
+        return common(l, v.view().data_type, rule, zone)
+    }
+    .None
+}
+
+/// The common type of two numbers. Decimals keep all digits if they can.
+pub fn numeric_type(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    if !is_numeric(l) || !is_numeric(r) { return .None }
+    if l == r { return .Some(l.clone()) }
+    if decimal_common(l, r) is .Some(t) { return .Some(t) }
+    plain_numeric(l, r)
+}
+
+/// The common type when at least one side is decimal.
+pub fn decimal_common(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    let a = decimal_bits(l)
+    let b = decimal_bits(r)
+    if a > 0 && b > 0 { return if a == b { wider_decimal(l, r) } else { wider_mixed_decimal(l, r) } }
+    if a > 0 { return decimal_and_other(l, r) }
+    if b > 0 { return decimal_and_other(r, l) }
+    .None
+}
+
+priv fn needed_precision(p1: u8, s1: i8, p2: u8, s2: i8) -> u8 {
+    let s = std.num.max(s1.to_i64(), s2.to_i64())
+    let range = std.num.max(p1.to_i64() - s1.to_i64(), p2.to_i64() - s2.to_i64())
+    std.num.clamp(range + s, 0, 255).to_u8()
+}
+
+/// Both are decimals of the same kind. Precision and scale stop at the kind's maximum.
+priv fn wider_decimal(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    let .Some((p1, s1)) = decimal_parts(l) else { return .None }
+    let .Some((p2, s2)) = decimal_parts(r) else { return .None }
+    let bits = decimal_bits(l)
+    let max = decimal_max_precision(bits)
+    let s = std.num.min(max.to_i64(), std.num.max(s1.to_i64(), s2.to_i64()))
+    .Some(decimal_of(bits, std.num.min(max, needed_precision(p1, s1, p2, s2)), s.to_i8()))
+}
+
+/// Decimals of different kinds: the larger kind, if the digits fit.
+priv fn wider_mixed_decimal(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    let .Some((p1, s1)) = decimal_parts(l) else { return .None }
+    let .Some((p2, s2)) = decimal_parts(r) else { return .None }
+    let bits = std.num.max(decimal_bits(l), decimal_bits(r))
+    let p = needed_precision(p1, s1, p2, s2)
+    if p > decimal_max_precision(bits) { return .None }
+    .Some(decimal_of(bits, p, if s1 > s2 { s1 } else { s2 }))
+}
+
+/// The digits that hold any value of an integer type, or 0.
+priv fn integer_digits(t: col.DataType) -> u8 {
+    match t {
+        .Int8 | .UInt8 => 3
+        .Int16 | .UInt16 => 5
+        .Int32 | .UInt32 => 10
+        .Int64 | .UInt64 => 20
+        _ => 0
+    }
+}
+
+/// The smallest kind of decimal, not smaller than `bits`, for this many digits. 0 if there is none.
+priv fn decimal_kind(bits: u64, precision: u8) -> u64 {
+    let b = bits
+    while b <= 256 {
+        if precision <= decimal_max_precision(b) { return b }
+        b = b * 2
+    }
+    0
+}
+
+priv fn decimal_and_other(d: col.DataType, other: col.DataType) -> Option<col.DataType> {
+    let .Some((p, s)) = decimal_parts(d) else { return .None }
+    let digits = integer_digits(other)
+    if digits > 0 {
+        let need = needed_precision(p, s, digits, 0)
+        let bits = decimal_kind(decimal_bits(d), need)
+        if bits > 0 { return .Some(decimal_of(bits, need, if s > 0 { s } else { 0 })) }
+        return wider_decimal(d, .Decimal256 { precision: digits, scale: 0 })
+    }
+    let bits = decimal_bits(d)
+    let as_decimal: col.DataType = match other {
+        .Float16 => decimal_of(bits, 6, 3)
+        .Float32 => if bits >= 64 { decimal_of(bits, 14, 7) } else { return .None }
+        .Float64 => if bits >= 128 { decimal_of(bits, 30, 15) } else { return .None }
+        _ => return .None
+    }
+    wider_decimal(d, as_decimal)
+}
+
+/// The rank of a plain numeric type in `plain_numeric`.
+priv fn plain_numeric(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    let either = fn_either(l, r)
+    if !(is_integer(l) || is_float(l) || l is .Null) && !(is_integer(r) || is_float(r) || r is .Null) { return .None }
+    if either.contains(.Float64) { return .Some(.Float64) }
+    if either.contains(.Float32) { return .Some(.Float32) }
+    if either.contains(.Float16) { return .Some(.Float16) }
+    let signed = is_signed(l) || is_signed(r)
+    if either.contains(.UInt64) { return .Some(if signed { .Decimal128 { precision: 20, scale: 0 } } else { .UInt64 }) }
+    if either.contains(.Int64) { return .Some(.Int64) }
+    if either.contains(.UInt32) { return .Some(if signed { .Int64 } else { .UInt32 }) }
+    if either.contains(.Int32) { return .Some(.Int32) }
+    if either.contains(.UInt16) { return .Some(if signed { .Int32 } else { .UInt16 }) }
+    if either.contains(.Int16) { return .Some(.Int16) }
+    if either.contains(.Int8) { return .Some(if either.contains(.UInt8) { .Int16 } else { .Int8 }) }
+    if either.contains(.UInt8) { return .Some(.UInt8) }
+    .None
+}
+
+priv fn fn_either(l: col.DataType, r: col.DataType) -> Vec<col.DataType> { [l.clone(), r.clone()] }
+
+/// The common type of two string types: views win, then large strings.
+pub fn string_type(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    if !is_string(l) || !is_string(r) { return .None }
+    if l is .Utf8View || r is .Utf8View { return .Some(.Utf8View) }
+    if l is .LargeUtf8 || r is .LargeUtf8 { return .Some(.LargeUtf8) }
+    .Some(.Utf8)
+}
+
+/// The type of the side that is not `Null`.
+pub fn null_type(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    if l is .Null { return .Some(r.clone()) }
+    if r is .Null { return .Some(l.clone()) }
+    .None
+}
+
+priv fn regex_null(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    if l is .Null && r is .Null { return .Some(.Utf8) }
+    if l is .Null && is_string(r) { return .Some(r.clone()) }
+    if r is .Null && is_string(l) { return .Some(l.clone()) }
+    .None
+}
+
+/// Text for one side binary, the other text.
+pub fn binary_to_string(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    let bytes_left = l is .Binary | .LargeBinary | .BinaryView
+    let bytes = if bytes_left { l.clone() } else { r.clone() }
+    let text = if bytes_left { r.clone() } else { l.clone() }
+    if !(bytes is .Binary | .LargeBinary | .BinaryView) || !(text is .Utf8 | .LargeUtf8) { return .None }
+    if text is .LargeUtf8 { return .Some(.LargeUtf8) }
+    .Some(match bytes { .BinaryView => .Utf8View, .LargeBinary => .LargeUtf8, _ => .Utf8 })
+}
+
+/// The common binary type of binary and text types.
+priv fn binary_bytes(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    let bl = l is .Binary | .LargeBinary | .BinaryView
+    let br = r is .Binary | .LargeBinary | .BinaryView
+    if l is .FixedSizeBinary { .. } && r is .Binary | .BinaryView { return .Some(r.clone()) }
+    if r is .FixedSizeBinary { .. } && l is .Binary | .BinaryView { return .Some(l.clone()) }
+    if !(bl || br) || !(bl || is_string(l)) || !(br || is_string(r)) { return .None }
+    if l is .BinaryView || r is .BinaryView { return .Some(.BinaryView) }
+    if l is .LargeBinary || r is .LargeBinary { return .Some(.LargeBinary) }
+    if l is .Utf8View | .LargeUtf8 || r is .Utf8View | .LargeUtf8 { return .Some(.LargeBinary) }
+    .Some(.Binary)
+}
+
+priv fn string_temporal(text: col.DataType, t: col.DataType) -> Option<col.DataType> {
+    if !is_string(text) { return .None }
+    match t {
+        .Date32 | .Date64 => .Some(t.clone())
+        .Time32 { .. } | .Time64 { .. } => if valid_time_unit(t) { .Some(t.clone()) } else { .None }
+        .Timestamp { tz, .. } => .Some(timestamp(.Nanosecond, tz.clone()))
+        _ => .None
+    }
+}
+
+/// Two temporal types. Of two different time zones the left one wins.
+priv fn temporal_any_zone(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    if l is .Timestamp { unit: a, tz: x } && r is .Timestamp { unit: b, tz: y } {
+        return .Some(timestamp(finer(a, b), if x.is_some() { x.clone() } else { y.clone() }))
+    }
+    temporal_type(l, r)
+}
+
+/// Two temporal types; different time zones have no common type.
+priv fn temporal_same_zone(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    if l is .Timestamp { tz: .Some(x), .. } && r is .Timestamp { tz: .Some(y), .. } {
+        let utc = (x == "UTC" && y == "+00:00") || (x == "+00:00" && y == "UTC")
+        if x != y && !utc { return .None }
+    }
+    temporal_any_zone(l, r)
+}
+
+priv fn temporal_type(l: col.DataType, r: col.DataType) -> Option<col.DataType> {
+    let span = l is .Interval { .. } | .Duration { .. }
+    if span && r is .Interval { .. } | .Duration { .. } { return .Some(.Interval { unit: .MonthDayNano }) }
+    let date_left = l is .Date32 | .Date64
+    let date_right = r is .Date32 | .Date64
+    let time_left = l is .Time32 { .. } | .Time64 { .. }
+    let time_right = r is .Time32 { .. } | .Time64 { .. }
+    if date_left && is_integer(r) { return .Some(l.clone()) }
+    if date_right && is_integer(l) { return .Some(r.clone()) }
+    if date_left && date_right { return .Some(if l == r { return .None } else { .Date64 }) }
+    if (date_left && (time_right || r is .Timestamp { .. })) || (date_right && (time_left || l is .Timestamp { .. })) {
+        return .Some(timestamp(.Nanosecond, .None))
+    }
+    if time_left && time_right {
+        let u = finer(time_unit(l), time_unit(r))
+        return .Some(if u is .Second | .Millisecond { .Time32 { unit: u } } else { .Time64 { unit: u } })
+    }
+    .None
+}
+
+priv fn time_unit(t: col.DataType) -> col.TimeUnit {
+    match t {
+        .Time32 { unit } => unit
+        .Time64 { unit } => unit
+        _ => .Second
+    }
+}
+
+priv fn list_type(l: col.DataType, r: col.DataType, rule: Rule, zone: Option<str>) -> Option<col.DataType> {
+    let known = l is .List { .. } | .LargeList { .. } | .FixedSizeList { .. } && r is .List { .. } | .LargeList { .. } | .FixedSizeList { .. }
+    if !known { return .None }
+    let .Some(a) = list_item(l) else { return .None }
+    let .Some(b) = list_item(r) else { return .None }
+    let .Some(t) = common(a.data_type, b.data_type, rule, zone) else { return .None }
+    let f = retyped(a, t)
+    f.nullable = a.nullable || b.nullable
+    if l is .FixedSizeList { size: n, .. } && r is .FixedSizeList { size: m, .. } {
+        if n == m { return .Some(.FixedSizeList { item: Box.new(f), size: n }) }
+    }
+    if l is .LargeList { .. } || r is .LargeList { .. } { return .Some(.LargeList { item: Box.new(f) }) }
+    .Some(.List { item: Box.new(f) })
+}
+
+/// Structs with the same field names, in the order of the left one.
+priv fn struct_type(l: col.DataType, r: col.DataType, rule: Rule, zone: Option<str>) -> Option<col.DataType> {
+    if l is .Struct { fields: a } && r is .Struct { fields: b } {
+        if a.len() != b.len() { return .None }
+        let out: Vec<col.Field> = []
+        for f in a {
+            let t: Option<col.DataType> = .None
+            let nullable = f.nullable
+            for g in b {
+                if g.name == f.name {
+                    t = common(f.data_type, g.data_type, rule, zone)
+                    nullable = nullable || g.nullable
+                }
+            }
+            let .Some(x) = t else { return .None }
+            out.push(col.Field.new(f.name, x, nullable))
+        }
+        return .Some(.Struct { fields: out })
+    }
+    .None
+}
+
+priv fn map_type(l: col.DataType, r: col.DataType, rule: Rule, zone: Option<str>) -> Option<col.DataType> {
+    if l is .Map { entries: a, sorted: s } && r is .Map { entries: b, sorted: t } {
+        if a.view().data_type is .Struct { fields: x } && b.view().data_type is .Struct { fields: y } {
+            if x.len() != 2 || y.len() != 2 { return .None }
+            let out: Vec<col.Field> = []
+            for i in 0..2 {
+                let .Some(u) = common(x[i].data_type, y[i].data_type, rule, zone) else { return .None }
+                out.push(joined_field(u, x[i], y[i]))
+            }
+            return .Some(.Map { entries: Box.new(retyped(a.view(), .Struct { fields: out })), sorted: s && t })
+        }
+    }
+    .None
+}

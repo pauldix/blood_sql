@@ -1,0 +1,80 @@
+/// The result types of arithmetic, as arrow-rs computes them, and its errors for types that do not fit.
+namespace expr
+
+priv fn invalid(kind: str, l: col.DataType, op: Operator, r: col.DataType) -> SqlError {
+    .Arrow("Invalid argument error: Invalid ${kind}arithmetic operation: $l ${op.sql()} $r")
+}
+
+/// The type of `l op r` for one of `+ - * / %` without any coercion.
+pub fn arithmetic_type(l: col.DataType, op: Operator, r: col.DataType) -> col.DataType fails { SqlError } {
+    let add = op is .Plus
+    let sub = op is .Minus
+    let linear = add || sub
+    if l == r && (is_integer(l) || is_float(l)) { return l.clone() }
+    if is_decimal(l) && decimal_bits(l) == decimal_bits(r) { return decimal_type(l, op, r)? }
+    match l {
+        .Timestamp { unit, .. } => {
+            if sub && r is .Timestamp { unit: u, .. } { if u == unit { return .Duration { unit } } }
+            if linear && r is .Duration { unit: u } { if u == unit { return l.clone() } }
+            if linear && r is .Interval { .. } { return l.clone() }
+            fail invalid("timestamp ", l, op, r)
+        }
+        .Date32 | .Date64 => {
+            if sub && l == r { return .Duration { unit: if l is .Date32 { .Second } else { .Millisecond } } }
+            if linear && r is .Interval { .. } { return l.clone() }
+            fail invalid("date ", l, op, r)
+        }
+        .Duration { .. } => {
+            if l == r {
+                if linear { return l.clone() }
+                fail invalid("duration ", l, op, r)
+            }
+        }
+        .Interval { unit } => {
+            if l == r || r is .Int64 {
+                if (linear && l == r) || (op is .Multiply && r is .Int64) { return l.clone() }
+                fail invalid("interval ", l, op, r)
+            }
+            if unit is .MonthDayNano && r is .Float64 {
+                if op is .Multiply | .Divide { return l.clone() }
+                fail invalid("interval ", l, op, r)
+            }
+        }
+        _ => {}
+    }
+    let turn = add && l is .Duration { .. } | .Interval { .. } && r is .Date32 | .Date64 | .Timestamp { .. }
+    let scale = op is .Multiply && ((l is .Int64 && r is .Interval { .. }) || (l is .Float64 && r is .Interval { unit: .MonthDayNano }))
+    if turn || scale { return arithmetic_type(r, op, l)? }
+    fail invalid("", l, op, r)
+}
+
+priv fn decimal_type(l: col.DataType, op: Operator, r: col.DataType) -> col.DataType fails { SqlError } {
+    let (pa, sa) = decimal_parts(l) ?? (0, 0)
+    let (pb, sb) = decimal_parts(r) ?? (0, 0)
+    let bits = decimal_bits(l)
+    let max: i64 = decimal_max_precision(bits).to_i64()
+    let p1: i64 = pa.to_i64()
+    let s1: i64 = sa.to_i64()
+    let p2: i64 = pb.to_i64()
+    let s2: i64 = sb.to_i64()
+    let s: i64 = std.num.max(s1, s2)
+    let p: i64 = 0
+    match op {
+        .Plus | .Minus => p = std.num.min(s + std.num.max(p1 - s1, p2 - s2) + 1, max)
+        .Multiply => {
+            p = std.num.min(p1 + p2 + 1, max)
+            s = s1 + s2
+            if s > max {
+                fail SqlError.Arrow("Invalid argument error: Output scale of $l ${op.sql()} $r would exceed max scale of $max")
+            }
+        }
+        .Divide => {
+            s = std.num.min(s1 + 4, max)
+            p = std.num.clamp(s - s1 + s2 + p1, std.num.max(s, 1), max)
+        }
+        _ => p = std.num.min(s + std.num.min(p1 - s1, p2 - s2), max)
+    }
+    if p <= 0 { fail SqlError.Arrow("Invalid argument error: precision cannot be 0, has to be between [1, $max]") }
+    if s > p { fail SqlError.Arrow("Invalid argument error: scale $s is greater than precision $p") }
+    decimal_of(bits, p.to_u8(), s.to_i8())
+}
