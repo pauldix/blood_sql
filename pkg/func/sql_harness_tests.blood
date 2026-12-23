@@ -1,0 +1,467 @@
+/// A small evaluator of constant SQL expressions, for tests of functions with the queries of the reference.
+///
+/// It knows literals, typed literals, casts, `arrow_cast`, function calls, `EXTRACT`, `AT TIME ZONE` and
+/// arithmetic. Every call is repeated with columns in place of the constants, which must not matter.
+namespace func
+
+struct SqlReader { s: str, at: u64, reg: expr.Registry, config: expr.PlanConfig }
+
+fn SqlReader.new(s: str, zone: str) -> SqlReader {
+    let reg: expr.Registry = registry()
+    let config = expr.PlanConfig { now_nanos: 1_735_689_600_123_456_789 }
+    if zone != "" {
+        config.time_zone = .Some(zone.clone())
+        reg.time_zone = .Some(zone.clone())
+    }
+    SqlReader { s: s.clone(), at: 0, reg, config }
+}
+
+fn sql_bad(m: str) -> expr.SqlError { .Plan("test: $m") }
+
+fn SqlReader.byte(r: SqlReader, ahead: u64) -> u8 {
+    let b: [u8] = r.s
+    if r.at + ahead < b.len() { b[r.at + ahead] } else { 0 }
+}
+
+fn SqlReader.space(mut r: SqlReader) { while r.byte(0) == ' ' || r.byte(0) == '\n' || r.byte(0) == '\t' { r.at += 1 } }
+
+/// Skip a symbol.
+fn SqlReader.eat(mut r: SqlReader, sym: str) -> bool {
+    r.space()
+    let b: [u8] = sym
+    for i in 0..b.len() { if r.byte(i) != b[i] { return false } }
+    r.at += b.len()
+    true
+}
+
+fn SqlReader.need(mut r: SqlReader, sym: str) fails { expr.SqlError } {
+    if !r.eat(sym) { fail sql_bad("expected $sym at ${r.at} in ${r.s}") }
+}
+
+fn sql_word_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// The next word in lower case, without taking it. Empty if there is none.
+fn SqlReader.peek(mut r: SqlReader) -> str {
+    r.space()
+    let n: u64 = 0
+    while sql_word_byte(r.byte(n)) { n += 1 }
+    std.text.lower(r.s[r.at..r.at + n])
+}
+
+fn SqlReader.word(mut r: SqlReader) -> str {
+    let w = r.peek()
+    r.at += w.len()
+    w
+}
+
+fn SqlReader.eat_word(mut r: SqlReader, w: str) -> bool {
+    if r.peek() != w { return false }
+    r.at += w.len()
+    true
+}
+
+fn SqlReader.string(mut r: SqlReader) -> str fails { expr.SqlError } {
+    r.need("'")?
+    let out = std.bytes.Bytes.new()
+    while true {
+        let c = r.byte(0)
+        if c == 0 { fail sql_bad("open string") }
+        r.at += 1
+        if c == '\'' {
+            if r.byte(0) != '\'' { break }
+            r.at += 1
+        }
+        out.push_byte(c)
+    }
+    out.to_str() ?? ""
+}
+
+fn sql_text(s: str) -> col.Scalar { col.Scalar.new(.Utf8, .Str(s.clone())) }
+
+/// A type in SQL, such as `timestamp with time zone`.
+fn SqlReader.sql_type(mut r: SqlReader) -> col.DataType fails { expr.SqlError } {
+    let w = r.word()
+    match w {
+        "timestamp" | "timestamptz" => {
+            let zoned = w == "timestamptz"
+            let unit: col.TimeUnit = .Nanosecond
+            if r.eat("(") {
+                unit = match r.word() { "0" => .Second, "3" => .Millisecond, "6" => .Microsecond, _ => .Nanosecond }
+                r.need(")")?
+            }
+            if r.eat_word("with") {
+                zoned = true
+                for _ in 0..2 { let _ = r.word() }
+            } else if r.eat_word("without") { for _ in 0..2 { let _ = r.word() } }
+            .Timestamp { unit, tz: if zoned { r.config.time_zone.clone() } else { .None } }
+        }
+        "date" => .Date32
+        "time" => .Time64 { unit: .Nanosecond }
+        "int" | "integer" => if r.eat_word("unsigned") { .UInt32 } else { .Int32 }
+        "bigint" => if r.eat_word("unsigned") { .UInt64 } else { .Int64 }
+        "smallint" => if r.eat_word("unsigned") { .UInt16 } else { .Int16 }
+        "tinyint" => if r.eat_word("unsigned") { .UInt8 } else { .Int8 }
+        "double" => {
+            let _ = r.eat_word("precision")
+            .Float64
+        }
+        "float" | "real" => .Float32
+        "varchar" | "text" | "string" => .Utf8View
+        "interval" => .Interval { unit: .MonthDayNano }
+        "decimal" => {
+            r.need("(")?
+            let p = r.word()
+            r.need(",")?
+            let s = r.word()
+            r.need(")")?
+            .Decimal128 { precision: (p.parse_u64() ?? 0).to_u8(), scale: (s.parse_u64() ?? 0).to_i8() }
+        }
+        _ => fail sql_bad("type $w")
+    }
+}
+
+fn SqlReader.unit(mut r: SqlReader) -> col.TimeUnit fails { expr.SqlError } {
+    if r.eat("µs") { return .Microsecond }
+    match r.word() {
+        "s" | "second" => .Second
+        "ms" | "millisecond" => .Millisecond
+        "us" | "microsecond" => .Microsecond
+        "ns" | "nanosecond" => .Nanosecond
+        w => fail sql_bad("unit $w in ${r.s}")
+    }
+}
+
+/// An Arrow type, such as `Timestamp(Nanosecond, Some("UTC"))`.
+fn SqlReader.arrow_type(mut r: SqlReader) -> col.DataType fails { expr.SqlError } {
+    let w = r.word()
+    let simple: Option<col.DataType> = match w {
+        "null" => .Some(.Null)
+        "boolean" => .Some(.Boolean)
+        "int8" => .Some(.Int8)
+        "int16" => .Some(.Int16)
+        "int32" => .Some(.Int32)
+        "int64" => .Some(.Int64)
+        "uint8" => .Some(.UInt8)
+        "uint16" => .Some(.UInt16)
+        "uint32" => .Some(.UInt32)
+        "uint64" => .Some(.UInt64)
+        "float16" => .Some(.Float16)
+        "float32" => .Some(.Float32)
+        "float64" => .Some(.Float64)
+        "utf8" => .Some(.Utf8)
+        "largeutf8" => .Some(.LargeUtf8)
+        "utf8view" => .Some(.Utf8View)
+        "binary" => .Some(.Binary)
+        "largebinary" => .Some(.LargeBinary)
+        "date32" => .Some(.Date32)
+        "date64" => .Some(.Date64)
+        _ => .None
+    }
+    if simple is .Some(t) { return t.clone() }
+    r.need("(")?
+    let t: col.DataType = match w {
+        "timestamp" => {
+            let unit = r.unit()?
+            let tz: Option<str> = .None
+            if r.eat(",") {
+                let some = r.eat_word("some")
+                if some { r.need("(")? }
+                if r.eat("\"") {
+                    let from = r.at
+                    while r.byte(0) != '"' && r.byte(0) != 0 { r.at += 1 }
+                    tz = .Some(r.s[from..r.at].clone())
+                    r.at += 1
+                } else { let _ = r.word() }
+                if some { r.need(")")? }
+            }
+            .Timestamp { unit, tz }
+        }
+        "time32" => .Time32 { unit: r.unit()? }
+        "time64" => .Time64 { unit: r.unit()? }
+        "duration" => .Duration { unit: r.unit()? }
+        "interval" => .Interval { unit: match r.word() { "yearmonth" => .YearMonth, "daytime" => .DayTime, _ => .MonthDayNano } }
+        "decimal128" | "decimal256" | "decimal32" | "decimal64" => {
+            let p: u8 = (r.word().parse_u64() ?? 0).to_u8()
+            r.need(",")?
+            let s: i8 = (r.word().parse_u64() ?? 0).to_i8()
+            match w {
+                "decimal32" => .Decimal32 { precision: p, scale: s }
+                "decimal64" => .Decimal64 { precision: p, scale: s }
+                "decimal128" => .Decimal128 { precision: p, scale: s }
+                _ => .Decimal256 { precision: p, scale: s }
+            }
+        }
+        "dictionary" => {
+            let key = r.arrow_type()?
+            r.need(",")?
+            .Dictionary { key: Box.new(move key), value: Box.new(r.arrow_type()?) }
+        }
+        _ => fail sql_bad("arrow type $w")
+    }
+    r.need(")")?
+    t
+}
+
+fn SqlReader.number(mut r: SqlReader) -> col.Scalar fails { expr.SqlError } {
+    r.space()
+    let from = r.at
+    let real = false
+    while (r.byte(0) >= '0' && r.byte(0) <= '9') || r.byte(0) == '.' || r.byte(0) == 'e' || r.byte(0) == 'E' || ((r.byte(0) == '-' || r.byte(0) == '+') && std.text.lower(r.s[r.at - 1..r.at]) == "e") {
+        if !(r.byte(0) >= '0' && r.byte(0) <= '9') { real = true }
+        r.at += 1
+    }
+    let t = r.s[from..r.at]
+    if !real {
+        if (try t.parse_i64()).ok() is .Some(v) { return col.Scalar.new(.Int64, .Int(v)) }
+        if (try t.parse_u64()).ok() is .Some(v) { return col.Scalar.new(.UInt64, .UInt(v)) }
+    }
+    cast_scalar(sql_text(t), .Float64, false)?
+}
+
+fn SqlReader.interval(mut r: SqlReader) -> col.Scalar fails { expr.SqlError } {
+    r.space()
+    let text: str = if r.byte(0) == '\'' { r.string()? } else {
+        let minus = r.eat("-")
+        let n = r.word()
+        if minus { "-$n" } else { n }
+    }
+    let unit = r.peek()
+    if cal.IntervalUnit.parse(unit).is_some() {
+        r.at += unit.len()
+        text = "$text $unit"
+    }
+    let v = cal.parse_interval(text, cal.IntervalOptions {}) catch { e => fail .Arrow(col.arrow_message(e)) }
+    col.Scalar.new(.Interval { unit: .MonthDayNano }, .MonthDayNano(col.MonthDayNano { months: v.months, days: v.days, nanos: v.nanos }))
+}
+
+/// How tightly an operator binds, and what it is.
+fn SqlReader.operator(mut r: SqlReader) -> Option<(u8, expr.Operator, str)> {
+    r.space()
+    for (p, op, s) in [(2u8, expr.Operator.NotEq, "<>"), (2, .NotEq, "!="), (2, .LtEq, "<="), (2, .GtEq, ">="), (2, .Eq, "=="), (2, .Eq, "="), (2, .Lt, "<"), (2, .Gt, ">"), (3, .Plus, "+"), (3, .Minus, "-"), (4, .Multiply, "*"), (4, .Divide, "/"), (4, .Modulo, "%")] {
+        let at = r.at
+        let found = r.eat(s)
+        r.at = at
+        if found { return .Some((p, op, s.clone())) }
+    }
+    .None
+}
+
+fn SqlReader.expr(mut r: SqlReader, above: u8) -> col.Scalar fails { expr.SqlError } {
+    let left = r.postfix()?
+    while r.operator() is .Some((p, op, sym)) {
+        if p <= above { break }
+        r.need(sym)?
+        let right = r.expr(p)?
+        let t = expr.binary_types_in_zone(left.data_type, op, right.data_type, r.config.time_zone)?
+        let a = cast_scalar(left, t.left, false)?
+        let b = cast_scalar(right, t.right, false)?
+        let cache = OpCache.new()
+        left = match eval_binary(op, .Scalar(a), .Scalar(b), 1, false, mut cache)? { .Scalar(s) => s, _ => fail sql_bad("not a constant") }
+    }
+    left
+}
+
+fn SqlReader.postfix(mut r: SqlReader) -> col.Scalar fails { expr.SqlError } {
+    let v = r.primary()?
+    while true {
+        if r.eat("::") {
+            let t = r.sql_type()?
+            v = cast_scalar(v, t, false)?
+        } else if r.eat_word("at") {
+            for _ in 0..2 { let _ = r.word() }
+            let zone = r.primary()?
+            v = r.call("timezone", [zone, v])?
+        } else { break }
+    }
+    v
+}
+
+fn SqlReader.primary(mut r: SqlReader) -> col.Scalar fails { expr.SqlError } {
+    r.space()
+    let c = r.byte(0)
+    if c == '\'' { return sql_text(r.string()?) }
+    if c >= '0' && c <= '9' { return r.number()? }
+    if r.eat("(") {
+        let v = r.expr(0)?
+        r.need(")")?
+        return v
+    }
+    if r.eat("-") {
+        let v = r.primary()?
+        let zero = r.byte(0)
+        return match v.value {
+            .Int(x) => col.Scalar.new(v.data_type.clone(), .Int(-x))
+            .Float(x) => col.Scalar.new(v.data_type.clone(), .Float(-x))
+            .MonthDayNano(x) => col.Scalar.new(v.data_type.clone(), .MonthDayNano(col.MonthDayNano { months: -x.months, days: -x.days, nanos: -x.nanos }))
+            // The text of -9223372036854775808 is a minus and a number that needs 64 bits without a sign.
+            .UInt(x) => if x == 1u64 << 63 { col.Scalar.new(.Int64, .Int(std.i64.MIN)) } else { fail sql_bad("minus $x $zero") }
+            _ => fail sql_bad("minus")
+        }
+    }
+    let w = r.word()
+    r.space()
+    match w {
+        "null" => return col.Scalar.null(.Null)
+        "true" => return col.Scalar.new(.Boolean, .Bool(true))
+        "false" => return col.Scalar.new(.Boolean, .Bool(false))
+        "interval" => return r.interval()?
+        "cast" => {
+            r.need("(")?
+            let v = r.expr(0)?
+            let _ = r.word()
+            let t = r.sql_type()?
+            r.need(")")?
+            return cast_scalar(v, t, false)?
+        }
+        "arrow_cast" => {
+            r.need("(")?
+            let v = r.expr(0)?
+            r.need(",")?
+            let types = SqlReader.new(r.string()?, "")
+            let t = types.arrow_type()?
+            r.need(")")?
+            return cast_scalar(v, t, false)?
+        }
+        "arrow_typeof" => {
+            r.need("(")?
+            let v = r.expr(0)?
+            r.need(")")?
+            return sql_text("${v.data_type}")
+        }
+        "extract" => {
+            r.need("(")?
+            r.space()
+            let part = if r.byte(0) == '\'' { r.string()? } else { r.word() }
+            if !r.eat_word("from") { fail sql_bad("from") }
+            let v = r.expr(0)?
+            r.need(")")?
+            return r.call("date_part", [sql_text(part), v])?
+        }
+        "timestamp" | "timestamptz" | "date" | "time" => {
+            if r.byte(0) != '(' {
+                r.at -= w.len()
+                while r.byte(0) == ' ' { r.at -= 1 }
+                while std.text.lower(r.s[r.at..r.at + w.len()]) != w { r.at -= 1 }
+                let t = r.sql_type()?
+                return cast_scalar(sql_text(r.string()?), t, false)?
+            }
+        }
+        "current_date" | "current_time" | "current_timestamp" | "today" => {
+            if r.byte(0) != '(' { return r.call(w, [])? }
+        }
+        _ => {}
+    }
+    if w == "" { fail sql_bad("no expression at ${r.at} in ${r.s}") }
+    r.need("(")?
+    let args: Vec<col.Scalar> = []
+    while !r.eat(")") {
+        args.push(r.expr(0)?)
+        let _ = r.eat(",")
+    }
+    r.call(w, args)?
+}
+
+/// Call a function as the planner would: find it, cast the arguments, work out the type, evaluate.
+fn SqlReader.call(r: SqlReader, name: str, args: [col.Scalar]) -> col.Scalar fails { expr.SqlError } {
+    let .Some(f) = r.reg.scalar(name) else { fail sql_bad("no function $name") }
+    let d: view expr.ScalarDef = r.reg.scalar_def(f)
+    let given: Vec<col.Field> = [col.Field.new("a", x.data_type.clone(), x.is_null()) for x in args]
+    let fields: Vec<col.Field> = expr.resolve_args(d.name, d.signature, d.coerce_types, given)?
+    let values: Vec<col.Scalar> = []
+    for i in 0..args.len() { values.push(cast_scalar(args[i], fields[i].data_type, false)?) }
+    if args.len() == 0 && d.simplify is .Some(f) {
+        let info = expr.SimplifyInfo { schema: expr.DFSchema.empty(), config: r.config.clone(), registry: r.reg }
+        if f([], info) is .Ok(.Expr(e)) { if e.as_literal() is .Some(s) { return s.to_owned() } }
+    }
+    let es: Vec<expr.Expr> = [expr.Expr.literal(v.clone()) for v in values]
+    let field = expr.scalar_return_field(d, fields.clone(), es, r.reg)?
+    let want = r.evaluate(d, values, fields, field, 0, true)?
+    for mask in 1u64..1u64 << args.len() {
+        let result = try r.evaluate(d, values, fields, field, mask, true)
+        // A null format is skipped, and then no other may fit.
+        if result is .Err(_) { result = try r.evaluate(d, values, fields, field, mask, false) }
+        match result {
+            .Ok(got) => if !expr.scalar_eq(got, want) { fail sql_bad("$name gives ${expr.scalar_text(want)} for constants and ${expr.scalar_text(got)} for columns $mask") }
+            // Some arguments must be constants.
+            .Err(e) => {
+                let m = std.text.lower("$e")
+                if !(m.contains("scalar") || m.contains("constant") || m.contains("literal")) { fail sql_bad("$name fails for columns $mask: $e") }
+            }
+        }
+    }
+    want
+}
+
+/// Evaluate with columns of three rows where `mask` has a bit, the middle one null, and return the last row.
+fn SqlReader.evaluate(r: SqlReader, d: expr.ScalarDef, values: [col.Scalar], fields: [col.Field], field: col.Field, mask: u64, nulls: bool) -> col.Scalar fails { expr.SqlError } {
+    let columns: Vec<col.Column> = []
+    let data: Vec<col.Datum> = []
+    for k in 0..values.len() {
+        if mask >> k & 1 == 0 {
+            data.push(.Scalar(values[k].clone()))
+            continue
+        }
+        let b = col.Builder.new(values[k].data_type.clone(), 3)
+        for i in 0..3 { b.push_scalar(if i == 1 && nulls { col.Scalar.null(values[k].data_type.clone()) } else { values[k].clone() }) catch { e => fail expr.SqlError.from_col(e) } }
+        data.push(.Input(columns.len()))
+        columns.push(b.finish())
+    }
+    let a = EvalArgs { args: [x.arg(columns) for x in data], rows: 3, arg_fields: fields, return_field: field, config: r.config }
+    match eval_scalar(d, a)? {
+        .Scalar(s) => {
+            if s.data_type != field.data_type { fail sql_bad("${d.name} gives ${s.data_type} and not ${field.data_type}") }
+            s
+        }
+        .Column(c) => {
+            if c.data_type != field.data_type || c.len != 3 { fail sql_bad("${d.name} gives ${c.len} rows of ${c.data_type} and not 3 of ${field.data_type}") }
+            c.scalar(2)
+        }
+        .Input(_) => fail sql_bad("an input")
+    }
+}
+
+/// The values of a list of expressions as the reference's test runner prints them, or the error.
+fn sql(text: str, zone: str) -> str {
+    let r = SqlReader.new(text, zone)
+    let out = ""
+    while true {
+        let v = r.expr(0) catch { e => return "$e" }
+        if out != "" { out.push(" ") }
+        out.push(sql_show(v) catch { e => return "$e" })
+        if !r.eat(",") { break }
+    }
+    r.space()
+    if r.byte(0) != 0 { return "test: rest at ${r.at} in $text" }
+    out
+}
+
+fn sql_show(v: col.Scalar) -> str fails { expr.SqlError } {
+    if v.value is .Float(x) {
+        // The runner rounds to 12 places.
+        let scaled = x * 1_000_000_000_000.0
+        let t = if x > -1000.0 && x < 1000.0 { sql_plain(std.f64.round(scaled).to_i64()) } else { expr.scalar_text(v) }
+        return if t.ends_with(".0") { t[0..t.len() - 2].clone() } else { t }
+    }
+    if v.value is .Str(s) { if s == "" { return "(empty)" } }
+    if v.is_null() { return "NULL" }
+    let f = col.Formatter.new(col.FormatOptions.new())
+    f.text(scalar_column(v)?, 0)
+}
+
+/// A number of 10^-12 parts without an exponent.
+fn sql_plain(v: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    let a: i64 = if v < 0 { -v } else { v }
+    if v < 0 { out.push_byte('-') }
+    out.push_i64(a / 1_000_000_000_000)
+    let digits = std.bytes.Bytes.new()
+    digits.push_i64(a % 1_000_000_000_000 + 1_000_000_000_000)
+    let ds: [u8] = digits.view_of()
+    let n: u64 = ds.len()
+    while n > 1 && ds[n - 1] == '0' { n -= 1 }
+    if n > 1 {
+        out.push_byte('.')
+        for i in 1..n { out.push_byte(ds[i]) }
+    }
+    out.to_str() ?? ""
+}

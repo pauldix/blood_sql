@@ -1,0 +1,326 @@
+/// `date_part`, which also evaluates `EXTRACT`.
+namespace func
+
+/// The part name without a pair of quotes around it.
+fn datetime_unquote(s: str) -> view str from { s } {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n >= 2 && (b[0] == '\'' || b[0] == '"') && (b[n - 1] == '\'' || b[n - 1] == '"') { return s[1..n - 1] }
+    s
+}
+
+fn datetime_part_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let text: str = match a.scalars[0] { .Some(s) => match s.value { .Str(t) => t.clone(), _ => "" }, .None => "" }
+    if text == "" { return .Err(.Execution("date_part requires non-empty constant string")) }
+    .Ok(match DatetimePart.parse(datetime_unquote(text)) {
+        .Some(.Epoch) => col.Field { name: "date_part", data_type: .Float64, nullable: a.fields[1].nullable }
+        .Some(.Nanosecond) => col.Field.new("date_part", .Int64, true)
+        _ => col.Field.new("date_part", .Int32, true)
+    })
+}
+
+fn datetime_part(a: EvalArgs, x: col.Column) -> col.Column fails { expr.SqlError } {
+    let .Some(text) = datetime_text(a.args[0]) else { fail datetime_exec("First argument of `DATE_PART` must be non-null scalar Utf8") }
+    let .Some(p) = DatetimePart.parse(datetime_unquote(text)) else { fail datetime_exec("Date part '$text' not supported") }
+    if x.data_type is .Null { return col.Column.new_null(a.return_field.data_type.clone(), x.len) }
+    if p == .Epoch { return datetime_epoch(x)? }
+    if p >= .Timezone { return datetime_zone_part(x, p)? }
+    match x.data_type {
+        .Timestamp { unit, tz } => datetime_part_timestamp(x, p, datetime_per_sec(unit), datetime_zone(tz)?)?
+        .Date64 => {
+            if p >= .Millisecond && p <= .Nanosecond { return datetime_zeros(x, p) }
+            datetime_part_timestamp(x, p, 1000, .None)?
+        }
+        .Date32 => {
+            if p >= .Hour && p <= .Nanosecond { return datetime_zeros(x, p) }
+            let days = datetime_i32(x)?
+            let v: Vec<i32> = Vec.filled(x.len, 0)
+            let clamped: Vec<i32> = [std.num.clamp(d, (cal.MIN_DAY - 1).to_i32(), (cal.MAX_DAY + 1).to_i32()) for d in days]
+            datetime_calendar(clamped, mut v.slice_mut(0, x.len), p)
+            let bad = std.slice.any(days, { d => !cal.is_valid_day(d.to_i64()) })
+            let nulls = if bad { datetime_nulls(x.nulls, x.len, { i => cal.is_valid_day(days[i].to_i64()) }) } else { x.nulls.clone() }
+            col.Column.new(.Int32, move nulls, .I32(move v))
+        }
+        .Time32 { unit } => {
+            let wide: Vec<i64> = [t.to_i64() for t in datetime_i32(x)?]
+            datetime_part_time(x, wide, p, datetime_per_sec(unit))?
+        }
+        .Time64 { unit } => datetime_part_time(x, datetime_i64(x)?, p, datetime_per_sec(unit))?
+        .Interval { .. } => datetime_part_interval(x, p)?
+        .Duration { unit } => datetime_part_duration(x, p, datetime_per_sec(unit))?
+        _ => fail datetime_no_part(x, p)
+    }
+}
+
+fn datetime_no_part(x: col.Column, p: DatetimePart) -> expr.SqlError {
+    .Arrow("Compute error: ${p.name()} does not support: ${x.data_type}")
+}
+
+fn datetime_zeros(x: col.Column, p: DatetimePart) -> col.Column {
+    if p == .Nanosecond { return col.Column.new(.Int64, x.nulls.clone(), .I64(Vec.filled(x.len, 0))) }
+    col.Column.new(.Int32, x.nulls.clone(), .I32(Vec.filled(x.len, 0)))
+}
+
+/// Parts of days: every part from the year to the day of the week and year.
+fn datetime_calendar(days: [i32], mut out: [i32], p: DatetimePart) {
+    match p {
+        .Year => for i in 0..days.len() { out[i] = cal.civil_from_days(days[i]).year }
+        .Quarter => for i in 0..days.len() { out[i] = (((cal.civil_from_days(days[i]).month + 2).to_u32()) / 3).to_i32() }
+        .Month => for i in 0..days.len() { out[i] = cal.civil_from_days(days[i]).month }
+        .Day => for i in 0..days.len() { out[i] = cal.civil_from_days(days[i]).day }
+        .Week | .IsoWeek => for i in 0..days.len() { out[i] = datetime_iso_week(days[i]).week }
+        .IsoYear => for i in 0..days.len() { out[i] = datetime_iso_week(days[i]).year }
+        .SundayFrom0 => for i in 0..days.len() { out[i] = datetime_mod7(days[i], 4) }
+        .MondayFrom0 => for i in 0..days.len() { out[i] = datetime_mod7(days[i], 3) }
+        .SundayFrom1 => for i in 0..days.len() { out[i] = datetime_mod7(days[i], 4) + 1 }
+        .MondayFrom1 => for i in 0..days.len() { out[i] = datetime_mod7(days[i], 3) + 1 }
+        .DayOfYear => for i in 0..days.len() { out[i] = cal.day_of_year(days[i], cal.civil_from_days(days[i]).year) }
+        _ => {}
+    }
+}
+
+@derive(Copy)
+struct DatetimeIsoWeek { year: i32, week: i32 }
+
+@inline(always)
+@overflow(wrap)
+fn datetime_iso_week(day: i32) -> DatetimeIsoWeek {
+    let thursday: i32 = day - datetime_monday0(day) + 3
+    let year: i32 = cal.civil_from_days(thursday).year
+    DatetimeIsoWeek { year, week: ((thursday - cal.days_from_civil(year, 1, 1)).to_u32() / 7).to_i32() + 1 }
+}
+
+/// Whether chrono can represent the value, for units coarser than nanoseconds.
+@inline(always)
+fn datetime_in_range(x: i64, per_sec: i64) -> bool {
+    x >= cal.MIN_DAY * cal.SECS_PER_DAY * per_sec && x < (cal.MAX_DAY + 1) * cal.SECS_PER_DAY * per_sec
+}
+
+/// The column's nulls, and nulls for the values that chrono cannot represent.
+fn datetime_range_nulls(x: col.Column, xs: [i64], per_sec: i64) -> Option<col.Bits> {
+    if per_sec == cal.NANOS_PER_SEC || std.slice.all(xs, { v => datetime_in_range(v, per_sec) }) { return x.nulls.clone() }
+    datetime_nulls(x.nulls, xs.len()) { i => datetime_in_range(xs[i], per_sec) }
+}
+
+fn datetime_part_timestamp(x: col.Column, p: DatetimePart, per_sec: i64, move zone: Option<cal.Zone>) -> col.Column fails { expr.SqlError } {
+    let xs = datetime_i64(x)?
+    let n: u64 = xs.len()
+    let naive = zone.is_none()
+    let z = DatetimeZoned.new(per_sec, move zone)
+    let time_part = p == .Hour || p == .Minute || p == .Second
+    let nulls = if naive && time_part { x.nulls.clone() } else { datetime_range_nulls(x, xs, per_sec) }
+    let days: Vec<i32> = Vec.filled(DATETIME_BLOCK, 0)
+    let v: Vec<i32> = if p == .Nanosecond { [] } else { Vec.filled(n, 0) }
+    let w: Vec<i64> = if p == .Nanosecond { Vec.filled(n, 0) } else { [] }
+    let at: u64 = 0
+    while at < n {
+        let end: u64 = std.num.min(at + DATETIME_BLOCK, n)
+        let block: [i64] = xs[at..end]
+        z.block(block)
+        if p == .Nanosecond {
+            datetime_nanos_loop(block, z.shift, mut w.slice_mut(at, end), per_sec)
+        } else if p <= .Day || p >= .IsoYear {
+            z.days(block, mut days.slice_mut(0, end - at))
+            datetime_calendar(days[0..end - at], mut v.slice_mut(at, end), p)
+        } else {
+            datetime_clock(block, z.shift, mut v.slice_mut(at, end), p, per_sec)
+        }
+        at = end
+    }
+    if p == .Nanosecond { return col.Column.new(.Int64, move nulls, .I64(move w)) }
+    col.Column.new(.Int32, move nulls, .I32(move v))
+}
+
+/// Hour to microsecond of local times. The last two count from the start of the minute.
+fn datetime_clock(xs: [i64], shift: [i64], mut out: [i32], p: DatetimePart, per_sec: i64) {
+    // Constants for each unit, because dividing by a constant is much faster.
+    match per_sec {
+        1 => datetime_clock_unit(xs, shift, mut out, p, 1)
+        1000 => datetime_clock_unit(xs, shift, mut out, p, 1000)
+        1_000_000 => datetime_clock_unit(xs, shift, mut out, p, 1_000_000)
+        _ => datetime_clock_unit(xs, shift, mut out, p, 1_000_000_000)
+    }
+}
+
+@inline(always)
+fn datetime_clock_unit(xs: [i64], shift: [i64], mut out: [i32], p: DatetimePart, per_sec: i64) {
+    match p {
+        .Hour => datetime_clock_loop(xs, shift, mut out, per_sec * 86_400, per_sec * 3600, 1)
+        .Minute => datetime_clock_loop(xs, shift, mut out, per_sec * 3600, per_sec * 60, 1)
+        .Second => datetime_clock_loop(xs, shift, mut out, per_sec * 60, per_sec, 1)
+        .Millisecond => datetime_clock_loop(xs, shift, mut out, per_sec * 60, std.num.max(per_sec / 1000, 1), std.num.max(1000 / per_sec, 1))
+        _ => datetime_clock_loop(xs, shift, mut out, per_sec * 60, std.num.max(per_sec / 1_000_000, 1), std.num.max(1_000_000 / per_sec, 1))
+    }
+}
+
+/// `(x mod period) / unit * times`.
+@inline(always)
+@overflow(wrap)
+fn datetime_clock_loop(xs: [i64], shift: [i64], mut out: [i32], period: i64, unit: i64, times: i64) {
+    for i in 0..xs.len() {
+        out[i] = (cal.floor_mod(xs[i] + shift[i], period).to_u64() / unit.to_u64() * times.to_u64()).to_i32()
+    }
+}
+
+/// Nanoseconds since the start of the minute.
+@overflow(wrap)
+fn datetime_nanos_loop(xs: [i64], shift: [i64], mut out: [i64], per_sec: i64) {
+    let times: i64 = cal.NANOS_PER_SEC / per_sec
+    for i in 0..xs.len() { out[i] = cal.floor_mod(xs[i] + shift[i], per_sec * 60) * times }
+}
+
+/// Parts of a time of day. A time outside the day gives null.
+fn datetime_part_time(x: col.Column, xs: [i64], p: DatetimePart, per_sec: i64) -> col.Column fails { expr.SqlError } {
+    if p < .Hour || p > .Nanosecond { fail datetime_no_part(x, p) }
+    let n: u64 = xs.len()
+    let per_day: i64 = per_sec * cal.SECS_PER_DAY
+    let nulls = if std.slice.all(xs, { t => t >= 0 && t < per_day }) { x.nulls.clone() }
+        else { datetime_nulls(x.nulls, n) { i => xs[i] >= 0 && xs[i] < per_day } }
+    let zero: Vec<i64> = Vec.filled(n, 0)
+    if p == .Nanosecond {
+        let w: Vec<i64> = Vec.filled(n, 0)
+        datetime_nanos_loop(xs, zero, mut w.slice_mut(0, n), per_sec)
+        return col.Column.new(.Int64, move nulls, .I64(move w))
+    }
+    let v: Vec<i32> = Vec.filled(n, 0)
+    datetime_clock(xs, zero, mut v.slice_mut(0, n), p, per_sec)
+    col.Column.new(.Int32, move nulls, .I32(move v))
+}
+
+@inline(always)
+fn datetime_fits_i32(v: i64) -> bool { v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() }
+
+/// A column of 32-bit numbers with nulls where a value does not fit.
+fn datetime_narrow(x: col.Column, xs: [i64]) -> col.Column {
+    let v: Vec<i32> = [if datetime_fits_i32(t) { t.to_i32() } else { 0 } for t in xs]
+    let nulls = if std.slice.all(xs, { t => datetime_fits_i32(t) }) { x.nulls.clone() } else { datetime_nulls(x.nulls, xs.len()) { i => datetime_fits_i32(xs[i]) } }
+    col.Column.new(.Int32, move nulls, .I32(move v))
+}
+
+fn datetime_part_interval(x: col.Column, p: DatetimePart) -> col.Column fails { expr.SqlError } {
+    match x.data {
+        .I32(v) => {
+            let out: Vec<i32> = match p {
+                .Year => [m / 12 for m in v]
+                .Month => [m % 12 for m in v]
+                _ => fail datetime_no_part(x, p)
+            }
+            col.Column.new(.Int32, x.nulls.clone(), .I32(move out))
+        }
+        .DayTime(v) => {
+            let out: Vec<i64> = match p {
+                .Week => [(d.days / 7).to_i64() for d in v]
+                .Day => [d.days.to_i64() for d in v]
+                .Hour => [(d.millis / 3_600_000).to_i64() for d in v]
+                .Minute => [(d.millis / 60_000 % 60).to_i64() for d in v]
+                .Second => [(d.millis / 1000 % 60).to_i64() for d in v]
+                .Millisecond => [(d.millis % 60_000).to_i64() for d in v]
+                .Microsecond => [(d.millis % 60_000).to_i64() * 1000 for d in v]
+                .Nanosecond => [(d.millis % 60_000).to_i64() * 1_000_000 for d in v]
+                _ => fail datetime_no_part(x, p)
+            }
+            if p == .Nanosecond { return col.Column.new(.Int64, x.nulls.clone(), .I64(move out)) }
+            datetime_narrow(x, out)
+        }
+        .MonthDayNano(v) => {
+            let minute: i64 = 60 * cal.NANOS_PER_SEC
+            let out: Vec<i64> = match p {
+                .Year => [(d.months / 12).to_i64() for d in v]
+                .Month => [(d.months % 12).to_i64() for d in v]
+                .Week => [(d.days / 7).to_i64() for d in v]
+                .Day => [d.days.to_i64() for d in v]
+                .Hour => [d.nanos / (60 * minute) for d in v]
+                .Minute => [d.nanos / minute % 60 for d in v]
+                .Second => [d.nanos / cal.NANOS_PER_SEC % 60 for d in v]
+                .Millisecond => [d.nanos % minute / 1_000_000 for d in v]
+                .Microsecond => [d.nanos % minute / 1000 for d in v]
+                .Nanosecond => [d.nanos % minute for d in v]
+                _ => fail datetime_no_part(x, p)
+            }
+            if p == .Nanosecond { return col.Column.new(.Int64, x.nulls.clone(), .I64(move out)) }
+            datetime_narrow(x, out)
+        }
+        _ => fail datetime_no_part(x, p)
+    }
+}
+
+/// The whole duration in the part's unit, rounded towards zero. Null if it does not fit.
+fn datetime_part_duration(x: col.Column, p: DatetimePart, per_sec: i64) -> col.Column fails { expr.SqlError } {
+    let xs = datetime_i64(x)?
+    let (per_part, part_secs): (i64, i64) = match p {
+        .Week => (1, 604_800)
+        .Day => (1, 86_400)
+        .Hour => (1, 3600)
+        .Minute => (1, 60)
+        .Second => (1, 1)
+        .Millisecond => (1000, 1)
+        .Microsecond => (1_000_000, 1)
+        .Nanosecond => (1_000_000_000, 1)
+        _ => fail datetime_no_part(x, p)
+    }
+    let times: i64 = std.num.max(per_part / per_sec, 1)
+    let by: i64 = std.num.max(per_sec / per_part, 1) * part_secs
+    let high: i64 = std.i64.MAX / times
+    let low: i64 = std.i64.MIN / times
+    if p == .Nanosecond {
+        let out: Vec<i64> = [std.num.clamp(d, low, high) * times for d in xs]
+        let nulls = if std.slice.all(xs, { d => d >= low && d <= high }) { x.nulls.clone() }
+            else { datetime_nulls(x.nulls, xs.len()) { i => xs[i] >= low && xs[i] <= high } }
+        return col.Column.new(.Int64, move nulls, .I64(move out))
+    }
+    let out: Vec<i64> = [std.num.clamp(d, low, high) * times / by for d in xs]
+    datetime_narrow(x, out)
+}
+
+/// `timezone`, `timezone_hour` and `timezone_minute`: the offset from UTC at each time.
+fn datetime_zone_part(x: col.Column, p: DatetimePart) -> col.Column fails { expr.SqlError } {
+    let .Timestamp { unit, tz } = x.data_type else {
+        fail datetime_exec("Date part '${p.name()}' is only supported for timestamps with a timezone, got ${x.data_type}")
+    }
+    let zone = datetime_zone(tz)?
+    if zone.is_none() { fail datetime_exec("Date part '${p.name()}' is not supported for timezone-naive timestamps, got ${x.data_type}") }
+    let per_sec = datetime_per_sec(unit)
+    let xs = datetime_i64(x)?
+    let z = DatetimeZoned.new(per_sec, move zone)
+    let v: Vec<i32> = Vec.filled(xs.len(), 0)
+    let at: u64 = 0
+    while at < xs.len() {
+        let end: u64 = std.num.min(at + DATETIME_BLOCK, xs.len())
+        z.block(xs[at..end])
+        let out: [i32] = v.slice_mut(at, end)
+        for i in 0..end - at {
+            let secs: i64 = z.shift[i] / per_sec
+            out[i] = (match p { .Timezone => secs, .TimezoneHour => secs / 3600, _ => secs % 3600 / 60 }).to_i32()
+        }
+        at = end
+    }
+    col.Column.new(.Int32, datetime_range_nulls(x, xs, per_sec), .I32(move v))
+}
+
+/// Years of 365.25 days and months of 30 days, in seconds.
+@inline
+fn datetime_month_secs(months: i32) -> f64 {
+    let m: i64 = months.to_i64()
+    (m / 12 * 31_557_600 + m % 12 * 2_592_000).to_f64()
+}
+
+/// Seconds as a floating point number: since 1970 for dates and timestamps.
+fn datetime_epoch(x: col.Column) -> col.Column fails { expr.SqlError } {
+    let per_sec: f64 = match x.data_type {
+        .Timestamp { unit, .. } | .Time32 { unit } | .Time64 { unit } | .Duration { unit } => datetime_per_sec(unit).to_f64()
+        .Date64 => 1000.0
+        _ => 1.0
+    }
+    let v: Vec<f64> = match x.data {
+        .I64(v) => if per_sec == 1.0 { [t.to_f64() for t in v] } else { [t.to_f64() / per_sec for t in v] }
+        .I32(v) => match x.data_type {
+            .Date32 => [d.to_f64() * 86_400.0 for d in v]
+            .Interval { .. } => [datetime_month_secs(m) for m in v]
+            _ => [t.to_f64() / per_sec for t in v]
+        }
+        .DayTime(v) => [d.days.to_f64() * 86_400.0 + d.millis.to_f64() / 1000.0 for d in v]
+        .MonthDayNano(v) => [datetime_month_secs(d.months) + d.days.to_f64() * 86_400.0 + d.nanos.to_f64() / 1_000_000_000.0 for d in v]
+        _ => fail datetime_exec("Cannot convert ${x.data_type} to epoch")
+    }
+    col.Column.new(.Float64, x.nulls.clone(), .F64(move v))
+}

@@ -1,0 +1,176 @@
+/// `make_date`, `make_time` and `to_char`.
+namespace func
+
+/// A constant as its only row; nothing for a column.
+fn datetime_constant_i32(a: col.Arg) -> Vec<i32> {
+    match a {
+        .Scalar(s) => match s.value { .Int(v) => [v.to_i32()], _ => [0] }
+        .Column(_) => []
+    }
+}
+
+/// The numbers of a column, or the constant.
+fn datetime_arg_i32(a: view col.Arg, constant: [i32]) -> [i32] from { a, constant } fails { expr.SqlError } {
+    match a { .Column(c) => datetime_i32(c)?, .Scalar(_) => constant }
+}
+
+fn datetime_is_null(a: col.Arg) -> bool { match a { .Scalar(s) => s.is_null(), .Column(_) => false } }
+
+/// The first error of `make_date` or `make_time` that is not in a null row.
+fn datetime_make_check(a: [i32], b: [i32], c: [i32], out: [i32], nulls: Option<col.Bits>, date: bool) fails { expr.SqlError } {
+    for i in 0..out.len() {
+        if out[i] != DATETIME_NO_DAY || !datetime_is_valid(nulls, i) { continue }
+        let x: i32 = a[if a.len() == 1 { 0 } else { i }]
+        let y: i32 = b[if b.len() == 1 { 0 } else { i }]
+        let z: i32 = c[if c.len() == 1 { 0 } else { i }]
+        if date {
+            if y < 1 || y > 12 { fail datetime_exec("Month value '$y' is out of range") }
+            if z < 1 || z > 31 { fail datetime_exec("Day value '$z' is out of range") }
+            fail datetime_exec("Unable to parse date from $x, $y, $z")
+        }
+        if x < 0 || x > 24 { fail datetime_exec("Hour value '$x' is out of range") }
+        if y < 0 || y > 60 { fail datetime_exec("Minute value '$y' is out of range") }
+        if z < 0 || z > 60 { fail datetime_exec("Second value '$z' is out of range") }
+        fail datetime_exec("Unable to parse time from $x, $y, $z")
+    }
+}
+
+fn datetime_make(a: EvalArgs, n: u64, date: bool) -> col.Column fails { expr.SqlError } {
+    let out: col.DataType = if date { .Date32 } else { .Time32 { unit: .Second } }
+    if std.slice.any(a.args, { x => datetime_is_null(x) }) { return col.Column.new_null(move out, n) }
+    let ca = datetime_constant_i32(a.args[0])
+    let cb = datetime_constant_i32(a.args[1])
+    let cc = datetime_constant_i32(a.args[2])
+    let xs = datetime_arg_i32(a.args[0], ca)?
+    let ys = datetime_arg_i32(a.args[1], cb)?
+    let zs = datetime_arg_i32(a.args[2], cc)?
+    let nulls: Option<col.Bits> = .None
+    for x in a.args { if x is .Column(c) { nulls = col.union_nulls(nulls, c.nulls) } }
+    let v: Vec<i32> = Vec.filled(n, 0)
+    if datetime_make_loop(xs, ys, zs, mut v.slice_mut(0, n), date) { datetime_make_check(xs, ys, zs, v, nulls, date)? }
+    col.Column.new(move out, move nulls, .I32(move v))
+}
+
+/// A date's day number, or `DATETIME_NO_DAY` if there is no such date.
+@inline(always)
+@overflow(wrap)
+fn datetime_make_day(y: i32, m: i32, d: i32) -> i32 {
+    if y < -262_143 || y > 262_142 || m < 1 || m > 12 || d < 1 { return DATETIME_NO_DAY }
+    if d > cal.days_in_month(y, m) { DATETIME_NO_DAY } else { cal.days_from_civil(y, m, d) }
+}
+
+const DATETIME_NO_DAY: i32 = std.i32.MIN
+
+@inline(always)
+fn datetime_make_second(h: i32, m: i32, s: i32) -> i32 {
+    if h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59 { DATETIME_NO_DAY } else { h * 3600 + m * 60 + s }
+}
+
+/// Combine three numbers into a date or a time. Returns whether a row has no result.
+fn datetime_make_loop(a: [i32], b: [i32], c: [i32], mut out: [i32], date: bool) -> bool {
+    let n: u64 = out.len()
+    // A constant is stepped over with a stride of 0.
+    let sa: u64 = if a.len() == n { 1 } else { 0 }
+    let sb: u64 = if b.len() == n { 1 } else { 0 }
+    let sc: u64 = if c.len() == n { 1 } else { 0 }
+    let bad: i32 = 0
+    if date {
+        for i in 0..n {
+            out[i] = datetime_make_day(a[i * sa], b[i * sb], c[i * sc])
+            bad = bad | (if out[i] == DATETIME_NO_DAY { 1 } else { 0 })
+        }
+    } else {
+        for i in 0..n {
+            out[i] = datetime_make_second(a[i * sa], b[i * sb], c[i * sc])
+            bad = bad | (if out[i] == DATETIME_NO_DAY { 1 } else { 0 })
+        }
+    }
+    bad != 0
+}
+
+/// Writes one column with `strftime` formats.
+struct DatetimeWriter { zone: Option<cal.Zone>, cursor: cal.ZoneCursor, durations: col.Formatter }
+
+fn DatetimeWriter.new(t: col.DataType) -> DatetimeWriter fails { expr.SqlError } {
+    let zone: Option<cal.Zone> = match t {
+        .Timestamp { tz: .Some(name), .. } => .Some(cal.Zone.parse(name) catch { e => fail .Arrow(col.arrow_message(e)) })
+        .Timestamp { .. } | .Date32 | .Date64 | .Time32 { .. } | .Time64 { .. } | .Duration { .. } => .None
+        _ => fail datetime_exec("to_char only supports date, time, timestamp and duration data types, received $t")
+    }
+    DatetimeWriter { zone, cursor: cal.ZoneCursor.new(), durations: col.Formatter.new(col.FormatOptions { null: "", iso_durations: false }) }
+}
+
+/// Row `i` of `x` in a format. The row must not be null.
+fn DatetimeWriter.push(mut w: DatetimeWriter, mut out: std.bytes.Bytes, x: col.Column, i: u64, f: cal.Format, text: str) fails { expr.SqlError } {
+    let v: i64 = match x.data {
+        .I32(xs) => xs[i].to_i64()
+        .I64(xs) => xs[i]
+        _ => 0
+    }
+    let from: u64 = out.len()
+    let m: cal.Moment = match x.data_type {
+        .Duration { .. } => {
+            w.durations.options.iso_durations = std.text.lower(text) == "iso8601"
+            w.durations.push(mut out, x, i) catch { e => fail .Arrow(col.arrow_message(e)) }
+            return
+        }
+        .Date32 => {
+            if !cal.is_valid_day(v) { fail datetime_no_text(v, x.data_type, "temporal") }
+            if f.write(mut out, cal.Moment { day: .Some(v) }) { return }
+            // The format asks for a time: write the start of the day.
+            out.truncate(from)
+            cal.Moment { day: .Some(v), time: .Some(cal.DateTime { secs: 0, nanos: 0 }) }
+        }
+        .Time32 { unit } | .Time64 { unit } => {
+            let per_sec: i64 = unit.per_second()
+            if v < 0 || v >= per_sec * cal.SECS_PER_DAY { fail datetime_no_text(v, x.data_type, "temporal") }
+            cal.Moment { time: .Some(cal.DateTime { secs: v / per_sec, nanos: v % per_sec * (cal.NANOS_PER_SEC / per_sec) }) }
+        }
+        .Date64 => cal.Moment.local(cal.DateTime.from_ticks(v, 1000) ?? fail datetime_no_text(v, x.data_type, "temporal"), .None)
+        .Timestamp { unit, .. } => {
+            let t = cal.DateTime.from_ticks(v, unit.per_second()) ?? fail datetime_no_text(v, x.data_type, "datetime")
+            match w.zone {
+                .None => cal.Moment.local(t, .None)
+                .Some(z) => {
+                    let offset: i64 = w.cursor.at(z, t.secs)
+                    cal.Moment.local(cal.DateTime { secs: t.secs + offset, nanos: t.nanos }, .Some(offset))
+                }
+            }
+        }
+        _ => fail datetime_exec("to_char only supports date, time, timestamp and duration data types, received ${x.data_type}")
+    }
+    if !f.write(mut out, m) { fail .Arrow("Cast error: Format error") }
+}
+
+fn datetime_no_text(v: i64, t: col.DataType, what: str) -> expr.SqlError { .Arrow("Cast error: Failed to convert $v to $what for $t") }
+
+fn datetime_to_char(a: EvalArgs, x: col.Column, n: u64) -> col.Column fails { expr.SqlError } {
+    let constant: Option<str> = datetime_text(a.args[1])
+    if a.args[1] is .Scalar(_) && constant.is_none() { return col.Column.new_null(.Utf8, n) }
+    let format = cal.Format.new(constant ?? "")
+    let text: str = constant ?? ""
+    let w = DatetimeWriter.new(x.data_type)?
+    let out = std.bytes.Bytes.with_capacity(n * 20)
+    let offsets: Vec<u64> = Vec.filled(n + 1, 0)
+    let ok: Vec<bool> = Vec.filled(n, true)
+    let nulls = false
+    for i in 0..n {
+        let row: u64 = if x.len == 1 { 0 } else { i }
+        if a.args[1] is .Column(c) {
+            if c.is_null(i) {
+                ok[i] = false
+            } else if c.data is .Bytes(b) {
+                // Formats often repeat from row to row.
+                let same: bool = std.slice.eq(b.row(i), std.bytes.of_str(text))
+                if !same {
+                    text = b.text(i)
+                    format = cal.Format.new(text)
+                }
+            }
+        }
+        if x.is_null(row) { ok[i] = false }
+        if ok[i] { w.push(mut out, x, row, format, text)? } else { nulls = true }
+        offsets[i + 1] = out.len()
+    }
+    col.Column.new(.Utf8, if nulls { .Some(col.Bits.from_bools(ok)) } else { .None }, .Bytes(col.BytesData { offsets, bytes: out.into_vec() }))
+}

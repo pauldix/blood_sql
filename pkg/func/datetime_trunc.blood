@@ -1,0 +1,236 @@
+/// `date_trunc`.
+namespace func
+
+/// The precision that a name stands for.
+fn datetime_precision(name: str) -> DatetimePart fails { expr.SqlError } {
+    if DatetimePart.parse(name) is .Some(p) { if p <= .Microsecond { return p } }
+    fail datetime_exec("Unsupported date_trunc granularity: '$name'. Supported granularities are: microsecond, millisecond, second, minute, hour, day, week, month, quarter, year")
+}
+
+/// How many units of a type with `per_sec` units in a second are in a part of fixed length. 0 if the part is
+/// not longer than one unit or has no fixed length.
+fn datetime_step(p: DatetimePart, per_sec: i64) -> i64 {
+    let step: i64 = match p {
+        .Microsecond => per_sec / 1_000_000
+        .Millisecond => per_sec / 1000
+        .Second => per_sec
+        .Minute => per_sec * 60
+        .Hour => per_sec * 3600
+        .Day => per_sec * 86_400
+        .Week => per_sec * 604_800
+        _ => 0
+    }
+    if step == 1 { 0 } else { step }
+}
+
+fn datetime_trunc(a: EvalArgs, x: col.Column) -> col.Column fails { expr.SqlError } {
+    let .Some(text) = datetime_text(a.args[0]) else { fail datetime_exec("Granularity of `date_trunc` must be non-null scalar Utf8") }
+    let name = std.text.lower(text)
+    let p = datetime_precision(name)?
+    match x.data_type {
+        .Timestamp { unit, tz } => {
+            let xs = datetime_i64(x)?
+            let per_sec = datetime_per_sec(unit)
+            let zone = datetime_zone(tz)?
+            let v: Vec<i64> = Vec.filled(x.len, 0)
+            datetime_trunc_into(xs, x.nulls, mut v, p, per_sec, zone)?
+            col.Column.new(x.data_type.clone(), x.nulls.clone(), .I64(move v))
+        }
+        .Time32 { unit } | .Time64 { unit } => {
+            if p < .Hour {
+                fail datetime_exec("date_trunc does not support '$name' granularity for Time types. Valid values are: hour, minute, second, millisecond, microsecond")
+            }
+            let step = datetime_step(p, datetime_per_sec(unit))
+            if step == 0 { return x.clone() }
+            if x.data_type is .Time32 { .. } {
+                let s: i32 = step.to_i32()
+                let v: Vec<i32> = [t - t % s for t in datetime_i32(x)?]
+                return col.Column.new(x.data_type.clone(), x.nulls.clone(), .I32(move v))
+            }
+            let v: Vec<i64> = [t - t % step for t in datetime_i64(x)?]
+            col.Column.new(x.data_type.clone(), x.nulls.clone(), .I64(move v))
+        }
+        .Null => col.Column.new_null(a.return_field.data_type.clone(), x.len)
+        _ => fail datetime_exec("second argument of `date_trunc` is an unsupported array type: ${x.data_type}")
+    }
+}
+
+fn datetime_trunc_into(xs: [i64], nulls: Option<col.Bits>, mut v: Vec<i64>, p: DatetimePart, per_sec: i64, zone: Option<cal.Zone>) fails { expr.SqlError } {
+    let fixed = p >= .Minute || (p >= .Day && zone.is_none())
+    if fixed { datetime_trunc_fixed(xs, nulls, mut v, p, per_sec)? } else { datetime_trunc_local(xs, nulls, mut v, p, per_sec, zone)? }
+}
+
+/// One timestamp, truncated.
+fn datetime_trunc_value(x: i64, p: DatetimePart, per_sec: i64, zone: Option<cal.Zone>) -> i64 fails { expr.SqlError } {
+    let v: Vec<i64> = [0]
+    datetime_trunc_into([x], .None, mut v, p, per_sec, zone)?
+    v[0]
+}
+
+/// Round down to a multiple of a step that is the same everywhere.
+fn datetime_trunc_fixed(xs: [i64], nulls: Option<col.Bits>, mut v: Vec<i64>, p: DatetimePart, per_sec: i64) fails { expr.SqlError } {
+    let step = datetime_step(p, per_sec)
+    let out: [i64] = v.slice_mut(0, xs.len())
+    // A division by a constant is a multiplication, so give each step its own loop.
+    let low = match step {
+        0 => {
+            std.slice.copy_from(mut out, xs)
+            false
+        }
+        1000 => datetime_floor_loop(xs, mut out, 1000)
+        60_000 => datetime_floor_loop(xs, mut out, 60_000)
+        1_000_000 => datetime_floor_loop(xs, mut out, 1_000_000)
+        3_600_000 => datetime_floor_loop(xs, mut out, 3_600_000)
+        60_000_000 => datetime_floor_loop(xs, mut out, 60_000_000)
+        86_400_000 => datetime_floor_loop(xs, mut out, 86_400_000)
+        1_000_000_000 => datetime_floor_loop(xs, mut out, 1_000_000_000)
+        3_600_000_000 => datetime_floor_loop(xs, mut out, 3_600_000_000)
+        60_000_000_000 => datetime_floor_loop(xs, mut out, 60_000_000_000)
+        86_400_000_000 => datetime_floor_loop(xs, mut out, 86_400_000_000)
+        3_600_000_000_000 => datetime_floor_loop(xs, mut out, 3_600_000_000_000)
+        86_400_000_000_000 => datetime_floor_loop(xs, mut out, 86_400_000_000_000)
+        _ => datetime_floor_loop(xs, mut out, step)
+    }
+    if !low { return }
+    // Some value is so small that rounding it down may leave 64 bits.
+    for i in 0..xs.len() {
+        if out[i] > xs[i] && datetime_is_valid(nulls, i) {
+            fail datetime_exec("Timestamp ${xs[i]} out of range after truncating to ${p.name()}")
+        }
+    }
+}
+
+@inline
+fn datetime_is_valid(nulls: Option<col.Bits>, i: u64) -> bool { match nulls { .None => true, .Some(b) => b.get(i) } }
+
+/// Round down, and return whether a value is within a step of the smallest one.
+@inline(always)
+@overflow(wrap)
+fn datetime_floor_loop(xs: [i64], mut out: [i64], step: i64) -> bool {
+    let low: i64 = 0
+    for i in 0..xs.len() {
+        out[i] = xs[i] - cal.floor_mod(xs[i], step)
+        low = low | (if xs[i] < std.i64.MIN + step { 1 } else { 0 })
+    }
+    low != 0
+}
+
+/// Round down in local time.
+fn datetime_trunc_local(xs: [i64], nulls: Option<col.Bits>, mut v: Vec<i64>, p: DatetimePart, per_sec: i64, zone: Option<cal.Zone>) fails { expr.SqlError } {
+    let z = DatetimeZoned.new(per_sec, zone.clone())
+    let days: Vec<i32> = Vec.filled(DATETIME_BLOCK, 0)
+    let per_day: i64 = per_sec * cal.SECS_PER_DAY
+    // DataFusion computes in nanoseconds for every unit. Well inside their range nothing can overflow.
+    let scale: i64 = cal.NANOS_PER_SEC / per_sec
+    let high: i64 = std.i64.MAX / scale - 2 * per_day
+    let low: i64 = std.i64.MIN / scale + 400 * per_day
+    let last = DatetimeLastTrunc { secs: std.i64.MIN, offset: 0, result: 0 }
+    let at: u64 = 0
+    while at < xs.len() {
+        let end: u64 = std.num.min(at + DATETIME_BLOCK, xs.len())
+        let block: [i64] = xs[at..end]
+        let result: [i64] = v.slice_mut(at, end)
+        let n: u64 = end - at
+        z.block(block)
+        let shift: [i64] = z.shift
+        let start: [i64] = z.start
+        let odd: i64 = 0
+        if p == .Hour {
+            odd = datetime_trunc_hours(block, shift, start, mut result, per_sec * 3600, low, high)
+        } else {
+            z.days(block, mut days.slice_mut(0, n))
+            datetime_first_days(mut days.slice_mut(0, n), p)
+            odd = datetime_days_to_ticks(block, days, shift, start, mut result, per_day, low, high)
+        }
+        if odd != 0 {
+            for i in 0..n {
+                let x: i64 = block[i]
+                if (x < low || x > high || result[i] < start[i]) && datetime_is_valid(nulls, at + i) {
+                    result[i] = datetime_trunc_one(x, p, per_sec, zone, mut last)?
+                }
+            }
+        }
+        at = end
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn datetime_trunc_hours(xs: [i64], shift: [i64], start: [i64], mut out: [i64], per_hour: i64, low: i64, high: i64) -> i64 {
+    let odd: i64 = 0
+    for i in 0..xs.len() {
+        let r: i64 = xs[i] - cal.floor_mod(xs[i] + shift[i], per_hour)
+        out[i] = r
+        odd = odd | (if r < start[i] || xs[i] < low || xs[i] > high { 1 } else { 0 })
+    }
+    odd
+}
+
+@overflow(wrap)
+fn datetime_days_to_ticks(xs: [i64], days: [i32], shift: [i64], start: [i64], mut out: [i64], per_day: i64, low: i64, high: i64) -> i64 {
+    let odd: i64 = 0
+    for i in 0..xs.len() {
+        let r: i64 = days[i].to_i64() * per_day - shift[i]
+        out[i] = r
+        odd = odd | (if r < start[i] || xs[i] < low || xs[i] > high { 1 } else { 0 })
+    }
+    odd
+}
+
+/// Replace each day by the first day of its week, month, quarter or year.
+fn datetime_first_days(mut days: [i32], p: DatetimePart) {
+    match p {
+        .Week => for i in 0..days.len() { days[i] = datetime_first_day(days[i], .Week) }
+        .Month => for i in 0..days.len() { days[i] = datetime_first_day(days[i], .Month) }
+        .Quarter => for i in 0..days.len() { days[i] = datetime_first_day(days[i], .Quarter) }
+        .Year => for i in 0..days.len() { days[i] = datetime_first_day(days[i], .Year) }
+        _ => {}
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn datetime_first_day(day: i32, p: DatetimePart) -> i32 {
+    if p == .Week { return day - datetime_monday0(day) }
+    if p == .Day { return day }
+    let c = cal.civil_from_days(day)
+    if p == .Month { return day - c.day + 1 }
+    if p == .Year { return cal.days_from_civil(c.year, 1, 1) }
+    cal.days_from_civil(c.year, ((c.month - 1).to_u32() / 3 * 3 + 1).to_i32(), 1)
+}
+
+/// The last result of `datetime_trunc_one`, which a run of rows may share.
+@derive(Copy)
+struct DatetimeLastTrunc { secs: i64, offset: i64, result: i64 }
+
+/// Truncate one timestamp by chrono's rules, for values near a change of the zone or the end of the range.
+fn datetime_trunc_one(x: i64, p: DatetimePart, per_sec: i64, zone: Option<cal.Zone>, mut last: DatetimeLastTrunc) -> i64 fails { expr.SqlError } {
+    let scale: i64 = cal.NANOS_PER_SEC / per_sec
+    let ns: i64 = try { x.checked_mul(scale)? } catch { _ => fail datetime_exec("Timestamp $x out of range") }
+    let secs: i64 = cal.floor_div(x, per_sec)
+    let offset: i64 = match zone { .None => 0, .Some(z) => z.offset_at(secs).to_i64() }
+    let local: i64 = secs + offset
+    let day: i64 = cal.floor_div(local, cal.SECS_PER_DAY)
+    let first: i64 = if p == .Hour { local - cal.floor_mod(local, 3600) }
+        else { datetime_first_day(day.to_i32(), p).to_i64() * cal.SECS_PER_DAY }
+    if last.secs == first && last.offset == offset { return last.result }
+    let utc: Option<i64> = match zone {
+        .None => .Some(first)
+        .Some(z) => match z.local_offset(first) {
+            .Single(o) => .Some(first - o.to_i64())
+            .Ambiguous(o, later) => .Some(first - (if o.to_i64() == offset { o } else { later }).to_i64())
+            // The clock skipped the start: DataFusion goes three hours back and forth again.
+            .Gap(_, _) => match z.local_offset(first - 10_800) {
+                .Single(o) => .Some(first - o.to_i64())
+                _ => .None
+            }
+        }
+    }
+    if utc is .Some(t) {
+        if t >= std.i64.MIN / cal.NANOS_PER_SEC && t <= std.i64.MAX / cal.NANOS_PER_SEC {
+            last = DatetimeLastTrunc { secs: first, offset, result: t * per_sec }
+            return last.result
+        }
+    }
+    fail datetime_exec("Timestamp $ns out of range after truncating to ${std.text.lower(p.name())}")
+}

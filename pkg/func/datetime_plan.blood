@@ -1,0 +1,197 @@
+/// What planning needs from the date and time functions: result fields, the constants that `now` and its like
+/// become, and the ranges that equal a truncated date or a year.
+namespace func
+
+fn datetime_named(name: str, move t: col.DataType, nullable: bool) -> Result<col.Field, expr.SqlError> {
+    .Ok(col.Field.new(name, move t, nullable))
+}
+
+fn datetime_now_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    datetime_named("now", .Timestamp { unit: .Nanosecond, tz: a.time_zone.clone() }, false)
+}
+
+fn datetime_date_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> { datetime_named("current_date", .Date32, true) }
+
+fn datetime_time_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    datetime_named("current_time", .Time64 { unit: .Nanosecond }, true)
+}
+
+fn datetime_stamp_field(name: str, unit: col.TimeUnit, a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    datetime_named(name, .Timestamp { unit, tz: a.time_zone.clone() }, true)
+}
+
+fn datetime_trunc_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let t: col.DataType = a.fields[1].data_type.clone()
+    if t is .Null { t = .Timestamp { unit: .Nanosecond, tz: .None } }
+    datetime_named("date_trunc", move t, a.fields[1].nullable)
+}
+
+fn datetime_from_unixtime_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    if a.fields.len() < 2 { return datetime_named("from_unixtime", .Timestamp { unit: .Second, tz: a.time_zone.clone() }, true) }
+    if a.scalars[1] is .Some(s) {
+        if s.value is .Str(zone) {
+            if zone != "" { return datetime_named("from_unixtime", .Timestamp { unit: .Second, tz: .Some(zone.clone()) }, true) }
+        }
+    }
+    .Err(.Execution("from_unixtime requires its second argument to be a constant string"))
+}
+
+fn datetime_local_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    match args[0] {
+        .Null => .Ok(.Timestamp { unit: .Nanosecond, tz: .None })
+        .Timestamp { unit, .. } => .Ok(.Timestamp { unit, tz: .None })
+        _ => .Err(.Execution("The to_local_time function can only accept timestamp as the arg, got ${args[0]}"))
+    }
+}
+
+/// The start of the statement in seconds and nanoseconds, in the session's zone. An unknown zone counts as UTC.
+fn datetime_local_now(c: expr.PlanConfig) -> cal.DateTime {
+    let secs: i64 = cal.floor_div(c.now_nanos, cal.NANOS_PER_SEC)
+    let offset: i64 = match c.time_zone {
+        .Some(name) => if (try cal.Zone.parse(name)) is .Ok(z) { z.offset_at(secs).to_i64() } else { 0 }
+        .None => 0
+    }
+    cal.DateTime { secs: secs + offset, nanos: cal.floor_mod(c.now_nanos, cal.NANOS_PER_SEC) }
+}
+
+fn datetime_constant(move t: col.DataType, v: i64) -> Result<expr.Simplified, expr.SqlError> {
+    .Ok(.Expr(expr.Expr.literal(col.Scalar.new(move t, .Int(v)))))
+}
+
+fn datetime_simplify_now(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    datetime_constant(.Timestamp { unit: .Nanosecond, tz: info.config.time_zone.clone() }, info.config.now_nanos)
+}
+
+fn datetime_simplify_date(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    datetime_constant(.Date32, cal.floor_div(datetime_local_now(info.config).secs, cal.SECS_PER_DAY))
+}
+
+fn datetime_simplify_time(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    let t = datetime_local_now(info.config)
+    datetime_constant(.Time64 { unit: .Nanosecond }, cal.floor_mod(t.secs, cal.SECS_PER_DAY) * cal.NANOS_PER_SEC + t.nanos)
+}
+
+/// The type of a column or of a cast; other expressions get no preimage.
+fn datetime_expr_type(e: expr.Expr, info: expr.SimplifyInfo) -> Option<col.DataType> {
+    match e.kind {
+        .Column(c) => match info.schema.maybe_index_of(c) { .Some(i) => .Some(info.schema.field(i).data_type.clone()), .None => .None }
+        .Cast(f) => .Some(f.view().data_type.clone())
+        _ => .None
+    }
+}
+
+/// The part named by a constant argument.
+fn datetime_constant_part(e: expr.Expr) -> Option<DatetimePart> {
+    let .Some(s) = e.as_literal() else { return .None }
+    let .Str(text) = s.value else { return .None }
+    DatetimePart.parse(datetime_unquote(text))
+}
+
+fn datetime_range(e: expr.Expr, t: col.DataType, lower: i64, upper: i64) -> Result<Option<expr.Preimage>, expr.SqlError> {
+    .Ok(.Some(expr.Preimage { expr: e.clone(), lower: col.Scalar.new(t.clone(), .Int(lower)), upper: col.Scalar.new(t.clone(), .Int(upper)) }))
+}
+
+/// Midnight at the start of a day as a value of a date or timestamp type.
+fn datetime_day_start(day: i64, t: col.DataType) -> Option<i64> {
+    match t {
+        .Date32 => .Some(day)
+        .Date64 => .Some(day * 86_400_000)
+        .Timestamp { unit, tz } => {
+            let local: i64 = day * cal.SECS_PER_DAY
+            let secs: i64 = local
+            if tz is .Some(name) {
+                if (try cal.Zone.parse(name)) is .Ok(z) {
+                    // When midnight is skipped, the day starts at the change of the clock.
+                    secs = local - (match z.local_offset(local) { .Single(o) => o, .Ambiguous(o, _) => o, .Gap(o, _) => o }).to_i64()
+                }
+            }
+            cal.DateTime { secs, nanos: 0 }.ticks(unit.per_second())
+        }
+        _ => .None
+    }
+}
+
+/// `date_part('year', x) = 2024` is `x >= '2024-01-01' AND x < '2025-01-01'`.
+fn datetime_part_preimage(args: Vec<expr.Expr>, lit: expr.Expr, info: expr.SimplifyInfo) -> Result<Option<expr.Preimage>, expr.SqlError> {
+    if !(datetime_constant_part(args[0]) is .Some(.Year)) { return .Ok(.None) }
+    let .Some(s) = lit.as_literal() else { return .Ok(.None) }
+    let .Int(year) = s.value else { return .Ok(.None) }
+    if !(s.data_type is .Int32) { return .Ok(.None) }
+    let .Some(t) = datetime_expr_type(args[1], info) else { return .Ok(.None) }
+    let .Some(first) = cal.days_from_ymd(year, 1, 1) else { return .Ok(.None) }
+    let .Some(next) = cal.days_from_ymd(year + 1, 1, 1) else { return .Ok(.None) }
+    let .Some(lower) = datetime_day_start(first.to_i64(), t) else { return .Ok(.None) }
+    let .Some(upper) = datetime_day_start(next.to_i64(), t) else { return .Ok(.None) }
+    datetime_range(args[1], t, lower, upper)
+}
+
+/// `date_trunc('month', x) = '2024-05-01'` is `x >= '2024-05-01' AND x < '2024-06-01'`.
+fn datetime_trunc_preimage(args: Vec<expr.Expr>, lit: expr.Expr, info: expr.SimplifyInfo) -> Result<Option<expr.Preimage>, expr.SqlError> {
+    let .Some(p) = datetime_constant_part(args[0]) else { return .Ok(.None) }
+    if p > .Microsecond { return .Ok(.None) }
+    let .Some(s) = lit.as_literal() else { return .Ok(.None) }
+    let .Int(value) = s.value else { return .Ok(.None) }
+    let .Some(t) = datetime_expr_type(args[1], info) else { return .Ok(.None) }
+    // A date column, which coercion wraps in a cast.
+    if args[1].kind is .Cast(_) {
+        if t is .Timestamp { unit: .Nanosecond, tz: .None } {
+            if datetime_expr_type(args[1].args[0], info) is .Some(inner) {
+                if inner is .Date32 | .Date64 {
+                    if s.data_type != t { return .Ok(.None) }
+                    let .Some((lower, upper)) = datetime_date_bounds(value, p) else { return .Ok(.None) }
+                    return datetime_range(args[1].args[0], inner, datetime_day_start(lower, inner) ?? 0, datetime_day_start(upper, inner) ?? 0)
+                }
+            }
+        }
+    }
+    if s.data_type != t { return .Ok(.None) }
+    match t {
+        .Time32 { unit } | .Time64 { unit } => {
+            if p < .Hour { return .Ok(.None) }
+            let step = std.num.max(datetime_step(p, unit.per_second()), 1)
+            if value % step != 0 { return .Ok(.None) }
+            datetime_range(args[1], t, value, value + step)
+        }
+        .Timestamp { unit, tz } => {
+            let utc = match tz { .None => true, .Some(z) => z == "+00:00" || std.text.lower(z) == "utc" }
+            if !utc && p <= .Day { return .Ok(.None) }
+            if (try datetime_stamp_bounds(value, p, unit.per_second(), tz)) is .Ok(.Some((lower, upper))) { return datetime_range(args[1], t, lower, upper) }
+            .Ok(.None)
+        }
+        _ => .Ok(.None)
+    }
+}
+
+/// The days from a timestamp in nanoseconds to the end of its part, if a part starts at it.
+fn datetime_date_bounds(ns: i64, p: DatetimePart) -> Option<(i64, i64)> {
+    let per_day: i64 = cal.SECS_PER_DAY * cal.NANOS_PER_SEC
+    if cal.floor_mod(ns, per_day) != 0 { return .None }
+    let day: i32 = cal.floor_div(ns, per_day).to_i32()
+    let part: DatetimePart = if p > .Day { .Day } else { p }
+    if datetime_first_day(day, part) != day { return .None }
+    let end: i32 = match part {
+        .Day => day + 1
+        .Week => day + 7
+        .Month => cal.add_months(day, 1) ?? return .None
+        .Quarter => cal.add_months(day, 3) ?? return .None
+        _ => cal.add_months(day, 12) ?? return .None
+    }
+    .Some((day.to_i64(), end.to_i64()))
+}
+
+/// The end of the part that starts at `lower`. `.None` if none does, or if it is not one unbroken range.
+fn datetime_stamp_bounds(lower: i64, p: DatetimePart, per_sec: i64, tz: Option<str>) -> Option<(i64, i64)> fails { expr.SqlError } {
+    let zone = datetime_zone(tz)?
+    if datetime_trunc_value(lower, p, per_sec, zone)? != lower { return .None }
+    let upper: i64 = 0
+    if p < .Week {
+        let scale: i64 = cal.NANOS_PER_SEC / per_sec
+        let .Some((_, end)) = datetime_date_bounds(lower * scale, p) else { return .None }
+        let .Some(t) = cal.DateTime { secs: end * cal.SECS_PER_DAY, nanos: 0 }.ticks(cal.NANOS_PER_SEC) else { return .None }
+        upper = t / scale
+    } else {
+        upper = (try { lower.checked_add(std.num.max(datetime_step(p, per_sec), 1))? }).ok() ?? return .None
+    }
+    if datetime_trunc_value(upper - 1, p, per_sec, zone)? != lower || datetime_trunc_value(upper, p, per_sec, zone)? != upper { return .None }
+    .Some((lower, upper))
+}

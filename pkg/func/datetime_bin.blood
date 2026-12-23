@@ -1,0 +1,207 @@
+/// `date_bin`.
+namespace func
+
+/// The length of a bin.
+@derive(Copy)
+enum DatetimeStride { Nanos(i64), Months(i64) }
+
+/// Nanoseconds of days and a rest, if they fit in 64 bits.
+fn datetime_stride_nanos(days: i32, rest: i64) -> Option<i64> {
+    let r = try { days.to_i64().checked_mul(cal.SECS_PER_DAY * cal.NANOS_PER_SEC)?.checked_add(rest)? }
+    r.ok()
+}
+
+fn datetime_bin_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if args[1] is .Timestamp { .. } | .Time32 { .. } | .Time64 { .. } { return .Ok(args[1].clone()) }
+    .Err(.Plan("The date_bin function can only accept timestamp or time as the second arg."))
+}
+
+fn datetime_bin(a: EvalArgs, x: col.Column) -> col.Column fails { expr.SqlError } {
+    let .Scalar(step) = a.args[0] else {
+        fail expr.SqlError.NotImplemented("DATE_BIN only supports literal values for the stride argument, not arrays")
+    }
+    if step.is_null() { return col.Column.new_null(x.data_type.clone(), x.len) }
+    let stride: DatetimeStride = match step.value {
+        .DayTime(v) => match datetime_stride_nanos(v.days, v.millis.to_i64() * 1_000_000) {
+            .Some(n) => .Nanos(n)
+            .None => fail datetime_exec("DATE_BIN stride argument is too large")
+        }
+        .MonthDayNano(v) => {
+            if v.months != 0 {
+                if v.days != 0 || v.nanos != 0 {
+                    fail expr.SqlError.NotImplemented("DATE_BIN stride does not support combination of month, day and nanosecond intervals")
+                }
+                .Months(v.months.to_i64())
+            } else {
+                match datetime_stride_nanos(v.days, v.nanos) {
+                    .Some(n) => .Nanos(n)
+                    .None => fail datetime_exec("DATE_BIN stride argument is too large")
+                }
+            }
+        }
+        _ => fail datetime_exec("DATE_BIN expects stride argument to be an INTERVAL but got ${step.data_type}")
+    }
+    let time: bool = x.data_type is .Time32 { .. } | .Time64 { .. }
+    let origin: i64 = 0
+    let time_origin: bool = time
+    if a.args.len() == 3 {
+        let .Scalar(o) = a.args[2] else {
+            fail expr.SqlError.NotImplemented("DATE_BIN only supports literal values for the origin argument, not arrays")
+        }
+        let unit: Option<col.TimeUnit> = match o.data_type {
+            .Timestamp { unit: .Nanosecond, .. } => .Some(.Nanosecond)
+            .Time32 { unit } | .Time64 { unit } => .Some(unit)
+            _ => .None
+        }
+        let wrong = "DATE_BIN expects origin argument to be a TIMESTAMP with nanosecond precision or a TIME but got ${o.data_type}"
+        let .Some(u) = unit else { fail datetime_exec(wrong) }
+        let .Int(v) = o.value else { fail datetime_exec(wrong) }
+        time_origin = !(o.data_type is .Timestamp { .. })
+        origin = v * (cal.NANOS_PER_SEC / datetime_per_sec(u))
+    }
+    if time_origin {
+        let long = match stride { .Months(m) => m > 0, .Nanos(n) => n >= cal.SECS_PER_DAY * cal.NANOS_PER_SEC }
+        if long { fail datetime_exec("DATE_BIN stride for TIME input must be less than 1 day") }
+    }
+    let length: i64 = match stride { .Months(m) => m, .Nanos(n) => n }
+    if length <= 0 { fail datetime_exec("DATE_BIN stride must be greater than zero") }
+    if time && !time_origin {
+        let kind = if x.data_type is .Time32 { .. } { "Time32" } else { "Time64" }
+        fail datetime_exec("DATE_BIN with $kind source requires $kind origin")
+    }
+    match x.data_type {
+        .Time32 { unit } => {
+            let xs = datetime_i32(x)?
+            let v: Vec<i32> = []
+            for t in xs { v.push(datetime_bin_time(t.to_i64(), length, origin, datetime_per_sec(unit)).to_i32()) }
+            col.Column.new(x.data_type.clone(), x.nulls.clone(), .I32(move v))
+        }
+        .Time64 { unit } => {
+            let xs = datetime_i64(x)?
+            let v: Vec<i64> = []
+            for t in xs { v.push(datetime_bin_time(t, length, origin, datetime_per_sec(unit))) }
+            col.Column.new(x.data_type.clone(), x.nulls.clone(), .I64(move v))
+        }
+        .Timestamp { unit, .. } => {
+            let xs = datetime_i64(x)?
+            let v: Vec<i64> = Vec.filled(x.len, 0)
+            let scale: i64 = cal.NANOS_PER_SEC / datetime_per_sec(unit)
+            match stride {
+                .Months(m) => datetime_bin_months(xs, x.nulls, mut v, m, origin, scale)?
+                .Nanos(n) => {
+                    if n % scale == 0 && origin % scale == 0 { datetime_bin_even(xs, x.nulls, mut v, n / scale, origin / scale)? }
+                    else { datetime_bin_uneven(xs, x.nulls, mut v, n, origin, scale)? }
+                }
+            }
+            col.Column.new(x.data_type.clone(), x.nulls.clone(), .I64(move v))
+        }
+        .Null => col.Column.new_null(a.return_field.data_type.clone(), x.len)
+        _ => fail datetime_exec("DATE_BIN expects source argument to be a TIMESTAMP or TIME but got ${x.data_type}")
+    }
+}
+
+fn datetime_bin_range() -> expr.SqlError { datetime_exec("DATE_BIN timestamp out of range") }
+
+/// The start of the bin in units of `scale` nanoseconds, rounded towards zero as DataFusion does.
+fn datetime_bin_wide(x: i64, stride: i64, origin: i64, scale: i64) -> i64 fails { expr.SqlError } {
+    let ns = col.I128.mul_i64(x, scale)
+    let diff = ns.wrapping_sub(col.I128.from_i64(origin))
+    let s = col.I128.from_i64(stride)
+    let r = diff.checked_rem(s) catch { _ => fail datetime_bin_range() }
+    if r.is_negative() { r = r.wrapping_add(s) }
+    let start = ns.wrapping_sub(r).checked_div(col.I128.from_i64(scale)) catch { _ => fail datetime_bin_range() }
+    start.to_i64() ?? fail datetime_bin_range()
+}
+
+/// A bin of a time of day, in the time's unit. It can be negative when the origin is later than the time.
+fn datetime_bin_time(t: i64, stride: i64, origin: i64, per_sec: i64) -> i64 {
+    let scale: i64 = cal.NANOS_PER_SEC / per_sec
+    let day: i64 = cal.SECS_PER_DAY * cal.NANOS_PER_SEC
+    // Values under nulls and outside the day must not overflow.
+    let ns: i64 = std.num.clamp(t, -2 * day / scale, 2 * day / scale) * scale
+    (ns - cal.floor_mod(ns - origin, stride)) % day / scale
+}
+
+/// Bins whose length and origin are whole units of the column.
+fn datetime_bin_even(xs: [i64], nulls: Option<col.Bits>, mut v: Vec<i64>, stride: i64, origin: i64) fails { expr.SqlError } {
+    let first: i64 = cal.floor_mod(origin, stride)
+    let out: [i64] = v.slice_mut(0, xs.len())
+    let low = match stride {
+        1_000_000_000 => datetime_bin_loop(xs, mut out, 1_000_000_000, first)
+        60_000_000_000 => datetime_bin_loop(xs, mut out, 60_000_000_000, first)
+        3_600_000_000_000 => datetime_bin_loop(xs, mut out, 3_600_000_000_000, first)
+        86_400_000_000_000 => datetime_bin_loop(xs, mut out, 86_400_000_000_000, first)
+        _ => datetime_bin_loop(xs, mut out, stride, first)
+    }
+    if !low { return }
+    for i in 0..xs.len() {
+        // Near the smallest value: do it again with more bits.
+        let limit: i64 = std.i64.MIN / 2
+        if xs[i] < limit && datetime_is_valid(nulls, i) {
+            out[i] = datetime_bin_wide(xs[i], stride, origin, 1)?
+        }
+    }
+}
+
+/// Returns whether a value may have left 64 bits.
+@inline(always)
+@overflow(wrap)
+fn datetime_bin_loop(xs: [i64], mut out: [i64], stride: i64, first: i64) -> bool {
+    let low: i64 = 0
+    for i in 0..xs.len() {
+        out[i] = xs[i] - cal.floor_mod(xs[i] - first, stride)
+        low = low | (if xs[i] < std.i64.MIN / 2 { 1 } else { 0 })
+    }
+    low != 0
+}
+
+/// Bins that do not start on whole units, such as 1.5 ms for a column of milliseconds.
+fn datetime_bin_uneven(xs: [i64], nulls: Option<col.Bits>, mut v: Vec<i64>, stride: i64, origin: i64, scale: i64) fails { expr.SqlError } {
+    for i in 0..xs.len() {
+        if datetime_is_valid(nulls, i) { v[i] = datetime_bin_wide(xs[i], stride, origin, scale)? }
+    }
+}
+
+/// Bins of whole months from the origin. A run of rows in one bin is found by its bounds.
+fn datetime_bin_months(xs: [i64], nulls: Option<col.Bits>, mut v: Vec<i64>, stride: i64, origin: i64, scale: i64) fails { expr.SqlError } {
+    let day_ns: i64 = cal.SECS_PER_DAY * cal.NANOS_PER_SEC
+    let origin_day: i32 = cal.floor_div(origin, day_ns).to_i32()
+    let per_day: i64 = day_ns / scale
+    let of_day: i64 = cal.floor_mod(origin, day_ns)
+    let o = cal.civil_from_days(origin_day)
+    let origin_month: i64 = o.year.to_i64() * 12 + o.month.to_i64()
+    let from: i64 = 0
+    let to: i64 = 0
+    let start: i64 = 0
+    for i in 0..xs.len() {
+        let x: i64 = xs[i]
+        if x < from || x >= to {
+            if !datetime_is_valid(nulls, i) { continue }
+            let day: i64 = cal.floor_div(x, per_day)
+            if !cal.is_valid_day(day) { fail datetime_bin_range() }
+            let c = cal.civil_from_days(day.to_i32())
+            let diff: i64 = c.year.to_i64() * 12 + c.month.to_i64() - origin_month
+            let k: i64 = cal.floor_div(diff, stride) * stride
+            // A start past the last timestamp is later than `x` too.
+            let late = match try datetime_month_start(origin_day, of_day, k, scale) { .Ok(t) => t > x, .Err(_) => x > 0 }
+            if late { k -= stride }
+            from = datetime_month_start(origin_day, of_day, k, scale)?
+            to = datetime_month_start(origin_day, of_day, k + stride, scale) catch { _ => from }
+            // A start between two units is rounded towards zero in the result.
+            start = if from < 0 && of_day % scale != 0 { from } else { datetime_month_floor(origin_day, of_day, k, scale)? }
+        }
+        v[i] = start
+    }
+}
+
+/// The first unit that is not before the origin moved by `months`.
+fn datetime_month_start(origin_day: i32, of_day: i64, months: i64, scale: i64) -> i64 fails { expr.SqlError } {
+    let t: i64 = datetime_month_floor(origin_day, of_day, months, scale)?
+    if of_day % scale == 0 { t } else { t + 1 }
+}
+
+fn datetime_month_floor(origin_day: i32, of_day: i64, months: i64, scale: i64) -> i64 fails { expr.SqlError } {
+    let .Some(day) = cal.add_months(origin_day, months) else { fail datetime_bin_range() }
+    let per_day: i64 = cal.SECS_PER_DAY * cal.NANOS_PER_SEC / scale
+    try { day.to_i64().checked_mul(per_day)?.checked_add(of_day / scale)? } catch { _ => fail datetime_bin_range() }
+}

@@ -1,0 +1,386 @@
+/// Conversions to and from dates, times and timestamps: `to_timestamp*`, `to_date`, `to_time`, `to_unixtime`,
+/// `from_unixtime`, `to_local_time`, `timezone`.
+namespace func
+
+/// A format of `to_timestamp` and its like, compiled once per call.
+struct DatetimeFormat {
+    text: str
+    all: cal.Format
+    /// Without a trailing ` %Z`, which takes the name of a zone.
+    head: Option<cal.Format>
+    /// `%Z` somewhere else, which DataFusion does not support.
+    misplaced_zone: bool
+}
+
+fn DatetimeFormat.new(text: str) -> DatetimeFormat {
+    let named = std.text.trim_end_view(text).ends_with(" %Z")
+    DatetimeFormat {
+        text: text.clone(), all: cal.Format.new(text)
+        head: if named { .Some(cal.Format.new(text[0..text.len() - 3])) } else { .None }
+        misplaced_zone: !named && std.text.contains(text, "%Z")
+    }
+}
+
+/// Read a timestamp in UTC. A text without an offset is a local time in `zone`.
+fn DatetimeFormat.parse(f: DatetimeFormat, s: str, zone: cal.Zone) -> cal.DateTime fails { expr.SqlError } {
+    if f.misplaced_zone { fail f.error(s, "'%Z' is only supported at the end of the format string preceded by a space") }
+    if f.head is .Some(head) {
+        let t: view str = std.text.trim_end_view(s)
+        let b: [u8] = t
+        let i: u64 = b.len()
+        while i > 0 && b[i - 1] != ' ' { i -= 1 }
+        if i > 0 {
+            let .Some(named) = cal.Zone.named(t[i..t.len()]) else { fail f.error(s, "failed to parse timezone") }
+            return f.resolve(head, s, t[0..i - 1], .Some(named), zone)?
+        }
+    }
+    f.resolve(f.all, s, s, .None, zone)?
+}
+
+fn DatetimeFormat.error(f: DatetimeFormat, s: str, why: str) -> expr.SqlError {
+    datetime_exec("Error parsing timestamp from '$s' using format '${f.text}': $why")
+}
+
+fn DatetimeFormat.resolve(f: DatetimeFormat, format: cal.Format, whole: str, s: str, move named: Option<cal.Zone>, zone: cal.Zone) -> cal.DateTime fails { expr.SqlError } {
+    let p = format.parse(s) catch { e => fail f.error(whole, e.message()) }
+    let r = match named { .Some(z) => try p.utc_in(z), .None => try p.utc() }
+    if r is .Ok(t) { return t }
+    // No offset: a local date and time, or the start of a date.
+    let local = match try p.local(0) {
+        .Ok(t) => t
+        .Err(_) => cal.DateTime { secs: (p.date() catch { e => fail f.error(whole, e.message()) }) * cal.SECS_PER_DAY, nanos: 0 }
+    }
+    if zone.local_offset(local.secs) is .Single(o) { return cal.DateTime { secs: local.secs - o.to_i64(), nanos: local.nanos } }
+    fail f.error(whole, if r is .Err(e) { e.message() } else { "" })
+}
+
+/// The arguments after the first must be texts.
+fn datetime_check_formats(a: EvalArgs, name: str) fails { expr.SqlError } {
+    for i in 1..a.args.len() {
+        if !a.args[i].data_type().is_text() { fail datetime_exec("$name function unsupported data type at index $i: ${a.args[i].data_type()}") }
+    }
+}
+
+/// The formats of a call: compiled constants, and `.None` where the argument is a column or null.
+fn datetime_formats(a: EvalArgs) -> Vec<Option<DatetimeFormat>> {
+    let out: Vec<Option<DatetimeFormat>> = []
+    for i in 1..a.args.len() {
+        out.push(match datetime_text(a.args[i]) { .Some(t) => .Some(DatetimeFormat.new(t)), .None => .None })
+    }
+    out
+}
+
+/// Read one text with the first format that fits. `.None` if every format is null.
+fn datetime_parse_any(a: EvalArgs, formats: [Option<DatetimeFormat>], s: str, row: u64, zone: cal.Zone) -> Option<cal.DateTime> fails { expr.SqlError } {
+    let failed: Option<expr.SqlError> = .None
+    for i in 0..formats.len() {
+        let r: Result<cal.DateTime, expr.SqlError> = match formats[i] {
+            .Some(f) => try f.parse(s, zone)
+            .None => {
+                let .Column(c) = a.args[i + 1] else { continue }
+                if c.is_null(row) { continue }
+                let .Bytes(b) = c.data else { continue }
+                try DatetimeFormat.new(b.text(row)).parse(s, zone)
+            }
+        }
+        match r {
+            .Ok(t) => return .Some(t)
+            .Err(e) => failed = .Some(e.clone())
+        }
+    }
+    if failed is .Some(e) { fail e.clone() }
+    .None
+}
+
+/// How `to_timestamp` and its variants are called.
+fn datetime_to_timestamp_name(unit: Option<col.TimeUnit>) -> str {
+    match unit {
+        .None => "to_timestamp"
+        .Some(u) => match u {
+            .Second => "to_timestamp_seconds"
+            .Millisecond => "to_timestamp_millis"
+            .Microsecond => "to_timestamp_micros"
+            .Nanosecond => "to_timestamp_nanos"
+        }
+    }
+}
+
+/// `to_timestamp` (without `unit`), which reads numbers as seconds, and `to_timestamp_seconds` and so on.
+fn datetime_to_timestamp(a: EvalArgs, x: col.Column, n: u64, unit: Option<col.TimeUnit>, tz: Option<str>) -> col.Column fails { expr.SqlError } {
+    let name = datetime_to_timestamp_name(unit)
+    if a.args.len() > 1 { datetime_check_formats(a, "to_timestamp")? }
+    let out: col.DataType = .Timestamp { unit: unit ?? .Nanosecond, tz: tz.clone() }
+    if x.data_type.is_text() { return datetime_timestamp_from_text(a, x, n, out, tz)? }
+    match x.data_type {
+        .Null | .Timestamp { .. } => cast_column(x, out, false)?
+        .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => {
+            if unit.is_some() { return cast_column(x, out, false)? }
+            cast_column(cast_column(x, .Timestamp { unit: .Second, tz: .None }, false)?, out, false)?
+        }
+        .Float16 | .Float32 | .Float64 => {
+            if unit.is_some() { return cast_column(cast_column(x, .Int64, false)?, out, false)? }
+            let f = cast_column(x, .Float64, false)?
+            let .F64(v) = f.data else { fail datetime_exec("Invalid ${x.data_type} value for to_timestamp") }
+            col.Column.new(out.clone(), x.nulls.clone(), .I64([datetime_saturate(s * 1_000_000_000.0) for s in v]))
+        }
+        .Decimal32 { .. } | .Decimal64 { .. } | .Decimal128 { .. } | .Decimal256 { .. } => {
+            if unit.is_some() { return cast_column(x, out, false)? }
+            if x.data_type is .Decimal128 { .. } { return datetime_decimal_seconds(x, out)? }
+            datetime_decimal_seconds(cast_column(x, .Decimal128 { precision: 38, scale: 9 }, false)?, out)?
+        }
+        _ => fail datetime_exec("Unsupported data type ${x.data_type} for function $name")
+    }
+}
+
+/// Rust's `as i64`: rounds towards zero, stays within 64 bits, and makes NaN zero.
+@inline
+fn datetime_saturate(f: f64) -> i64 {
+    if f != f { return 0 }
+    if f >= 9_223_372_036_854_775_807.0 { return std.i64.MAX }
+    if f <= -9_223_372_036_854_775_808.0 { return std.i64.MIN }
+    f.to_i64()
+}
+
+/// Decimal seconds as nanoseconds.
+fn datetime_decimal_seconds(x: col.Column, out: col.DataType) -> col.Column fails { expr.SqlError } {
+    let .I128(xs) = x.data else { fail datetime_exec("Invalid Decimal128 value for to_timestamp") }
+    let scale: i8 = x.data_type.scale()
+    let exponent: i64 = 9 - scale.to_i64()
+    let power = col.I128.pow10((if exponent < 0 { -exponent } else { exponent }).to_u64())
+    let v: Vec<i64> = Vec.filled(x.len, 0)
+    for i in 0..x.len {
+        if !datetime_is_valid(x.nulls, i) { continue }
+        let r = try { if exponent < 0 { xs[i].checked_div(power)? } else { xs[i].checked_mul(power)? } }
+        let ns: Option<i64> = match r { .Ok(n) => n.to_i64(), .Err(_) => .None }
+        v[i] = ns ?? fail datetime_exec("Decimal value ${xs[i]} with scale $scale overflows timestamp nanoseconds")
+    }
+    col.Column.new(out.clone(), x.nulls.clone(), .I64(move v))
+}
+
+fn datetime_timestamp_from_text(a: EvalArgs, x: col.Column, n: u64, out: col.DataType, tz: Option<str>) -> col.Column fails { expr.SqlError } {
+    let .Timestamp { unit, .. } = out else { fail expr.SqlError.Internal("not a timestamp: $out") }
+    let zone = match tz { .None => cal.Zone.utc(), .Some(t) => cal.Zone.parse(t) catch { e => fail .Arrow(col.arrow_message(e)) } }
+    let scale: i64 = cal.NANOS_PER_SEC / unit.per_second()
+    let formats = datetime_formats(a)
+    let .Bytes(b) = x.data else { fail expr.SqlError.Internal("${x.data_type} is not text") }
+    let v: Vec<i64> = Vec.filled(n, 0)
+    let ok: Vec<bool> = Vec.filled(n, true)
+    let parser = cal.TimestampParser.new(zone.clone())
+    let nulls = false
+    for i in 0..n {
+        // The text may be the only constant among columns of formats.
+        let row: u64 = if x.len == 1 { 0 } else { i }
+        let t: Option<cal.DateTime> = if x.is_null(row) { .None }
+            else if formats.len() == 0 { .Some(parser.parse(b.text(row)) catch { e => fail .Arrow(col.arrow_message(e)) }) }
+            else { datetime_parse_any(a, formats, b.text(row), i, zone)? }
+        match t {
+            .Some(d) => v[i] = cal.floor_div(d.ticks(cal.NANOS_PER_SEC) ?? fail datetime_exec(cal.ERR_NANOS_RANGE), scale)
+            .None => {
+                ok[i] = false
+                nulls = true
+            }
+        }
+    }
+    col.Column.new(out.clone(), if nulls { .Some(col.Bits.from_bools(ok)) } else { .None }, .I64(move v))
+}
+
+/// `to_date`.
+fn datetime_to_date(a: EvalArgs, x: col.Column, n: u64) -> col.Column fails { expr.SqlError } {
+    if a.args.len() > 1 { datetime_check_formats(a, "to_date")? }
+    match x.data_type {
+        .Null | .Int32 | .Int64 | .Date32 | .Date64 | .Timestamp { .. } => return cast_column(x, .Date32, false)?
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Int8 | .Int16 => return cast_column(cast_column(x, .Int32, false)?, .Date32, false)?
+        .Float16 | .Float32 | .Float64 | .Decimal32 { .. } | .Decimal64 { .. } | .Decimal128 { .. } | .Decimal256 { .. } =>
+            return cast_column(cast_column(x, .Int64, false)?, .Date32, false)?
+        .Utf8 | .LargeUtf8 | .Utf8View => {}
+        _ => fail datetime_exec("Unsupported data type ${x.data_type} for function to_date")
+    }
+    let .Bytes(b) = x.data else { fail expr.SqlError.Internal("${x.data_type} is not text") }
+    let formats = datetime_formats(a)
+    let utc = cal.Zone.utc()
+    let v: Vec<i32> = Vec.filled(n, 0)
+    let ok: Vec<bool> = Vec.filled(n, true)
+    for i in 0..n {
+        let row: u64 = if x.len == 1 { 0 } else { i }
+        ok[i] = !x.is_null(row)
+        if !ok[i] { continue }
+        if formats.len() == 0 {
+            v[i] = cal.parse_date32(b.text(row)) ?? fail .Arrow("Parser error: Unable to cast to Date32 for converting from i64 to i32 failed")
+            continue
+        }
+        match datetime_parse_any(a, formats, b.text(row), i, utc)? {
+            .Some(t) => v[i] = cal.floor_div(t.secs, cal.SECS_PER_DAY).to_i32()
+            .None => ok[i] = false
+        }
+    }
+    let valid = col.Bits.from_bools(ok)
+    col.Column.new(.Date32, if valid.all() { .None } else { .Some(move valid) }, .I32(move v))
+}
+
+/// `to_time`.
+fn datetime_to_time(a: EvalArgs, x: col.Column) -> col.Column fails { expr.SqlError } {
+    if a.args.len() > 1 { datetime_check_formats(a, "to_time")? }
+    let out: col.DataType = .Time64 { unit: .Nanosecond }
+    if x.data_type is .Null { return col.Column.new_null(move out, x.len) }
+    if x.data_type is .Timestamp { .. } { return cast_column(x, out, false)? }
+    let .Bytes(b) = x.data else { fail datetime_exec("Unsupported data type ${x.data_type} for function to_time") }
+    if !x.data_type.is_text() { fail datetime_exec("Unsupported data type ${x.data_type} for function to_time") }
+    let texts: Vec<str> = if a.args.len() == 1 { ["%H:%M:%S%.f", "%H:%M:%S", "%H:%M"] } else { [] }
+    for i in 1..a.args.len() {
+        if a.args[i] is .Column(_) { fail datetime_exec("to_time format argument ${i + 1} must be a scalar, not an array") }
+        if datetime_text(a.args[i]) is .Some(t) { texts.push(t) }
+    }
+    let formats: Vec<cal.Format> = [cal.Format.new(t) for t in texts]
+    let v: Vec<i64> = Vec.filled(x.len, 0)
+    for i in 0..x.len {
+        if x.is_null(i) { continue }
+        v[i] = datetime_parse_time(b.text(i), formats) ?? fail datetime_exec("Error parsing '${b.text(i)}' as time. Tried formats: ${datetime_debug_list(texts)}")
+    }
+    col.Column.new(move out, x.nulls.clone(), .I64(move v))
+}
+
+fn datetime_parse_time(s: str, formats: [cal.Format]) -> Option<i64> {
+    for f in formats {
+        let r = try { f.parse(s)?.time()? }
+        // A leap second counts as the last second plus a second of nanoseconds, as in arrow-rs.
+        if r is .Ok(t) { return .Some(t.secs * cal.NANOS_PER_SEC + t.nanos) }
+    }
+    .None
+}
+
+/// Texts as Rust prints a list of them.
+fn datetime_debug_list(texts: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..texts.len() {
+        if i > 0 { out.push_str(", ") }
+        cal.push_debug(mut out, texts[i])
+    }
+    out.push_byte(']')
+    out.to_str() ?? ""
+}
+
+/// `to_unixtime`.
+fn datetime_to_unixtime(a: EvalArgs, x: col.Column, n: u64) -> col.Column fails { expr.SqlError } {
+    if a.args.len() > 1 {
+        if !x.data_type.is_text() {
+            fail datetime_exec("to_unixtime function only accepts format arguments with string input, got ${a.args.len()} arguments")
+        }
+        datetime_check_formats(a, "to_unixtime")?
+    }
+    if x.data_type.is_text() {
+        return cast_column(datetime_to_timestamp(a, x, n, .Some(.Second), a.config.time_zone)?, .Int64, false)?
+    }
+    match x.data_type {
+        .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Float16 | .Float32 | .Float64 | .Null =>
+            cast_column(x, .Int64, false)?
+        .Date32 | .Date64 => cast_column(cast_column(x, .Timestamp { unit: .Second, tz: .None }, false)?, .Int64, false)?
+        .Timestamp { tz, .. } => cast_column(cast_column(x, .Timestamp { unit: .Second, tz: tz.clone() }, false)?, .Int64, false)?
+        _ => fail datetime_exec("Unsupported data type ${x.data_type} for function to_unixtime")
+    }
+}
+
+/// `from_unixtime`: the zone is part of the planned type.
+fn datetime_from_unixtime(a: EvalArgs, x: col.Column) -> col.Column fails { expr.SqlError } {
+    if !(x.data_type is .Int64) { fail datetime_exec("Unsupported data type ${x.data_type} for function from_unixtime") }
+    let xs = datetime_i64(x)?
+    if a.return_field.data_type is .Timestamp { tz: .Some(name), .. } {
+        let low: i64 = (cal.MIN_DAY + 1) * cal.SECS_PER_DAY
+        let high: i64 = cal.MAX_DAY * cal.SECS_PER_DAY - 1
+        if std.slice.any(xs, { s => s < low || s > high }) {
+            if (try cal.Zone.parse(name)) is .Ok(zone) {
+                for i in 0..xs.len() {
+                    if (xs[i] >= low && xs[i] <= high) || x.is_null(i) || !datetime_in_range(xs[i], 1) { continue }
+                    if !datetime_in_range(xs[i] + zone.offset_at(xs[i]).to_i64(), 1) {
+                        fail datetime_exec("Cannot convert ${xs[i]} to a timestamp in timezone \"$name\" for function from_unixtime: the local date and time is outside the supported range")
+                    }
+                }
+            }
+        }
+    }
+    cast_column(x, a.return_field.data_type, false)?
+}
+
+/// `to_local_time`: the same wall clock without the zone.
+fn datetime_to_local(x: col.Column) -> col.Column fails { expr.SqlError } {
+    if x.data_type is .Null { return col.Column.new_null(.Timestamp { unit: .Nanosecond, tz: .None }, x.len) }
+    let .Timestamp { unit, tz } = x.data_type else {
+        fail expr.SqlError.Internal("to_local_time function requires timestamp argument, got ${x.data_type}")
+    }
+    let .Some(name) = tz else { return x.clone() }
+    let zone = cal.Zone.parse(name) catch { e => fail .Arrow(col.arrow_message(e)) }
+    let per_sec: i64 = unit.per_second()
+    let xs = datetime_i64(x)?
+    let v: Vec<i64> = Vec.filled(x.len, 0)
+    let z = DatetimeZoned.new(per_sec, .Some(zone.clone()))
+    // Two days from the ends every zone's local time can be represented.
+    let margin: i64 = 2 * cal.SECS_PER_DAY * per_sec
+    let ns = per_sec == cal.NANOS_PER_SEC
+    let low: i64 = if ns { std.i64.MIN + margin } else { cal.MIN_DAY * cal.SECS_PER_DAY * per_sec + margin }
+    let high: i64 = if ns { std.i64.MAX - margin } else { cal.MAX_DAY * cal.SECS_PER_DAY * per_sec - margin }
+    let at: u64 = 0
+    while at < xs.len() {
+        let end: u64 = std.num.min(at + DATETIME_BLOCK, xs.len())
+        let block: [i64] = xs[at..end]
+        z.block(block)
+        if datetime_add_shift(block, z.shift, mut v.slice_mut(at, end), low, high) {
+            for i in at..end {
+                if (xs[i] < low || xs[i] > high) && x.is_valid(i) { v[i] = datetime_local_checked(xs[i], zone, per_sec)? }
+            }
+        }
+        at = end
+    }
+    col.Column.new(.Timestamp { unit, tz: .None }, x.nulls.clone(), .I64(move v))
+}
+
+/// Returns whether a value is outside `low..=high`.
+@overflow(wrap)
+fn datetime_add_shift(xs: [i64], shift: [i64], mut out: [i64], low: i64, high: i64) -> bool {
+    let odd: i64 = 0
+    for i in 0..xs.len() {
+        out[i] = xs[i] + shift[i]
+        odd = odd | (if xs[i] < low || xs[i] > high { 1 } else { 0 })
+    }
+    odd != 0
+}
+
+/// The local time of a timestamp near the end of the range.
+fn datetime_local_checked(x: i64, zone: cal.Zone, per_sec: i64) -> i64 fails { expr.SqlError } {
+    let ns = per_sec == cal.NANOS_PER_SEC
+    if !ns && !datetime_in_range(x, per_sec) { fail datetime_exec("The local time does not exist because there is a gap in the local time.") }
+    let offset: i64 = zone.offset_at(cal.floor_div(x, per_sec)).to_i64()
+    let r = try { x.checked_add(offset * per_sec)? }
+    if r is .Ok(t) { if ns || datetime_in_range(t, per_sec) { return t } }
+    if ns {
+        fail expr.SqlError.Internal("Failed to convert DateTime to timestamp in nanosecond. This error may occur if the date is out of range. The supported date ranges are between 1677-09-21T00:12:43.145224192 and 2262-04-11T23:47:16.854775807")
+    }
+    fail datetime_exec("Timezone adjustment of timestamp $x by $offset seconds exceeds Chrono's calendar range")
+}
+
+/// The type that `AT TIME ZONE` casts to, and whether the zone is then dropped.
+fn datetime_zoned_type(t: col.DataType, zone: str) -> (col.DataType, bool) {
+    let inner: view col.DataType = match t { .Dictionary { value, .. } => value.view(), _ => t }
+    match inner {
+        .Timestamp { unit, tz } => (.Timestamp { unit, tz: .Some(zone.clone()) }, tz.is_some())
+        _ => (.Timestamp { unit: .Nanosecond, tz: .Some(zone.clone()) }, false)
+    }
+}
+
+const DATETIME_ZONE_ARGUMENT: str = "timezone requires its first argument (the timezone) to be a constant, non-empty string"
+
+fn datetime_timezone_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let zone: str = match a.scalars[0] { .Some(s) => match s.value { .Str(t) => t.clone(), _ => "" }, .None => "" }
+    if zone == "" { return .Err(.Execution(DATETIME_ZONE_ARGUMENT)) }
+    let (t, drops) = datetime_zoned_type(a.fields[1].data_type, zone)
+    if drops { if t is .Timestamp { unit, .. } { t = .Timestamp { unit, tz: .None } } }
+    .Ok(col.Field { name: "timezone", data_type: move t, nullable: a.fields[1].nullable })
+}
+
+/// `timezone`, which evaluates `AT TIME ZONE`.
+fn datetime_timezone(a: EvalArgs, x: col.Column) -> col.Column fails { expr.SqlError } {
+    let zone: str = datetime_text(a.args[0]) ?? ""
+    if zone == "" { fail datetime_exec(DATETIME_ZONE_ARGUMENT) }
+    let (t, drops) = datetime_zoned_type(x.data_type, zone)
+    let r = cast_column(x, t, false)?
+    if drops { datetime_to_local(r)? } else { r }
+}
