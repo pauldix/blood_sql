@@ -1,0 +1,31 @@
+# Working in this repo
+
+Read `docs/architecture.md` first. Then the Blood skill: `skills/blood/SKILL.md` and its `references/` in the
+Blood repo, plus `blood guide <topic>`. Blood is new: do not guess syntax, check it.
+
+## Environment
+
+    export PATH="$HOME/.blood/bin:$PATH"
+    export BLOOD_CC="$HOME/.local/opt/llvm-21.1.8/bin/clang"
+    export BLOOD_JOBS=3
+
+- The machine is shared. Keep `BLOOD_JOBS=3`, prefix long builds with `nice -n 10`, and check `free -g` before
+  anything that needs several GB. Never kill processes you did not start.
+- Work in your own clone. Commit small and often, `git pull --rebase` then push to `main`.
+  Never force-push. `main` must always pass `blood check`.
+- Stay in the packages you were given. If you need a change elsewhere, make it small and say so in the commit.
+
+## Speed of work
+
+- Make slow commands finish sooner, without running fewer checks: split test suites into independent parts and
+  run them at the same time in one tool call, each with its own output file. Do not overload the machine.
+- A script that checks or measures something should finish in about a minute, unless a reliable answer needs longer.
+- Before deleting anything you did not create, look at what it contains.
+
+## Code
+
+- Every public function has a short doc comment. Tests live in `*_tests.blood` beside the code.
+- Files stay under about 1500 lines; split by topic.
+- Port behaviour from DataFusion where the tests check it, and write it as Blood, not as translated Rust.
+- No test-specific special cases in engine code.
+- This repository is public: no private hostnames, internal links or credentials.

@@ -1,0 +1,68 @@
+# Architecture
+
+blood_sql is a SQL parser and vectorized query engine in Blood.
+It reads Parquet, Arrow, CSV and JSON, and returns Arrow record batches.
+Its SQL behaviour follows Apache DataFusion, because DataFusion's sqllogictest suite is our acceptance test.
+Its API does not.
+
+## Pipeline
+
+    SQL text -> tokens -> AST -> LogicalPlan -> optimized LogicalPlan -> PhysicalPlan -> pipelines -> batches
+
+`EXPLAIN` tests compare plan text, so logical plan nodes, optimizer rules, physical operator names and
+their one-line displays mirror DataFusion's. The physical plan is a real plan: the executor lowers that
+same tree into pipelines. Exchange-style nodes (`RepartitionExec`, `CoalescePartitionsExec`) tell the
+lowering where parallelism and ordering change; they need not become operators of their own.
+
+## Packages (workspace members under `pkg/`)
+
+| Package | Namespace | Holds | Depends on |
+|---|---|---|---|
+| `col` | `col` | `DataType`, `Field`, `Schema`, `Column`, `Batch`, `Scalar`, bitmaps, `I128`/`I256`, builders, value formatting, basic kernels (take, filter, concat, slice, hash, compare) | std |
+| `sqlparse` | `sqlparse` | lexer, AST, parser, dialects, AST to SQL text | std |
+| `expr` | `expr` | logical `Expr`, `LogicalPlan`, `SqlError`, function signatures, coercion rules, display | `col`, `sqlparse` |
+| `func` | `func` | scalar, aggregate, window and table functions; cast and arithmetic kernels | `col`, `expr` |
+| `plan` | `plan` | AST to LogicalPlan, analyzer, optimizer rules | `expr`, `func` |
+| `phys` | `phys` | PhysicalPlan, physical planner and rules, display | `plan` |
+| `exec` | `exec` | pipelines, operators, sorts, joins, aggregation, windows | `phys`, `func` |
+| `parquet_io`, `ipc_io`, `text_io` | same | Parquet, Arrow IPC, CSV/JSON readers and writers | `col` |
+| `engine` | `engine` | session, catalog, config, DDL/DML, COPY, information_schema | all above |
+| `slt` | `slt` | sqllogictest runner | `engine` |
+| `cli` | `cli_main` | command line shell | `engine` |
+
+## Columns
+
+Blood has no implicit sharing: every buffer has one owner. The design uses that instead of fighting it.
+
+- A `Column` is `{ data_type, len, nulls: Option<Bits>, data: ColumnData }`.
+  `ColumnData` is an enum over *physical* layouts (typed `Vec<i64>` and so on), not Arrow logical types:
+  Utf8, LargeUtf8 and Utf8View share one string layout; List, LargeList and ListView share one list
+  layout; dates, times and timestamps use their integer layout. The logical type is only a tag, so a
+  kernel is written once per physical layout. Arrow layouts are produced at the output boundary.
+- `Bits` is a bitmap in `Vec<u64>` words. `nulls: .None` means no nulls, and kernels must have a fast path for it.
+- `Datum` is a `Scalar` or a `Column`. Kernels take `Datum` so a constant is never expanded.
+- Hot loops read `[T]` slices and write `mut [T]` slices sized up front.
+  Writing through a slice autovectorizes; `push` in a loop does not (measured: 235 ns against 1355 ns
+  for adding 2048 `i64`).
+- Tables and join build sides are owned once and borrowed by worker threads inside a task scope.
+- An expression that is only a column reference must not copy the column: evaluation returns a
+  borrow or an index into the batch.
+
+## Execution
+
+Morsel-driven: a pipeline is a source, a chain of streaming operators and a sink. Workers take morsels
+from the source and push batches through the chain; each has its own local state, merged at the sink.
+Operators are enum variants, not closures. Output keeps morsel order wherever SQL or a test can observe it.
+Default batch size is 8192 rows.
+
+Decimals with precision up to 18 should compute in `i64` where the result fits; wider ones use `I128`/`I256`.
+
+## Errors
+
+`SqlError` carries DataFusion's error category and message, since `query error` tests match the text.
+
+## Tests
+
+`slt` runs DataFusion's `.slt` files from a checkout pinned in `scripts/fetch_reference.sh`.
+It reports pass counts for four kinds of record: statements, queries, expected errors, and `EXPLAIN`.
+Do not special-case a test: no test names, file names or expected output in engine code.
