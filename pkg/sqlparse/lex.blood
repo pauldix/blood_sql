@@ -1,0 +1,690 @@
+// The lexer: one pass over the bytes of the SQL text. Whitespace and comments leave no token; two tokens
+// touch when one ends where the next starts.
+
+namespace sqlparse
+
+/// Text the lexer refuses: what is wrong and where.
+pub struct LexError { pub message: str, pub at: Pos }
+
+const C_START: u8 = 1
+const C_PART: u8 = 2
+const C_QUOTE: u8 = 4
+const C_CUSTOM: u8 = 8
+
+// The kind of a scanned token and the byte after it.
+@derive(Copy)
+priv struct Scan { tok: Tok, end: u64, flag: u8 = 0 }
+
+/// The tokens of `sql`. The end of the text is not a token.
+pub fn lex(sql: str, d: Dialect) -> Vec<Token> fails { LexError } {
+    let b: [u8] = sql
+    let n = b.len()
+    let tokens: Vec<Token> = Vec.with_capacity(n / 4 + 4)
+    let class_base = d.chars
+    // `col = at - line_base`, where `line_base` also counts the continuation bytes seen on the line.
+    let line: u32 = 1
+    let line_base: i64 = -1
+    let at: u64 = 0
+    while at < n {
+        let c = b[at]
+        if c == ' ' {
+            at += 1
+            continue
+        }
+        if c == '\n' {
+            line += 1
+            line_base = at.to_i64()
+            at += 1
+            continue
+        }
+        if c == '\t' || c == '\r' || c == 11 || c == 12 {
+            at += 1
+            continue
+        }
+        let start = at
+        let pos = Pos { line, col: (at.to_i64() - line_base).to_u32() }
+        let class = CHAR_CLASS[class_base + c.to_u64()]
+        let folded = c | 32
+        if class & C_START != 0 && (folded >= 'a' && folded <= 'z' || c == '_') && !prefixed_string(b, at, d) {
+            let h: u32 = hash_step(0, c)
+            at += 1
+            while at < n && CHAR_CLASS[class_base + b[at].to_u64()] & C_PART != 0 {
+                h = hash_step(h, b[at])
+                at += 1
+            }
+            if at < n && b[at] >= 128 {
+                at = word_end(b, at, class_base, d)
+                line_base += continuation_bytes(b, start, at)
+                tokens.push(Token { kind: .Word, start: start.to_u32(), end: at.to_u32(), pos })
+                continue
+            }
+            let keyword = keyword_find(b[start..at], h)
+            tokens.push(Token { kind: .Word, keyword, start: start.to_u32(), end: at.to_u32(), pos })
+            continue
+        }
+        let comment = comment_end(b, at, d)?
+        if comment > at {
+            at = comment
+            advance_lines(b, start, at, mut line, mut line_base)
+            continue
+        }
+        if c >= 128 {
+            let ch = decode(b, at)
+            if std.text.is_whitespace(ch.code) {
+                at = ch.next
+                line_base += continuation_bytes(b, start, at)
+                continue
+            }
+        }
+        let s = scan(b, sql, at, class_base, d, tokens)?
+        at = s.end
+        let keyword: u16 = if s.tok == .Word && s.flag == 0 { keyword_of(sql[start..at]) } else { 0 }
+        tokens.push(Token { kind: s.tok, quote: s.flag, keyword, start: start.to_u32(), end: at.to_u32(), pos })
+        if at > start + 1 { advance_lines(b, start, at, mut line, mut line_base) }
+    }
+    tokens
+}
+
+// The position of byte `at`.
+priv fn locate(b: [u8], at: u64) -> Pos {
+    let line: u32 = 1
+    let line_base: i64 = -1
+    advance_lines(b, 0, at, mut line, mut line_base)
+    Pos { line, col: (at.to_i64() - line_base).to_u32() }
+}
+
+priv fn lex_error(b: [u8], at: u64, message: str) -> LexError {
+    LexError { message: message.clone(), at: locate(b, at) }
+}
+
+priv fn advance_lines(b: [u8], from: u64, to: u64, mut line: u32, mut line_base: i64) {
+    for i in from..to {
+        let c = b[i]
+        if c == '\n' {
+            line += 1
+            line_base = i.to_i64()
+        } else if c & 0xC0 == 0x80 {
+            line_base += 1
+        }
+    }
+}
+
+priv fn continuation_bytes(b: [u8], from: u64, to: u64) -> i64 {
+    let count: i64 = 0
+    for i in from..to {
+        if b[i] & 0xC0 == 0x80 { count += 1 }
+    }
+    count
+}
+
+// Whether the letter at `at` opens a string literal such as `N'..'` rather than a word.
+@inline
+priv fn prefixed_string(b: [u8], at: u64, d: Dialect) -> bool {
+    if at + 1 >= b.len() { return false }
+    let next = b[at + 1]
+    if next != '\'' && next != '"' && next != '&' && next | 32 != 'q' { return false }
+    let k = d.kind
+    match b[at] | 32 {
+        'b' => (next == '\'' || next == '"') && (k is .BigQuery | .PostgreSql | .MySql | .Generic)
+        'r' => (next == '\'' || next == '"') && (k is .BigQuery | .Generic)
+        'n' => next == '\'' || (d.supports_quote_delimited_string && next | 32 == 'q' && at + 2 < b.len() && b[at + 2] == '\'')
+        'q' => next == '\'' && d.supports_quote_delimited_string
+        'e' => next == '\'' && d.supports_string_escape_constant
+        'u' => next == '&' && d.supports_unicode_string_literal && at + 2 < b.len() && b[at + 2] == '\''
+        'x' => next == '\''
+        _ => false
+    }
+}
+
+// The end of the identifier part that starts at `at`, decoding characters above 127.
+priv fn word_end(b: [u8], at: u64, class_base: u64, d: Dialect) -> u64 {
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        if c < 128 {
+            if CHAR_CLASS[class_base + c.to_u64()] & C_PART == 0 { break }
+            i += 1
+        } else {
+            let ch = decode(b, i)
+            if !wide_identifier_char(ch.code, d, false) { break }
+            i = ch.next
+        }
+    }
+    i
+}
+
+// A decoded character and the byte after it.
+@derive(Copy)
+priv struct Wide { code: std.text.Char, next: u64 }
+
+// The character at `at`, a lead byte above 127 of valid UTF-8.
+priv fn decode(b: [u8], at: u64) -> Wide {
+    let c = b[at].to_u32()
+    let len: u64 = if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    let lead: u32 = if c < 0xE0 { c & 0x1F } else if c < 0xF0 { c & 0x0F } else { c & 0x07 }
+    for i in 1..len { lead = (lead << 6) | (b[at + i] & 0x3F).to_u32() }
+    Wide { code: std.text.Char(lead), next: at + len }
+}
+
+// Whether a character above 127 starts (or continues) an identifier.
+priv fn wide_identifier_char(c: std.text.Char, d: Dialect, start: bool) -> bool {
+    match d.kind {
+        .Generic | .DuckDb | .MsSql => std.text.is_alphabetic(c)
+        .MySql => !start || std.text.is_alphabetic(c)
+        .Oracle | .Teradata => if start { std.text.is_alphabetic(c) } else { std.text.is_alphanumeric(c) }
+        .PostgreSql | .Redshift => true
+        .Sqlite => c <= 0xFFFF
+        _ => false
+    }
+}
+
+// The end of the comment that starts at `at`, or `at` when there is none.
+priv fn comment_end(b: [u8], at: u64, d: Dialect) -> u64 fails { LexError } {
+    let c = b[at]
+    if c != '-' && c != '/' && c != '#' { return at }
+    let next: u8 = if at + 1 < b.len() { b[at + 1] } else { 0 }
+    let k = d.kind
+    let line_comment = match c {
+        '-' => next == '-' && (!d.requires_single_line_comment_whitespace || at + 2 < b.len() && is_space(b[at + 2]))
+        '/' => next == '/' && (k is .Snowflake)
+        _ => k is .Snowflake | .BigQuery | .MySql | .Hive
+    }
+    if line_comment {
+        let i = at
+        while i < b.len() && b[i] != '\n' && !(b[i] == '\r' && (k is .PostgreSql)) { i += 1 }
+        return i
+    }
+    if c != '/' || next != '*' { return at }
+    let depth: u64 = 1
+    let i = at + 2
+    while i < b.len() {
+        let pair: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        if b[i] == '/' && pair == '*' && d.supports_nested_comments {
+            depth += 1
+            i += 2
+        } else if b[i] == '*' && pair == '/' {
+            depth -= 1
+            i += 2
+            if depth == 0 { return i }
+        } else {
+            i += 1
+        }
+    }
+    fail lex_error(b, b.len(), "Unexpected EOF while in a multi-line comment")
+}
+
+@inline
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+// Scan the token at `at`, which is not whitespace, a comment or a plain word.
+priv fn scan(b: [u8], sql: str, at: u64, class_base: u64, d: Dialect, tokens: Vec<Token>) -> Scan fails { LexError } {
+    let c = b[at]
+    let class = CHAR_CLASS[class_base + c.to_u64()]
+    let backslash = d.supports_string_literal_backslash_escape
+    if class & C_START != 0 && (c | 32 >= 'a' && c | 32 <= 'z') { return prefixed_literal(b, at, d)? }
+    if c == '\'' {
+        if d.supports_triple_quoted_string {
+            return maybe_triple(b, at, c, backslash, d, .SingleQuotedString, .TripleSingleQuotedString)?
+        }
+        return quoted_string(b, at, c, backslash, d, .SingleQuotedString)?
+    }
+    if c == '"' && class & C_QUOTE == 0 {
+        if d.supports_triple_quoted_string {
+            return maybe_triple(b, at, c, backslash, d, .DoubleQuotedString, .TripleDoubleQuotedString)?
+        }
+        return quoted_string(b, at, c, backslash, d, .DoubleQuotedString)?
+    }
+    if class & C_QUOTE != 0 { return quoted_identifier(b, at)? }
+    if c == '[' && (d.kind is .Redshift) && nested_identifier(b, at) { return quoted_identifier(b, at)? }
+    if is_digit(c) || c == '.' { return number(b, at, class_base, d, tokens)? }
+    if c == '#' || c == '@' {
+        let s = sharp_or_at(b, at, class_base, d)
+        if s.tok != .Eof { return s }
+    }
+    if c == '?' && !d.supports_geometric_types {
+        let i = at + 1
+        while i < b.len() && is_digit(b[i]) { i += 1 }
+        return Scan { tok: .Placeholder, end: i }
+    }
+    let s = operator(b, at, class_base, d)?
+    if s.tok != .Char { return s }
+    if c >= 128 {
+        let ch = decode(b, at)
+        if wide_identifier_char(ch.code, d, true) {
+            return Scan { tok: .Word, end: word_end(b, ch.next, class_base, d) }
+        }
+        return Scan { tok: .Char, end: ch.next }
+    }
+    if class & C_START != 0 { return Scan { tok: .Word, end: word_end(b, at + 1, class_base, d) } }
+    if c == '$' { return dollar(b, sql, at, d)? }
+    s
+}
+
+// A string literal with a letter before its quote.
+priv fn prefixed_literal(b: [u8], at: u64, d: Dialect) -> Scan fails { LexError } {
+    let quote = b[at + 1]
+    let double = quote == '"'
+    match b[at] | 32 {
+        'b' => {
+            let one: Tok = if double { .DoubleQuotedByteString } else { .SingleQuotedByteString }
+            if !d.supports_triple_quoted_string { return quoted_string(b, at + 1, quote, false, d, one)? }
+            maybe_triple(b, at + 1, quote, false, d, one, if double { .TripleDoubleQuotedByteString } else { .TripleSingleQuotedByteString })?
+        }
+        'r' => {
+            let one: Tok = if double { .DoubleQuotedRawString } else { .SingleQuotedRawString }
+            maybe_triple(b, at + 1, quote, false, d, one, if double { .TripleDoubleQuotedRawString } else { .TripleSingleQuotedRawString })?
+        }
+        'n' => {
+            if quote == '\'' {
+                return quoted_string(b, at + 1, quote, d.supports_string_literal_backslash_escape, d, .NationalString)?
+            }
+            quote_delimited(b, at, at + 2, .NationalQuoteDelimitedString)?
+        }
+        'q' => quote_delimited(b, at, at + 1, .QuoteDelimitedString)?
+        'e' => {
+            let e = unescape_e_string(b, at + 1)
+            if e.end == 0 { fail lex_error(b, at, "Unterminated encoded string literal") }
+            Scan { tok: .EscapedString, end: e.end, flag: 1 }
+        }
+        'u' => {
+            let e = unescape_unicode_string(b, at + 2)?
+            Scan { tok: .UnicodeString, end: e.end, flag: 1 }
+        }
+        _ => quoted_string(b, at + 1, quote, true, d, .HexString)?
+    }
+}
+
+// A string between single `quote`s, doubled inside to stand for themselves. `at` is the opening quote.
+priv fn quoted_string(b: [u8], at: u64, quote: u8, backslash: bool, d: Dialect, tok: Tok) -> Scan fails { LexError } {
+    let flag: u8 = 0
+    let i = at + 1
+    let n = b.len()
+    while i < n {
+        let c = b[i]
+        if c == quote {
+            if i + 1 < n && b[i + 1] == quote {
+                flag = 1
+                i += 2
+                continue
+            }
+            return Scan { tok, end: i + 1, flag }
+        }
+        if c == '\\' && backslash {
+            flag = 1
+            i += 1
+        }
+        i += 1
+    }
+    fail lex_error(b, at, "Unterminated string literal")
+}
+
+// A string that may open with three quotes.
+priv fn maybe_triple(b: [u8], at: u64, quote: u8, backslash: bool, d: Dialect, one: Tok, three: Tok) -> Scan fails { LexError } {
+    let quotes: u64 = 0
+    while quotes < 3 && at + quotes < b.len() && b[at + quotes] == quote { quotes += 1 }
+    if quotes == 1 { return quoted_string(b, at, quote, backslash, d, one)? }
+    if quotes == 2 { return Scan { tok: one, end: at + 2 } }
+    let flag: u8 = 0
+    let run: u64 = 0
+    let i = at + 3
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == quote {
+            run += 1
+            if run == 3 { return Scan { tok: three, end: i, flag } }
+            continue
+        }
+        run = 0
+        if c == '\\' && backslash {
+            flag = 1
+            i += 1
+        }
+    }
+    fail lex_error(b, at + 3, "Unterminated string literal")
+}
+
+// `q'[..]'`. `quote` is the place of the single quote.
+priv fn quote_delimited(b: [u8], at: u64, quote: u64, tok: Tok) -> Scan fails { LexError } {
+    let open: u8 = if quote + 1 < b.len() { b[quote + 1] } else { ' ' }
+    if open == ' ' || open == '\t' || open == '\r' || open == '\n' {
+        let prefix = std.text.from_utf8_lossy(b[at..quote])
+        fail lex_error(b, quote + 1, "Invalid space, tab, newline, or EOF after '$prefix''")
+    }
+    let close: u8 = match open {
+        '[' => ']'
+        '{' => '}'
+        '<' => '>'
+        '(' => ')'
+        c => c
+    }
+    let i = quote + 2
+    while i + 1 < b.len() {
+        if b[i] == close && b[i + 1] == '\'' { return Scan { tok, end: i + 2 } }
+        i += 1
+    }
+    fail lex_error(b, quote, "Unterminated string literal")
+}
+
+priv fn closing_quote(q: u8) -> u8 { if q == '[' { ']' } else { q } }
+
+priv fn quoted_identifier(b: [u8], at: u64) -> Scan fails { LexError } {
+    let close = closing_quote(b[at])
+    let i = at + 1
+    while i < b.len() {
+        if b[i] == close {
+            if i + 1 < b.len() && b[i + 1] == close {
+                i += 2
+                continue
+            }
+            return Scan { tok: .Word, end: i + 1, flag: b[at] }
+        }
+        i += 1
+    }
+    let shown = std.text.from_scalar(close.to_u32())
+    fail lex_error(b, at, "Expected close delimiter '$shown' before EOF.")
+}
+
+// Redshift: whether `[` at `at` quotes a name (`[foo]`, `["foo"]`) rather than opening a subscript.
+priv fn nested_identifier(b: [u8], at: u64) -> bool {
+    let i = at + 1
+    while i < b.len() && is_space(b[i]) { i += 1 }
+    i < b.len() && (b[i] == '"' || b[i] == '`' || b[i] == '_' || b[i] == '#' || b[i] >= 128 || (b[i] | 32 >= 'a' && b[i] | 32 <= 'z'))
+}
+
+// The end of a run of digits, with `_` between digits where the dialect has it.
+priv fn digits(b: [u8], at: u64, hex: bool, d: Dialect) -> u64 fails { LexError } {
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        if is_digit(c) || (hex && is_hex(c)) {
+            i += 1
+            continue
+        }
+        if c != '_' || !d.supports_numeric_literal_underscores { break }
+        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        if i == at || !(is_digit(next) || (hex && is_hex(next))) { fail lex_error(b, i, "Unexpected character '_'") }
+        i += 1
+    }
+    i
+}
+
+@inline
+priv fn is_hex(c: u8) -> bool { is_digit(c) || (c | 32 >= 'a' && c | 32 <= 'f') }
+
+// A number, a period, or (where names may start with digits) a word.
+priv fn number(b: [u8], at: u64, class_base: u64, d: Dialect, tokens: Vec<Token>) -> Scan fails { LexError } {
+    let n = b.len()
+    let count = tokens.len()
+    let after_word = count > 0 && tokens[count - 1].kind == .Word && tokens[count - 1].end == at
+    let after_period = count > 0 && tokens[count - 1].kind == .Period && tokens[count - 1].end == at
+    if b[at] == '.' && at + 1 < n && b[at + 1] == '_' {
+        if after_word { return Scan { tok: .Period, end: at + 1 } }
+        fail lex_error(b, at, "Unexpected character '_'")
+    }
+    let i = digits(b, at, false, d)?
+    if i == at + 1 && b[at] == '0' && i < n && b[i] == 'x' {
+        return Scan { tok: .HexString, end: digits(b, i + 1, true, d)? }
+    }
+    if i < n && b[i] == '.' {
+        i += 1
+        if i == at + 1 && d.supports_numeric_prefix && after_word { return Scan { tok: .Period, end: i } }
+    }
+    i = digits(b, i, false, d)?
+    if i == at + 1 && b[at] == '.' { return Scan { tok: .Period, end: i } }
+    let exponent = false
+    if i < n && b[i] | 32 == 'e' {
+        let j = i + 1
+        if j < n && (b[j] == '+' || b[j] == '-') { j += 1 }
+        if j < n && (is_digit(b[j]) || (b[j] == '_' && d.supports_numeric_literal_underscores)) {
+            i = digits(b, j, false, d)?
+            exponent = true
+        }
+    }
+    if d.supports_numeric_prefix {
+        if !exponent {
+            let end = word_end(b, i, class_base, d)
+            if end > i { return Scan { tok: .Word, end } }
+        } else if after_period {
+            return Scan { tok: .Word, end: i }
+        }
+    }
+    if i < n && b[i] == 'L' { i += 1 }
+    Scan { tok: .Number, end: i }
+}
+
+// `$1`, `$name`, `$$text$$` or `$tag$text$tag$`.
+priv fn dollar(b: [u8], sql: str, at: u64, d: Dialect) -> Scan fails { LexError } {
+    let n = b.len()
+    let i = at + 1
+    if i < n && b[i] == '$' && !d.supports_dollar_placeholder {
+        let end = sql.find_from(r"$$", i + 1) catch { NotFound { .. } => n }
+        if end >= n { fail lex_error(b, n, "Unterminated dollar-quoted string") }
+        return Scan { tok: .DollarQuotedString, end: end + 2 }
+    }
+    while i < n {
+        let c = b[i]
+        if c >= 128 {
+            let ch = decode(b, i)
+            if !std.text.is_alphanumeric(ch.code) { break }
+            i = ch.next
+            continue
+        }
+        if !(is_digit(c) || (c | 32 >= 'a' && c | 32 <= 'z') || c == '_' || (c == '$' && d.supports_dollar_placeholder)) { break }
+        i += 1
+    }
+    if i < n && b[i] == '.' && d.supports_dollar_as_money_prefix && i > at + 1 {
+        let j = at + 1
+        while j < i && is_digit(b[j]) { j += 1 }
+        if j == i {
+            i += 1
+            while i < n && is_digit(b[i]) { i += 1 }
+            return Scan { tok: .Placeholder, end: i }
+        }
+    }
+    if i < n && b[i] == '$' && !d.supports_dollar_placeholder {
+        let tag = sql[at..i + 1]
+        let end = sql.find_from(tag, i + 1) catch { NotFound { .. } => n }
+        if end >= n { fail lex_error(b, n, "Unterminated dollar-quoted, expected $$") }
+        return Scan { tok: .DollarQuotedString, end: end + tag.len() }
+    }
+    Scan { tok: .Placeholder, end: i }
+}
+
+@inline
+priv fn byte_at(b: [u8], at: u64) -> u8 { if at < b.len() { b[at] } else { 0 } }
+
+// `#..` and `@..`, which are operators or (where the dialect allows it) start names. `.Eof` when it is
+// neither, which leaves it to `operator`.
+priv fn sharp_or_at(b: [u8], at: u64, class_base: u64, d: Dialect) -> Scan {
+    let c = b[at]
+    let starts_word = CHAR_CLASS[class_base + c.to_u64()] & C_START != 0
+    let none = Scan { tok: .Eof, end: at }
+    if !starts_word || at + 1 >= b.len() { return none }
+    let next = b[at + 1]
+    if c == '#' {
+        if next == '-' || next == '>' || next == ' ' || (next == '#' && d.supports_geometric_types) { return none }
+        return Scan { tok: .Word, end: word_end(b, char_end(b, at + 1), class_base, d) }
+    }
+    if next == '>' || next == '?' || next == ' ' || next == '\'' || next == '"' || next == '`' { return none }
+    if next == '@' {
+        if at + 2 >= b.len() || b[at + 2] == ' ' { return none }
+        return Scan { tok: .Word, end: word_end(b, char_end(b, at + 2), class_base, d) }
+    }
+    if next == '-' && d.supports_geometric_types { return none }
+    Scan { tok: .Word, end: word_end(b, char_end(b, at + 1), class_base, d) }
+}
+
+priv fn char_end(b: [u8], at: u64) -> u64 { if b[at] < 128 { at + 1 } else { decode(b, at).next } }
+
+// An operator that ends at `end`, or a longer custom one where the dialect has them.
+@inline
+priv fn binop(b: [u8], end: u64, class_base: u64, tok: Tok) -> Scan {
+    let i = end
+    while i < b.len() && CHAR_CLASS[class_base + b[i].to_u64()] & C_CUSTOM != 0 { i += 1 }
+    Scan { tok: if i > end { .CustomBinaryOperator } else { tok }, end: i }
+}
+
+// An operator that only exists with custom operator characters after it.
+priv fn only_custom(b: [u8], at: u64, end: u64, class_base: u64) -> Scan fails { LexError } {
+    let s = binop(b, end, class_base, .Eof)
+    if s.tok == .Eof {
+        let prefix = std.text.from_utf8_lossy(b[at..end])
+        fail lex_error(b, end, "Expected a valid binary operator after '$prefix'")
+    }
+    s
+}
+
+// Punctuation and operators; `.Char` for anything else.
+priv fn operator(b: [u8], at: u64, class_base: u64, d: Dialect) -> Scan fails { LexError } {
+    let x = byte_at(b, at + 1)
+    let y = byte_at(b, at + 2)
+    let geo = d.supports_geometric_types
+    match b[at] {
+        '(' => Scan { tok: .LParen, end: at + 1 }
+        ')' => Scan { tok: .RParen, end: at + 1 }
+        ',' => Scan { tok: .Comma, end: at + 1 }
+        ';' => Scan { tok: .SemiColon, end: at + 1 }
+        '[' => Scan { tok: .LBracket, end: at + 1 }
+        ']' => Scan { tok: .RBracket, end: at + 1 }
+        '{' => Scan { tok: .LBrace, end: at + 1 }
+        '}' => Scan { tok: .RBrace, end: at + 1 }
+        '\\' => Scan { tok: .Backslash, end: at + 1 }
+        '+' => Scan { tok: .Plus, end: at + 1 }
+        '*' => Scan { tok: .Mul, end: at + 1 }
+        '%' => binop(b, at + 1, class_base, .Mod)
+        '=' => match x {
+            '>' => Scan { tok: .RArrow, end: at + 2 }
+            '=' => Scan { tok: .DoubleEq, end: at + 2 }
+            _ => Scan { tok: .Eq, end: at + 1 }
+        }
+        ':' => match x {
+            ':' => Scan { tok: .DoubleColon, end: at + 2 }
+            '=' => Scan { tok: .Assignment, end: at + 2 }
+            _ => Scan { tok: .Colon, end: at + 1 }
+        }
+        '-' => {
+            if x != '>' { return binop(b, at + 1, class_base, .Minus) }
+            if y == '>' { return binop(b, at + 3, class_base, .LongArrow) }
+            binop(b, at + 2, class_base, .Arrow)
+        }
+        '/' => {
+            if x == '/' && (d.kind is .DuckDb | .Generic) { return Scan { tok: .DuckIntDiv, end: at + 2 } }
+            Scan { tok: .Div, end: at + 1 }
+        }
+        '|' => match x {
+            '/' => binop(b, at + 2, class_base, .PGSquareRoot)
+            '|' => {
+                if y == '/' { return binop(b, at + 3, class_base, .PGCubeRoot) }
+                binop(b, at + 2, class_base, .StringConcat)
+            }
+            '&' if geo => {
+                if y != '>' { return only_custom(b, at, at + 2, class_base)? }
+                binop(b, at + 3, class_base, .VerticalBarAmpersandRightAngleBracket)
+            }
+            '>' if geo => {
+                if y != '>' { return only_custom(b, at, at + 2, class_base)? }
+                binop(b, at + 3, class_base, .VerticalBarShiftRight)
+            }
+            '>' if d.supports_pipe_operator => binop(b, at + 2, class_base, .VerticalBarRightAngleBracket)
+            _ => binop(b, at + 1, class_base, .Pipe)
+        }
+        '!' => match x {
+            '=' => Scan { tok: .Neq, end: at + 2 }
+            '!' => Scan { tok: .DoubleExclamationMark, end: at + 2 }
+            '~' => {
+                if y == '*' { return Scan { tok: .ExclamationMarkTildeAsterisk, end: at + 3 } }
+                if y != '~' { return Scan { tok: .ExclamationMarkTilde, end: at + 2 } }
+                if byte_at(b, at + 3) == '*' { return Scan { tok: .ExclamationMarkDoubleTildeAsterisk, end: at + 4 } }
+                Scan { tok: .ExclamationMarkDoubleTilde, end: at + 3 }
+            }
+            _ => Scan { tok: .ExclamationMark, end: at + 1 }
+        }
+        '<' => match x {
+            '=' => {
+                if y == '>' { return binop(b, at + 3, class_base, .Spaceship) }
+                if y == '+' || y == '-' { return Scan { tok: .LtEq, end: at + 2 } }
+                binop(b, at + 2, class_base, .LtEq)
+            }
+            '|' if geo => binop(b, at + 2, class_base, .ShiftLeftVerticalBar)
+            '>' => binop(b, at + 2, class_base, .Neq)
+            '<' => {
+                if geo && y == '|' { return binop(b, at + 3, class_base, .ShiftLeftVerticalBar) }
+                binop(b, at + 2, class_base, .ShiftLeft)
+            }
+            '+' => Scan { tok: .Lt, end: at + 1 }
+            '-' if geo => {
+                if y == '>' { return binop(b, at + 3, class_base, .TwoWayArrow) }
+                Scan { tok: .Lt, end: at + 1 }
+            }
+            '^' if geo => binop(b, at + 2, class_base, .LeftAngleBracketCaret)
+            '@' => binop(b, at + 2, class_base, .ArrowAt)
+            _ => binop(b, at + 1, class_base, .Lt)
+        }
+        '>' => match x {
+            '=' => binop(b, at + 2, class_base, .GtEq)
+            '>' => binop(b, at + 2, class_base, .ShiftRight)
+            '^' if geo => binop(b, at + 2, class_base, .RightAngleBracketCaret)
+            _ => binop(b, at + 1, class_base, .Gt)
+        }
+        '&' => match x {
+            '>' if geo => Scan { tok: .AmpersandRightAngleBracket, end: at + 2 }
+            '<' if geo => {
+                if y == '|' { return Scan { tok: .AmpersandLeftAngleBracketVerticalBar, end: at + 3 } }
+                binop(b, at + 2, class_base, .AmpersandLeftAngleBracket)
+            }
+            '&' => binop(b, at + 2, class_base, .Overlap)
+            _ => binop(b, at + 1, class_base, .Ampersand)
+        }
+        '^' => {
+            if x == '@' { return Scan { tok: .CaretAt, end: at + 2 } }
+            Scan { tok: .Caret, end: at + 1 }
+        }
+        '~' => match x {
+            '*' => binop(b, at + 2, class_base, .TildeAsterisk)
+            '=' if geo => binop(b, at + 2, class_base, .TildeEqual)
+            '~' => {
+                if y == '*' { return binop(b, at + 3, class_base, .DoubleTildeAsterisk) }
+                binop(b, at + 2, class_base, .DoubleTilde)
+            }
+            _ => binop(b, at + 1, class_base, .Tilde)
+        }
+        '#' => match x {
+            '-' => binop(b, at + 2, class_base, .HashMinus)
+            '>' => {
+                if y == '>' { return binop(b, at + 3, class_base, .HashLongArrow) }
+                binop(b, at + 2, class_base, .HashArrow)
+            }
+            '#' if geo => binop(b, at + 2, class_base, .DoubleSharp)
+            ' ' => Scan { tok: .Sharp, end: at + 1 }
+            _ => binop(b, at + 1, class_base, .Sharp)
+        }
+        '@' => match x {
+            '@' => Scan { tok: .AtAt, end: at + 2 }
+            '-' if geo => {
+                if y == '@' { return Scan { tok: .AtDashAt, end: at + 3 } }
+                only_custom(b, at, at + 2, class_base)?
+            }
+            '>' => Scan { tok: .AtArrow, end: at + 2 }
+            '?' => Scan { tok: .AtQuestion, end: at + 2 }
+            _ => Scan { tok: .AtSign, end: at + 1 }
+        }
+        '?' => match x {
+            '|' => {
+                if y == '|' { return Scan { tok: .QuestionMarkDoubleVerticalBar, end: at + 3 } }
+                Scan { tok: .QuestionPipe, end: at + 2 }
+            }
+            '&' => Scan { tok: .QuestionAnd, end: at + 2 }
+            '-' => {
+                if y == '|' { return Scan { tok: .QuestionMarkDashVerticalBar, end: at + 3 } }
+                Scan { tok: .QuestionMarkDash, end: at + 2 }
+            }
+            '#' => Scan { tok: .QuestionMarkSharp, end: at + 2 }
+            _ => Scan { tok: .Question, end: at + 1 }
+        }
+        _ => Scan { tok: .Char, end: at + 1 }
+    }
+}

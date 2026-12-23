@@ -1,0 +1,271 @@
+// The text of tokens: names and literals without their quotes and escapes, and tokens as error
+// messages show them.
+
+namespace sqlparse
+
+// A decoded string literal and the byte after its closing quote; `end` is 0 when it is malformed.
+priv struct Unescaped { text: str, end: u64 }
+
+/// The value of a word or literal token: quotes removed, escapes decoded.
+pub fn token_text(sql: str, t: Token, d: Dialect) -> str {
+    let start = t.start.to_u64()
+    let end = t.end.to_u64()
+    match t.kind {
+        .Word => {
+            if t.quote == 0 { return sql[start..end].clone() }
+            let close = if t.quote == '[' { ']' } else { t.quote }
+            undouble(sql[start + 1..end - 1], close)
+        }
+        .SingleQuotedString | .DoubleQuotedString => {
+            let body: view str = sql[start + 1..end - 1]
+            if t.quote == 0 { return body.to_owned() }
+            let quote: u8 = if t.kind == .SingleQuotedString { '\'' } else { '"' }
+            unescape(body, quote, d.supports_string_literal_backslash_escape, d.ignores_wildcard_escapes)
+        }
+        .TripleSingleQuotedString | .TripleDoubleQuotedString => {
+            let body: view str = sql[start + 3..end - 3]
+            if t.quote == 0 { body.to_owned() } else { unescape(body, 0, true, d.ignores_wildcard_escapes) }
+        }
+        .SingleQuotedByteString | .SingleQuotedRawString => undouble(sql[start + 2..end - 1], '\'')
+        .DoubleQuotedByteString | .DoubleQuotedRawString => undouble(sql[start + 2..end - 1], '"')
+        .TripleSingleQuotedByteString | .TripleDoubleQuotedByteString | .TripleSingleQuotedRawString
+            | .TripleDoubleQuotedRawString => sql[start + 4..end - 3].clone()
+        .NationalString => unescape(sql[start + 2..end - 1], '\'', d.supports_string_literal_backslash_escape, d.ignores_wildcard_escapes)
+        .HexString => {
+            if sql.byte(start) == '0' { return sql[start + 2..end].clone() }
+            unescape(sql[start + 2..end - 1], '\'', true, d.ignores_wildcard_escapes)
+        }
+        .QuoteDelimitedString => sql[start + 3..end - 2].clone()
+        .NationalQuoteDelimitedString => sql[start + 4..end - 2].clone()
+        .EscapedString => unescape_e_string(sql, start + 1).text
+        .UnicodeString => {
+            let u = unescape_unicode_string(sql, start + 2) catch { LexError { .. } => Unescaped { text: "", end: 0 } }
+            u.text.clone()
+        }
+        .DollarQuotedString => {
+            let tag = dollar_tag(sql, t).len()
+            sql[start + tag + 2..end - tag - 2].clone()
+        }
+        .Number => {
+            if sql.byte(end - 1) == 'L' { sql[start..end - 1].clone() } else { sql[start..end].clone() }
+        }
+        _ => sql[start..end].clone()
+    }
+}
+
+/// The tag of a dollar-quoted string token, `""` for `$$..$$`.
+pub fn dollar_tag(sql: str, t: Token) -> view str {
+    let start = t.start.to_u64() + 1
+    let end = sql.find_from("$$", start) catch { NotFound { .. } => start }
+    sql[start..end]
+}
+
+/// A token as error messages show it.
+pub fn token_display(sql: str, t: Token, d: Dialect) -> str {
+    let fixed = t.kind.symbol()
+    if !fixed.is_empty() { return fixed.to_owned() }
+    let raw: view str = sql[t.start.to_u64()..t.end.to_u64()]
+    if t.kind is .Number | .Placeholder | .CustomBinaryOperator | .Char | .DollarQuotedString { return raw.to_owned() }
+    let text = token_text(sql, t, d)
+    match t.kind {
+        .Word => {
+            if t.quote == 0 { return text }
+            let open = std.text.from_scalar(t.quote.to_u32())
+            let close = if t.quote == '[' { "]" } else { open.clone() }
+            "$open$text$close"
+        }
+        .SingleQuotedString => "'$text'"
+        .DoubleQuotedString => "\"$text\""
+        .TripleSingleQuotedString => "'''$text'''"
+        .TripleDoubleQuotedString => "\"\"\"$text\"\"\""
+        .NationalString => "N'$text'"
+        .EscapedString => "E'$text'"
+        .UnicodeString => "U&'$text'"
+        .HexString => "X'$text'"
+        .SingleQuotedByteString => "B'$text'"
+        .DoubleQuotedByteString => "B\"$text\""
+        .TripleSingleQuotedByteString => "B'''$text'''"
+        .TripleDoubleQuotedByteString => "B\"\"\"$text\"\"\""
+        .SingleQuotedRawString => "R'$text'"
+        .DoubleQuotedRawString => "R\"$text\""
+        .TripleSingleQuotedRawString => "R'''$text'''"
+        .TripleDoubleQuotedRawString => "R\"\"\"$text\"\"\""
+        _ => raw.to_owned()
+    }
+}
+
+// `s` with each doubled `quote` made single.
+priv fn undouble(s: str, quote: u8) -> str { unescape(s, quote, false, false) }
+
+// `s` with doubled quotes made single and, with `backslash`, C-like escapes decoded.
+priv fn unescape(s: str, quote: u8, backslash: bool, wildcards: bool) -> str {
+    let b: [u8] = s
+    let out: str = std.text.with_capacity(b.len())
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == quote && quote != 0 {
+            out.push(s[from..i + 1])
+            i += 2
+            from = i
+            continue
+        }
+        if c != '\\' || !backslash || i + 1 >= b.len() {
+            i += 1
+            continue
+        }
+        out.push(s[from..i])
+        let next = b[i + 1]
+        if wildcards && (next == '%' || next == '_') { out.push("\\") }
+        i += 2
+        from = i
+        match next {
+            '0' => out.push("\0")
+            'a' => out.push_byte(7)
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push("\n")
+            'r' => out.push("\r")
+            't' => out.push("\t")
+            'Z' => out.push_byte(26)
+            _ => from = i - 1
+        }
+    }
+    if from < b.len() { out.push(s[from..]) }
+    out
+}
+
+priv fn hex_value(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - 48).to_u32() }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { (l - 87).to_u32() } else { 255 }
+}
+
+// `v` in lower-case hexadecimal, without leading zeros.
+priv fn hex_text(v: u32) -> str {
+    let low = "0123456789abcdef"
+    let digit = (v & 15).to_u64()
+    let last: view str = low[digit..digit + 1]
+    if v < 16 { return last.to_owned() }
+    let head = hex_text(v >> 4)
+    "$head$last"
+}
+
+// The number of up to `max` digits in base `radix` at `at`, and the byte after them.
+priv fn digits_value(b: [u8], at: u64, max: u64, radix: u32) -> (u32, u64) {
+    let v: u32 = 0
+    let i = at
+    while i < at + max && i < b.len() && hex_value(b[i]) < radix {
+        v = v * radix + hex_value(b[i])
+        i += 1
+    }
+    (v, i)
+}
+
+// A PostgreSQL `E'..'` body whose opening quote is at `at`.
+priv fn unescape_e_string(b: [u8], at: u64) -> Unescaped {
+    let bad = Unescaped { text: "", end: 0 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i = at + 1
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '\'' {
+            if i < b.len() && b[i] == '\'' {
+                i += 1
+                out.push_byte('\'')
+                continue
+            }
+            return Unescaped { text: std.text.from_utf8_lossy(out), end: i }
+        }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        if i >= b.len() { return bad }
+        let e = b[i]
+        i += 1
+        let code: u32 = 0
+        match e {
+            'b' => code = 8
+            'f' => code = 12
+            'n' => code = 10
+            'r' => code = 13
+            't' => code = 9
+            'u' | 'U' => {
+                let len: u64 = if e == 'u' { 4 } else { 8 }
+                let (v, end) = digits_value(b, i, len, 16)
+                if end != i + len { return bad }
+                code = v
+                i = end
+            }
+            'x' => {
+                let (v, end) = digits_value(b, i, 2, 16)
+                code = if end == i { 'x' } else { v }
+                i = end
+                if code > 127 { return bad }
+            }
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                let (v, end) = digits_value(b, i - 1, 3, 8)
+                code = v & 0xFF
+                i = end
+                if code > 127 { return bad }
+            }
+            _ => {
+                out.push_byte(e)
+                continue
+            }
+        }
+        if code == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) { return bad }
+        out.push_str(std.text.from_scalar(code))
+    }
+    bad
+}
+
+// A `U&'..'` body whose opening quote is at `at`.
+priv fn unescape_unicode_string(b: [u8], at: u64) -> Unescaped fails { LexError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i = at + 1
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '\'' {
+            if i < b.len() && b[i] == '\'' {
+                i += 1
+                out.push_byte('\'')
+                continue
+            }
+            return Unescaped { text: std.text.from_utf8_lossy(out), end: i }
+        }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        if i < b.len() && b[i] == '\\' {
+            i += 1
+            out.push_byte('\\')
+            continue
+        }
+        let len: u64 = 4
+        if i < b.len() && b[i] == '+' {
+            len = 6
+            i += 1
+        }
+        let (v, end) = digits_value(b, i, len, 16)
+        if end != i + len {
+            if end >= b.len() {
+                fail lex_error(b, b.len(), "Unexpected EOF while parsing hex digit in escaped unicode string.")
+            }
+            let shown = std.text.from_utf8_lossy(b[end..char_end(b, end)])
+            fail lex_error(b, char_end(b, end), "Invalid hex digit in escaped unicode string: $shown")
+        }
+        if v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) {
+            let hex = hex_text(v)
+            fail lex_error(b, end, "Invalid unicode character: $hex")
+        }
+        out.push_str(std.text.from_scalar(v))
+        i = end
+    }
+    fail lex_error(b, b.len(), "Unterminated unicode encoded string literal")
+}
