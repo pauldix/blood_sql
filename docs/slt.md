@@ -64,6 +64,11 @@ The `tpch` files need TPC-H data at scale factor 0.1 as `.tbl` files in `test_fi
 
 ## Plugging in an engine
 
+The default engine is `blood`: package `engine`, through `pkg/slt/blood_engine.blood`.
+`pkg/slt/test_context.blood` sets up the session of each file, and `pkg/slt/cells.blood` turns
+columns into cells. `--engine stub` refuses every text, which shows what passes for the wrong reason:
+an error record whose pattern is loose accepts any error.
+
 `Engine` in `pkg/slt/engine.blood` has two operations: run a SQL text, and list all settings.
 A layer that implements it is one session. `run_child` in `pkg/slt/main.blood` provides it; it knows
 the file's path below `test_files` (`o.rel`), which decides what has to be registered (see below).

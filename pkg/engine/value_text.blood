@@ -1,0 +1,207 @@
+/// Values as text, the way Arrow's `ArrayFormatter` prints them with DataFusion's default format options.
+namespace engine
+
+/// Prints values. Keep one for many values: it remembers the time zones it has looked up.
+pub struct ValueFormat {
+    /// What a null looks like, also inside nested values.
+    pub null: str
+    priv zones: Map<str, cal.Zone>
+}
+
+/// A formatter that prints nulls as `null`.
+pub fn ValueFormat.new(null: str) -> ValueFormat { ValueFormat { null: null.clone(), zones: Map.new() } }
+
+/// The text of row `i`.
+pub fn ValueFormat.text(mut f: ValueFormat, c: col.Column, i: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    f.push(mut out, c, i)
+    out.into_str_lossy()
+}
+
+/// Append the text of row `i`.
+pub fn ValueFormat.push(mut f: ValueFormat, mut out: std.bytes.Bytes, c: col.Column, i: u64) {
+    match c.data {
+        .Dict(d) => {
+            if c.is_null(i) { out.push_str(f.null) } else { f.push(mut out, d.values.view(), d.keys[i].to_u64()) }
+            return
+        }
+        .Run(r) => {
+            f.push(mut out, r.values.view(), r.find(i))
+            return
+        }
+        _ => {}
+    }
+    if c.is_null(i) {
+        out.push_str(f.null)
+        return
+    }
+    match c.data {
+        .Null => out.push_str(f.null)
+        .List(l) => f.push_items(mut out, c.data_type, l.items.view(), l.offsets[i], l.offsets[i + 1])
+        .Struct(kids) => {
+            out.push_byte('{')
+            if c.data_type is .Struct { fields } {
+                for k in 0..kids.len() {
+                    if k > 0 { out.push_str(", ") }
+                    out.push_str(fields[k].name)
+                    out.push_str(": ")
+                    f.push(mut out, kids[k], i)
+                }
+            }
+            out.push_byte('}')
+        }
+        .Union(u) => {
+            let k = c.data_type.union_positions()[u.type_ids[i].to_u64()].to_u64()
+            out.push_byte('{')
+            if c.data_type is .Union { fields, .. } { out.push_str(fields[k].field.name) }
+            out.push_byte('=')
+            f.push(mut out, u.children[k], u.offsets[i].to_u64())
+            out.push_byte('}')
+        }
+        _ => f.push_leaf(mut out, c.data_type, c.value(i))
+    }
+}
+
+/// A list as `[a, b]`, a map as `{k: v}`.
+priv fn ValueFormat.push_items(
+    mut f: ValueFormat, mut out: std.bytes.Bytes, t: col.DataType, items: col.Column, from: u64, to: u64
+) {
+    if t is .Map { .. } && items.data is .Struct(kv) {
+        out.push_byte('{')
+        for i in from..to {
+            if i > from { out.push_str(", ") }
+            f.push(mut out, kv[0], i)
+            out.push_str(": ")
+            f.push(mut out, kv[1], i)
+        }
+        out.push_byte('}')
+        return
+    }
+    out.push_byte('[')
+    for i in from..to {
+        if i > from { out.push_str(", ") }
+        f.push(mut out, items, i)
+    }
+    out.push_byte(']')
+}
+
+/// How many of a unit are in a second.
+pub fn per_second(u: col.TimeUnit) -> i64 {
+    match u { .Second => 1, .Millisecond => 1000, .Microsecond => 1_000_000, .Nanosecond => 1_000_000_000 }
+}
+
+priv fn ValueFormat.push_leaf(mut f: ValueFormat, mut out: std.bytes.Bytes, t: col.DataType, v: col.Value) {
+    match v {
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .UInt(n) => out.push_u64(n)
+        .Float(x) => out.push_str(ryu_text(x, t))
+        .I128(n) => if t is .Decimal128 { scale, .. } { n.push_decimal(mut out, scale) }
+        .I256(n) => if t is .Decimal256 { scale, .. } { n.push_decimal(mut out, scale) }
+        .DayTime(d) => cal.push_day_time(mut out, d.days, d.millis)
+        .MonthDayNano(d) => cal.push_interval(mut out, cal.Interval { months: d.months, days: d.days, nanos: d.nanos })
+        .Str(s) => out.push_str(s)
+        .Bytes(b) => for x in b { out.push_hex(x.to_u64(), 2, .Lower) }
+        .Int(n) => f.push_int(mut out, t, n)
+        _ => {}
+    }
+}
+
+/// A value stored as a signed integer: a number, a date, a time, a small decimal, ..
+priv fn ValueFormat.push_int(mut f: ValueFormat, mut out: std.bytes.Bytes, t: col.DataType, n: i64) {
+    let ok = match t {
+        .Date32 => cal.push_date32(mut out, n.to_i32())
+        .Date64 => cal.push_date64(mut out, n)
+        .Time32 { unit } => cal.push_time_ticks(mut out, n, per_second(unit))
+        .Time64 { unit } => cal.push_time_ticks(mut out, n, per_second(unit))
+        .Timestamp { unit, tz } => f.push_timestamp(mut out, n, per_second(unit), tz)
+        .Duration { unit } => {
+            if !cal.push_duration(mut out, n, per_second(unit)) { out.push_str("<invalid>") }
+            true
+        }
+        .Interval { .. } => {
+            cal.push_year_month(mut out, n.to_i32())
+            true
+        }
+        .Decimal32 { scale, .. } | .Decimal64 { scale, .. } => {
+            col.push_decimal_i64(mut out, n, scale)
+            true
+        }
+        _ => {
+            out.push_i64(n)
+            true
+        }
+    }
+    if ok { return }
+    let what: str = match t { .Date32 | .Time32 { .. } | .Time64 { .. } => "temporal", _ => "datetime" }
+    out.push_str("ERROR: Cast error: Failed to convert $n to $what for $t")
+}
+
+priv fn ValueFormat.push_timestamp(
+    mut f: ValueFormat, mut out: std.bytes.Bytes, n: i64, per_sec: i64, tz: Option<str>
+) -> bool {
+    let .Some(name) = tz else { return cal.push_timestamp(mut out, n, per_sec, .None) }
+    if !f.zones.contains(name) {
+        let z = try { cal.Zone.parse(name)? } catch { _ => cal.Zone.utc() }
+        f.zones.insert(name.clone(), z)
+    }
+    let z: Option<cal.Zone> = f.zones.lookup(name)
+    cal.push_timestamp(mut out, n, per_sec, z)
+}
+
+/// A float as the `ryu` crate prints it: `1.0`, `1.5e16`, `1e-7`, `NaN`, `inf`.
+pub fn ryu_text(x: f64, t: col.DataType) -> str {
+    if x.is_nan() { return "NaN" }
+    if x == std.f64.INFINITY { return "inf" }
+    if x == std.f64.NEG_INFINITY { return "-inf" }
+    let short: str = ""
+    expr.push_float(x, !(t is .Float64), mut short)
+    if t is .Float16 { return short }
+    // Take the plain decimal apart into digits and the position of the point.
+    let b: [u8] = short
+    let digits: Vec<u8> = []
+    let negative = false
+    let point: Option<i64> = .None
+    let leading: i64 = 0
+    for c in b {
+        if c == '-' {
+            negative = true
+        } else if c == '.' {
+            point = .Some(digits.len().to_i64() + leading)
+        } else if digits.len() == 0 && c == '0' {
+            leading += 1
+        } else {
+            digits.push(c)
+        }
+    }
+    // The value is 0.DIGITS * 10^kk.
+    let kk: i64 = (point ?? digits.len().to_i64() + leading) - leading
+    while digits.len() > 0 && digits[digits.len() - 1] == '0' { let _ = try digits.pop() }
+    let n: i64 = digits.len().to_i64()
+    let out: Vec<u8> = []
+    if negative { out.push('-') }
+    if n == 0 {
+        out.push_str("0.0")
+    } else if kk >= n && kk <= 16 {
+        out.append_copy(digits)
+        for _ in 0..(kk - n).to_u64() { out.push('0') }
+        out.push_str(".0")
+    } else if kk > 0 && kk <= 16 {
+        for i in 0..digits.len() {
+            if i.to_i64() == kk { out.push('.') }
+            out.push(digits[i])
+        }
+    } else if kk > -5 && kk <= 0 {
+        out.push_str("0.")
+        for _ in 0..(-kk).to_u64() { out.push('0') }
+        out.append_copy(digits)
+    } else {
+        out.push(digits[0])
+        if n > 1 {
+            out.push('.')
+            for i in 1..digits.len() { out.push(digits[i]) }
+        }
+        out.push('e')
+        out.push_i64(kk - 1)
+    }
+    (try out.to_str()).ok() ?? short
+}

@@ -1,0 +1,179 @@
+/// A session: settings, tables and prepared statements, and the way from SQL text to rows.
+///
+/// Library use: make a `Session` and the function registry (`func.registry()`), `register_table`, then `sql`.
+/// The registry is not part of the session because it has `fn` values: Blood 0.0.21 does not count those as
+/// `Portable`, and a session has to fit in a `Mutex`.
+namespace engine
+
+/// Rows with their schema.
+pub struct QueryResult {
+    pub schema: col.Schema
+    pub batches: Vec<col.Batch>
+}
+
+/// A statement kept by `PREPARE`.
+struct Prepared { name: str, fields: Vec<col.Field>, plan: expr.LogicalPlan }
+
+/// One user's state.
+pub struct Session {
+    pub config: Config
+    pub catalog: Catalog
+    /// Relative file names start here.
+    pub base_dir: str
+    priv prepared: Vec<Prepared> = []
+}
+
+/// A session with the default settings, for a machine with `cpus` processors.
+pub fn Session.new(cpus: u64, base_dir: str) -> Session {
+    let config = Config.new(cpus)
+    let catalog = Catalog.new(config.text("catalog.default_catalog"), config.text("catalog.default_schema"))
+    Session { config, catalog, base_dir: base_dir.clone() }
+}
+
+/// No columns and no rows: what DDL and `SET` return.
+pub fn QueryResult.none() -> QueryResult { QueryResult { schema: col.Schema.new([]), batches: [] } }
+
+/// How many rows there are.
+pub fn QueryResult.rows(r: QueryResult) -> u64 {
+    let n: u64 = 0
+    for b in r.batches { n += b.len }
+    n
+}
+
+priv fn result_of(move t: exec.MemTable) -> QueryResult {
+    let exec.MemTable { schema, partitions } = move t
+    let batches: Vec<col.Batch> = []
+    for p in move partitions { batches.append_move(move p) }
+    QueryResult { schema, batches }
+}
+
+/// Make rows in memory available as a table.
+pub fn Session.register_table(mut s: Session, name: expr.TableRef, move rows: exec.MemTable) fails { expr.SqlError } {
+    let r = s.resolve(name)
+    let source = expr.TableSource { id: s.catalog.fresh_id(), schema: rows.schema.clone() }
+    s.catalog.add(Table {
+        catalog: r.catalog.clone() ?? ""
+        schema: r.schema.clone() ?? ""
+        name: r.table.clone()
+        source
+        storage: .Memory
+        rows
+    })?
+}
+
+/// The reference with the default catalog and schema filled in.
+pub fn Session.resolve(s: Session, r: expr.TableRef) -> expr.TableRef {
+    r.resolve(s.config.text("catalog.default_catalog"), s.config.text("catalog.default_schema"))
+}
+
+/// Run one statement.
+pub fn Session.sql(mut s: Session, registry: expr.Registry, text: str) -> QueryResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let plan = s.plan_sql(text)?
+    s.run_plan(registry, move plan)?
+}
+
+/// The logical plan of one statement, before any optimization.
+///
+/// This is where the parser and package `plan` go in. Until they exist every text is refused.
+priv fn Session.plan_sql(s: Session, text: str) -> expr.LogicalPlan fails { expr.SqlError } {
+    if text.trim().is_empty() { fail expr.SqlError.Plan("No SQL statements were provided in the query string") }
+    fail expr.SqlError.NotImplemented("SQL planning")
+}
+
+/// Run a logical plan of any kind.
+pub fn Session.run_plan(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    match p.node {
+        .Show(kind) => { return result_of(show(s.info_source(registry), kind)?) }
+        .Statement(_) => { return s.run_statement(registry, move p)? }
+        .Ddl(_) => { return s.run_ddl(registry, move p)? }
+        _ => {}
+    }
+    s.query(registry, move p)?
+}
+
+/// What `information_schema` and `SHOW` read.
+pub fn Session.info_source(s: view Session, registry: view expr.Registry) -> InfoSource from { s, registry } {
+    InfoSource { catalog: s.catalog, config: s.config, registry }
+}
+
+/// `SET`, `RESET`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, transactions.
+priv fn Session.run_statement(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let node = p.take_node()
+    let .Statement(st) = move node else { fail expr.SqlError.Internal("not a statement") }
+    match move st {
+        .SetVariable { name, value } => s.config.set(name, value)?
+        .ResetVariable(name) => s.config.reset(name)?
+        .Prepare { name, fields } => {
+            for q in s.prepared {
+                if q.name == name { fail expr.SqlError.Execution("Prepared statement '$name' already exists") }
+            }
+            s.prepared.push(Prepared { name, fields, plan: p.take_input(0) })
+        }
+        .Deallocate(name) => {
+            let before = s.prepared.len()
+            s.prepared.retain { q => q.name != name }
+            if s.prepared.len() == before {
+                fail expr.SqlError.Execution("Prepared statement '$name' does not exist")
+            }
+        }
+        .Execute { .. } => { fail expr.SqlError.NotImplemented("EXECUTE") }
+        .TransactionStart { .. } => { fail expr.SqlError.NotImplemented("Unsupported logical plan: Statement(TransactionStart)") }
+        .TransactionEnd { .. } => { fail expr.SqlError.NotImplemented("Unsupported logical plan: Statement(TransactionEnd)") }
+    }
+    QueryResult.none()
+}
+
+/// Plan and run a query over the session's tables.
+fn Session.query(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let config = s.config.plan_config(std.sys.Clock.wall().ns)
+    let options = s.config.phys_options()
+    let used: Vec<u64> = []
+    collect_tables(p, mut used)
+    let infos: Vec<phys.TableInfo> = []
+    let rows: Vec<exec.TableRef> = []
+    for id in used {
+        let .Some(i) = s.catalog.find_id(id) else { fail expr.SqlError.Internal("no table with id $id") }
+        let t: view Table = s.catalog.tables[i]
+        if t.storage != .Memory { fail expr.SqlError.NotImplemented("reading table ${t.name}") }
+        infos.push(memory_info(t))
+        rows.push(exec.TableRef { id, table: t.rows })
+    }
+    let tables = phys.Tables { items: infos }
+    let plan = phys.plan(p, phys.PlanContext { registry, config, options, tables })?
+    let schema = plan.schema.clone()
+    let batches = exec.collect(plan, exec.ExecContext { registry, config, options, tables: rows })?
+    QueryResult { schema, batches }
+}
+
+/// The ids of the tables that a plan scans, each once.
+priv fn collect_tables(p: expr.LogicalPlan, mut out: Vec<u64>) {
+    if p.node is .TableScan(t) && !out.contains(t.source.id) { out.push(t.source.id) }
+    for i in p.inputs { collect_tables(i, mut out) }
+}
+
+/// What the planner is told about a table in memory.
+priv fn memory_info(t: Table) -> phys.TableInfo {
+    let partitions: Vec<Vec<phys.BatchSize>> = []
+    let total: u64 = 0
+    for p in t.rows.partitions {
+        let sizes: Vec<phys.BatchSize> = []
+        for b in p {
+            sizes.push(phys.BatchSize { rows: b.len, bytes: 0 })
+            total += b.len
+        }
+        partitions.push(sizes)
+    }
+    let statistics = phys.Statistics.unknown(t.source.schema.fields.len())
+    statistics.num_rows = .Exact(total)
+    phys.TableInfo {
+        id: t.source.id
+        schema: t.source.schema.clone()
+        kind: .Memory { partitions }
+        statistics
+        constraints: t.source.constraints.clone()
+    }
+}
