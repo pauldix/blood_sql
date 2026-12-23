@@ -1,5 +1,219 @@
-/// Functions used in `FROM`: definitions.
+/// Table functions: `generate_series` and `range`, their definitions and the rows they make.
+///
+/// The planner asks `schema`, which checks the arguments. The executor makes a `Series` from the same constants
+/// and calls `next` until it has no more rows.
 namespace func
 
+const TABLE_SERIES: u32 = 0
+const TABLE_RANGE: u32 = 1
+
+const NANOS_PER_DAY: i64 = 86_400_000_000_000
+
 /// Add this family's functions.
-pub fn register_table(mut r: expr.Registry) {}
+pub fn register_table(mut r: expr.Registry) {
+    r.add_table(expr.TableFnDef { name: "generate_series", family: expr.FAMILY_TABLE, code: TABLE_SERIES, schema: series_schema })
+    r.add_table(expr.TableFnDef { name: "range", family: expr.FAMILY_TABLE, code: TABLE_RANGE, schema: range_schema })
+}
+
+/// Consecutive integers or timestamps, a piece at a time.
+pub struct Series {
+    name: str
+    data_type: col.DataType
+    /// Whether the last value may be `stop` itself.
+    inclusive: bool
+    /// A null argument: no rows.
+    empty: bool = false
+    start: i64 = 0
+    stop: i64 = 0
+    /// For integers.
+    step: i64 = 1
+    /// For timestamps in nanoseconds.
+    span: Option<Span3> = .None
+    zone: cal.Zone = cal.Zone.utc()
+    /// The next value, unless the series has ended.
+    at: Option<i64> = .None
+}
+
+fn series_schema(args: [expr.Expr]) -> Result<col.Schema, expr.SqlError> { try table_schema(TABLE_SERIES, args) }
+
+fn range_schema(args: [expr.Expr]) -> Result<col.Schema, expr.SqlError> { try table_schema(TABLE_RANGE, args) }
+
+/// One column `value`, which has no nulls.
+priv fn table_schema(code: u32, args: [expr.Expr]) -> col.Schema fails { expr.SqlError } {
+    let name: str = table_name(code)
+    let values: Vec<col.Scalar> = []
+    if args.len() == 0 || args.len() > 3 { fail expr.SqlError.Plan("$name function requires 1 to 3 arguments") }
+    for i in 0..args.len() {
+        match args[i].kind {
+            .Literal(l) => values.push(l.value.clone())
+            _ => {
+                if i == 0 { fail expr.SqlError.Plan("Arguments must be literals") }
+                let first: col.DataType = values[0].data_type.clone()
+                if first is .Null | .Int64 { fail expr.SqlError.Plan("Argument #${i + 1} must be an INTEGER or NULL, got ${args[i]}") }
+                fail expr.SqlError.Plan("${ordinal(i)} argument for $name must be ${wanted(first, i)} or NULL constant, got ${args[i]}")
+            }
+        }
+    }
+    let s: Series = Series.new(code, values)?
+    col.Schema { fields: [col.Field.new("value", s.data_type.clone(), false)] }
+}
+
+priv fn table_name(code: u32) -> str { if code == TABLE_SERIES { "generate_series" } else { "range" } }
+
+priv fn ordinal(i: u64) -> str { if i == 0 { "First" } else if i == 1 { "Second" } else { "Third" } }
+
+priv fn wanted(first: col.DataType, i: u64) -> str {
+    if i == 2 { "an INTERVAL" } else if first is .Date32 { "a DATE" } else if i == 0 || first is .Timestamp { .. } { "a TIMESTAMP" } else { "" }
+}
+
+/// The series that function `code` of this family makes from constant arguments.
+pub fn Series.new(code: u32, args: [col.Scalar]) -> Series fails { expr.SqlError } {
+    let name: str = table_name(code)
+    if args.len() == 0 || args.len() > 3 { fail expr.SqlError.Plan("$name function requires 1 to 3 arguments") }
+    let s: Series = match args[0].data_type {
+        .Null | .Int64 => int_series(name, args)?
+        .Timestamp { tz, .. } => {
+            if args.len() != 3 { fail expr.SqlError.Plan("$name function with timestamps requires exactly 3 arguments") }
+            time_series(name, args, tz.clone())?
+        }
+        .Date32 => {
+            if args.len() != 3 { fail expr.SqlError.Plan("$name function with dates requires exactly 3 arguments") }
+            time_series(name, args, .None)?
+        }
+        _ => { fail expr.SqlError.Plan("Argument #1 must be an INTEGER, TIMESTAMP, DATE or NULL, got ${args[0].data_type}") }
+    }
+    s.inclusive = code == TABLE_SERIES
+    s.restart()
+    s
+}
+
+priv fn int_series(name: str, args: [col.Scalar]) -> Series fails { expr.SqlError } {
+    let s: Series = Series { name: name.clone(), data_type: .Int64, inclusive: false }
+    let v: Vec<i64> = []
+    for i in 0..args.len() {
+        match args[i].value {
+            .Int(x) => {
+                if !(args[i].data_type is .Int64) { fail not_an_integer(i, args[i]) }
+                v.push(x)
+            }
+            .Null => { if args[i].data_type is .Null | .Int64 { s.empty = true } else { fail not_an_integer(i, args[i]) } }
+            _ => { fail not_an_integer(i, args[i]) }
+        }
+    }
+    if s.empty { return s }
+    if v.len() == 1 { s.stop = v[0] } else {
+        s.start = v[0]
+        s.stop = v[1]
+    }
+    if v.len() == 3 { s.step = v[2] }
+    if s.step == 0 { fail expr.SqlError.Plan("Step cannot be zero") }
+    s
+}
+
+priv fn not_an_integer(i: u64, v: col.Scalar) -> expr.SqlError {
+    .Plan("Argument #${i + 1} must be an INTEGER or NULL, got Literal(${expr.scalar_debug(v)}, None)")
+}
+
+/// A series from dates or timestamps to an interval. The result has the zone of the first argument.
+priv fn time_series(name: str, args: [col.Scalar], tz: Option<str>) -> Series fails { expr.SqlError } {
+    let s: Series = Series {
+        name: name.clone(), data_type: .Timestamp { unit: .Nanosecond, tz: tz.clone() }, inclusive: false, zone: parse_zone(tz)?,
+    }
+    let dates: bool = args[0].data_type is .Date32
+    for i in 0u64..2 {
+        let t: view col.DataType = args[i].data_type
+        let per_unit: i64 = match t {
+            .Null => 1
+            .Date32 => if dates { NANOS_PER_DAY } else { 0 }
+            .Timestamp { unit, .. } => if dates { 0 } else { 1_000_000_000 / unit.per_second() }
+            _ => 0
+        }
+        if per_unit == 0 {
+            fail expr.SqlError.Plan("${ordinal(i)} argument for $name must be ${wanted(args[0].data_type, i)} or NULL constant, got ${args[i].data_type}")
+        }
+        let .Int(v) = args[i].value else {
+            s.empty = true
+            continue
+        }
+        if v > std.i64.MAX / per_unit || v < std.i64.MIN / per_unit {
+            let limits: str = if dates { "" } else {
+                ": $v (${args[i].data_type}) is outside 1677-09-21T00:12:43.145224192 to 2262-04-11T23:47:16.854775807"
+            }
+            fail expr.SqlError.Plan("${ordinal(i)} argument for $name is out of range of nanosecond timestamps$limits")
+        }
+        if i == 0 { s.start = v * per_unit } else { s.stop = v * per_unit }
+    }
+    match args[2].value {
+        .MonthDayNano(x) => {
+            if s.empty { return s }
+            let below: bool = x.months < 0 || x.days < 0 || x.nanos < 0
+            let above: bool = x.months > 0 || x.days > 0 || x.nanos > 0
+            if !below && !above { fail expr.SqlError.Plan("Step interval cannot be zero") }
+            if below && above { fail expr.SqlError.Plan("Step interval cannot have mixed signs") }
+            s.span = .Some(Span3 { months: x.months.to_i64(), days: x.days.to_i64(), nanos: x.nanos })
+            s.step = if below { -1 } else { 1 }
+        }
+        .Null => { s.empty = true }
+        _ => { fail expr.SqlError.Plan("Third argument for $name must be an INTERVAL or NULL constant, got ${args[2].data_type}") }
+    }
+    s
+}
+
+/// Go back to the first value.
+pub fn Series.restart(mut s: Series) {
+    s.at = if s.empty || s.is_past(s.start) { .None } else { .Some(s.start) }
+}
+
+priv fn Series.is_past(s: Series, x: i64) -> bool {
+    if x == s.stop { return !s.inclusive }
+    if s.step > 0 { x > s.stop } else { x < s.stop }
+}
+
+/// The value after `x`. `.None` past the end, or if it does not exist.
+@inline
+priv fn Series.after(s: Series, x: i64) -> Option<i64> {
+    let next: i64 = 0
+    if s.span is .Some(d) {
+        let .Some(t) = shift_timestamp(x, d, 1, 1_000_000_000, s.zone) else { return .None }
+        next = t
+    } else {
+        if s.step > 0 && x > std.i64.MAX - s.step { return .None }
+        if s.step < 0 && x < std.i64.MIN - s.step { return .None }
+        next = x + s.step
+    }
+    if s.is_past(next) { .None } else { .Some(next) }
+}
+
+/// The next rows, at most `limit`; `.None` at the end.
+pub fn Series.next(mut s: Series, limit: u64) -> Option<col.Column> {
+    let .Some(x) = s.at else { return .None }
+    let out: Vec<i64> = []
+    if s.span is .None {
+        let n: u64 = std.num.min(limit, range_count(x, s.stop, s.step, s.inclusive))
+        out.reserve(n)
+        push_range(mut out, x, s.step, n)
+        s.at = s.after(out[n - 1])
+    } else {
+        while s.at is .Some(t) && out.len() < limit {
+            out.push(t)
+            s.at = s.after(t)
+        }
+    }
+    .Some(col.Column.new(s.data_type.clone(), .None, .I64(move out)))
+}
+
+/// The exact number of rows left, if it is known without making them.
+pub fn Series.count(s: Series) -> Option<u64> {
+    let .Some(x) = s.at else { return .Some(0) }
+    if s.span is .Some(_) { .None } else { .Some(range_count(x, s.stop, s.step, s.inclusive)) }
+}
+
+/// Whether the rows are in descending order. Known for integers only, as in DataFusion.
+pub fn Series.descending(s: Series) -> Option<bool> {
+    if s.empty || s.span is .Some(_) { .None } else { .Some(s.step < 0) }
+}
+
+/// How `EXPLAIN` shows the source.
+pub fn Series.show_source(s: Series, batch_size: u64) -> str {
+    if s.empty { "${s.name}: empty" } else { "${s.name}: start=${s.start}, end=${s.stop}, batch_size=$batch_size" }
+}
