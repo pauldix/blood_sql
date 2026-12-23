@@ -1,0 +1,139 @@
+/// Three-valued logic and the `IS ..` tests.
+namespace func
+
+/// What a unary operator does.
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Not
+    Negative
+    IsNull
+    IsNotNull
+    IsTrue
+    IsFalse
+    IsUnknown
+    IsNotTrue
+    IsNotFalse
+    IsNotUnknown
+}
+
+/// `l AND r` and `l OR r`: null only when the other side does not decide.
+fn logic(op: expr.Operator, l: Side, r: Side, n: u64) -> col.Column fails { expr.SqlError } {
+    let a: BoolSide = bool_side(l, n, op)?
+    let b: BoolSide = bool_side(r, n, op)?
+    let and: bool = op is .And
+    if a.valid.is_none() && b.valid.is_none() {
+        return bool_column(.None, if and { a.ones.and(b.ones) } else { a.ones.or(b.ones) })
+    }
+    let av: col.Bits = a.valid ?? col.Bits.filled(n, true)
+    let bv: col.Bits = b.valid ?? col.Bits.filled(n, true)
+    // The rows where one side alone decides: false for AND, true for OR.
+    let x: col.Bits = if and { av.and_not(a.ones) } else { a.ones }
+    let y: col.Bits = if and { bv.and_not(b.ones) } else { b.ones }
+    let decided: col.Bits = x.or(y)
+    let valid: col.Bits = av.and(bv).or(decided)
+    let ones: col.Bits = if and { valid.and_not(decided) } else { decided }
+    bool_column(.Some(move valid), move ones)
+}
+
+/// Booleans with `ones` set only where the value is true and not null.
+struct BoolSide { ones: col.Bits, valid: Option<col.Bits> }
+
+fn bool_side(s: Side, n: u64, op: expr.Operator) -> BoolSide fails { expr.SqlError } {
+    if is_encoded(s.c.data_type) {
+        let c: col.Column = s.c.flatten()
+        return bool_side(Side { c: c, constant: s.constant }, n, op)?
+    }
+    if s.c.data_type is .Null { return BoolSide { ones: col.Bits.filled(n, false), valid: .Some(col.Bits.filled(n, false)) } }
+    let .Bool(b) = s.c.data else {
+        fail expr.SqlError.Internal("Cannot evaluate $op with a ${s.c.data_type} operand")
+    }
+    if s.constant {
+        let ok: bool = s.c.is_valid(0)
+        return BoolSide { ones: col.Bits.filled(n, ok && b.get(0)), valid: if ok { .None } else { .Some(col.Bits.filled(n, false)) } }
+    }
+    match s.c.nulls {
+        .None => BoolSide { ones: b.clone(), valid: .None }
+        .Some(v) => BoolSide { ones: b.and(v), valid: .Some(v.clone()) }
+    }
+}
+
+/// `NOT` and the tests on a column.
+fn unary_column(op: UnaryOp, c: col.Column) -> col.Column fails { expr.SqlError } {
+    if op is .Negative { return negate_column(c)? }
+    if op is .IsNull { return bool_column(.None, c.validity().not()) }
+    if op is .IsNotNull { return bool_column(.None, c.validity()) }
+    let s: BoolSide = bool_side(Side { c: c, constant: false }, c.len, .And)?
+    let valid: col.Bits = c.validity()
+    match op {
+        .IsTrue => bool_column(.None, move s.ones)
+        .IsNotTrue => bool_column(.None, s.ones.not())
+        .IsFalse => bool_column(.None, valid.and_not(s.ones))
+        .IsNotFalse => bool_column(.None, valid.and_not(s.ones).not())
+        .IsUnknown => bool_column(.None, valid.not())
+        .IsNotUnknown => bool_column(.None, move valid)
+        _ => bool_column(.Some(move valid), s.ones.not())
+    }
+}
+
+/// `- c`. Integers wrap; everything else that does not fit fails.
+fn negate_column(c: col.Column) -> col.Column fails { expr.SqlError } {
+    let t: view col.DataType = c.data_type
+    if is_encoded(t) { return negate_column(c.flatten())? }
+    if is_signed(t) || is_float(t) {
+        let data: col.ColumnData = match c.data {
+            .I8(v) => .I8(map1(v, 0i8) { x => x.wrapping_neg() })
+            .I16(v) => .I16(map1(v, 0i16) { x => x.wrapping_neg() })
+            .I32(v) => .I32(map1(v, 0i32) { x => x.wrapping_neg() })
+            .I64(v) => .I64(map1(v, 0i64) { x => x.wrapping_neg() })
+            .F16(v) => .F16(map1(v, 0.0f32.to_f16()) { x => (-x.to_f32()).to_f16() })
+            .F32(v) => .F32(map1(v, 0.0f32) { x => -x })
+            .F64(v) => .F64(map1(v, 0.0f64) { x => -x })
+            _ => fail invalid_argument("Invalid arithmetic operation: !$t")
+        }
+        let kind: col.DataType = c.data_type.clone()
+        return col.Column.new(move kind, c.nulls.clone(), move data)
+    }
+    if t is .Null { return c.clone() }
+    if !(is_decimal(t) || t is .Duration { .. } | .Interval { .. }) {
+        fail invalid_argument("Invalid arithmetic operation: !$t")
+    }
+    let nulls: Option<col.Bits> = c.nulls.clone()
+    let data: col.ColumnData = match c.data {
+        .I32(v) => .I32(negate_checked(v, nulls, 0i32)?)
+        .I64(v) => .I64(negate_checked(v, nulls, 0i64)?)
+        .I128(v) => .I128(negate_checked(v, nulls, col.I128.ZERO)?)
+        .I256(v) => .I256(negate_checked(v, nulls, col.I256.ZERO)?)
+        .DayTime(v) => {
+            let out: Vec<col.DayTime> = Vec.filled(c.len, col.DayTime { days: 0, millis: 0 })
+            for i in 0..c.len {
+                if c.is_valid(i) { out[i] = col.DayTime { days: negate_part(v[i].days)?, millis: negate_part(v[i].millis)? } }
+            }
+            .DayTime(move out)
+        }
+        .MonthDayNano(v) => {
+            let out: Vec<col.MonthDayNano> = Vec.filled(c.len, col.MonthDayNano { months: 0, days: 0, nanos: 0 })
+            for i in 0..c.len {
+                if c.is_valid(i) {
+                    out[i] = col.MonthDayNano { months: negate_part(v[i].months)?, days: negate_part(v[i].days)?, nanos: negate_part(v[i].nanos)? }
+                }
+            }
+            .MonthDayNano(move out)
+        }
+        _ => fail invalid_argument("Invalid arithmetic operation: !$t")
+    }
+    let kind: col.DataType = c.data_type.clone()
+    col.Column.new(move kind, move nulls, move data)
+}
+
+/// `-x`, or arrow-rs's overflow error for the smallest value.
+fn negate_part<T: Dec + std.Copy>(x: T) -> T fails { expr.SqlError } {
+    let (r, over) = x.small(0).minus(x)
+    if over { fail overflow_error("Overflow happened on: - ${x.digits()}") }
+    r
+}
+
+fn negate_checked<T: Dec + std.Copy + std.Storable>(v: [T], nulls: Option<col.Bits>, zero: T) -> Vec<T> fails { expr.SqlError } {
+    let out: Vec<T> = Vec.filled(v.len(), zero.clone())
+    for i in 0..v.len() { if bit_valid(nulls, i) { out[i] = negate_part(v[i])? } }
+    out
+}

@@ -1,0 +1,111 @@
+/// Regular expressions as DataFusion has them: Rust's `regex` syntax, and its error messages.
+namespace func
+
+/// Compiled patterns, kept from one batch to the next. Give each expression and thread its own.
+pub struct OpCache {
+    priv matchers: Map<str, regex.Matcher>
+}
+
+/// Nothing compiled yet.
+pub fn OpCache.new() -> OpCache { OpCache { matchers: Map.new() } }
+
+/// How many patterns a cache keeps before it starts over.
+const MAX_CACHED_PATTERNS: u64 = 256
+
+/// Compile a pattern written for Rust's `regex` crate.
+pub fn compile_regex(pattern: str) -> regex.Matcher fails { expr.SqlError } {
+    let options = regex.CompileOptions { budget: .Runtime }
+    regex.Matcher.compile(pattern, options) catch {
+        e => fail expr.SqlError.Execution("Regular expression did not compile: ${regex_error(pattern, e)}")
+    }
+}
+
+/// The error text of Rust's `regex` crate: the pattern, a line of carets under the fault, and the reason.
+fn regex_error(pattern: str, e: regex.Refused) -> str {
+    let from: u64 = std.text.char_count(pattern[0..pattern.floor_char_boundary(e.from)])
+    let to: u64 = std.text.char_count(pattern[0..pattern.floor_char_boundary(std.num.min(e.to, pattern.len()))])
+    let s: str = "regex parse error:\n    $pattern\n    "
+    for _i in 0..from { s.push(" ") }
+    for _i in 0..std.num.max(std.num.min(to, pattern.len()), from + 1) - from { s.push("^") }
+    s.push("\nerror: ${e.why}")
+    s
+}
+
+/// `l ~ r` and its variants.
+pub fn regex_match(op: expr.Operator, l: Side, r: Side, n: u64, mut cache: OpCache) -> col.Column fails { expr.SqlError } {
+    let fold: bool = op is .RegexIMatch | .RegexNotIMatch
+    let negated: bool = op is .RegexNotMatch | .RegexNotIMatch
+    if l.c.data is .Dict(d) && r.constant && !l.constant {
+        let v: col.Column = regex_match(op, Side { c: d.values.view(), constant: false }, r, d.values.view().len, mut cache)?
+        let .Bool(b) = v.data else { fail expr.SqlError.Internal("$op gave ${v.data_type}") }
+        return bool_column(l.c.nulls.clone(), b.take(d.keys))
+    }
+    if is_encoded(l.c.data_type) {
+        let c: col.Column = l.c.flatten()
+        return regex_match(op, Side { c: c, constant: l.constant }, r, n, mut cache)?
+    }
+    if is_encoded(r.c.data_type) {
+        let c: col.Column = r.c.flatten()
+        return regex_match(op, l, Side { c: c, constant: r.constant }, n, mut cache)?
+    }
+    let nulls: Option<col.Bits> = side_nulls(l, r)
+    let bits: col.Bits = match (l.c.data, r.c.data) {
+        (.Bytes(a), .Bytes(b)) => {
+            let out: col.Bits = col.Bits.filled(n, false)
+            let at: u64 = 0
+            // Rows with the same pattern as the row before share its matcher.
+            while at < n {
+                let q: [u8] = b.row(if r.constant { 0 } else { at })
+                let end: u64 = if r.constant { n } else { at + 1 }
+                while end < n && std.bytes.eq(b.row(end), q) { end += 1 }
+                let any: bool = false
+                for i in at..end { if bit_valid(nulls, i) { any = true } }
+                if any && q.len() == 0 {
+                    for i in at..end { out.set(i, true) }
+                } else if any {
+                    let text: str = col.text_of(q)
+                    let key: str = if fold { "(?i)$text" } else { move text }
+                    let slot: u64 = cache.matcher(key)?
+                    let m: view regex.Matcher = cache.matchers.values_view()[slot]
+                    let scratch: regex.Scratch = m.scratch()
+                    for i in at..end {
+                        if bit_valid(nulls, i) && m.is_match_bytes_at_scratch(a.row(if l.constant { 0 } else { i }), 0, mut scratch) {
+                            out.set(i, true)
+                        }
+                    }
+                }
+                at = end
+            }
+            out
+        }
+        _ => fail expr.SqlError.Internal("Data type ${l.c.data_type} not supported for regex_match_dyn on string array")
+    }
+    bool_column(move nulls, if negated { bits.not() } else { bits })
+}
+
+/// The position of a pattern's matcher, compiling it if it is new.
+priv fn OpCache.matcher(mut c: OpCache, pattern: str) -> u64 fails { expr.SqlError } {
+    if c.matchers.index_of_str_opt(pattern) is .Some(i) { return i }
+    if c.matchers.len() >= MAX_CACHED_PATTERNS { c.matchers = Map.new() }
+    let m = compile_regex(pattern)?
+    c.matchers.insert(pattern.clone(), move m)
+    c.matchers.len() - 1
+}
+
+/// The regular expression that `SIMILAR TO pattern` matches with.
+pub fn similar_to_regex(pattern: str) -> str {
+    let out: str = "^(?:"
+    let in_bracket: bool = false
+    for c in pattern.chars() {
+        if c == '%' && !in_bracket { out.push("(?s:.*)") }
+        else if c == '_' && !in_bracket { out.push("(?s:.)") }
+        else {
+            if c == '[' && !in_bracket { in_bracket = true }
+            else if c == ']' && in_bracket { in_bracket = false }
+            else if c == '\\' || (!in_bracket && (c == '.' || c == '^' || c == '$')) { out.push("\\") }
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push(")$")
+    out
+}

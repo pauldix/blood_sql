@@ -1,0 +1,443 @@
+/// Date, time, timestamp, duration and interval arithmetic, with arrow-rs's rules and errors and
+/// DataFusion's exceptions: `date - date` counts days, and `time + interval` wraps at midnight.
+namespace func
+
+/// Compute `l op r` where at least one side is not a plain number.
+fn arith_time(op: expr.Operator, l: Side, r: Side, n: u64, checked: bool) -> col.Column fails { expr.SqlError } {
+    if is_encoded(l.c.data_type) {
+        let c: col.Column = l.c.flatten()
+        return arith(op, Side { c: c, constant: l.constant }, r, n, checked)?
+    }
+    if is_encoded(r.c.data_type) {
+        let c: col.Column = r.c.flatten()
+        return arith(op, l, Side { c: c, constant: r.constant }, n, checked)?
+    }
+    let lt: view col.DataType = l.c.data_type
+    let rt: view col.DataType = r.c.data_type
+    let add: bool = op is .Plus
+    let sub: bool = op is .Minus
+    match lt {
+        .Timestamp { unit, .. } => {
+            if sub && rt is .Timestamp { unit: other, .. } && other == unit { return i64_op(op, l, r, .Duration { unit }, n)? }
+            if (add || sub) && rt is .Duration { unit: other } && other == unit { return i64_op(op, l, r, l.c.data_type.clone(), n)? }
+            if (add || sub) && rt is .Interval { .. } { return timestamp_interval(l, r, n, sub)? }
+            fail invalid_argument("Invalid timestamp arithmetic operation: ${l.c.data_type} $op ${r.c.data_type}")
+        }
+        .Date32 | .Date64 => {
+            if sub && lt == rt { return date_difference(l, r, n)? }
+            if (add || sub) && rt is .Interval { .. } { return date_interval(l, r, n, sub)? }
+            fail invalid_argument("Invalid date arithmetic operation: ${l.c.data_type} $op ${r.c.data_type}")
+        }
+        .Time32 { .. } | .Time64 { .. } => {
+            if (add || sub) && rt is .Interval { .. } { return time_interval(l, r, n, sub)? }
+        }
+        .Duration { unit } => {
+            if rt is .Duration { unit: other } && other == unit {
+                if add || sub { return i64_op(op, l, r, l.c.data_type.clone(), n)? }
+                fail invalid_argument("Invalid duration arithmetic operation: ${l.c.data_type} $op ${r.c.data_type}")
+            }
+            if (add || op is .Multiply) && rt is .Date32 | .Date64 | .Timestamp { .. } { return arith_time(op, r, l, n, checked)? }
+        }
+        .Interval { unit } => {
+            if rt is .Interval { unit: other } && other == unit {
+                if add || sub { return interval_sum(l, r, n, sub)? }
+                fail invalid_interval(op, l.c.data_type, r.c.data_type)
+            }
+            if rt is .Int64 {
+                if op is .Multiply { return interval_scale(l, r, n, false)? }
+                fail invalid_interval(op, l.c.data_type, r.c.data_type)
+            }
+            if rt is .Float64 && unit is .MonthDayNano {
+                if op is .Multiply | .Divide { return interval_scale(l, r, n, op is .Divide)? }
+                fail invalid_interval(op, l.c.data_type, r.c.data_type)
+            }
+            if add && rt is .Time32 { .. } | .Time64 { .. } { return time_interval(r, l, n, false)? }
+            if (add || op is .Multiply) && rt is .Date32 | .Date64 | .Timestamp { .. } { return arith_time(op, r, l, n, checked)? }
+        }
+        .Int64 => if op is .Multiply && rt is .Interval { .. } { return interval_scale(r, l, n, false)? }
+        .Float64 => {
+            if op is .Multiply && rt is .Interval { unit } && unit is .MonthDayNano { return interval_scale(r, l, n, false)? }
+        }
+        _ => {}
+    }
+    fail invalid_arith(op, l.c.data_type, r.c.data_type)
+}
+
+/// The type of `l op r` when one side is a date, time, timestamp, duration or interval.
+pub fn time_result_type(op: expr.Operator, l: col.DataType, r: col.DataType) -> col.DataType fails { expr.SqlError } {
+    let a = col.Column.new_null(l.clone(), 0)
+    let b = col.Column.new_null(r.clone(), 0)
+    arith_time(op, Side { c: a, constant: false }, Side { c: b, constant: false }, 0, false)?.data_type.clone()
+}
+
+fn invalid_interval(op: expr.Operator, l: col.DataType, r: col.DataType) -> expr.SqlError {
+    invalid_argument("Invalid interval arithmetic operation: $l $op $r")
+}
+
+/// Checked `+` or `-` on two columns stored as `i64`.
+fn i64_op(op: expr.Operator, l: Side, r: Side, move t: col.DataType, n: u64) -> col.Column fails { expr.SqlError } {
+    let nulls: Option<col.Bits> = side_nulls(l, r)
+    match (l.c.data, r.c.data) {
+        (.I64(a), .I64(b)) => {
+            let v = arith_loop(op, a, l.constant, b, r.constant, nulls, n, 0i64, true)?
+            col.Column.new(move t, move nulls, .I64(move v))
+        }
+        _ => fail invalid_arith(op, l.c.data_type, r.c.data_type)
+    }
+}
+
+/// `date - date` in days, as `Int64`.
+fn date_difference(l: Side, r: Side, n: u64) -> col.Column fails { expr.SqlError } {
+    let nulls: Option<col.Bits> = side_nulls(l, r)
+    let bad: bool = false
+    let v: Vec<i64> = match (l.c.data, r.c.data) {
+        (.I32(a), .I32(b)) => zip2(a, l.constant, b, r.constant, n, 0i64, mut bad, { x, y => x.to_i64().wrapping_sub(y.to_i64()) }, { _x, _y => false })
+        (.I64(a), .I64(b)) => zip2(a, l.constant, b, r.constant, n, 0i64, mut bad, { x, y => x.wrapping_sub(y) / 86_400_000 }, { _x, _y => false })
+        _ => fail invalid_arith(.Minus, l.c.data_type, r.c.data_type)
+    }
+    col.Column.new(.Int64, move nulls, .I64(move v))
+}
+
+/// Months, days and the rest. The rest is in nanoseconds and may be 2^31 milliseconds, so it always fits.
+@derive(Copy)
+struct Span3 { months: i64, days: i64, nanos: i64 }
+
+/// Row `i` of an interval column of any unit.
+@inline
+fn span_at(c: col.Column, i: u64) -> Span3 {
+    match c.data {
+        .MonthDayNano(v) => Span3 { months: v[i].months.to_i64(), days: v[i].days.to_i64(), nanos: v[i].nanos }
+        .DayTime(v) => Span3 { months: 0, days: v[i].days.to_i64(), nanos: v[i].millis.to_i64() * 1_000_000 }
+        .I32(v) => Span3 { months: v[i].to_i64(), days: 0, nanos: 0 }
+        _ => Span3 { months: 0, days: 0, nanos: 0 }
+    }
+}
+
+/// Every interval of a column, as spans.
+fn spans(c: col.Column) -> Vec<Span3> { [span_at(c, i) for i in 0..c.len] }
+
+/// Rust's `{:?}` of an interval, as arrow-rs prints it in errors.
+fn span_debug(c: col.Column, i: u64) -> str {
+    match c.data {
+        .MonthDayNano(v) => "IntervalMonthDayNano { months: ${v[i].months}, days: ${v[i].days}, nanoseconds: ${v[i].nanos} }"
+        .DayTime(v) => "IntervalDayTime { days: ${v[i].days}, milliseconds: ${v[i].millis} }"
+        .I32(v) => "${v[i]} months"
+        _ => ""
+    }
+}
+
+/// `timestamp +- interval`. With a zone, months and days are added on the local calendar.
+fn timestamp_interval(l: Side, r: Side, n: u64, subtract: bool) -> col.Column fails { expr.SqlError } {
+    let .Timestamp { unit, tz } = l.c.data_type else { fail invalid_arith(.Plus, l.c.data_type, r.c.data_type) }
+    let .I64(a) = l.c.data else { fail invalid_arith(.Plus, l.c.data_type, r.c.data_type) }
+    let per_sec: i64 = units_per_second(unit)
+    let zone: cal.Zone = parse_zone(tz)?
+    let nulls: Option<col.Bits> = side_nulls(l, r)
+    let sign: i64 = if subtract { -1 } else { 1 }
+    let v: Vec<i64> = Vec.filled(n, 0)
+    if n > 0 && r.constant && !l.constant {
+        let s: Span3 = span_at(r.c, 0)
+        if s.months == 0 && (s.days == 0 || zone.fixed_offset().is_some()) && add_ticks(a, s, sign, per_sec, mut v) {
+            return col.Column.new(l.c.data_type.clone(), move nulls, .I64(move v))
+        }
+    }
+    let ss: Vec<Span3> = spans(r.c)
+    for i in 0..n {
+        if !bit_valid(nulls, i) { continue }
+        let s: Span3 = ss[if r.constant { 0 } else { i }]
+        let .Some(t) = shift_timestamp(a[if l.constant { 0 } else { i }], s, sign, per_sec, zone) else {
+            fail compute_error("Timestamp out of range")
+        }
+        v[i] = t
+    }
+    col.Column.new(l.c.data_type.clone(), move nulls, .I64(move v))
+}
+
+/// The zone of a timestamp type; UTC when it has none.
+pub fn parse_zone(tz: Option<str>) -> cal.Zone fails { expr.SqlError } {
+    match tz {
+        .None => cal.Zone.utc()
+        .Some(name) => cal.Zone.parse(name) catch { e => fail cal_error(e) }
+    }
+}
+
+/// The error that a failure of package `cal` becomes.
+pub fn cal_error(e: cal.Error) -> expr.SqlError {
+    match e {
+        .Parse { message } => .Arrow("Parser error: $message")
+        .Cast { message } => .Arrow("Cast error: $message")
+        .Invalid { message } => .Arrow("Invalid argument error: $message")
+        .Overflow { message } => .Arrow("Arithmetic overflow: $message")
+    }
+}
+
+/// Add a fixed number of units to every value. False if that might leave the range of timestamps for any
+/// row, null or not; the caller then goes row by row.
+@overflow(wrap)
+fn add_ticks(a: [i64], s: Span3, sign: i64, per_sec: i64, mut out: [i64]) -> bool {
+    let day: i64 = cal.SECS_PER_DAY * per_sec
+    let nanos: i64 = cal.floor_div(s.nanos * sign, cal.NANOS_PER_SEC / per_sec)
+    let days: i64 = s.days * sign
+    // Stay well inside chrono's range of 262143 years, and inside i64.
+    let bound: i64 = if per_sec == cal.NANOS_PER_SEC { 9_000_000_000_000_000_000 } else { 90_000_000 * day }
+    if days > 40_000_000 || days < -40_000_000 { return false }
+    if per_sec == cal.NANOS_PER_SEC && (days > 100_000 || days < -100_000) { return false }
+    let delta: i64 = days * day + nanos
+    if delta > bound / 2 || delta < -(bound / 2) { return false }
+    let low: i64 = if delta < 0 { -bound - delta } else { -bound }
+    let high: i64 = if delta > 0 { bound - delta } else { bound }
+    let n: u64 = out.len()
+    let xs: [i64] = a[0..n]
+    let ok: bool = true
+    for i in 0..n {
+        out[i] = xs[i] + delta
+        if xs[i] < low || xs[i] > high { ok = false }
+    }
+    ok
+}
+
+/// One timestamp plus `sign` times a span: months, then days, then the rest. `.None` when out of range, or
+/// when a local time in between does not exist or exists twice.
+fn shift_timestamp(v: i64, s: Span3, sign: i64, per_sec: i64, zone: cal.Zone) -> Option<i64> {
+    let .Some(t) = cal.DateTime.from_ticks(v, per_sec) else { return .None }
+    let secs: i64 = t.secs
+    if s.months != 0 {
+        let local: i64 = secs + zone.offset_at(secs).to_i64()
+        let day: i64 = cal.floor_div(local, cal.SECS_PER_DAY)
+        let .Some(d) = cal.add_months(day.to_i32(), s.months * sign) else { return .None }
+        let .Some(u) = local_to_utc(d.to_i64() * cal.SECS_PER_DAY + cal.floor_mod(local, cal.SECS_PER_DAY), zone) else { return .None }
+        secs = u
+    }
+    if s.days != 0 {
+        let local: i64 = secs + zone.offset_at(secs).to_i64() + s.days * sign * cal.SECS_PER_DAY
+        if !cal.is_valid_day(cal.floor_div(local, cal.SECS_PER_DAY)) { return .None }
+        let .Some(u) = local_to_utc(local, zone) else { return .None }
+        secs = u
+    }
+    let whole: i64 = s.nanos / cal.NANOS_PER_SEC
+    let nanos: i64 = t.nanos + (s.nanos - whole * cal.NANOS_PER_SEC) * sign
+    secs += whole * sign + cal.floor_div(nanos, cal.NANOS_PER_SEC)
+    if !cal.is_valid_day(cal.floor_div(secs, cal.SECS_PER_DAY)) { return .None }
+    cal.DateTime { secs, nanos: cal.floor_mod(nanos, cal.NANOS_PER_SEC) }.ticks(per_sec)
+}
+
+/// The UTC time of a local time that exists exactly once.
+fn local_to_utc(local: i64, zone: cal.Zone) -> Option<i64> {
+    match zone.local_offset(local) {
+        .Single(o) => .Some(local - o.to_i64())
+        _ => .None
+    }
+}
+
+/// `date +- interval`. A `Date64` loses its time of day first, as in arrow-rs.
+fn date_interval(l: Side, r: Side, n: u64, subtract: bool) -> col.Column fails { expr.SqlError } {
+    let nulls: Option<col.Bits> = side_nulls(l, r)
+    let sign: i64 = if subtract { -1 } else { 1 }
+    let ss: Vec<Span3> = spans(r.c)
+    let mark: str = if subtract { "-" } else { "+" }
+    match l.c.data {
+        .I32(a) => {
+            let v: Vec<i32> = Vec.filled(n, 0)
+            for i in 0..n {
+                if !bit_valid(nulls, i) { continue }
+                let (p, q): (u64, u64) = (if l.constant { 0 } else { i }, if r.constant { 0 } else { i })
+                let .Some(d) = shift_day(a[p].to_i64(), ss[q], sign) else {
+                    fail compute_error("Date arithmetic overflow: ${a[p]} $mark ${span_debug(r.c, q)}")
+                }
+                v[i] = d.to_i32()
+            }
+            col.Column.new(.Date32, move nulls, .I32(move v))
+        }
+        .I64(a) => {
+            let v: Vec<i64> = Vec.filled(n, 0)
+            for i in 0..n {
+                if !bit_valid(nulls, i) { continue }
+                let (p, q): (u64, u64) = (if l.constant { 0 } else { i }, if r.constant { 0 } else { i })
+                let .Some(d) = shift_day(a[p] / 86_400_000, ss[q], sign) else {
+                    fail compute_error("Date arithmetic overflow: ${a[p]} $mark ${span_debug(r.c, q)}")
+                }
+                v[i] = d * 86_400_000
+            }
+            col.Column.new(.Date64, move nulls, .I64(move v))
+        }
+        _ => fail invalid_arith(if subtract { .Minus } else { .Plus }, l.c.data_type, r.c.data_type)
+    }
+}
+
+/// A day plus `sign` times a span, whose time counts only in whole days. `.None` when out of range.
+@inline
+fn shift_day(day: i64, s: Span3, sign: i64) -> Option<i64> {
+    if !cal.is_valid_day(day) { return .None }
+    let d: i64 = day
+    if s.months != 0 {
+        let .Some(x) = cal.add_months(d.to_i32(), s.months * sign) else { return .None }
+        d = x.to_i64()
+    }
+    d += s.days * sign
+    if !cal.is_valid_day(d) { return .None }
+    d += s.nanos / (cal.SECS_PER_DAY * cal.NANOS_PER_SEC) * sign
+    if cal.is_valid_day(d) { .Some(d) } else { .None }
+}
+
+/// `time +- interval`, wrapping at midnight. Months and days of the interval do not matter.
+fn time_interval(time: Side, interval: Side, n: u64, subtract: bool) -> col.Column fails { expr.SqlError } {
+    let unit: col.TimeUnit = match time.c.data_type {
+        .Time32 { unit } => unit
+        .Time64 { unit } => unit
+        _ => .Nanosecond
+    }
+    if !(interval.c.data is .MonthDayNano(_)) {
+        fail expr.SqlError.Internal("Interval(MonthDayNano) scalar expected, got: ${interval.c.data_type}")
+    }
+    let day_nanos: i64 = cal.SECS_PER_DAY * cal.NANOS_PER_SEC
+    let per_unit: i64 = cal.NANOS_PER_SEC / units_per_second(unit)
+    let day_units: i64 = day_nanos / per_unit
+    let nulls: Option<col.Bits> = side_nulls(time, interval)
+    let ss: Vec<Span3> = spans(interval.c)
+    let deltas: Vec<i64> = [cal.floor_div(if subtract { -(s.nanos % day_nanos) } else { s.nanos % day_nanos }, per_unit) for s in ss]
+    let bad: bool = false
+    let data: col.ColumnData = match time.c.data {
+        .I32(a) => .I32(zip2(a, time.constant, deltas, interval.constant, n, 0i32, mut bad, { x, d => cal.floor_mod(x.to_i64() + d, day_units).to_i32() }, { _x, _d => false }))
+        .I64(a) => .I64(zip2(a, time.constant, deltas, interval.constant, n, 0i64, mut bad, { x, d => cal.floor_mod(x + d, day_units) }, { _x, _d => false }))
+        _ => fail expr.SqlError.Internal("time operand expected, got: ${time.c.data_type}")
+    }
+    col.Column.new(time.c.data_type.clone(), move nulls, move data)
+}
+
+/// `a + b` or `a - b` with arrow-rs's overflow error.
+fn part_sum(a: i64, b: i64, subtract: bool, narrow: bool) -> i64 fails { expr.SqlError } {
+    let over: bool = if subtract { a.sub_over(b) } else { a.add_over(b) }
+    let r: i64 = if subtract { a.wrapping_sub(b) } else { a.wrapping_add(b) }
+    if over || (narrow && r != r.to_i32().to_i64()) {
+        let mark: str = if subtract { "-" } else { "+" }
+        fail overflow_error("Overflow happened on: $a $mark $b")
+    }
+    r
+}
+
+/// `interval +- interval` of the same unit, part by part.
+fn interval_sum(l: Side, r: Side, n: u64, subtract: bool) -> col.Column fails { expr.SqlError } {
+    let nulls: Option<col.Bits> = side_nulls(l, r)
+    let data: col.ColumnData = match (l.c.data, r.c.data) {
+        (.I32(a), .I32(b)) => .I32(arith_loop(if subtract { .Minus } else { .Plus }, a, l.constant, b, r.constant, nulls, n, 0i32, true)?)
+        (.DayTime(a), .DayTime(b)) => {
+            let v: Vec<col.DayTime> = Vec.filled(n, col.DayTime { days: 0, millis: 0 })
+            for i in 0..n {
+                if !bit_valid(nulls, i) { continue }
+                let (x, y): (col.DayTime, col.DayTime) = (a[if l.constant { 0 } else { i }], b[if r.constant { 0 } else { i }])
+                v[i] = col.DayTime {
+                    days: part_sum(x.days.to_i64(), y.days.to_i64(), subtract, true)?.to_i32()
+                    millis: part_sum(x.millis.to_i64(), y.millis.to_i64(), subtract, true)?.to_i32()
+                }
+            }
+            .DayTime(move v)
+        }
+        (.MonthDayNano(a), .MonthDayNano(b)) => {
+            let v: Vec<col.MonthDayNano> = Vec.filled(n, col.MonthDayNano { months: 0, days: 0, nanos: 0 })
+            for i in 0..n {
+                if !bit_valid(nulls, i) { continue }
+                let (x, y): (col.MonthDayNano, col.MonthDayNano) = (a[if l.constant { 0 } else { i }], b[if r.constant { 0 } else { i }])
+                v[i] = col.MonthDayNano {
+                    months: part_sum(x.months.to_i64(), y.months.to_i64(), subtract, true)?.to_i32()
+                    days: part_sum(x.days.to_i64(), y.days.to_i64(), subtract, true)?.to_i32()
+                    nanos: part_sum(x.nanos, y.nanos, subtract, false)?
+                }
+            }
+            .MonthDayNano(move v)
+        }
+        _ => fail invalid_interval(if subtract { .Minus } else { .Plus }, l.c.data_type, r.c.data_type)
+    }
+    col.Column.new(l.c.data_type.clone(), move nulls, move data)
+}
+
+/// `a * b` with arrow-rs's overflow error; `narrow` for a 32-bit result.
+fn part_product(a: i64, b: i64, narrow: bool) -> i64 fails { expr.SqlError } {
+    let r: i64 = a.wrapping_mul(b)
+    if a.mul_over(b) || (narrow && r != r.to_i32().to_i64()) { fail overflow_error("Overflow happened on: $a * $b") }
+    r
+}
+
+fn scale_whole(x: col.MonthDayNano, k: i64) -> col.MonthDayNano fails { expr.SqlError } {
+    col.MonthDayNano {
+        months: part_product(x.months.to_i64(), k, true)?.to_i32()
+        days: part_product(x.days.to_i64(), k, true)?.to_i32()
+        nanos: part_product(x.nanos, k, false)?
+    }
+}
+
+/// `interval * number`, or `interval / number` for a `Float64` divisor.
+fn interval_scale(l: Side, r: Side, n: u64, divide: bool) -> col.Column fails { expr.SqlError } {
+    let nulls: Option<col.Bits> = side_nulls(l, r)
+    let data: col.ColumnData = match (l.c.data, r.c.data) {
+        (.I32(a), .I64(k)) => {
+            let v: Vec<i32> = Vec.filled(n, 0)
+            for i in 0..n {
+                if bit_valid(nulls, i) { v[i] = part_product(a[if l.constant { 0 } else { i }].to_i64(), k[if r.constant { 0 } else { i }], true)?.to_i32() }
+            }
+            .I32(move v)
+        }
+        (.DayTime(a), .I64(k)) => {
+            let v: Vec<col.DayTime> = Vec.filled(n, col.DayTime { days: 0, millis: 0 })
+            for i in 0..n {
+                if !bit_valid(nulls, i) { continue }
+                let (x, f): (col.DayTime, i64) = (a[if l.constant { 0 } else { i }], k[if r.constant { 0 } else { i }])
+                v[i] = col.DayTime { days: part_product(x.days.to_i64(), f, true)?.to_i32(), millis: part_product(x.millis.to_i64(), f, true)?.to_i32() }
+            }
+            .DayTime(move v)
+        }
+        (.MonthDayNano(a), .I64(k)) => {
+            let v: Vec<col.MonthDayNano> = Vec.filled(n, col.MonthDayNano { months: 0, days: 0, nanos: 0 })
+            for i in 0..n {
+                if bit_valid(nulls, i) { v[i] = scale_whole(a[if l.constant { 0 } else { i }], k[if r.constant { 0 } else { i }])? }
+            }
+            .MonthDayNano(move v)
+        }
+        (.MonthDayNano(a), .F64(k)) => {
+            let v: Vec<col.MonthDayNano> = Vec.filled(n, col.MonthDayNano { months: 0, days: 0, nanos: 0 })
+            for i in 0..n {
+                if !bit_valid(nulls, i) { continue }
+                let f: f64 = k[if r.constant { 0 } else { i }]
+                if divide && f == 0.0 { fail zero_division() }
+                v[i] = scale_interval(a[if l.constant { 0 } else { i }], if divide { 1.0 / f } else { f })?
+            }
+            .MonthDayNano(move v)
+        }
+        _ => fail invalid_interval(if divide { .Divide } else { .Multiply }, l.c.data_type, r.c.data_type)
+    }
+    col.Column.new(l.c.data_type.clone(), move nulls, move data)
+}
+
+const I32_LOW: f64 = -2147483648.0
+const I32_HIGH: f64 = 2147483647.0
+
+/// `value` rounded to nanoseconds, for a value in seconds.
+fn round_seconds(value: f64) -> f64 { std.f64.round_ties_even(value * 1e9) / 1e9 }
+
+/// PostgreSQL's interval multiplication: a fraction of a month becomes days, a fraction of a day time.
+fn scale_interval(x: col.MonthDayNano, factor: f64) -> col.MonthDayNano fails { expr.SqlError } {
+    if factor == std.f64.trunc(factor) && factor >= -9.2233720368547758e18 && factor < 9.2233720368547758e18 {
+        return scale_whole(x, factor.to_i64())?
+    }
+    let months: f64 = x.months.to_f64() * factor
+    if !std.f64.is_finite(months) || months < I32_LOW || months > I32_HIGH { fail overflow_error("Overflow in interval months") }
+    let days: f64 = x.days.to_f64() * factor
+    if !std.f64.is_finite(days) || days < I32_LOW || days > I32_HIGH { fail overflow_error("Overflow in interval days") }
+    let whole_days: i64 = days.to_i64()
+    let month_rest: f64 = round_seconds(std.f64.fract(months) * 30.0)
+    let month_rest_days: i64 = month_rest.to_i64()
+    let secs: f64 = round_seconds((days - whole_days.to_f64() + month_rest - month_rest_days.to_f64()) * 86400.0)
+    if std.f64.abs(secs) >= 86400.0 {
+        let more: i64 = (secs / 86400.0).to_i64()
+        whole_days += more
+        secs -= more.to_f64() * 86400.0
+    }
+    whole_days += month_rest_days
+    if whole_days != whole_days.to_i32().to_i64() { fail overflow_error("Overflow in interval days") }
+    let nanos: f64 = std.f64.round_ties_even(x.nanos.to_f64() * factor + secs * 1e9)
+    if !(nanos >= -9.2233720368547758e18 && nanos < 9.2233720368547758e18) {
+        let text: str = ""
+        expr.push_float(nanos, false, mut text)
+        fail overflow_error("Overflow in interval nanoseconds: $text")
+    }
+    col.MonthDayNano { months: months.to_i32(), days: whole_days.to_i32(), nanos: nanos.to_i64() }
+}

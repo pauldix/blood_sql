@@ -1,0 +1,327 @@
+/// `LIKE` and `ILIKE`, compiled once per pattern.
+///
+/// `%` is any text, `_` one character, and `\` makes the next character literal. `ILIKE` folds the case of
+/// both sides and then works like `LIKE`: folding maps one character to one, so `_` still means the same.
+namespace func
+
+/// Stands for `_` in a segment.
+const ANY_CHAR: u32 = 0xffff_ffff
+
+/// The text between two `%`.
+struct LikeSegment {
+    /// The characters, with `ANY_CHAR` for `_`.
+    chars: Vec<u32>
+    /// The same as UTF-8, when there is no `_`.
+    bytes: Vec<u8>
+    has_any: bool
+}
+
+@derive(Copy, Eq)
+enum LikeShape { Equal, Prefix, Suffix, Contains, General }
+
+/// A compiled pattern.
+pub struct LikePattern {
+    priv fold: bool
+    priv shape: LikeShape
+    /// At least one. Text must match them in order; the first is at the start unless `open_start`.
+    priv segments: Vec<LikeSegment>
+    priv open_start: bool
+    priv open_end: bool
+}
+
+/// Compile a pattern. `fold` ignores case.
+pub fn LikePattern.compile(pattern: str, fold: bool) -> LikePattern {
+    let segments: Vec<LikeSegment> = []
+    let open_start: bool = false
+    let open_end: bool = false
+    let cur: LikeSegment = LikeSegment { chars: [], bytes: [], has_any: false }
+    let escaped: bool = false
+    let any_yet: bool = false
+    for c0 in pattern.chars() {
+        let c: std.text.Char = if fold { std.text.fold_char(c0) } else { c0 }
+        if escaped {
+            cur.push_char(c)
+            escaped = false
+            open_end = false
+        } else if c == '\\' {
+            escaped = true
+        } else if c == '%' {
+            if !any_yet { open_start = true }
+            if cur.chars.len() > 0 {
+                segments.push(move cur)
+                cur = LikeSegment { chars: [], bytes: [], has_any: false }
+            }
+            open_end = true
+        } else if c == '_' {
+            cur.chars.push(ANY_CHAR)
+            cur.has_any = true
+            open_end = false
+        } else {
+            cur.push_char(c)
+            open_end = false
+        }
+        any_yet = true
+    }
+    if escaped {
+        cur.push_char('\\')
+        open_end = false
+    }
+    if cur.chars.len() > 0 || segments.len() == 0 { segments.push(move cur) }
+    let shape: LikeShape = if segments.len() != 1 || segments[0].has_any { .General }
+        else if open_start && open_end { .Contains }
+        else if open_start { .Suffix }
+        else if open_end { .Prefix }
+        else { .Equal }
+    LikePattern { fold, shape, segments: move segments, open_start, open_end }
+}
+
+priv fn LikeSegment.push_char(mut s: LikeSegment, c: std.text.Char) {
+    let code: u32 = c
+    s.chars.push(code)
+    let t: str = std.text.from_scalar(code)
+    for i in 0..t.len() { s.bytes.push(t.byte(i)) }
+}
+
+/// Whether each row matches. Bits of null rows are unspecified.
+pub fn LikePattern.matches(p: LikePattern, data: col.BytesData, n: u64) -> col.Bits {
+    if p.fold {
+        let folded: col.BytesData = fold_bytes(data, n)
+        return p.matches_exactly(folded, n)
+    }
+    p.matches_exactly(data, n)
+}
+
+priv fn LikePattern.matches_exactly(p: LikePattern, data: col.BytesData, n: u64) -> col.Bits {
+    let offsets: [u64] = data.offsets
+    let bytes: [u8] = data.bytes
+    let needle: [u8] = p.segments[0].bytes
+    let len: u64 = needle.len()
+    match p.shape {
+        .Equal => rows_equal(data, needle, n)
+        .Prefix => {
+            if len == 0 { return col.Bits.filled(n, true) }
+            let first: u8 = needle[0]
+            col.pack(n) { i =>
+                let from: u64 = offsets[i]
+                offsets[i + 1] - from >= len && bytes[from] == first && std.bytes.eq(bytes[from..from + len], needle)
+            }
+        }
+        .Suffix => {
+            if len == 0 { return col.Bits.filled(n, true) }
+            let last: u8 = needle[len - 1]
+            col.pack(n) { i =>
+                let to: u64 = offsets[i + 1]
+                to - offsets[i] >= len && bytes[to - 1] == last && std.bytes.eq(bytes[to - len..to], needle)
+            }
+        }
+        .Contains => rows_containing(data, needle, n)
+        .General => {
+            // A row must contain the longest plain segment: find those rows first, and look at them only.
+            let best: u64 = 0
+            for k in 0..p.segments.len() {
+                if !p.segments[k].has_any && (p.segments[best].has_any || p.segments[k].bytes.len() > p.segments[best].bytes.len()) { best = k }
+            }
+            if p.segments[best].has_any || p.segments[best].bytes.len() == 0 {
+                return col.pack(n) { i => p.matches_text(bytes[offsets[i]..offsets[i + 1]]) }
+            }
+            let may: col.Bits = rows_containing(data, p.segments[best].bytes, n)
+            col.pack(n) { i => may.get(i) && p.matches_text(bytes[offsets[i]..offsets[i + 1]]) }
+        }
+    }
+}
+
+/// Whether each row contains `needle`. Searches the text of all rows as one, which is much faster than row
+/// by row, and drops matches that cross a boundary.
+pub fn rows_containing(data: col.BytesData, needle: [u8], n: u64) -> col.Bits {
+    if needle.len() == 0 { return col.Bits.filled(n, true) }
+    let out: col.Bits = col.Bits.filled(n, false)
+    if n == 0 { return out }
+    let offsets: [u64] = data.offsets
+    let bytes: [u8] = data.bytes
+    let end: u64 = offsets[n]
+    let at: u64 = offsets[0]
+    let row: u64 = 0
+    while at < end {
+        let hit: u64 = std.bytes.find(bytes, at, end, needle)
+        if hit == end { break }
+        while offsets[row + 1] <= hit { row += 1 }
+        if hit + needle.len() <= offsets[row + 1] {
+            out.set(row, true)
+            at = offsets[row + 1]
+        } else {
+            at = hit + 1
+        }
+    }
+    out
+}
+
+/// Fold the case of every row.
+priv fn fold_bytes(data: col.BytesData, n: u64) -> col.BytesData {
+    let from: u64 = data.offsets[0]
+    let to: u64 = data.offsets[n]
+    let src: [u8] = data.bytes[from..to]
+    if std.bytes.is_ascii(src) {
+        let bytes: Vec<u8> = map1(src, 0u8) { c => std.text.ascii_lower(c) }
+        if from == 0 { return col.BytesData { offsets: data.offsets.clone(), bytes: move bytes } }
+        let offsets: Vec<u64> = map1(data.offsets, 0u64) { o => o - from }
+        return col.BytesData { offsets: move offsets, bytes: move bytes }
+    }
+    let offsets: Vec<u64> = Vec.with_capacity(n + 1)
+    offsets.push(0)
+    let bytes = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0..n {
+        let row: [u8] = data.row(i)
+        let k: u64 = 0
+        while k < row.len() {
+            let (c, len) = char_at(row, k)
+            bytes.push_str(std.text.from_scalar(std.text.fold_char(c)))
+            k += len
+        }
+        offsets.push(bytes.len())
+    }
+    col.BytesData { offsets: move offsets, bytes: std.bytes.Bytes.into_vec(move bytes) }
+}
+
+/// The character at `at` in valid UTF-8, and its length in bytes.
+@inline
+pub fn char_at(b: [u8], at: u64) -> (std.text.Char, u64) {
+    let c: u32 = b[at].to_u32()
+    if c < 0x80 { return (std.text.Char(c), 1) }
+    if c < 0xe0 { return (std.text.Char((c & 0x1f) << 6 | (b[at + 1].to_u32() & 0x3f)), 2) }
+    if c < 0xf0 {
+        return (std.text.Char((c & 0x0f) << 12 | (b[at + 1].to_u32() & 0x3f) << 6 | (b[at + 2].to_u32() & 0x3f)), 3)
+    }
+    (std.text.Char((c & 0x07) << 18 | (b[at + 1].to_u32() & 0x3f) << 12 | (b[at + 2].to_u32() & 0x3f) << 6 | (b[at + 3].to_u32() & 0x3f)), 4)
+}
+
+/// The end of `s` when it matches at `at`.
+priv fn LikeSegment.match_at(s: LikeSegment, t: [u8], at: u64) -> Option<u64> {
+    if !s.has_any {
+        let end: u64 = at + s.bytes.len()
+        return if end <= t.len() && std.bytes.eq(t[at..end], s.bytes) { .Some(end) } else { .None }
+    }
+    let i: u64 = at
+    for c in s.chars {
+        if i >= t.len() { return .None }
+        let (x, len) = char_at(t, i)
+        if c != ANY_CHAR && c != x { return .None }
+        i += len
+    }
+    .Some(i)
+}
+
+/// Where the last `count` characters of `t` begin, not before `from`.
+priv fn chars_from_end(t: [u8], from: u64, count: u64) -> Option<u64> {
+    let i: u64 = t.len()
+    for _k in 0..count {
+        if i <= from { return .None }
+        i -= 1
+        while i > from && t[i] & 0xc0 == 0x80 { i -= 1 }
+    }
+    .Some(i)
+}
+
+priv fn LikePattern.matches_text(p: LikePattern, t: [u8]) -> bool {
+    let at: u64 = 0
+    let first: u64 = 0
+    let last: u64 = p.segments.len()
+    if !p.open_start {
+        let .Some(end) = p.segments[0].match_at(t, 0) else { return false }
+        if last == 1 { return p.open_end || end == t.len() }
+        at = end
+        first = 1
+    }
+    if !p.open_end {
+        last -= 1
+        let s: view LikeSegment = p.segments[last]
+        let .Some(start) = chars_from_end(t, at, s.chars.len()) else { return false }
+        if s.match_at(t, start) != .Some(t.len()) { return false }
+        // The middle segments must fit before it.
+        return p.match_middle(t[0..start], at, first, last)
+    }
+    p.match_middle(t, at, first, last)
+}
+
+/// Whether segments `first..last` occur in order from `at`, taking each at its first place.
+priv fn LikePattern.match_middle(p: LikePattern, t: [u8], from: u64, first: u64, last: u64) -> bool {
+    let at: u64 = from
+    for k in first..last {
+        let s: view LikeSegment = p.segments[k]
+        if !s.has_any {
+            let hit: u64 = std.bytes.find(t, at, t.len(), s.bytes)
+            if hit + s.bytes.len() > t.len() || (hit == t.len() && s.bytes.len() > 0) { return false }
+            at = hit + s.bytes.len()
+            continue
+        }
+        loop {
+            if s.match_at(t, at) is .Some(end) {
+                at = end
+                break
+            }
+            if at >= t.len() { return false }
+            at += char_at(t, at).1
+        }
+    }
+    true
+}
+
+/// `l LIKE r` and its variants. A constant pattern is compiled once; a pattern per row is compiled again
+/// only when it changes.
+pub fn like(op: expr.Operator, l: Side, r: Side, n: u64) -> col.Column fails { expr.SqlError } {
+    let fold: bool = op is .ILikeMatch | .NotILikeMatch
+    let negated: bool = op is .NotLikeMatch | .NotILikeMatch
+    if l.c.data is .Dict(d) && r.constant {
+        // Match the distinct values, then look the rows up.
+        let v: col.Column = like(op, Side { c: d.values.view(), constant: false }, r, d.values.view().len)?
+        let .Bool(b) = v.data else { fail expr.SqlError.Internal("LIKE gave ${v.data_type}") }
+        let bits: col.Bits = b.take(d.keys)
+        return bool_column(l.c.nulls.clone(), if l.constant { col.Bits.filled(n, bits.get(0)) } else { move bits })
+    }
+    if is_encoded(l.c.data_type) {
+        let c: col.Column = l.c.flatten()
+        return like(op, Side { c: c, constant: l.constant }, r, n)?
+    }
+    if is_encoded(r.c.data_type) {
+        let c: col.Column = r.c.flatten()
+        return like(op, l, Side { c: c, constant: r.constant }, n)?
+    }
+    let nulls: Option<col.Bits> = side_nulls(l, r)
+    match (l.c.data, r.c.data) {
+        (.Bytes(a), .Bytes(b)) => {
+            let bits: col.Bits = if r.constant && !l.constant {
+                LikePattern.compile(col.text_of(b.row(0)), fold).matches(a, n)
+            } else {
+                let p: LikePattern = LikePattern.compile("", fold)
+                let last: Vec<u8> = []
+                let out: col.Bits = col.Bits.filled(n, false)
+                for i in 0..n {
+                    let q: [u8] = b.row(if r.constant { 0 } else { i })
+                    if !std.bytes.eq(q, last) {
+                        last = q.to_vec()
+                        p = LikePattern.compile(col.text_of(q), fold)
+                    }
+                    let one: col.BytesData = one_row(a.row(if l.constant { 0 } else { i }))
+                    out.set(i, p.matches(one, 1).get(0))
+                }
+                out
+            }
+            bool_column(move nulls, if negated { bits.not() } else { bits })
+        }
+        _ => fail invalid_argument("Invalid string operation: ${l.c.data_type} ${like_name(op)} ${r.c.data_type}")
+    }
+}
+
+fn like_name(op: expr.Operator) -> str {
+    match op {
+        .LikeMatch => "LIKE"
+        .ILikeMatch => "ILIKE"
+        .NotLikeMatch => "NLIKE"
+        _ => "NILIKE"
+    }
+}
+
+/// One row of text or bytes.
+pub fn one_row(b: [u8]) -> col.BytesData {
+    let offsets: Vec<u64> = [0, b.len()]
+    col.BytesData { offsets: move offsets, bytes: b.to_vec() }
+}

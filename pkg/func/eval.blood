@@ -1,0 +1,123 @@
+/// Entry points for evaluating operators over a batch.
+///
+/// Operands are `col.Arg`: a borrowed column of `rows` rows, or a constant. They have the types that the
+/// planner's coercion gave them. If every operand is constant, so is the result.
+namespace func
+
+/// Evaluate `l op r` for every binary operator of expressions. Integer `+ - *` wrap unless
+/// `fail_on_overflow`. `AND` and `OR` see both sides here; whether to skip the right side is up to the caller.
+/// `cache` keeps compiled regular expressions between batches.
+pub fn eval_binary(op: expr.Operator, l: col.Arg, r: col.Arg, rows: u64, fail_on_overflow: bool, mut cache: OpCache) -> col.Datum fails { expr.SqlError } {
+    if comparison(op) is .Some(c) {
+        let both: bool = l is .Scalar(_) && r is .Scalar(_)
+        let out = col.compare(c, l, r, if both { 1 } else { rows }) catch { e => fail expr.SqlError.from_col(e) }
+        return if both { .Scalar(out.scalar(0)) } else { .Column(move out) }
+    }
+    match (l, r) {
+        (.Column(a), .Column(b)) =>
+            .Column(binary_sides(op, Side { c: a, constant: false }, Side { c: b, constant: false }, rows, fail_on_overflow, mut cache)?)
+        (.Column(a), .Scalar(s)) => column_and_constant(op, a, s, false, rows, fail_on_overflow, mut cache)?
+        (.Scalar(s), .Column(b)) => column_and_constant(op, b, s, true, rows, fail_on_overflow, mut cache)?
+        (.Scalar(s), .Scalar(t)) => .Scalar(two_constants(op, s, t, fail_on_overflow, mut cache)?)
+    }
+}
+
+fn two_constants(op: expr.Operator, s: col.Scalar, t: col.Scalar, checked: bool, mut cache: OpCache) -> col.Scalar fails { expr.SqlError } {
+    if (s.is_null() || t.is_null()) && op.returns_null_on_null() { return null_result(op, s.data_type, t.data_type)? }
+    let a: col.Column = scalar_column(s)?
+    let b: col.Column = scalar_column(t)?
+    let c = binary_sides(op, Side { c: a, constant: false }, Side { c: b, constant: false }, 1, checked, mut cache)?
+    c.scalar(0)
+}
+
+/// `c op s`, or `s op c` when `flipped`.
+fn column_and_constant(op: expr.Operator, c: col.Column, s: col.Scalar, flipped: bool, rows: u64, checked: bool, mut cache: OpCache) -> col.Datum fails { expr.SqlError } {
+    if op.is_logic() && !s.is_null() {
+        let .Bool(b) = s.value else { fail expr.SqlError.Internal("Cannot evaluate $op with a ${s.data_type} operand") }
+        // The constant decides alone, or leaves the column as it is.
+        if b == (op is .Or) { return .Scalar(s.clone()) }
+        if c.data_type is .Boolean { return .Column(c.clone()) }
+    }
+    if s.is_null() && op.returns_null_on_null() {
+        return .Scalar(if flipped { null_result(op, s.data_type, c.data_type)? } else { null_result(op, c.data_type, s.data_type)? })
+    }
+    let one: col.Column = scalar_column(s)?
+    let x: Side = Side { c: c, constant: false }
+    let k: Side = Side { c: one, constant: true }
+    .Column(if flipped { binary_sides(op, k, x, rows, checked, mut cache)? } else { binary_sides(op, x, k, rows, checked, mut cache)? })
+}
+
+/// The null that an operator gives for a null constant.
+fn null_result(op: expr.Operator, l: col.DataType, r: col.DataType) -> col.Scalar fails { expr.SqlError } {
+    let t: col.DataType = binary_result_type(op, l, r)?
+    col.Scalar { data_type: move t, value: .Null }
+}
+
+fn binary_sides(op: expr.Operator, l: Side, r: Side, n: u64, checked: bool, mut cache: OpCache) -> col.Column fails { expr.SqlError } {
+    match op {
+        .Plus | .Minus | .Multiply | .Divide | .Modulo => arith(op, l, r, n, checked)?
+        .And | .Or => logic(op, l, r, n)?
+        .LikeMatch | .ILikeMatch | .NotLikeMatch | .NotILikeMatch => like(op, l, r, n)?
+        .RegexMatch | .RegexIMatch | .RegexNotMatch | .RegexNotIMatch => regex_match(op, l, r, n, mut cache)?
+        .BitwiseAnd | .BitwiseOr | .BitwiseXor | .BitwiseShiftLeft | .BitwiseShiftRight => bitwise(op, l, r, n)?
+        .StringConcat => concat_op(l, r, n)?
+        _ => fail expr.SqlError.NotImplemented("Binary operator '${operator_debug(op)}' is not supported in the physical expr")
+    }
+}
+
+/// Rust's `{:?}` of the operators that have no kernel.
+fn operator_debug(op: expr.Operator) -> str {
+    match op {
+        .AtArrow => "AtArrow"
+        .ArrowAt => "ArrowAt"
+        .Arrow => "Arrow"
+        .LongArrow => "LongArrow"
+        .HashArrow => "HashArrow"
+        .HashLongArrow => "HashLongArrow"
+        .AtAt => "AtAt"
+        .IntegerDivide => "IntegerDivide"
+        .HashMinus => "HashMinus"
+        .AtQuestion => "AtQuestion"
+        .Question => "Question"
+        .QuestionAnd => "QuestionAnd"
+        .QuestionPipe => "QuestionPipe"
+        .Colon => "Colon"
+        .Overlap => "Overlap"
+        _ => op.sql()
+    }
+}
+
+/// Evaluate `NOT x`, `- x` and the `IS ..` tests. The tests are never null.
+pub fn eval_unary(op: UnaryOp, x: col.Arg) -> col.Datum fails { expr.SqlError } {
+    match x {
+        .Column(c) => .Column(unary_column(op, c)?)
+        .Scalar(s) => {
+            let c: col.Column = scalar_column(s)?
+            if op is .Negative && is_signed(s.data_type) && !(s.value is .Null) {
+                // Negating a constant is checked, unlike for a column.
+                let nulls: Option<col.Bits> = .None
+                match c.data {
+                    .I8(v) => { let _ = negate_part(v[0].to_i64() << 56)? }
+                    .I16(v) => { let _ = negate_part(v[0].to_i64() << 48)? }
+                    .I32(v) => { let _ = negate_checked(v, nulls, 0i32)? }
+                    .I64(v) => { let _ = negate_checked(v, nulls, 0i64)? }
+                    _ => {}
+                }
+            }
+            .Scalar(unary_column(op, c)?.scalar(0))
+        }
+    }
+}
+
+/// The type of `l op r` for operand types that the kernels accept.
+pub fn binary_result_type(op: expr.Operator, l: col.DataType, r: col.DataType) -> col.DataType fails { expr.SqlError } {
+    if op.is_comparison() || op.is_logic() { return .Boolean }
+    if op is .LikeMatch | .ILikeMatch | .NotLikeMatch | .NotILikeMatch { return .Boolean }
+    if op is .RegexMatch | .RegexIMatch | .RegexNotMatch | .RegexNotIMatch { return .Boolean }
+    if !op.is_numerical() { return l.clone() }
+    if is_decimal(l) && is_decimal(r) { return decimal_result_type(op, l, r)? }
+    if l == r && (is_plain_number(l)) { return l.clone() }
+    if l is .Null { return r.clone() }
+    if r is .Null { return l.clone() }
+    time_result_type(op, l, r)?
+}

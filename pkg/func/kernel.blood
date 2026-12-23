@@ -1,0 +1,102 @@
+/// The loops that the operator kernels share, and how they see their operands.
+///
+/// A kernel gets both operands as columns. A constant is a column of one row, marked by a flag, so a kernel
+/// needs three loops: both columns, or either one constant. `zip2` writes them; the function it is given is
+/// inlined into each loop, and the loop autovectorizes because it writes to a slice sized up front.
+namespace func
+
+/// A borrowed operand: a column of `n` rows, or a constant in a column of one row.
+@derive(Copy)
+pub struct Side { pub c: view col.Column, pub constant: bool }
+
+/// How many rows a constant is spread over: see `zip2`.
+const SPREAD: u64 = 512
+
+/// `f(a, b)` for each of `n` rows. Sets `any_bad` if `bad(a, b)` holds for a row, null or not: kernels that
+/// can fail then look for the row to blame with `first2`. Pass `{ _, _ => false }` when nothing can fail.
+///
+/// Blood inlines a closure at one place only, so there is one loop for all shapes: a constant is repeated
+/// in a small buffer that every block of rows reads again.
+@inline(always)
+pub fn zip2<A: std.Copy + std.Storable, B: std.Copy + std.Storable, R: std.Copy + std.Storable>(
+    a: [A], a_const: bool, b: [B], b_const: bool, n: u64, zero: R, mut any_bad: bool, f: (A, B) -> R, bad: (A, B) -> bool
+) -> Vec<R> {
+    let v: Vec<R> = Vec.filled(n, zero.clone())
+    if n == 0 { return v }
+    let ka: Vec<A> = if a_const { Vec.filled(std.num.min(n, SPREAD), a[0].clone()) } else { [] }
+    let kb: Vec<B> = if b_const { Vec.filled(std.num.min(n, SPREAD), b[0].clone()) } else { [] }
+    let block: u64 = if a_const || b_const { SPREAD } else { n }
+    let lo: u64 = 0
+    let any: bool = false
+    while lo < n {
+        let len: u64 = std.num.min(block, n - lo)
+        let out: [R] = v.slice_mut(lo, lo + len)
+        let xs: [A] = if a_const { ka[0..len] } else { a[lo..lo + len] }
+        let ys: [B] = if b_const { kb[0..len] } else { b[lo..lo + len] }
+        for i in 0..len {
+            out[i] = f(xs[i], ys[i])
+            if bad(xs[i], ys[i]) { any = true }
+        }
+        lo += len
+    }
+    if any { any_bad = true }
+    v
+}
+
+/// The first valid row for which `f(a, b)` holds, as positions in `a` and `b`.
+@inline(always)
+pub fn first2<A: std.Copy + std.Storable, B: std.Copy + std.Storable>(
+    a: [A], a_const: bool, b: [B], b_const: bool, nulls: Option<col.Bits>, n: u64, f: (A, B) -> bool
+) -> Option<(u64, u64)> {
+    for i in 0..n {
+        let (p, q): (u64, u64) = (if a_const { 0 } else { i }, if b_const { 0 } else { i })
+        if f(a[p], b[q]) && bit_valid(nulls, i) { return .Some((p, q)) }
+    }
+    .None
+}
+
+/// Whether row `i` is valid under `nulls`.
+@inline
+pub fn bit_valid(nulls: Option<col.Bits>, i: u64) -> bool {
+    match nulls {
+        .None => true
+        .Some(b) => b.get(i)
+    }
+}
+
+/// `f(x)` for each value.
+@inline(always)
+pub fn map1<A: std.Copy + std.Storable, R: std.Copy + std.Storable>(a: [A], zero: R, f: A -> R) -> Vec<R> {
+    let n: u64 = a.len()
+    let v: Vec<R> = Vec.filled(n, zero.clone())
+    let out: [R] = v.slice_mut(0, n)
+    for i in 0..n { out[i] = f(a[i]) }
+    v
+}
+
+/// The nulls of a result that is null wherever an operand is. A constant must not be null.
+pub fn side_nulls(l: Side, r: Side) -> Option<col.Bits> {
+    if l.constant { return if r.constant { .None } else { r.c.nulls.clone() } }
+    if r.constant { return l.c.nulls.clone() }
+    col.union_nulls(l.c.nulls, r.c.nulls)
+}
+
+/// A column of one row.
+pub fn scalar_column(s: col.Scalar) -> col.Column fails { expr.SqlError } {
+    s.to_column(1) catch { e => fail expr.SqlError.from_col(e) }
+}
+
+/// "Arrow error: Invalid argument error: ".
+pub fn invalid_argument(m: str) -> expr.SqlError { .Arrow("Invalid argument error: $m") }
+
+/// "Arrow error: Arithmetic overflow: ".
+pub fn overflow_error(m: str) -> expr.SqlError { .Arrow("Arithmetic overflow: $m") }
+
+/// "Arrow error: Divide by zero error".
+pub fn zero_division() -> expr.SqlError { .Arrow("Divide by zero error") }
+
+/// "Arrow error: Compute error: ".
+pub fn compute_error(m: str) -> expr.SqlError { .Arrow("Compute error: $m") }
+
+/// "Arrow error: Cast error: ".
+pub fn cast_error(m: str) -> expr.SqlError { .Arrow("Cast error: $m") }

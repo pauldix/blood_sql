@@ -1,0 +1,91 @@
+/// `& | # << >>` on integers, and `||` on text and binary.
+namespace func
+
+/// A bit operator over two operands of the same integer type.
+fn bitwise(op: expr.Operator, l: Side, r: Side, n: u64) -> col.Column fails { expr.SqlError } {
+    let nulls: Option<col.Bits> = side_nulls(l, r)
+    let (lc, rc): (bool, bool) = (l.constant, r.constant)
+    let t: view col.DataType = l.c.data_type
+    if !is_integer(t) || r.c.data_type != t { fail unsupported_bitwise(op, l.c.data_type) }
+    let data: col.ColumnData = match (l.c.data, r.c.data) {
+        (.I8(a), .I8(b)) => .I8(bit_loop(op, a, lc, b, rc, n, 0i8))
+        (.I16(a), .I16(b)) => .I16(bit_loop(op, a, lc, b, rc, n, 0i16))
+        (.I32(a), .I32(b)) => .I32(bit_loop(op, a, lc, b, rc, n, 0i32))
+        (.I64(a), .I64(b)) => .I64(bit_loop(op, a, lc, b, rc, n, 0i64))
+        (.U8(a), .U8(b)) => .U8(bit_loop(op, a, lc, b, rc, n, 0u8))
+        (.U16(a), .U16(b)) => .U16(bit_loop(op, a, lc, b, rc, n, 0u16))
+        (.U32(a), .U32(b)) => .U32(bit_loop(op, a, lc, b, rc, n, 0u32))
+        (.U64(a), .U64(b)) => .U64(bit_loop(op, a, lc, b, rc, n, 0u64))
+        _ => fail unsupported_bitwise(op, l.c.data_type)
+    }
+    col.Column.new(l.c.data_type.clone(), move nulls, move data)
+}
+
+fn unsupported_bitwise(op: expr.Operator, t: col.DataType) -> expr.SqlError {
+    let name: str = match op {
+        .BitwiseAnd => "bitwise_and"
+        .BitwiseOr => "bitwise_or"
+        .BitwiseXor => "bitwise_xor"
+        .BitwiseShiftRight => "bitwise_shift_right"
+        _ => "bitwise_shift_left"
+    }
+    .Plan("Data type $t not supported for binary operation '$name' on dyn arrays")
+}
+
+fn bit_loop<T: Int + std.Copy + std.Storable>(op: expr.Operator, a: [T], ac: bool, b: [T], bc: bool, n: u64, zero: T) -> Vec<T> {
+    let bad: bool = false
+    match op {
+        .BitwiseAnd => zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.bit_and(y) }, { _x, _y => false })
+        .BitwiseOr => zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.bit_or(y) }, { _x, _y => false })
+        .BitwiseXor => zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.bit_xor(y) }, { _x, _y => false })
+        .BitwiseShiftRight => zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.shr(y) }, { _x, _y => false })
+        _ => zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.shl(y) }, { _x, _y => false })
+    }
+}
+
+/// `l || r` on text or binary: null where either side is.
+fn concat_op(l: Side, r: Side, n: u64) -> col.Column fails { expr.SqlError } {
+    if is_encoded(l.c.data_type) {
+        let c: col.Column = l.c.flatten()
+        return concat_op(Side { c: c, constant: l.constant }, r, n)?
+    }
+    if is_encoded(r.c.data_type) {
+        let c: col.Column = r.c.flatten()
+        return concat_op(l, Side { c: c, constant: r.constant }, n)?
+    }
+    match (l.c.data, r.c.data) {
+        (.Bytes(a), .Bytes(b)) => concat_bytes(l, a, r, b, n)?
+        _ => {
+            if l.c.data_type != r.c.data_type {
+                fail compute_error("Cannot concat arrays of different types: ${l.c.data_type} != ${r.c.data_type}")
+            }
+            fail expr.SqlError.Arrow("Not yet implemented: concat not supported for ${l.c.data_type}")
+        }
+    }
+}
+
+fn concat_bytes(l: Side, a: col.BytesData, r: Side, b: col.BytesData, n: u64) -> col.Column fails { expr.SqlError } {
+    let nulls: Option<col.Bits> = side_nulls(l, r)
+    let (ac, bc): (bool, bool) = (l.constant, r.constant)
+    let offsets: Vec<u64> = Vec.filled(n + 1, 0)
+    let total: u64 = 0
+    for i in 0..n {
+        if bit_valid(nulls, i) { total += a.row(if ac { 0 } else { i }).len() + b.row(if bc { 0 } else { i }).len() }
+        offsets[i + 1] = total
+    }
+    let bytes: Vec<u8> = Vec.filled(total, 0)
+    let out: [u8] = bytes.slice_mut(0, total)
+    for i in 0..n {
+        let from: u64 = offsets[i]
+        if offsets[i + 1] == from { continue }
+        let (p, q): (u64, u64) = (if ac { 0 } else { i }, if bc { 0 } else { i })
+        let len: u64 = a.offsets[p + 1] - a.offsets[p]
+        col.copy_bytes_loose(mut out, from, a.bytes, a.offsets[p], len)
+        col.copy_bytes_loose(mut out, from + len, b.bytes, b.offsets[q], b.offsets[q + 1] - b.offsets[q])
+    }
+    let t: col.DataType = l.c.data_type.clone()
+    if l.c.data_type is .FixedSizeBinary { size } {
+        if r.c.data_type is .FixedSizeBinary { size: other } { t = .FixedSizeBinary { size: size + other } }
+    }
+    col.Column.new(move t, move nulls, .Bytes(col.BytesData { offsets: move offsets, bytes: move bytes }))
+}

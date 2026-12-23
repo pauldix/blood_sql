@@ -1,0 +1,250 @@
+/// `+ - * / %` over decimals of one kind. Rules and errors are arrow-rs's: the result's scale is fixed by the
+/// operands' types, `/` adds four digits, everything rounds toward zero, and overflow is an error.
+namespace func
+
+/// The type of `l op r` for two decimals of the same kind.
+pub fn decimal_result_type(op: expr.Operator, l: col.DataType, r: col.DataType) -> col.DataType fails { expr.SqlError } {
+    let .Some((lp, ls)) = decimal_parts(l) else { fail invalid_arith(op, l, r) }
+    let .Some((rp, rs)) = decimal_parts(r) else { fail invalid_arith(op, l, r) }
+    let max: i64 = decimal_max_precision(l).to_i64()
+    let (p1, s1, p2, s2): (i64, i64, i64, i64) = (lp.to_i64(), ls.to_i64(), rp.to_i64(), rs.to_i64())
+    let (p, s): (i64, i64) = match op {
+        .Plus | .Minus => {
+            let s: i64 = std.num.max(s1, s2)
+            (std.num.min(s + std.num.max(p1 - s1, p2 - s2) + 1, max), s)
+        }
+        .Multiply => {
+            if s1 + s2 > max { fail invalid_argument("Output scale of $l $op $r would exceed max scale of $max") }
+            if s1 + s2 < -128 { fail invalid_argument("Output scale of $l $op $r would be less than min scale of -128") }
+            (std.num.min(p1 + p2 + 1, max), s1 + s2)
+        }
+        .Divide => {
+            let s: i64 = std.num.min(s1 + 4, max)
+            (std.num.clamp(s - s1 + s2 + p1, std.num.max(s, 1), max), s)
+        }
+        .Modulo => {
+            let s: i64 = std.num.max(s1, s2)
+            (std.num.min(s + std.num.min(p1 - s1, p2 - s2), max), s)
+        }
+        _ => fail invalid_arith(op, l, r)
+    }
+    decimal_like(l, p.to_u8(), s.to_i8())
+}
+
+/// Compute `l op r`.
+fn arith_decimal(op: expr.Operator, l: Side, r: Side, n: u64) -> col.Column fails { expr.SqlError } {
+    let out: col.DataType = decimal_result_type(op, l.c.data_type, r.c.data_type)?
+    check_decimal(out)?
+    let nulls: Option<col.Bits> = side_nulls(l, r)
+    let data: col.ColumnData = match (l.c.data, r.c.data) {
+        (.I32(a), .I32(b)) => .I32(dec_op(op, l, a, r, b, nulls, n, 0i32)?)
+        (.I64(a), .I64(b)) => .I64(dec_op(op, l, a, r, b, nulls, n, 0i64)?)
+        (.I128(a), .I128(b)) => {
+            if dec_narrow(op, l, a, r, b, n, out) is .Some(v) { .I128(v.clone()) }
+            else { .I128(dec_op(op, l, a, r, b, nulls, n, col.I128.ZERO)?) }
+        }
+        (.I256(a), .I256(b)) => .I256(dec_op(op, l, a, r, b, nulls, n, col.I256.ZERO)?)
+        _ => fail invalid_arith(op, l.c.data_type, r.c.data_type)
+    }
+    col.Column.new(move out, move nulls, move data)
+}
+
+/// 10^n in the operands' type, or arrow-rs's error.
+fn dec_pow10<T: Dec + std.Copy>(like: T, n: i64) -> T fails { expr.SqlError } {
+    let (v, over) = like.ten_to(n.to_u64())
+    if over { fail overflow_error("Overflow happened on: 10 ^ $n") }
+    v
+}
+
+/// `Decimal128` operands whose results are known to fit when computed in 64 bits, or in 128 without checks.
+/// `.None` when the types do not promise that.
+fn dec_narrow(op: expr.Operator, l: Side, a: [col.I128], r: Side, b: [col.I128], n: u64, out: col.DataType) -> Option<Vec<col.I128>> {
+    let .Some((p1, s1)) = decimal_parts(l.c.data_type) else { return .None }
+    let .Some((p2, s2)) = decimal_parts(r.c.data_type) else { return .None }
+    let .Some((p, s)) = decimal_parts(out) else { return .None }
+    let (ac, bc): (bool, bool) = (l.constant, r.constant)
+    let zero: col.I128 = col.I128.ZERO
+    let bad: bool = false
+    if p1 > 18 || p2 > 18 { return .None }
+    match op {
+        .Plus | .Minus => {
+            if p > 18 { return .None }
+            let lm: i64 = col.pow10_i64((s - s1).to_u64())
+            let rm: i64 = col.pow10_i64((s - s2).to_u64())
+            if op is .Minus { rm = -rm }
+            if lm == 1 && rm == 1 {
+                return .Some(zip2(a, ac, b, bc, n, zero, mut bad, { x, y => col.I128.from_i64(x.lo.wrapping_add(y.lo).to_i64()) }, { _x, _y => false }))
+            }
+            .Some(zip2(a, ac, b, bc, n, zero, mut bad, { x, y =>
+                col.I128.from_i64(x.lo.to_i64().wrapping_mul(lm).wrapping_add(y.lo.to_i64().wrapping_mul(rm)))
+            }, { _x, _y => false }))
+        }
+        .Multiply => {
+            if p1 + p2 <= 18 {
+                return .Some(zip2(a, ac, b, bc, n, zero, mut bad, { x, y => col.I128.from_i64(x.lo.wrapping_mul(y.lo).to_i64()) }, { _x, _y => false }))
+            }
+            .Some(zip2(a, ac, b, bc, n, zero, mut bad, { x, y => col.I128.mul_i64(x.lo.to_i64(), y.lo.to_i64()) }, { _x, _y => false }))
+        }
+        _ => .None
+    }
+}
+
+/// Compute rows with `fast`, and redo those it could not do with `slow`, which gives the exact error.
+@inline(always)
+fn dec_loop<T: Dec + std.Copy + std.Storable>(
+    a: [T], ac: bool, b: [T], bc: bool, nulls: Option<col.Bits>, n: u64, zero: T, op: DecOp<T>, f: (T, T) -> (T, bool)
+) -> Vec<T> fails { expr.SqlError } {
+    let v: Vec<T> = Vec.filled(n, zero.clone())
+    let bad: bool = false
+    let out: [T] = v.slice_mut(0, n)
+    for i in 0..n {
+        let (x, o) = f(a[if ac { 0 } else { i }], b[if bc { 0 } else { i }])
+        out[i] = x
+        if o { bad = true }
+    }
+    if bad {
+        for i in 0..n {
+            // Every row is redone: the slow way gives the same value where the fast way worked.
+            if bit_valid(nulls, i) { v[i] = dec_slow(a[if ac { 0 } else { i }], b[if bc { 0 } else { i }], op)? }
+        }
+    }
+    v
+}
+
+/// An operator with its factors: both sides are brought to one scale by multiplying with `lm` and `rm`.
+@derive(Copy)
+struct DecOp<T> { op: expr.Operator, lm: T, rm: T, mul_pow: i64 }
+
+/// One operator over two slices of unscaled values.
+fn dec_op<T: Dec + std.Copy + std.Storable>(
+    op: expr.Operator, l: Side, a: [T], r: Side, b: [T], nulls: Option<col.Bits>, n: u64, zero: T
+) -> Vec<T> fails { expr.SqlError } {
+    let (ac, bc): (bool, bool) = (l.constant, r.constant)
+    let (s1, s2): (i64, i64) = match (decimal_parts(l.c.data_type), decimal_parts(r.c.data_type)) {
+        (.Some(x), .Some(y)) => (x.1.to_i64(), y.1.to_i64())
+        _ => (0, 0)
+    }
+    let mul_pow: i64 = 0
+    let (le, re): (i64, i64) = match op {
+        .Multiply => (0, 0)
+        .Divide => {
+            mul_pow = std.num.min(s1 + 4, decimal_max_precision(l.c.data_type).to_i64()) - s1 + s2
+            (std.num.max(mul_pow, 0), std.num.max(-mul_pow, 0))
+        }
+        _ => (std.num.max(s1, s2) - s1, std.num.max(s1, s2) - s2)
+    }
+    let lm: T = dec_pow10(zero, le)?
+    let rm: T = dec_pow10(zero, re)?
+    let o: DecOp<T> = DecOp { op, lm, rm, mul_pow }
+    match op {
+        .Plus => {
+            if s1 == s2 { return dec_loop(a, ac, b, bc, nulls, n, zero, o, { x, y => x.plus(y) })? }
+            dec_loop(a, ac, b, bc, nulls, n, zero, o, { x, y =>
+                let (p, o1) = x.times(lm)
+                let (q, o2) = y.times(rm)
+                let (z, o3) = p.plus(q)
+                (z, o1 || o2 || o3)
+            })?
+        }
+        .Minus => {
+            if s1 == s2 { return dec_loop(a, ac, b, bc, nulls, n, zero, o, { x, y => x.minus(y) })? }
+            dec_loop(a, ac, b, bc, nulls, n, zero, o, { x, y =>
+                let (p, o1) = x.times(lm)
+                let (q, o2) = y.times(rm)
+                let (z, o3) = p.minus(q)
+                (z, o1 || o2 || o3)
+            })?
+        }
+        .Multiply => dec_loop(a, ac, b, bc, nulls, n, zero, o, { x, y => x.times(y) })?
+        .Divide => {
+            dec_loop(a, ac, b, bc, nulls, n, zero, o, { x, y =>
+                let (p, o1) = x.times(lm)
+                let (q, o2) = y.times(rm)
+                let (z, _r, o3) = p.quot_rem(q)
+                (z, o1 || o2 || o3)
+            })?
+        }
+        .Modulo => {
+            dec_loop(a, ac, b, bc, nulls, n, zero, o, { x, y =>
+                let (p, o1) = x.times(lm)
+                let (q, o2) = y.times(rm)
+                let (_q, z, o3) = p.quot_rem(q)
+                (z, o1 || o2 || o3)
+            })?
+        }
+        _ => fail invalid_arith(op, l.c.data_type, r.c.data_type)
+    }
+}
+
+fn dec_plus<T: Dec + std.Copy>(a: T, b: T) -> T fails { expr.SqlError } {
+    let (r, o) = a.plus(b)
+    if o { fail overflow_error("Overflow happened on: ${a.digits()} + ${b.digits()}") }
+    r
+}
+
+fn dec_minus<T: Dec + std.Copy>(a: T, b: T) -> T fails { expr.SqlError } {
+    let (r, o) = a.minus(b)
+    if o { fail overflow_error("Overflow happened on: ${a.digits()} - ${b.digits()}") }
+    r
+}
+
+fn dec_times<T: Dec + std.Copy>(a: T, b: T) -> T fails { expr.SqlError } {
+    let (r, o) = a.times(b)
+    if o { fail overflow_error("Overflow happened on: ${a.digits()} * ${b.digits()}") }
+    r
+}
+
+fn dec_quot_rem<T: Dec + std.Copy>(a: T, b: T, sign: str) -> (T, T) fails { expr.SqlError } {
+    if b.is_nil() { fail zero_division() }
+    let (q, r, o) = a.quot_rem(b)
+    if o { fail overflow_error("Overflow happened on: ${a.digits()} $sign ${b.digits()}") }
+    (q, r)
+}
+
+/// One row with every check, in arrow-rs's order.
+fn dec_slow<T: Dec + std.Copy>(x: T, y: T, o: DecOp<T>) -> T fails { expr.SqlError } {
+    match o.op {
+        .Plus => dec_plus(dec_times(x, o.lm)?, dec_times(y, o.rm)?)?
+        .Minus => dec_minus(dec_times(x, o.lm)?, dec_times(y, o.rm)?)?
+        .Multiply => dec_times(x, y)?
+        .Divide => {
+            let (scaled, over) = x.times(o.lm)
+            if over { return dec_long_division(x, y, o.mul_pow)? }
+            dec_quot_rem(scaled, dec_times(y, o.rm)?, "/")?.0
+        }
+        _ => dec_quot_rem(dec_times(x, o.lm)?, dec_times(y, o.rm)?, "%")?.1
+    }
+}
+
+fn dec_abs<T: Dec + std.Copy>(a: T) -> T fails { expr.SqlError } {
+    if !a.below_zero() { return a }
+    let (r, o) = a.small(0).minus(a)
+    if o { fail overflow_error("Overflow happened on: - ${a.digits()}") }
+    r
+}
+
+/// `x * 10^mul_pow / y` digit by digit, for when the product does not fit but the quotient may.
+fn dec_long_division<T: Dec + std.Copy>(x: T, y: T, mul_pow: i64) -> T fails { expr.SqlError } {
+    let zero: T = x.small(0)
+    let one: T = x.small(1)
+    let ten: T = x.small(10)
+    let divisor: T = dec_abs(y)?
+    let (quotient, rest) = dec_quot_rem(dec_abs(x)?, divisor, "/")?
+    for _i in 0..mul_pow {
+        // rest * 10 / divisor, by adding `rest` ten times: the product might not fit.
+        let carried: T = zero
+        let digit: T = zero
+        for _j in 0u64..10 {
+            let headroom: T = divisor.minus(rest).0
+            if carried.under(headroom) {
+                carried = carried.plus(rest).0
+            } else {
+                carried = carried.minus(headroom).0
+                digit = digit.plus(one).0
+            }
+        }
+        quotient = dec_plus(dec_times(quotient, ten)?, digit)?
+        rest = carried
+    }
+    if x.below_zero() != y.below_zero() { zero.minus(quotient).0 } else { quotient }
+}

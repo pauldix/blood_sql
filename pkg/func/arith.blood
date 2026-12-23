@@ -1,0 +1,93 @@
+/// `+ - * / %` over numbers. Dates, times and intervals are in `arith_time.blood`, decimals in
+/// `arith_decimal.blood`; `arith` picks one of the three by the types.
+namespace func
+
+/// Compute `l op r` for operands that the planner has already coerced. Integers wrap unless `checked`;
+/// integer division by zero always fails, but not on rows that are null.
+pub fn arith(op: expr.Operator, l: Side, r: Side, n: u64, checked: bool) -> col.Column fails { expr.SqlError } {
+    let lt: view col.DataType = l.c.data_type
+    let rt: view col.DataType = r.c.data_type
+    if is_plain_number(lt) && lt == rt { return arith_number(op, l, r, n, checked)? }
+    if is_decimal(lt) && is_decimal(rt) { return arith_decimal(op, l, r, n)? }
+    arith_time(op, l, r, n, checked)?
+}
+
+/// Integers and floats.
+pub fn is_plain_number(t: col.DataType) -> bool { is_integer(t) || is_float(t) }
+
+/// Two operands of the same integer or float type.
+fn arith_number(op: expr.Operator, l: Side, r: Side, n: u64, checked: bool) -> col.Column fails { expr.SqlError } {
+    let nulls: Option<col.Bits> = side_nulls(l, r)
+    let data: col.ColumnData = match (l.c.data, r.c.data) {
+        (.I8(a), .I8(b)) => .I8(arith_loop(op, a, l.constant, b, r.constant, nulls, n, 0i8, checked)?)
+        (.I16(a), .I16(b)) => .I16(arith_loop(op, a, l.constant, b, r.constant, nulls, n, 0i16, checked)?)
+        (.I32(a), .I32(b)) => .I32(arith_loop(op, a, l.constant, b, r.constant, nulls, n, 0i32, checked)?)
+        (.I64(a), .I64(b)) => .I64(arith_loop(op, a, l.constant, b, r.constant, nulls, n, 0i64, checked)?)
+        (.U8(a), .U8(b)) => .U8(arith_loop(op, a, l.constant, b, r.constant, nulls, n, 0u8, checked)?)
+        (.U16(a), .U16(b)) => .U16(arith_loop(op, a, l.constant, b, r.constant, nulls, n, 0u16, checked)?)
+        (.U32(a), .U32(b)) => .U32(arith_loop(op, a, l.constant, b, r.constant, nulls, n, 0u32, checked)?)
+        (.U64(a), .U64(b)) => .U64(arith_loop(op, a, l.constant, b, r.constant, nulls, n, 0u64, checked)?)
+        (.F32(a), .F32(b)) => .F32(arith_loop(op, a, l.constant, b, r.constant, nulls, n, 0.0f32, checked)?)
+        (.F64(a), .F64(b)) => .F64(arith_loop(op, a, l.constant, b, r.constant, nulls, n, 0.0f64, checked)?)
+        (.F16(a), .F16(b)) => {
+            let x: Vec<f32> = map1(a, 0.0f32) { v => v.to_f32() }
+            let y: Vec<f32> = map1(b, 0.0f32) { v => v.to_f32() }
+            let z: Vec<f32> = arith_loop(op, x, l.constant, y, r.constant, nulls, n, 0.0f32, checked)?
+            .F16(map1(z, 0.0f32.to_f16()) { v => v.to_f16() })
+        }
+        _ => fail invalid_arith(op, l.c.data_type, r.c.data_type)
+    }
+    col.Column.new(l.c.data_type.clone(), move nulls, move data)
+}
+
+/// arrow-rs's error for operand types that do not go together.
+fn invalid_arith(op: expr.Operator, l: col.DataType, r: col.DataType) -> expr.SqlError {
+    invalid_argument("Invalid arithmetic operation: $l $op $r")
+}
+
+/// One operator over two slices.
+fn arith_loop<T: Num + std.Copy + std.Storable>(
+    op: expr.Operator, a: [T], ac: bool, b: [T], bc: bool, nulls: Option<col.Bits>, n: u64, zero: T, checked: bool
+) -> Vec<T> fails { expr.SqlError } {
+    let bad: bool = false
+    match op {
+        .Plus => {
+            if !checked { return zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.add(y) }, { _x, _y => false }) }
+            let v = zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.add(y) }, { x, y => x.add_over(y) })
+            if bad && first2(a, ac, b, bc, nulls, n, { x, y => x.add_over(y) }) is .Some(at) {
+                fail overflow_error("Overflow happened on: ${a[at.0].text()} + ${b[at.1].text()}")
+            }
+            v
+        }
+        .Minus => {
+            if !checked { return zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.sub(y) }, { _x, _y => false }) }
+            let v = zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.sub(y) }, { x, y => x.sub_over(y) })
+            if bad && first2(a, ac, b, bc, nulls, n, { x, y => x.sub_over(y) }) is .Some(at) {
+                fail overflow_error("Overflow happened on: ${a[at.0].text()} - ${b[at.1].text()}")
+            }
+            v
+        }
+        .Multiply => {
+            if !checked { return zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.mul(y) }, { _x, _y => false }) }
+            let v = zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.mul(y) }, { x, y => x.mul_over(y) })
+            if bad && first2(a, ac, b, bc, nulls, n, { x, y => x.mul_over(y) }) is .Some(at) {
+                fail overflow_error("Overflow happened on: ${a[at.0].text()} * ${b[at.1].text()}")
+            }
+            v
+        }
+        .Divide => {
+            let v = zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.div(y) }, { x, y => x.div_bad(y) })
+            if bad && first2(a, ac, b, bc, nulls, n, { x, y => x.div_bad(y) }) is .Some(at) {
+                if a[at.0].rem_bad(b[at.1]) { fail zero_division() }
+                fail overflow_error("Overflow happened on: ${a[at.0].text()} / ${b[at.1].text()}")
+            }
+            v
+        }
+        .Modulo => {
+            let v = zip2(a, ac, b, bc, n, zero, mut bad, { x, y => x.rem(y) }, { x, y => x.rem_bad(y) })
+            if bad && first2(a, ac, b, bc, nulls, n, { x, y => x.rem_bad(y) }).is_some() { fail zero_division() }
+            v
+        }
+        _ => fail expr.SqlError.Internal("$op is not an arithmetic operator")
+    }
+}
