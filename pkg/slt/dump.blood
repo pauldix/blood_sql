@@ -1,0 +1,119 @@
+/// Commands that print what this package makes of its input, in the format of `tools/slt-oracle`,
+/// which prints what the Rust crate makes of the same. See docs/slt.md.
+namespace slt
+
+/// Runs `--dump-records FILE...`, `--dump-verdicts FILE...`, `--dump-floats SEED N` or
+/// `--dump-regex FILE`; `false` if `args` is none of them.
+pub fn run_dump(args: Vec<str>) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    if args.is_empty() || !args[0].starts_with("--dump-") { return false }
+    let out = std.bytes.Bytes.new()
+    if args[0] == "--dump-floats" && args.len() == 3 {
+        dump_floats(std.text.parse_u64(args[1]) ?? 0, std.text.parse_u64(args[2]) ?? 0, mut out)
+    } else if args[0] == "--dump-regex" && args.len() == 2 {
+        dump_regex(std.sys.Fs.read(args[1])?, mut out)
+    } else if args[0] == "--dump-records" || args[0] == "--dump-verdicts" {
+        for i in 1..args.len() {
+            let records = try { parse_file(args[i])? } catch {
+                ParseError { .. } => { out.push_str("${args[i]}\tparse error\n"); continue }
+            }
+            if args[0] == "--dump-records" {
+                for r in records { dump_record(r, mut out) }
+            } else {
+                provide { Engine.Scripted() } { dump_verdicts(records, mut out) }
+            }
+            std.sys.Stdio.write_out(out)?
+            out.clear()
+        }
+    } else {
+        return false
+    }
+    std.sys.Stdio.write_out(out)?
+    true
+}
+
+fn place_of(c: Command) -> str { if c.via.is_empty() { "${c.file}:${c.line}" } else { "${c.file}:${c.line} < ${c.via}" } }
+
+fn sort_name(m: SortMode) -> str { match m { .NoSort => "NoSort", .RowSort => "RowSort", .ValueSort => "ValueSort" } }
+
+fn dump_record(r: Record, mut out: std.bytes.Bytes) {
+    match r {
+        .Run(c) => dump_command(c, mut out),
+        .Halt => out.push_str("halt\n"),
+        .Sleep { ns } => out.push_str("sleep $ns\n"),
+        .Sort(m) => out.push_str("sortmode ${sort_name(m)}\n"),
+        .ValueWise(on) => out.push_str("resultmode ${if on { "ValueWise" } else { "RowWise" }}\n"),
+        .Substitution(on) => out.push_str("substitution $on\n"),
+        .HashThreshold(n) => out.push_str("hash-threshold $n\n"),
+    }
+}
+
+fn dump_command(c: Command, mut out: std.bytes.Bytes) {
+    let conditions: str = ""
+    for x in c.conditions {
+        if !conditions.is_empty() { conditions.push(",") }
+        conditions.push(if x.only { "onlyif:${x.label}" } else { "skipif:${x.label}" })
+    }
+    let verb: str = match c.verb { .Statement => "statement", .Query => "query", .System => "system", .Let => "let" }
+    let expect: str = match c.expect {
+        .Success => "ok",
+        .Count(n) => "count $n",
+        .Rows { types, sort, label, rows } => {
+            let order: str = match sort { .None => "-", .Some(m) => match m { .NoSort => "nosort", .RowSort => "rowsort", .ValueSort => "valuesort" } }
+            "rows $types $order $label ${escape(std.text.join(rows, "\n"))}"
+        }
+        .Failure(e) => match e {
+            .Any => "error any",
+            .Pattern(p) => "error pattern ${escape(p)}",
+            .Exact(t) => "error exact ${escape(t)}",
+            .SqlState(s) => "error sqlstate $s",
+        },
+    }
+    if c.verb is .System { expect = escape(c.stdout ?? "<none>") }
+    if c.verb is .Let { expect = std.text.join(c.variables, ",") }
+    let attempts: u64 = match c.retry { .Some(r) => r.attempts, .None => 0 }
+    out.push_str("$verb\t${place_of(c)}\t$conditions\t$expect\t$attempts\t${escape(c.sql)}\n")
+}
+
+fn dump_verdicts(records: Vec<Record>, mut out: std.bytes.Bytes) needs { Engine, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let runner = Runner.new(false, [], "/nowhere")
+    let halted = false
+    for r in records {
+        let .Run(c) = r else {
+            if r is .Halt { halted = true }
+            if !halted { runner.control(r) }
+            continue
+        }
+        let verdict: str = if halted { "skipped" } else { runner.run(c).status.name() }
+        out.push_str("${place_of(c)}\t$verdict\n")
+    }
+}
+
+/// Floats from splitmix64: any bit pattern, then a number of everyday size, in turn.
+@overflow(wrap)
+fn dump_floats(seed: u64, n: u64, mut out: std.bytes.Bytes) {
+    let state = seed
+    for i in 0..n {
+        state += 0x9E3779B97F4A7C15
+        let z = state
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+        z = z ^ (z >> 31)
+        let x: f64 = if i % 2 == 0 { std.f64.from_bits(z) } else { (z >> 20).to_i64().to_f64() / 1e13 - 0.5 }
+        let y: f32 = if i % 2 == 0 { std.f32.from_bits(z.to_u32()) } else { x.to_f32() }
+        out.push_str("${f64_cell(x, FLOAT_PLACES)} ${f64_cell(x, SPARK_FLOAT_PLACES)} ${f32_cell(y, FLOAT_PLACES)}\n")
+    }
+}
+
+/// Matches every line of `data` as a pattern against every line without its backslashes.
+fn dump_regex(data: Vec<u8>, mut out: std.bytes.Bytes) {
+    let lines = std.text.from_utf8_lossy(data).lines()
+    let texts: Vec<str> = []
+    for l in lines { texts.push(l.replace("\\", "")) }
+    for p in lines {
+        let m = try { regex.Matcher.compile(p, regex.CompileOptions { budget: .Runtime })? } catch {
+            regex.Refused { .. } => { out.push_str("refused\n"); continue }
+        }
+        for t in texts { out.push_byte(if regex.is_match(m, t) { '1' } else { '0' }) }
+        out.push_str("\n")
+    }
+}

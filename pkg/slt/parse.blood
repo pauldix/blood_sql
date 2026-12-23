@@ -1,0 +1,352 @@
+namespace slt
+
+/// A script the parser refuses: where, and the `sqllogictest` crate's words for why.
+pub struct ParseError { pub file: str, pub line: u64, pub why: str }
+
+/// The error as one line, `FILE:LINE: WHY`.
+pub fn ParseError.show(e: ParseError) -> str { "${e.file}:${e.line}: ${e.why}" }
+
+const DELIMITER: str = "----"
+
+/// The state one file is parsed with.
+struct Parser {
+    file: str,
+    via: str,
+    lines: Lines,
+    conditions: Vec<Condition>,
+    out: Vec<Record>,
+}
+
+/// Parses the script `text` of `file`. An `include` line becomes the records `load` returns for it.
+///
+/// This follows `sqllogictest` 0.29.1, `parser.rs`, including its odd corners: the line after a
+/// header is always part of the SQL, a lone `----` line ends the SQL, and an expected multi-line
+/// error ends at two blank lines.
+pub fn parse_script(file: str, via: str, text: str) -> Vec<Record> needs { std.sys.Fs } fails { ParseError } {
+    let p = Parser { file: file.clone(), via: via.clone(), lines: Lines.new(), conditions: [], out: [] }
+    while p.lines.next(text) is .Some(line) {
+        if line.to == line.from || text.byte(line.from) == '#' { continue }
+        let head = cut(text, line.from, line.to)
+        let words = split_white(head)
+        if words.is_empty() { continue }
+        p.directive(text, head, words, line.num)?
+    }
+    p.out
+}
+
+/// Parses the file at `path` and everything it includes.
+pub fn parse_file(path: str) -> Vec<Record> needs { std.sys.Fs } fails { ParseError } { parse_included(path, "")? }
+
+priv fn parse_included(path: str, via: str) -> Vec<Record> needs { std.sys.Fs } fails { ParseError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail ParseError { file: path.clone(), line: 0, why: "no such file" }
+        std.Malformed { .. } => fail ParseError { file: path.clone(), line: 0, why: "the file is not UTF-8" }
+    }
+    parse_script(path, via, text)?
+}
+
+priv fn Parser.bad(p: Parser, line: u64, why: str) -> ParseError { ParseError { file: p.file.clone(), line, why: why.clone() } }
+
+/// Handles the directive whose first line is `head`.
+priv fn Parser.directive(mut p: Parser, text: str, head: str, words: Vec<str>, line: u64) needs { std.sys.Fs } fails { ParseError } {
+    let n = words.len()
+    let first: view str = words[0]
+    if first == "statement" { return p.statement(text, head, words, line)? }
+    if first == "query" { return p.query(text, words, line)? }
+    if first == "include" && n == 2 { return p.include(words[1], line)? }
+    if first == "halt" && n == 1 { p.out.push(.Halt); return }
+    if (first == "subtest" || first == "connection") && n == 2 { return }
+    if first == "sleep" && n == 2 {
+        let .Some(ns) = parse_duration(words[1]) else { fail p.bad(line, "invalid duration: \"${words[1]}\"") }
+        p.out.push(.Sleep { ns })
+        return
+    }
+    if (first == "skipif" || first == "onlyif") && n == 2 {
+        p.conditions.push(Condition { only: first == "onlyif", label: words[1].clone() })
+        return
+    }
+    if first == "hash-threshold" && n == 2 {
+        let limit = parse_count(words[1])
+        let .Some(v) = limit else { fail p.bad(line, "invalid number: \"${words[1]}\"") }
+        p.out.push(.HashThreshold(v))
+        return
+    }
+    if first == "control" && n == 3 {
+        let value: view str = words[2]
+        if words[1] == "sortmode" {
+            let .Some(m) = sort_mode(value) else { fail p.bad(line, "invalid sort mode: \"$value\"") }
+            p.out.push(.Sort(m))
+            return
+        }
+        if words[1] == "resultmode" {
+            if value != "rowwise" && value != "valuewise" { fail p.bad(line, "invalid sort mode: \"$value\"") }
+            p.out.push(.ValueWise(value == "valuewise"))
+            return
+        }
+        if words[1] == "substitution" {
+            if value != "on" && value != "off" { fail p.bad(line, "invalid control: \"$value\"") }
+            p.out.push(.Substitution(value == "on"))
+            return
+        }
+    }
+    if first == "system" && n >= 2 && words[1] == "ok" { return p.system(text, words, line)? }
+    if first == "let" { return p.bind(text, head, words, line)? }
+    fail p.bad(line, "invalid line: \"$head\"")
+}
+
+priv fn Parser.statement(mut p: Parser, text: str, head: str, words: Vec<str>, line: u64) fails { ParseError } {
+    let what: str = if words.len() > 1 { words[1].clone() } else { "" }
+    let rest: u64 = 2
+    let expect: Expect = .Success
+    if what == "ok" {
+    } else if what == "count" && words.len() > 2 {
+        let .Some(v) = parse_count(words[2]) else { fail p.bad(line, "invalid number: \"${words[2]}\"") }
+        expect = .Count(v)
+        rest = 3
+    } else if what == "error" {
+        let (e, r) = expected_error(words)
+        expect = .Failure(e)
+        rest = r
+    } else {
+        fail p.bad(line, "invalid line: \"$head\"")
+    }
+    let retry = p.retry(words, rest, line)?
+    let (sql, more) = p.sql(text, true, line)?
+    if more {
+        expect = match expect {
+            .Failure(e) => p.error_block(text, e, line)?,
+            _ => fail p.bad(line, "statement should have no result, use `query` instead"),
+        }
+    }
+    p.push(.Statement, line, sql, expect, retry, [], .None)
+}
+
+priv fn Parser.query(mut p: Parser, text: str, words: Vec<str>, line: u64) fails { ParseError } {
+    let rest = words.len()
+    let failure: Option<ExpectedError> = .None
+    let types: str = ""
+    let sort: Option<SortMode> = .None
+    let label: str = ""
+    if words.len() > 1 && words[1] == "error" {
+        let (e, r) = expected_error(words)
+        failure = .Some(e)
+        rest = r
+    } else if words.len() > 1 {
+        types = column_types(words[1])
+        rest = 2
+        if rest < words.len() {
+            sort = sort_mode(words[rest])
+            if sort.is_some() { rest += 1 }
+        }
+        if rest < words.len() && words[rest] != "retry" {
+            label = words[rest].clone()
+            rest += 1
+        }
+    }
+    let retry = p.retry(words, rest, line)?
+    let (sql, more) = p.sql(text, true, line)?
+    let expect: Expect = match failure {
+        .Some(e) => if more { p.error_block(text, e, line)? } else { Expect.Failure(e.clone()) },
+        .None => {
+            let rows: Vec<str> = []
+            if more {
+                while p.lines.next(text) is .Some(l) {
+                    if l.to == l.from { break }
+                    rows.push(cut(text, l.from, l.to))
+                }
+            }
+            Expect.Rows { types, sort, label, rows }
+        }
+    }
+    p.push(.Query, line, sql, expect, retry, [], .None)
+}
+
+priv fn Parser.system(mut p: Parser, text: str, words: Vec<str>, line: u64) fails { ParseError } {
+    let retry = p.retry(words, 2, line)?
+    let (command, more) = p.sql(text, true, line)?
+    let stdout: Option<str> = if more { .Some(p.block(text)) } else { .None }
+    p.push(.System, line, command, .Success, retry, [], stdout)
+}
+
+priv fn Parser.bind(mut p: Parser, text: str, head: str, words: Vec<str>, line: u64) fails { ParseError } {
+    let joined: str = ""
+    for i in 1..words.len() {
+        if i > 1 { joined.push(" ") }
+        joined.push(words[i])
+    }
+    let names: Vec<str> = []
+    for part in joined.split(",") {
+        let name = part.trim()
+        if name.is_empty() { continue }
+        if !is_name(name) { fail p.bad(line, "invalid variable name: \"$name\"") }
+        names.push(name)
+    }
+    if names.is_empty() { fail p.bad(line, "invalid line: \"$head\"") }
+    let (sql, _) = p.sql(text, false, line)?
+    p.push(.Let, line, sql, .Success, .None, names, .None)
+}
+
+/// Adds a command record, which takes the conditions seen since the last one.
+priv fn Parser.push(mut p: Parser, verb: Verb, line: u64, move sql: str, move expect: Expect, retry: Option<Retry>, move variables: Vec<str>, move stdout: Option<str>) {
+    let conditions = std.mem.take(mut p.conditions)
+    p.out.push(.Run(Command { verb, file: p.file.clone(), line, via: p.via.clone(), conditions, sql, expect, retry, variables, stdout }))
+}
+
+/// The SQL under a header: the next line whatever it holds, then every line up to a blank one, or
+/// up to `----` if `results`. The `bool` says whether `----` ended it.
+priv fn Parser.sql(mut p: Parser, text: str, results: bool, line: u64) -> (str, bool) fails { ParseError } {
+    let .Some(first) = p.lines.next(text) else { fail p.bad(line + 1, "unexpected EOF") }
+    let sql = cut(text, first.from, first.to)
+    while p.lines.next(text) is .Some(l) {
+        if l.to == l.from { break }
+        let s: view str = text[l.from..l.to]
+        if results && s == DELIMITER { return (sql, true) }
+        sql.push("\n")
+        sql.push(s)
+    }
+    (sql, false)
+}
+
+/// The text under `----` up to two blank lines, trimmed.
+priv fn Parser.block(mut p: Parser, text: str) -> str {
+    let out: str = ""
+    while p.lines.next(text) is .Some(l) {
+        if l.to == l.from {
+            let ends = match p.lines.peek(text) { .Some(after) => after.to == after.from, .None => true }
+            if ends {
+                let _ = p.lines.next(text)
+                break
+            }
+        }
+        out.push(text[l.from..l.to])
+        out.push("\n")
+    }
+    trim_both(out)
+}
+
+/// The expectation of an error record whose header gave `inline` and that has a `----` block.
+priv fn Parser.error_block(mut p: Parser, text: str, inline: ExpectedError, line: u64) -> Expect fails { ParseError } {
+    if !(inline is .Any) { fail p.bad(line, "duplicated error messages after error` and under `----`") }
+    .Failure(.Exact(p.block(text)))
+}
+
+priv fn Parser.retry(p: Parser, words: Vec<str>, from: u64, line: u64) -> Option<Retry> fails { ParseError } {
+    let n = words.len()
+    if from >= n { return .None }
+    if words[from] != "retry" { fail p.bad(line, "unexpected token: \"${words[from]}\"") }
+    if from + 1 >= n { fail p.bad(line, "invalid retry config: \"expected a positive number of attempts\"") }
+    let .Some(attempts) = parse_count(words[from + 1]) else { fail p.bad(line, "invalid number: \"${words[from + 1]}\"") }
+    if attempts == 0 { fail p.bad(line, "invalid retry config: \"attempt must be greater than 0\"") }
+    if from + 2 >= n { fail p.bad(line, "invalid retry config: \"expected keyword backoff\"") }
+    if words[from + 2] != "backoff" { fail p.bad(line, "unexpected token: \"${words[from + 2]}\"") }
+    if from + 3 >= n { fail p.bad(line, "invalid retry config: \"expected backoff duration\"") }
+    let .Some(backoff_ns) = parse_duration(words[from + 3]) else { fail p.bad(line, "invalid duration: \"${words[from + 3]}\"") }
+    if from + 4 < n { fail p.bad(line, "unexpected token: \"${words[from + 4]}\"") }
+    .Some(Retry { attempts, backoff_ns })
+}
+
+priv fn Parser.include(mut p: Parser, pattern: str, line: u64) needs { std.sys.Fs } fails { ParseError } {
+    let dir = std.path.parent(p.file) ?? ""
+    let files = glob(std.path.join(dir, pattern)) catch {
+        std.sys.IoError { path, .. } => fail p.bad(line, "invalid include file pattern: cannot list $path")
+    }
+    if files.is_empty() { fail p.bad(line, "no files found for include file pattern: \"$pattern\"") }
+    let via: str = "${p.file}:$line"
+    if !p.via.is_empty() { via.push(" < ${p.via}") }
+    for f in files {
+        let more = parse_included(f, via)?
+        p.out.append_move(move more)
+    }
+}
+
+/// The error a `statement error ...` or `query error ...` header asks for, and the index of the
+/// first word after it.
+priv fn expected_error(words: Vec<str>) -> (ExpectedError, u64) {
+    let n = words.len()
+    if n == 6 && words[2] == "retry" && words[4] == "backoff" { return (.Any, 2) }
+    let text: str = ""
+    for i in 2..n {
+        if i > 2 { text.push(" ") }
+        text.push(words[i])
+    }
+    if text.is_empty() { return (.Any, n) }
+    if text.len() == 7 && text.byte(0) == '(' && text.byte(6) == ')' {
+        let state = cut(text, 1, 6)
+        let ok = true
+        for i in 0..5 {
+            let b = state.byte(i)
+            if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z')) { ok = false }
+        }
+        if ok { return (.SqlState(state), n) }
+    }
+    (.Pattern(text), n)
+}
+
+/// A type string with every unknown character read as `?`, as `DFColumnType::from_char` does.
+priv fn column_types(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let known = c == 'B' || c == 'D' || c == 'I' || c == 'P' || c == 'R' || c == 'T'
+        out.push_scalar(if known { c } else { '?' })
+    }
+    out
+}
+
+priv fn sort_mode(s: str) -> Option<SortMode> {
+    if s == "nosort" { return .Some(.NoSort) }
+    if s == "rowsort" { return .Some(.RowSort) }
+    if s == "valuesort" { return .Some(.ValueSort) }
+    .None
+}
+
+/// A decimal count, or `.None` if `s` is not one or does not fit.
+priv fn parse_count(s: str) -> Option<u64> {
+    let digits: str = if s.starts_with("+") { cut(s, 1, s.len()) } else { s.clone() }
+    if !all_digits(digits) { return .None }
+    (try std.text.parse_u64(digits)).ok()
+}
+
+priv fn is_name(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        if !letter && (i == 0 || b < '0' || b > '9') { return false }
+    }
+    !s.is_empty()
+}
+
+/// Nanoseconds in a duration such as `500ms`, `1s` or `1m30s`.
+pub fn parse_duration(s: str) -> Option<u64> {
+    let total: u64 = 0
+    let at: u64 = 0
+    let n = s.len()
+    if n == 0 { return .None }
+    while at < n {
+        let value: u64 = 0
+        let from = at
+        while at < n && s.byte(at) >= '0' && s.byte(at) <= '9' {
+            if value > 100_000_000_000 { return .None }
+            value = value * 10 + (s.byte(at) - '0').to_u64()
+            at += 1
+        }
+        if at == from { return .None }
+        let unit_from = at
+        while at < n && (s.byte(at) < '0' || s.byte(at) > '9') { at += 1 }
+        let .Some(scale) = unit_ns(cut(s, unit_from, at)) else { return .None }
+        if value > 0 && scale > 9_000_000_000_000_000_000 / value { return .None }
+        if total > 9_000_000_000_000_000_000 - value * scale { return .None }
+        total += value * scale
+    }
+    .Some(total)
+}
+
+priv fn unit_ns(u: str) -> Option<u64> {
+    if u == "ns" || u == "nsec" || u == "nanos" { return .Some(1) }
+    if u == "us" || u == "usec" { return .Some(1_000) }
+    if u == "ms" || u == "msec" || u == "millis" { return .Some(1_000_000) }
+    if u == "s" || u == "sec" || u == "secs" || u == "second" || u == "seconds" { return .Some(1_000_000_000) }
+    if u == "m" || u == "min" || u == "mins" || u == "minute" || u == "minutes" { return .Some(60_000_000_000) }
+    if u == "h" || u == "hr" || u == "hrs" || u == "hour" || u == "hours" { return .Some(3_600_000_000_000) }
+    if u == "d" || u == "day" || u == "days" { return .Some(86_400_000_000_000) }
+    .None
+}

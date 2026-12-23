@@ -1,0 +1,253 @@
+namespace slt
+
+/// How a record ended.
+@derive(Copy, Eq)
+pub enum Status { Pass, Fail, Skip }
+
+/// One record's result. `reason` is a short fixed phrase; `detail` says what went wrong.
+pub struct Outcome { pub status: Status, pub reason: str, pub detail: str }
+
+/// The status as results spell it.
+pub fn Status.name(s: Status) -> str { match s { .Pass => "pass", .Fail => "fail", .Skip => "skipped" } }
+
+priv fn passed() -> Outcome { Outcome { status: .Pass, reason: "", detail: "" } }
+priv fn failed(reason: str, move detail: str) -> Outcome { Outcome { status: .Fail, reason: reason.clone(), detail } }
+
+/// What a file's records run with. `run_record` changes it as control records come by.
+pub struct Runner {
+    /// The labels `skipif` and `onlyif` compare with.
+    labels: Vec<str>,
+    /// Whether to compare rows as the Rust runner does for the sqlite corpus.
+    sqlite: bool,
+    /// The checkouts whose paths become `WORKSPACE_ROOT` in results.
+    roots: Vec<str>,
+    sort: Option<SortMode>,
+    value_wise: bool,
+    substitute: bool,
+    hash_threshold: u64,
+    variables: Variables,
+    /// What the last command returned, for `--show`.
+    pub transcript: str,
+}
+
+/// A runner for one file, before its first record. `test_dir` is what `$__TEST_DIR__` names.
+pub fn Runner.new(sqlite: bool, move roots: Vec<str>, move test_dir: str) -> Runner {
+    Runner {
+        labels: ["Datafusion", "DataFusion"],
+        sqlite,
+        roots,
+        sort: .None,
+        value_wise: false,
+        substitute: false,
+        hash_threshold: 0,
+        variables: Variables { names: [], values: [], test_dir },
+        transcript: "",
+    }
+}
+
+/// The rows a call returned, or that it finished without any columns.
+enum Reply {
+    Rows { types: str, rows: Vec<Vec<str>> },
+    Complete,
+    Error(str),
+}
+
+priv fn Reply.show(reply: Reply) -> str {
+    match reply {
+        .Error(text) => "[error]\n$text",
+        .Complete => "[no result]",
+        .Rows { types, rows } => "[types] $types\n${std.text.join(join_rows(rows, false), "\n")}",
+    }
+}
+
+/// Applies a record that is not a command: it changes how later ones run.
+pub fn Runner.control(mut r: Runner, record: Record) needs { std.sys.Clock } {
+    match record {
+        .Sort(m) => { r.sort = .Some(m) }
+        .ValueWise(on) => { r.value_wise = on }
+        .Substitution(on) => { r.substitute = on }
+        .HashThreshold(n) => { r.hash_threshold = n }
+        .Sleep { ns } => { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
+        .Run(_) => {}
+        .Halt => {}
+    }
+}
+
+/// Whether `skipif` and `onlyif` lines exclude the record.
+pub fn Runner.excludes(r: Runner, c: Command) -> bool {
+    for cond in c.conditions {
+        // The engine's own name is not a label for shell commands.
+        let seen = r.labels.contains(cond.label) && !(c.verb is .System && cond.label == "DataFusion")
+        if cond.only != seen { return true }
+    }
+    false
+}
+
+/// Runs a command record and judges it, repeating it as its `retry` asks.
+pub fn Runner.run(mut r: Runner, c: Command) -> Outcome needs { Engine, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if r.excludes(c) { return Outcome { status: .Skip, reason: "condition", detail: "" } }
+    let .Some(retry) = c.retry else { return r.attempt(c) }
+    let last = passed()
+    for _ in 0..retry.attempts {
+        last = r.attempt(c)
+        if last.status is .Pass { return last }
+        std.sys.Clock.sleep(std.time.Duration { ns: retry.backoff_ns.to_i64() })
+    }
+    last
+}
+
+priv fn Runner.attempt(mut r: Runner, c: Command) -> Outcome needs { Engine, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if c.verb is .System { return r.system(c) }
+    let reply = r.call(c.sql)
+    r.transcript = reply.show()
+    if c.verb is .Let { return r.bind(c, reply) }
+    match c.expect {
+        .Failure(want) => match reply {
+            .Error(text) => judge_error(want, text),
+            _ => failed("no error", "expected an error (${show_expected(want)}), but it succeeded"),
+        },
+        .Success => match reply { .Error(text) => failed("error", text.clone()), _ => passed() },
+        .Count(want) => match reply {
+            .Error(text) => failed("error", text.clone()),
+            .Rows { rows, .. } => judge_count(want, rows.len()),
+            .Complete => judge_count(want, 0),
+        },
+        .Rows { types, sort, rows, .. } => match reply {
+            .Error(text) => failed("error", text.clone()),
+            .Complete => if rows.is_empty() { passed() } else { failed("wrong result", first_difference([], rows)) },
+            .Rows { types: got, rows: actual } => r.judge_rows(types, sort ?? (r.sort ?? .NoSort), rows, got, actual.clone()),
+        },
+    }
+}
+
+/// Sends SQL to the engine and turns its answer into comparable rows.
+priv fn Runner.call(r: Runner, sql: str) -> Reply needs { Engine, std.sys.Env, std.sys.Clock } {
+    let text = if r.substitute {
+        try { r.variables.expand(sql)? } catch { SubstError { why } => return .Error("substitution failed: $why") }
+    } else {
+        sql.clone()
+    }
+    let out = try { Engine.run(text)? } catch { EngineError { text } => return .Error("DataFusion error: $text") }
+    if out.types.is_empty() && out.rows.is_empty() { return .Complete }
+    let rows: Vec<Vec<str>> = Vec.with_capacity(out.rows.len())
+    for row in move out.rows { expand_row(move row, mut rows) }
+    normalize_paths(mut rows, r.roots)
+    .Rows { types: out.types, rows }
+}
+
+priv fn judge_count(want: u64, got: u64) -> Outcome {
+    if want == got { passed() } else { failed("wrong count", "expected $want rows, got $got") }
+}
+
+priv fn Runner.judge_rows(r: Runner, types: str, sort: SortMode, expected: Vec<str>, got: str, move rows: Vec<Vec<str>>) -> Outcome {
+    if sort is .RowSort { rows.sort_by { a, b => cmp_rows(a, b) } }
+    if sort is .ValueSort {
+        rows = one_per_row(rows)
+        rows.sort_by { a, b => cmp_rows(a, b) }
+    }
+    let values = if sort is .ValueSort { rows.len() } else { rows.len() * got.len() }
+    if r.hash_threshold > 0 && values > r.hash_threshold { rows = [[hash_line(rows)]] }
+    if types != got { return failed("wrong types", "expected column types $types, got $got") }
+    let shown = if r.value_wise { one_per_row(rows) } else { rows }
+    let ok = if r.sqlite { sqlite_rows_match(shown, expected) } else { rows_match(shown, expected) }
+    if ok { passed() } else { failed("wrong result", first_difference(shown, expected)) }
+}
+
+/// Orders rows cell by cell, by bytes, a shorter row first.
+priv fn cmp_rows(a: Vec<str>, b: Vec<str>) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let c = std.text.cmp(a[i], b[i])
+        if !(c is .Equal) { return c }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn one_per_row(rows: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for row in rows {
+        for cell in row { out.push([cell.clone()]) }
+    }
+    out
+}
+
+/// The one line that stands for a result over the hash threshold.
+pub fn hash_line(rows: Vec<Vec<str>>) -> str {
+    let all = std.bytes.Bytes.new()
+    for row in rows {
+        for cell in row {
+            all.push_str(cell)
+            all.push_byte('\n')
+        }
+    }
+    let sum = std.crypto.md5(all)
+    let hex: str = ""
+    for b in sum {
+        for half in [b >> 4, b & 15] { hex.push_byte(if half < 10 { '0' + half } else { 'a' + (half - 10) }) }
+    }
+    let width = if rows.is_empty() { 0 } else { rows[0].len() }
+    "${rows.len() * width} values hashing to $hex"
+}
+
+priv fn show_expected(e: ExpectedError) -> str {
+    match e {
+        .Any => "any",
+        .Pattern(p) => "regex: ${clip(p, 200)}",
+        .Exact(t) => "exactly: ${clip(t, 200)}",
+        .SqlState(s) => "sqlstate $s",
+    }
+}
+
+/// Whether the error `text` is the one a record expects.
+pub fn judge_error(want: ExpectedError, text: str) -> Outcome {
+    match want {
+        .Any => passed(),
+        // DataFusion's errors carry no SQLSTATE, so such a record cannot pass.
+        .SqlState(s) => failed("wrong error", "expected sqlstate $s | got: ${clip(text, 600)}"),
+        .Exact(t) => if trim_both(t) == trim_both(text) { passed() } else { failed("wrong error", error_difference(t, text)) },
+        .Pattern(p) => {
+            let m = try { regex.Matcher.compile(p, regex.CompileOptions { budget: .Runtime })? } catch {
+                regex.Refused { why, .. } => return failed("regex refused", "$why: $p")
+            }
+            if regex.is_match(m, text) { passed() } else { failed("wrong error", "expected regex: ${clip(p, 300)} | got: ${clip(text, 600)}") }
+        }
+    }
+}
+
+priv fn error_difference(want: str, got: str) -> str {
+    let e = trim_both(want).lines()
+    let a: Vec<Vec<str>> = []
+    for l in trim_both(got).lines() { a.push([l.clone()]) }
+    first_difference(a, e)
+}
+
+priv fn Runner.bind(mut r: Runner, c: Command, reply: Reply) -> Outcome {
+    match reply {
+        .Error(text) => failed("error", text.clone()),
+        .Complete => failed("let", "expected query result, got statement completion"),
+        .Rows { rows, .. } => {
+            if rows.len() != 1 { return failed("let", "expected 1 row, got ${rows.len()}") }
+            if rows[0].len() != c.variables.len() { return failed("let", "expected ${c.variables.len()} columns, got ${rows[0].len()}") }
+            for i in 0..c.variables.len() { r.variables.set(c.variables[i], rows[0][i]) }
+            passed()
+        }
+    }
+}
+
+/// Runs a `system` record's command with bash.
+priv fn Runner.system(r: Runner, c: Command) -> Outcome needs { std.sys.Clock, std.sys.Process } {
+    let command = if r.substitute { r.variables.replace_plain(c.sql) } else { c.sql.clone() }
+    let body = trim_both(command)
+    // A command in the background must not hold the pipes this process waits on.
+    if body.ends_with("&") { command = "( ${body[..body.len() - 1]} ) > /dev/null 2>&1 &" }
+    let cmd = std.sys.argv_command(["bash", "-c", command])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = try { std.sys.run_batch([move cmd], 1)? } catch {
+        std.sys.IoError { path, .. } => return failed("system", "cannot run $path")
+    }
+    if out[0].status != (std.sys.Exit.Code { code: 0 }) { return failed("system", "exited unsuccessfully: ${clip(out[0].stderr, 600)}") }
+    let .Some(want) = c.stdout else { return passed() }
+    if want == trim_both(out[0].stdout) { return passed() }
+    failed("system", error_difference(want, out[0].stdout))
+}

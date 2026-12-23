@@ -1,5 +1,339 @@
+/// The command line: `slt [OPTIONS] [FILTER...]`, see `USAGE`.
 namespace slt
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("slt runner: not built yet\n")?
+const USAGE: str = """
+    Runs DataFusion's sqllogictest files.
+
+    slt [OPTIONS] [FILTER...]
+
+    FILTER is part of a file's path, or FILE:LINE for one query and the statements around it.
+
+      --reference DIR   the DataFusion checkout (default $$HOME/blood_sql_ref/datafusion)
+      --tests DIR       run the files in DIR instead of the checkout's test_files
+      --sqlite          also run the sqlite corpus of datafusion-testing
+      --no-tpch         leave out tpch, which needs generated data
+      --engine NAME     stub or scripted
+      --jobs N          files to run at once (default 4)
+      --timeout SECS    time for each file (default 120)
+      --work DIR        where to put scratch files (default target/slt/work)
+      --out FILE        write one line per record to FILE (default target/slt/last.tsv)
+      --compare FILE    list records that newly fail or pass against an earlier FILE
+      --show            print what every record that ran expected and got
+      --quiet           leave out the table by file
+      --list            list the files that would run
+
+    Exit status: 0 if every record passed, or with --compare if none is newly failing; 1 if
+    not; 2 if the run itself failed.
+    """
+
+struct Options {
+    reference: str,
+    tests: str = "",
+    sqlite: bool = false,
+    tpch: bool = true,
+    engine: str = "stub",
+    jobs: u64 = 4,
+    timeout: u64 = 120,
+    work: str = "target/slt/work",
+    out: str = "target/slt/last.tsv",
+    compare: str = "",
+    show: bool = false,
+    quiet: bool = false,
+    list: bool = false,
+    filters: Vec<str> = [],
+    // Set by the parent for the process of one file.
+    rel: str = "",
+    path: str = "",
+    combo: u64 = 0,
+    progress: str = "",
+    roots: Vec<str> = [],
+    test_dir: str = "",
+}
+
+struct UsageError { why: str }
+
+fn parse_options(args: Vec<str>) -> Options needs { std.sys.Env } fails { UsageError } {
+    let o = Options { reference: "${std.sys.Env.var("HOME") ?? ""}/blood_sql_ref/datafusion" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a: view str = args[i]
+        i += 1
+        if !a.starts_with("--") { o.filters.push(a.to_owned()); continue }
+        if a == "--sqlite" { o.sqlite = true; continue }
+        if a == "--no-tpch" { o.tpch = false; continue }
+        if a == "--show" { o.show = true; continue }
+        if a == "--quiet" { o.quiet = true; continue }
+        if a == "--list" { o.list = true; continue }
+        if i >= args.len() { fail UsageError { why: "$a needs a value, or is not an option" } }
+        let v: str = args[i].clone()
+        i += 1
+        if a == "--reference" { o.reference = v }
+        else if a == "--tests" { o.tests = v }
+        else if a == "--engine" { o.engine = v }
+        else if a == "--jobs" { o.jobs = positive(a, v)? }
+        else if a == "--timeout" { o.timeout = positive(a, v)? }
+        else if a == "--work" { o.work = v }
+        else if a == "--out" { o.out = v }
+        else if a == "--compare" { o.compare = v }
+        else if a == "--job-rel" { o.rel = v }
+        else if a == "--job-path" { o.path = v }
+        else if a == "--job-combo" { o.combo = std.text.parse_u64(v) ?? 0 }
+        else if a == "--job-progress" { o.progress = v }
+        else if a == "--job-root" { o.roots.push(v) }
+        else if a == "--job-test-dir" { o.test_dir = v }
+        else { fail UsageError { why: "unknown option $a" } }
+    }
+    if o.engine != "stub" && o.engine != "scripted" { fail UsageError { why: "unknown engine ${o.engine}" } }
+    for f in o.filters {
+        if Filter.parse(f).is_none() { fail UsageError { why: "cannot parse the line number in '$f'" } }
+    }
+    o
+}
+
+fn positive(name: str, v: str) -> u64 fails { UsageError } {
+    let n = std.text.parse_u64(v) ?? 0
+    if n == 0 { fail UsageError { why: "$name needs a positive number, not '$v'" } }
+    n
+}
+
+fn parsed_filters(o: Options) -> Vec<Filter> {
+    let out: Vec<Filter> = []
+    for f in o.filters {
+        if Filter.parse(f) is .Some(x) { out.push(Filter { file: x.file.clone(), line: x.line }) }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let args = std.os.args()
+    if args.contains("--help") || args.contains("-h") {
+        std.sys.Stdio.write_out("$USAGE\n") ?? ()
+        return 0
+    }
+    try {
+        if run_dump(args)? { return 0 }
+        let o = parse_options(args)?
+        if !o.progress.is_empty() { return run_child(o)? }
+        run_all(o)?
+    } catch {
+        UsageError { why } => { std.sys.Stdio.eprintln("slt: $why"); 2 }
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("slt: $path: ${io_words(kind)}"); 2 }
+    }
+}
+
+fn io_words(k: std.sys.IoKind) -> str {
+    match k {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Other { code } => "error $code",
+        _ => "failed",
+    }
+}
+
+/// The process of one file.
+fn run_child(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let job = Job {
+        rel: o.rel.clone(), path: o.path.clone(), combo: o.combo, progress: o.progress.clone(), roots: o.roots.clone(),
+        test_dir: o.test_dir.clone(), filters: parsed_filters(o), show: o.show,
+    }
+    if o.engine == "scripted" {
+        provide { Engine.Scripted() } { run_job(job)? }
+    } else {
+        provide { Engine.Stub } { run_job(job)? }
+    }
+    0
+}
+
+/// A process to start: a file and one of its combinations.
+struct Planned { rel: str, path: str, combo: u64, config: str }
+
+const SQLITE_DATA: str = "../../datafusion-testing/data/"
+
+fn run_all(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, UsageError } {
+    let started = std.sys.Clock.now()
+    let own = !o.tests.is_empty()
+    let reference: str = if own && !std.sys.Fs.exists(o.reference)? { "" } else { std.sys.Fs.resolve(o.reference)? }
+    let tests = std.sys.Fs.resolve(if own { o.tests } else { "${o.reference}/datafusion/sqllogictest/test_files" })?
+    let early: Vec<Row> = []
+    let plan = plan_runs(o, tests, reference, mut early)?
+    if o.list {
+        for p in plan { std.sys.Stdio.write_out("${p.rel}${if p.config.is_empty() { "" } else { " [${p.config}]" }}\n")? }
+        return 0
+    }
+    if plan.is_empty() && early.is_empty() {
+        std.sys.Stdio.eprintln("slt: no test file matches")
+        return 2
+    }
+    // An earlier results file is read first, since --out may replace it.
+    let before: Vec<Row> = if o.compare.is_empty() { [] } else { read_results(o.compare)? }
+    std.sys.Fs.make_dir_all(o.work)?
+    let work = "${std.sys.Fs.resolve(o.work)?}/${std.sys.Clock.wall().ns}"
+    let rows = run_plan(o, plan, work, tests, reference)?
+    rows.append_move(move early)
+    std.sys.Fs.remove_tree(work)?
+    write_results(o.out, rows)?
+    print_summary(o, rows, plan.len(), (std.sys.Clock.now() - started) / 1_000_000)?
+    if o.compare.is_empty() {
+        let c = count_rows(rows).total()
+        return if c.fail == 0 { 0 } else { 1 }
+    }
+    print_changes(o.compare, compare(before, rows))?
+}
+
+/// Reads an earlier run to compare with. One without rows is refused: compared with nothing, no
+/// record could be newly failing.
+fn read_results(path: str) -> Vec<Row> needs { std.sys.Fs } fails { std.sys.IoError, UsageError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail UsageError { why: "$path is not a results file" }
+        _ => ?
+    }
+    let rows = read_rows(text)
+    if !text.starts_with(HEADER) || rows.is_empty() { fail UsageError { why: "$path is not a results file" } }
+    rows
+}
+
+/// Every file to run with every combination, longest first. A file whose combinations cannot be
+/// read gets a failed row in `early` instead.
+fn plan_runs(o: Options, tests: str, reference: str, mut early: Vec<Row>) -> Vec<Planned> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let filters = parsed_filters(o)
+    let plan: Vec<Planned> = []
+    for rel in find_scripts(tests)? {
+        if rel.starts_with("tpch/") && !o.tpch { continue }
+        plan_file(rel, "test_files/$rel", "$tests/$rel", filters, mut plan, mut early)?
+    }
+    if o.sqlite {
+        for rel in find_scripts("$reference/datafusion-testing/data")? {
+            plan_file(rel, "$SQLITE_DATA$rel", "$reference/datafusion-testing/data/$rel", filters, mut plan, mut early)?
+        }
+    }
+    plan.sort_by { a, b => start_rank(a.rel).cmp(start_rank(b.rel)) }
+    plan
+}
+
+fn plan_file(rel: str, path: str, real: str, filters: Vec<Filter>, mut plan: Vec<Planned>, mut early: Vec<Row>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !file_selected(filters, path) { return }
+    let combos = try { combinations(rel, std.sys.Fs.read_text(real)?)? } catch {
+        ParseError { why, line, .. } => { early.push(file_failure(rel, "line $line: $why")); return }
+        std.Malformed { .. } => { early.push(file_failure(rel, "the file is not UTF-8")); return }
+        _ => ?
+    }
+    for i in 0..combos.len() { plan.push(Planned { rel: rel.clone(), path: path.clone(), combo: i, config: combos[i].show() }) }
+}
+
+fn file_failure(rel: str, why: str) -> Row {
+    Row { file: rel.clone(), config: "", line: 0, source: "", kind: "file", status: "fail", ms: 0, reason: "file", detail: why.clone() }
+}
+
+/// Runs every planned process and gathers the rows, in order of file and combination.
+fn run_plan(o: Options, plan: Vec<Planned>, work: str, tests: str, reference: str) -> Vec<Row> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let program = std.sys.Fs.resolve("/proc/self/exe")?
+    let cmds: Vec<std.sys.Command> = Vec.with_capacity(plan.len())
+    for i in 0..plan.len() {
+        let p: view Planned = plan[i]
+        let root = "$work/$i"
+        let cwd = make_tree(root, reference, tests, p.rel)?
+        let cmd = std.sys.argv_command([
+            program.clone(), "--engine", o.engine.clone(), "--job-rel", p.rel.clone(), "--job-path", p.path.clone(),
+            "--job-combo", "${p.combo}", "--job-progress", "$root/progress", "--job-root", root.clone(),
+            "--job-root", reference.clone(), "--job-test-dir", "$root/slt_tmp",
+        ])
+        if o.show { cmd.args.push("--show") }
+        for f in o.filters { cmd.args.push(f.clone()) }
+        cmd.cwd = cwd
+        cmd.stdout = .File { path: "$root/out" }
+        cmd.stderr = .File { path: "$root/log" }
+        cmd.timeout_ns = o.timeout * 1_000_000_000
+        cmds.push(move cmd)
+    }
+    let outs: Vec<std.sys.Output> = []
+    let progress = std.sys.batch_progress()
+    let step = std.num.max(plan.len() / 10, 1)
+    let err = std.sys.run_batch_each(cmds, o.jobs, mut outs, mut progress, |now, _one| {
+        if now.completed % step == 0 && now.total > 1 { std.sys.Stdio.eprintln("${now.completed}/${now.total} files done") }
+        true
+    })
+    if err is .Some(e) && outs.len() != plan.len() { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+    // Rows in the order of the files' names, whatever order they ran in.
+    let order: Vec<u64> = []
+    for i in 0..plan.len() { order.push(i) }
+    order.sort_by { a, b => plan_order(plan[a], plan[b]) }
+    let rows: Vec<Row> = []
+    for i in order {
+        let root = "$work/$i"
+        let end = Ending {
+            timed_out: outs[i].timed_out,
+            ok: outs[i].status == (std.sys.Exit.Code { code: 0 }),
+            how: exit_words(outs[i].status),
+            log: log_tail(lossy(root, "log")),
+        }
+        rows.append_move(collect(plan[i].rel, plan[i].config, lossy(root, "progress"), end))
+        if o.show { std.sys.Stdio.write_out(lossy(root, "out"))? }
+    }
+    rows
+}
+
+fn plan_order(a: Planned, b: Planned) -> Ordering {
+    let c = std.text.cmp(a.rel, b.rel)
+    if c is .Equal { a.combo.cmp(b.combo) } else { c }
+}
+
+/// A file a child left behind, or an empty text if it did not get that far.
+fn lossy(root: str, name: str) -> str needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.sys.Fs.read("$root/$name") catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(bytes)
+}
+
+fn exit_words(e: std.sys.Exit) -> str {
+    match e { .Code { code } => "exit status $code", .Signal { number } => "signal $number", .Unknown => "could not start" }
+}
+
+/// The first and last lines of a log, which hold the message of a trap and the end of its trace.
+fn log_tail(log: str) -> str {
+    let text = trim_both(log)
+    if text.len() <= 1500 { return text }
+    "${clip(text, 1000)} ${text[text.floor_char_boundary(text.len() - 400)..]}"
+}
+
+fn write_results(path: str, rows: Vec<Row>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    let out = std.bytes.Bytes.new()
+    out.push_str(HEADER)
+    for r in rows { r.write(mut out) }
+    std.sys.Fs.write_atomic(path, out)?
+}
+
+fn count_rows(rows: Vec<Row>) -> Counts {
+    let c = Counts.new()
+    for r in rows { c.add(r) }
+    c
+}
+
+fn print_summary(o: Options, rows: Vec<Row>, runs: u64, ms: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let files: Vec<FileCounts> = []
+    for r in rows {
+        if files.is_empty() || files[files.len() - 1].file != r.file { files.push(FileCounts { file: r.file.clone(), counts: Counts.new() }) }
+        let last = files.len() - 1
+        files[last].counts.add(r)
+    }
+    if !o.quiet { std.sys.Stdio.write_out("${file_table(files)}\n")? }
+    std.sys.Stdio.write_out(kind_table(count_rows(rows)))?
+    std.sys.Stdio.write_out("${files.len()} files, $runs runs, ${ms / 1000}.${ms % 1000 / 100} s; results in ${o.out}\n")?
+    if o.tests.is_empty() && o.filters.is_empty() {
+        if !o.sqlite { std.sys.Stdio.write_out("not included: the sqlite corpus (--sqlite)\n")? }
+        if !o.tpch { std.sys.Stdio.write_out("not included: tpch (--no-tpch)\n")? }
+    }
+}
+
+fn print_changes(against: str, c: Changes) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: str = "\ncompared with $against\nnewly failing: ${c.worse.len()}\n"
+    for l in c.worse { out.push("  - $l\n") }
+    out.push("newly passing: ${c.better.len()}\n")
+    for l in c.better { out.push("  + $l\n") }
+    if c.not_compared > 0 { out.push("not compared: ${c.not_compared} records of files this run left out\n") }
+    std.sys.Stdio.write_out(out)?
+    if c.worse.is_empty() { 0 } else { 1 }
 }

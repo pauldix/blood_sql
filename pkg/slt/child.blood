@@ -1,0 +1,131 @@
+namespace slt
+
+/// What the process that runs one file is told.
+pub struct Job {
+    /// The file relative to the test directory, for results.
+    pub rel: str,
+    /// Its path from the working directory, as the Rust runner would open it.
+    pub path: str,
+    /// Which `configMatrix` combination to run.
+    pub combo: u64,
+    /// Where to write progress; see `run_job`.
+    pub progress: str,
+    /// Roots replaced by `WORKSPACE_ROOT`.
+    pub roots: Vec<str>,
+    pub test_dir: str,
+    pub filters: Vec<Filter>,
+    /// Print what every record that ran expected and got.
+    pub show: bool,
+}
+
+/// Runs one file with one combination in this process, writing a line to `progress` for each step:
+///
+///     P line source kind        a record there is, all of them before the first runs
+///     R status ms reason detail the result of the next record
+///     F detail                  the file as a whole failed
+///     E                         the process got to the end
+///
+/// The parent counts a record without an `R` line as failed, so a crash loses nothing.
+pub fn run_job(job: Job) needs { Engine, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(job.progress, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let records = try { parse_file(job.path)? } catch {
+        ParseError { file, line, why } => {
+            std.sys.Fs.write_all(fd, "F\tparse error at $file:$line: ${escape(why)}\nE\n")?
+            return
+        }
+    }
+    let plan = std.bytes.Bytes.new()
+    for r in records {
+        if r is .Run(c) { plan.push_str("P\t${c.line}\t${escape(source_of(job, c))}\t${c.kind().name()}\n") }
+    }
+    std.sys.Fs.write_all(fd, plan)?
+    let ready = apply_combination(job)
+    if ready is .Some(why) {
+        std.sys.Fs.write_all(fd, "F\t${escape(why)}\nE\n")?
+        return
+    }
+    let before = Engine.settings()
+    let runner = Runner.new(job.rel.starts_with("sqlite/"), job.roots.clone(), job.test_dir.clone())
+    let halted = false
+    let clean = true
+    for r in records {
+        let .Run(c) = r else {
+            if r is .Halt { halted = true }
+            if !halted { runner.control(r) }
+            continue
+        }
+        let started = std.sys.Clock.now()
+        runner.transcript = ""
+        let end = if halted {
+            Outcome { status: .Skip, reason: "after halt", detail: "" }
+        } else if record_filtered(job.filters, c) {
+            Outcome { status: .Skip, reason: "filter", detail: "" }
+        } else {
+            runner.run(c)
+        }
+        let ms = (std.sys.Clock.now() - started) / 1_000_000
+        if end.status is .Fail { clean = false }
+        if job.show && !(end.status is .Skip) { std.sys.Stdio.write_out(show_record(job, c, end, runner.transcript))? }
+        std.sys.Fs.write_all(fd, "R\t${end.status.name()}\t$ms\t${escape(end.reason)}\t${escape(clip(end.detail, 4000))}\n")?
+    }
+    // As in the Rust runner, a changed setting only counts when nothing else failed.
+    if clean {
+        let drift = changed_settings(before, Engine.settings())
+        if !drift.is_empty() { std.sys.Fs.write_all(fd, "F\tleft modified configuration: ${escape(drift)}\n")? }
+    }
+    std.sys.Fs.write_all(fd, "E\n")?
+}
+
+/// Applies the job's combination as `SET` statements; the text says why that failed.
+priv fn apply_combination(job: Job) -> Option<str> needs { Engine, std.sys.Fs } {
+    let combos = try { combinations(job.path, std.sys.Fs.read_text(job.path)?)? } catch {
+        ParseError { why, line, .. } => return .Some("line $line: $why")
+        std.Malformed { .. } => return .Some("the file is not UTF-8")
+        std.sys.IoError { .. } => return .Some("cannot read the file")
+    }
+    if job.combo >= combos.len() { return .Some("no configMatrix combination ${job.combo}") }
+    for s in combos[job.combo].settings {
+        try { let _ = Engine.run(s.sql())?; } catch {
+            EngineError { text } => return .Some("configMatrix: failed to set `${s.name}` = `${s.value}`: DataFusion error: $text")
+        }
+    }
+    .None
+}
+
+priv fn changed_settings(before: Vec<Setting>, after: Vec<Setting>) -> str {
+    let out: str = ""
+    for b in before {
+        let now: str = NULL_CELL
+        for a in after {
+            if a.name == b.name { now = a.value.clone() }
+        }
+        if now == b.value { continue }
+        if !out.is_empty() { out.push("; ") }
+        out.push("${b.name}: ${b.value} -> $now")
+    }
+    out
+}
+
+/// Where an included record comes from, `PART < FILE:LINE`; empty for the file's own records.
+priv fn source_of(job: Job, c: Command) -> str {
+    if c.via.is_empty() { return "" }
+    let base = cut(job.path, 0, job.path.len() - job.rel.len())
+    "${c.file} < ${c.via}".replace(base, "")
+}
+
+priv fn show_record(job: Job, c: Command, end: Outcome, transcript: str) -> str {
+    let out: str = "=== ${c.file}:${c.line} ${c.kind().name()} ${end.status.name()}"
+    if !end.reason.is_empty() { out.push(" (${end.reason})") }
+    out.push("\n[sql]\n${c.sql}\n[expected]\n")
+    match c.expect {
+        .Success => out.push("ok"),
+        .Count(n) => out.push("count $n"),
+        .Rows { types, rows, .. } => out.push("[types] $types\n${std.text.join(rows, "\n")}"),
+        .Failure(e) => out.push(match e { .Any => "any error", .Pattern(p) => "error matching: $p", .Exact(t) => "error: $t", .SqlState(s) => "sqlstate $s" }),
+    }
+    out.push("\n[got]\n$transcript\n")
+    if end.status is .Fail { out.push("[difference]\n${end.detail}\n") }
+    out.push("\n")
+    out
+}
