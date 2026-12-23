@@ -1,0 +1,178 @@
+/// Text to values: the fast paths for numbers, dates and timestamps that CSV and JSON share. Whatever
+/// they do not know goes to the full parsers in `std` and `cal`.
+namespace text_io
+
+const ZEROS: u64 = 0x3030_3030_3030_3030
+
+/// Whether all 8 bytes of `x`, already xor-ed with ZEROS, are digits.
+@inline(always)
+@overflow(wrap)
+fn all_digits8(x: u64) -> bool { ((x + 0x7676_7676_7676_7676) | x) & 0x8080_8080_8080_8080 == 0 }
+
+/// The number in 8 digit values, the first one in the lowest byte.
+@inline(always)
+@overflow(wrap)
+fn digits8(x: u64) -> u64 {
+    let a = (x * 10 + (x >> 8)) & 0x00ff_00ff_00ff_00ff
+    let b = (a * 100 + (a >> 16)) & 0x0000_ffff_0000_ffff
+    (b * 10000 + (b >> 32)) & 0xffff_ffff
+}
+
+/// The 1 to 8 bytes of `t[from..to]` as digit values, right-aligned with zeros in front, so that
+/// `digits8` works on them. `.None` if one is not a digit.
+@inline(always)
+@overflow(wrap)
+fn load_digits(t: [u8], from: u64, to: u64) -> Option<u64> {
+    let n = to - from
+    let x: u64 = if to >= 8 {
+        (std.bytes.load_u64_le(t, to - 8) ^ ZEROS) >> ((8 - n) * 8) << ((8 - n) * 8)
+    } else {
+        let v: u64 = 0
+        for i in from..to { v = v >> 8 | (t[i] ^ 48).to_u64() << 56 }
+        v
+    }
+    if all_digits8(x) { .Some(x) } else { .None }
+}
+
+/// The number written in `t[from..to]`, which must be 1 to 19 digits and nothing else.
+@inline
+@overflow(wrap)
+fn parse_digits(t: [u8], from: u64, to: u64) -> Option<u64> {
+    let n = to - from
+    if n == 0 || n > 19 { return .None }
+    if n <= 8 {
+        let .Some(x) = load_digits(t, from, to) else { return .None }
+        return .Some(digits8(x))
+    }
+    let .Some(low) = load_digits(t, to - 8, to) else { return .None }
+    if n <= 16 {
+        let .Some(high) = load_digits(t, from, to - 8) else { return .None }
+        return .Some(digits8(high) * 100_000_000 + digits8(low))
+    }
+    let .Some(mid) = load_digits(t, to - 16, to - 8) else { return .None }
+    let .Some(high) = load_digits(t, from, to - 16) else { return .None }
+    .Some((digits8(high) * 100_000_000 + digits8(mid)) * 100_000_000 + digits8(low))
+}
+
+@inline
+fn is_ascii_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13 && b != 11) }
+
+/// `t` without ASCII blanks at both ends.
+fn trim_blanks(t: [u8]) -> [u8] from { t } {
+    let from: u64 = 0
+    let to = t.len()
+    while from < to && is_ascii_space(t[from]) { from += 1 }
+    while to > from && is_ascii_space(t[to - 1]) { to -= 1 }
+    t[from..to]
+}
+
+/// A whole number with an optional sign, as arrow-rs reads integers: blanks around it are fine.
+/// The result is negative and its magnitude. Zeros in front may make it any length.
+@inline
+fn parse_whole(t: [u8]) -> Option<(bool, u64)> {
+    let n = t.len()
+    if n == 0 { return .None }
+    let first = t[0]
+    let signed: u64 = if first == '-' || first == '+' { 1 } else { 0 }
+    if n - signed <= 19 && parse_digits(t, signed, n) is .Some(v) { return .Some((first == '-', v)) }
+    parse_whole_slow(t)
+}
+
+@cold
+fn parse_whole_slow(text: [u8]) -> Option<(bool, u64)> {
+    let t = trim_blanks(text)
+    if t.is_empty() { return .None }
+    let from: u64 = if t[0] == '-' || t[0] == '+' { 1 } else { 0 }
+    if from == t.len() { return .None }
+    let v: u64 = 0
+    for i in from..t.len() {
+        let b = t[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if v > (0xffff_ffff_ffff_ffff - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some((t[0] == '-', v))
+}
+
+/// A signed integer between `min` and `max`.
+@inline
+@overflow(wrap)
+fn parse_int(t: [u8], min: i64, max: i64) -> Option<i64> {
+    let .Some((negative, v)) = parse_whole(t) else { return .None }
+    if v > 0x8000_0000_0000_0000 || (v == 0x8000_0000_0000_0000 && !negative) { return .None }
+    let x = if negative { 0 - v.to_i64() } else { v.to_i64() }
+    if x < min || x > max { .None } else { .Some(x) }
+}
+
+/// An unsigned integer up to `max`. As in arrow-rs, `-0` is one.
+@inline
+fn parse_uint(t: [u8], max: u64) -> Option<u64> {
+    let .Some((negative, v)) = parse_whole(t) else { return .None }
+    if v > max || (negative && v != 0) { .None } else { .Some(v) }
+}
+
+/// A float, with blanks around it if need be.
+@inline
+fn parse_float(t: [u8]) -> Option<f64> {
+    .Some(std.num.parse_f64_bytes(t) catch { _ => return parse_float_slow(t) })
+}
+
+@cold
+fn parse_float_slow(t: [u8]) -> Option<f64> {
+    .Some(std.num.parse_f64_bytes(trim_blanks(t)) catch { _ => return .None })
+}
+
+/// Two digits at `at`, or 255.
+@inline(always)
+@overflow(wrap)
+fn two(t: [u8], at: u64) -> u64 {
+    let a = t[at] - 48
+    let b = t[at + 1] - 48
+    if a > 9 || b > 9 { 255 } else { (a * 10 + b).to_u64() }
+}
+
+/// Days since 1970 of `YYYY-MM-DD` at the start of `t`, which has at least 10 bytes.
+@inline
+@overflow(wrap)
+fn plain_date(t: [u8]) -> Option<i64> {
+    let century = two(t, 0)
+    let rest = two(t, 2)
+    let month = two(t, 5)
+    let day = two(t, 8)
+    if t[4] != '-' || t[7] != '-' || century > 99 || rest > 99 || month > 12 || month == 0 || day == 0 || day > 31 { return .None }
+    let year = (century * 100 + rest).to_i64()
+    if day > 28 && day.to_i32() > cal.days_in_month(year.to_i32(), month.to_i32()) { return .None }
+    .Some(cal.days_from_civil(year.to_i32(), month.to_i32(), day.to_i32()).to_i64())
+}
+
+/// Seconds and nanoseconds since 1970 of `YYYY-MM-DD`, or `YYYY-MM-DD[T ]HH:MM:SS` with an optional
+/// fraction. `.None` for every other form, which may still be a valid timestamp.
+@inline
+@overflow(wrap)
+fn plain_datetime(t: [u8]) -> Option<cal.DateTime> {
+    let n = t.len()
+    if n < 10 { return .None }
+    let .Some(days) = plain_date(t) else { return .None }
+    if n == 10 { return .Some(cal.DateTime { secs: days * 86400, nanos: 0 }) }
+    if n < 19 || (t[10] != ' ' && t[10] != 'T') || t[13] != ':' || t[16] != ':' { return .None }
+    let h = two(t, 11)
+    let m = two(t, 14)
+    let s = two(t, 17)
+    if h > 23 || m > 59 || s > 59 { return .None }
+    let nanos: u64 = 0
+    if n > 19 {
+        if t[19] != '.' || n == 20 || n > 29 { return .None }
+        for i in 20..29 {
+            let d = if i < n { t[i] - 48 } else { 0 }
+            if d > 9 { return .None }
+            nanos = nanos * 10 + d.to_u64()
+        }
+    }
+    .Some(cal.DateTime { secs: days * 86400 + (h * 3600 + m * 60 + s).to_i64(), nanos: nanos.to_i64() })
+}
+
+/// The units of a second.
+fn per_second(u: col.TimeUnit) -> i64 {
+    match u { .Second => 1, .Millisecond => 1000, .Microsecond => 1_000_000, .Nanosecond => 1_000_000_000 }
+}

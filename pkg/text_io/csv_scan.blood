@@ -1,0 +1,314 @@
+/// Finds the fields of CSV records. The rules are those of the Rust crate `csv-core`:
+///
+/// - A quote opens a quoted field only as the field's first byte; elsewhere it is an ordinary byte.
+/// - Bytes after a closing quote are part of the field.
+/// - Without an explicit terminator, `\n`, `\r` and `\r\n` end a record. Empty lines are skipped.
+/// - A comment runs to the next `\n`, whatever the terminator is.
+/// - The end of the input ends a quoted field.
+///
+/// The scanner looks at 64 bytes at a time and only stops at delimiters, terminators and quotes.
+namespace text_io
+
+/// The bytes with a meaning in a CSV text, and how to read it.
+pub struct CsvFormat {
+    pub delimiter: u8 = ',',
+    pub quote: u8 = '"',
+    /// Inside quotes, the next byte is taken as it is.
+    pub escape: Option<u8> = .None,
+    /// `.None` is `\n`, `\r` or `\r\n`.
+    pub terminator: Option<u8> = .None,
+    pub comment: Option<u8> = .None,
+    /// Whether the first record holds the column names.
+    pub header: bool = true,
+    /// A value that matches is null. `.None`: empty values are null.
+    pub null_regex: Option<str> = .None,
+    /// Fill up records that have too few fields with nulls.
+    pub truncated_rows: bool = false,
+}
+
+/// Set in a field's start when its bytes are in `Records.decoded` and not in the input.
+const DECODED: u32 = 0x8000_0000
+
+/// How far from the first record a batch of records may reach.
+const MAX_SPAN: u64 = 0x7fff_ff00
+
+/// The fields of some records, row by row, `columns` to a row.
+pub struct Records {
+    pub columns: u64
+    pub rows: u64
+    /// Where in the input positions count from.
+    base: u64
+    starts: Vec<u32>
+    ends: Vec<u32>
+    /// Fields with doubled quotes, escapes or text after the closing quote, without them.
+    decoded: Vec<u8>
+}
+
+/// No records.
+pub fn Records.new(columns: u64) -> Records {
+    Records { columns, rows: 0, base: 0, starts: [], ends: [], decoded: [] }
+}
+
+/// Field `c` of record `r`. `data` is the input that was scanned.
+@inline
+pub fn Records.field(x: view Records, data: [u8], r: u64, c: u64) -> [u8] from { x, data } {
+    let i = r * x.columns + c
+    let from = x.starts[i]
+    if from & DECODED == 0 {
+        data[x.base + from.to_u64()..x.base + x.ends[i].to_u64()]
+    } else {
+        x.decoded[(from ^ DECODED).to_u64()..x.ends[i].to_u64()]
+    }
+}
+
+/// What stopped a scan.
+enum Stop {
+    /// As many records as asked for, or the end of the input.
+    Done
+    /// More fields than there is room for, at least this many in the last record.
+    TooMany { got: u64 }
+    /// A record with this many fields.
+    Wrong { got: u64 }
+    /// The records take more than 2 GiB.
+    Span
+}
+
+/// The masks of one block of 64 bytes.
+@derive(Copy)
+struct Block { from: u64, quotes: u64, ends: u64 }
+
+/// What the scanner looks for, as bytes. A byte that is not used repeats another one.
+@derive(Copy)
+struct Marks {
+    delimiter: u8
+    quote: u8
+    term_a: u8
+    term_b: u8
+    escape: Option<u8>
+    comment: Option<u8>
+}
+
+fn CsvFormat.marks(f: CsvFormat) -> Marks {
+    Marks {
+        delimiter: f.delimiter, quote: f.quote, term_a: f.terminator ?? '\n', term_b: f.terminator ?? '\r',
+        escape: f.escape, comment: f.comment,
+    }
+}
+
+@inline(always)
+fn Marks.is_term(m: Marks, b: u8) -> bool { b == m.term_a || b == m.term_b }
+
+/// The masks of the block at `from`, with bits only for bytes that exist. The block may reach past
+/// the end of the input.
+@inline
+fn Marks.block(m: Marks, data: [u8], from: u64) -> Block {
+    let whole = from + 64 <= data.len()
+    let v: simd<u8, 64> = if whole { std.simd.u8x64.load_slice(data, from) } else { std.simd.u8x64.load_tail(data, from, 0) }
+    let quotes = (v == m.quote).bitmask()
+    let ends = ((v == m.delimiter) | (v == m.term_a) | (v == m.term_b)).bitmask()
+    if whole { return Block { from, quotes, ends } }
+    let there = (1 << (data.len() - from)) - 1
+    Block { from, quotes: quotes & there, ends: ends & there }
+}
+
+/// Scans up to `want` records from `from`. Returns where the next record starts and why it stopped.
+/// With `last` false, a record the input ends in is left for later: more of it may follow.
+@overflow(wrap)
+fn scan(m: Marks, data: [u8], from: u64, want: u64, last: bool, truncated: bool, mut out: Records) -> (u64, Stop) {
+    let columns = out.columns
+    let room = want * columns
+    out.base = from
+    out.rows = 0
+    out.decoded.clear()
+    if out.starts.len() < room {
+        out.starts = Vec.filled(room, 0)
+        out.ends = Vec.filled(room, 0)
+    }
+    let at = from
+    // Fields written, and how many of them before the record being read.
+    let n: u64 = 0
+    let row_first: u64 = 0
+    let rows: u64 = 0
+    // Where the current field and the current record start.
+    let field = at
+    let record = at
+    if want == 0 || columns == 0 { return (at, .Done) }
+    if m.comment is .Some(c) { field = skip_comments(m, data, at, c); record = field }
+    if field >= data.len() { return (data.len(), .Done) }
+    let b = m.block(data, field)
+    loop {
+        let hits = b.ends | b.quotes
+        if hits == 0 {
+            let next = b.from + 64
+            if next < data.len() { b = m.block(data, next); continue }
+            // The input ends here.
+            if !last { out.rows = rows; return (record, .Done) }
+            if n == row_first && field >= data.len() { out.rows = rows; return (data.len(), .Done) }
+            if n >= room { return (record, .TooMany { got: n - row_first }) }
+            out.starts[n] = (field - from).to_u32()
+            out.ends[n] = (data.len() - from).to_u32()
+            n += 1
+            let fill = finish_record(mut out, columns, row_first, mut n, truncated)
+            if fill is .Some(got) { return (record, .Wrong { got }) }
+            out.rows = rows + 1
+            return (data.len(), .Done)
+        }
+        let bit = hits & (0 - hits)
+        let i = b.from + hits.trailing_zeros()
+        if i - from >= MAX_SPAN { return (record, .Span) }
+        if b.quotes & bit != 0 {
+            b.quotes ^= bit
+            // A quote inside an unquoted field means nothing.
+            if i != field { continue }
+            if n >= room { return (record, .TooMany { got: n - row_first }) }
+            let q = quoted(m, data, i, from, mut out.decoded)
+            if q.end - from >= MAX_SPAN { return (record, .Span) }
+            if q.end == data.len() {
+                if !last { out.rows = rows; return (record, .Done) }
+                out.starts[n] = q.start
+                out.ends[n] = q.stop
+                n += 1
+                let fill = finish_record(mut out, columns, row_first, mut n, truncated)
+                if fill is .Some(got) { return (record, .Wrong { got }) }
+                out.rows = rows + 1
+                return (data.len(), .Done)
+            }
+            out.starts[n] = q.start
+            out.ends[n] = q.stop
+            n += 1
+            // Go on after the byte that ended the field, which `after` looks at below.
+            if q.end - b.from >= 64 { b = m.block(data, q.end) }
+            let passed = q.end - b.from
+            let clear = ~(((1 << passed) << 1) - 1)
+            b.ends &= clear
+            b.quotes &= clear
+            i = q.end
+        } else {
+            b.ends ^= bit
+            if i == field && n == row_first && data[i] != m.delimiter {
+                // An empty line, or the second half of `\r\n`.
+                field = i + 1
+                record = field
+                if m.comment is .Some(c) && field < data.len() && data[field] == c {
+                    field = skip_comments(m, data, field, c)
+                    record = field
+                    if field >= data.len() { out.rows = rows; return (data.len(), .Done) }
+                    b = m.block(data, field)
+                }
+                continue
+            }
+            if n >= room { return (record, .TooMany { got: n - row_first }) }
+            out.starts[n] = (field - from).to_u32()
+            out.ends[n] = (i - from).to_u32()
+            n += 1
+        }
+        field = i + 1
+        if data[i] == m.delimiter { continue }
+        // The record is complete.
+        if n - row_first != columns {
+            let fill = finish_record(mut out, columns, row_first, mut n, truncated)
+            if fill is .Some(got) { return (record, .Wrong { got }) }
+        }
+        rows += 1
+        row_first = n
+        record = field
+        if rows == want { out.rows = rows; return (field, .Done) }
+        if m.comment is .Some(c) && field < data.len() && data[field] == c {
+            field = skip_comments(m, data, field, c)
+            record = field
+            if field >= data.len() { out.rows = rows; return (data.len(), .Done) }
+            b = m.block(data, field)
+        }
+    }
+}
+
+/// Checks the number of fields of the record at `row_first`, and fills it up if that is allowed.
+/// `.Some` is a wrong number.
+fn finish_record(mut out: Records, columns: u64, row_first: u64, mut n: u64, truncated: bool) -> Option<u64> {
+    let got = n - row_first
+    if got == columns { return .None }
+    if got > columns || !truncated { return .Some(got) }
+    for _ in got..columns {
+        out.starts[n] = 0
+        out.ends[n] = 0
+        n += 1
+    }
+    .None
+}
+
+/// The position after empty lines and comments, from the start of a record.
+fn skip_comments(m: Marks, data: [u8], from: u64, comment: u8) -> u64 {
+    let at = from
+    while at < data.len() {
+        if m.is_term(data[at]) { at += 1; continue }
+        if data[at] != comment { return at }
+        while at < data.len() && data[at] != '\n' { at += 1 }
+        at += 1
+    }
+    data.len()
+}
+
+/// A quoted field: where its text is, as `Records` stores it, and the byte that ended it.
+@derive(Copy)
+struct Quoted { start: u32, stop: u32, end: u64 }
+
+/// Reads the field whose opening quote is at `open`.
+fn quoted(m: Marks, data: [u8], open: u64, base: u64, mut decoded: Vec<u8>) -> Quoted {
+    let first = open + 1
+    let i = next_mark(m, data, first)
+    // Nearly always the next quote closes the field.
+    if i < data.len() && data[i] == m.quote {
+        if i + 1 == data.len() || data[i + 1] == m.delimiter || m.is_term(data[i + 1]) {
+            if data.len() <= i + 1 || data[i + 1] != m.quote {
+                return Quoted { start: (first - base).to_u32(), stop: (i - base).to_u32(), end: i + 1 }
+            }
+        }
+    }
+    if i >= data.len() {
+        return Quoted { start: (first - base).to_u32(), stop: (data.len() - base).to_u32(), end: data.len() }
+    }
+    let start = decoded.len()
+    let from = first
+    let end = data.len()
+    loop {
+        // `from..i` is text, and at `i` is a quote, an escape or the end of the input.
+        push_all(mut decoded, data[from..i])
+        if i >= data.len() { break }
+        if data[i] != m.quote {
+            // The escaped byte is text, whatever it is.
+            if i + 1 < data.len() { decoded.push(data[i + 1]) }
+            from = std.num.min(i + 2, data.len())
+        } else if i + 1 < data.len() && data[i + 1] == m.quote {
+            decoded.push(m.quote)
+            from = i + 2
+        } else {
+            // The field goes on as an unquoted one.
+            from = i + 1
+            i = from
+            while i < data.len() && data[i] != m.delimiter && !m.is_term(data[i]) { i += 1 }
+            push_all(mut decoded, data[from..i])
+            end = i
+            break
+        }
+        i = next_mark(m, data, from)
+    }
+    Quoted { start: start.to_u32() | DECODED, stop: decoded.len().to_u32(), end }
+}
+
+/// The next quote or escape at or after `from`, or the end of the input.
+@inline
+fn next_mark(m: Marks, data: [u8], from: u64) -> u64 {
+    let at = from
+    let e = m.escape ?? m.quote
+    while at + 16 <= data.len() {
+        let v = std.simd.u8x16.load_slice(data, at)
+        let hits = ((v == m.quote) | (v == e)).bitmask()
+        if hits != 0 { return at + hits.trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < data.len() && data[at] != m.quote && data[at] != e { at += 1 }
+    at
+}
+
+@inline
+fn push_all(mut to: Vec<u8>, bytes: [u8]) { col.append_slice(mut to, bytes) }

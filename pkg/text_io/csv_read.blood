@@ -1,0 +1,541 @@
+namespace text_io
+
+/// Reads CSV text into batches. The text comes with each call to `next` and stays with the caller:
+/// usually the whole file, mapped into memory.
+///
+///     let r = CsvReader.new(schema.clone(), CsvFormat {}, all_columns(schema), 8192)?
+///     while r.next(data, true)? is .Some(batch) { ... }
+///
+/// To read a file in parallel, give each worker its own reader and part of the file, cut with
+/// `split_lines`; only the first one has a header. To read a stream, call `next(data, false)`
+/// until it gives `.None`, drop the first `r.at` bytes of `data`, set `r.at` to 0 and add more text.
+pub struct CsvReader {
+    /// All columns of the file.
+    schema: col.Schema
+    /// The columns to read, by position.
+    columns: Vec<u64>
+    format: CsvFormat
+    batch_size: u64
+    null: Option<regex.Matcher>
+    /// One for each of `columns`; only those of timestamp columns are used.
+    clocks: Vec<cal.TimestampParser>
+    /// Where in the text the next record starts.
+    pub at: u64
+    fresh: bool
+    header_left: bool
+    /// Records read so far, the header included.
+    line: u64
+    records: Records
+    flags: Vec<u8>
+}
+
+/// A reader for text with the columns of `schema`. `projection` selects columns by position,
+/// see `all_columns`. An empty one gives batches that only have a number of rows.
+pub fn CsvReader.new(move schema: col.Schema, move format: CsvFormat, move projection: Vec<u64>, batch_size: u64) -> CsvReader fails { Error } {
+    let null: Option<regex.Matcher> = match format.null_regex {
+        .None => .None,
+        .Some(p) => .Some(compile_null(p)?),
+    }
+    let clocks: Vec<cal.TimestampParser> = []
+    for c in projection {
+        if c >= schema.fields.len() { fail .Invalid("project index $c out of bounds, max field ${schema.fields.len()}") }
+        clocks.push(clock_of(schema.fields[c].data_type)?)
+    }
+    let width = schema.fields.len()
+    CsvReader {
+        schema: move schema, columns: move projection, header_left: format.header, format: move format, batch_size,
+        null: move null, clocks: move clocks, at: 0, fresh: true, line: 0, records: Records.new(width), flags: [],
+    }
+}
+
+fn compile_null(pattern: str) -> regex.Matcher fails { Error } {
+    regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { why, .. } => fail .Csv("Unable to parse CSV null regex '$pattern': $why")
+    }
+}
+
+fn clock_of(t: col.DataType) -> cal.TimestampParser fails { Error } {
+    let .Timestamp { tz: .Some(name), .. } = t else { return cal.TimestampParser.new(cal.Zone.utc()) }
+    let zone = cal.Zone.parse(name) catch { e => fail .Parse(cal_words(e)) }
+    cal.TimestampParser.new(move zone)
+}
+
+/// The positions of all columns of `s`.
+pub fn all_columns(s: col.Schema) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..s.fields.len() { v.push(i) }
+    v
+}
+
+/// The message of a `cal` error without its category.
+fn cal_words(e: cal.Error) -> str {
+    match e { .Parse(m) => m.clone(), .Cast(m) => m.clone(), .Invalid(m) => m.clone(), .Overflow(m) => m.clone() }
+}
+
+/// A `cal` error as arrow-rs displays it.
+fn cal_text(e: cal.Error) -> str {
+    let kind: str = match e {
+        .Parse(_) => "Parser error", .Cast(_) => "Cast error", .Invalid(_) => "Invalid argument error", .Overflow(_) => "Arithmetic overflow",
+    }
+    "$kind: ${cal_words(e)}"
+}
+
+/// The next batch from `data`, starting at `r.at`. With `last` false more text may follow `data`,
+/// and `.None` means that it does not hold a complete record.
+pub fn CsvReader.next(mut r: CsvReader, data: [u8], last: bool) -> Option<col.Batch> fails { Error } {
+    if r.fresh {
+        if !last && data.len() < r.at + 3 { return .None }
+        if data.len() >= r.at + 3 && data[r.at] == 0xef && data[r.at + 1] == 0xbb && data[r.at + 2] == 0xbf { r.at += 3 }
+        r.fresh = false
+    }
+    if r.header_left {
+        if r.fill(data, last, 1)? == 0 { return .None }
+        r.header_left = false
+        r.line = 1
+    }
+    let from = r.at
+    let rows = r.fill(data, last, r.batch_size)?
+    if rows == 0 { return .None }
+    if !std.bytes.is_valid_utf8(data[from..r.at]) { fail bad_utf8(r.records, data, r.line) }
+    if r.flags.len() < rows { r.flags = Vec.filled(rows, 1) }
+    let out: Vec<col.Column> = Vec.with_capacity(r.columns.len())
+    for i in 0..r.columns.len() {
+        let source = ColumnSource { records: r.records, data, column: r.columns[i], null: r.null, line: r.line }
+        out.push(read_column(source, r.schema.fields[r.columns[i]].data_type, mut r.clocks[i], mut r.flags)?)
+    }
+    r.line += rows
+    .Some(col.Batch.new(move out, rows))
+}
+
+/// Scans up to `want` records and moves on. Returns their number.
+fn CsvReader.fill(mut r: CsvReader, data: [u8], last: bool, want: u64) -> u64 fails { Error } {
+    let (next, stop) = scan(r.format.marks(), data, r.at, want, last, r.format.truncated_rows, mut r.records)
+    let line = r.line + r.records.rows + 1
+    let width = r.schema.fields.len()
+    match stop {
+        .Done => {}
+        .Wrong { got } => fail .Csv("incorrect number of fields for line ${r.wrong_line(data, next)}, expected $width got $got")
+        .TooMany { got } => fail .Csv("incorrect number of fields for line $line, expected $width got more than $got")
+        .Span => fail .Csv("the records from line $line on take more than 2 GiB for one batch")
+    }
+    r.at = next
+    r.records.rows
+}
+
+/// The line number of the record at `at`: the records before it, counted again.
+@cold
+fn CsvReader.wrong_line(r: CsvReader, data: [u8], at: u64) -> u64 {
+    let again = Records.new(r.schema.fields.len())
+    let (_, _) = scan(r.format.marks(), data[..at], r.at, r.batch_size, true, r.format.truncated_rows, mut again)
+    r.line + again.rows + 1
+}
+
+@cold
+fn bad_utf8(x: Records, data: [u8], line: u64) -> Error {
+    for r in 0..x.rows {
+        for c in 0..x.columns {
+            if !std.bytes.is_valid_utf8(x.field(data, r, c)) {
+                return .Csv("Encountered invalid UTF-8 data for line ${line + r + 1} and field ${c + 1}")
+            }
+        }
+    }
+    .Csv("Encountered invalid UTF-8 data in the records from line ${line + 1} on")
+}
+
+/// One column of some records.
+@derive(Copy)
+struct ColumnSource {
+    records: view Records
+    data: [u8]
+    column: u64
+    null: view Option<regex.Matcher>
+    line: u64
+}
+
+@inline(always)
+fn ColumnSource.text(s: view ColumnSource, r: u64) -> [u8] from { s } { s.records.field(s.data, r, s.column) }
+
+@inline(always)
+fn ColumnSource.is_null(s: ColumnSource, t: [u8]) -> bool {
+    match s.null { .None => t.is_empty(), .Some(m) => regex.is_match_bytes(m, t) }
+}
+
+/// The error for a value that is not of its column's type.
+@cold
+fn ColumnSource.bad_value(s: ColumnSource, r: u64, type_name: str) -> Error {
+    let row: str = "["
+    for c in 0..s.records.columns {
+        if c > 0 { row.push(",") }
+        row.push(col.text_of(s.records.field(s.data, r, c)))
+    }
+    .Parse("Error while parsing value '${col.text_of(s.text(r))}' as type '$type_name' for column ${s.column} at line ${s.line + r}. Row data: '$row]'")
+}
+
+/// The null bitmap for `flags`, 1 for each valid row, if there are nulls; then all flags are 1 again.
+fn nulls_of(mut flags: Vec<u8>, rows: u64, nulls: u64) -> Option<col.Bits> {
+    if nulls == 0 { return .None }
+    let b = col.Bits.from_bytes(flags[0..rows])
+    for i in 0..rows { flags[i] = 1 }
+    .Some(move b)
+}
+
+/// Reads a column of plain values with `parse`.
+@inline(always)
+@overflow(wrap)
+fn read_plain<T: std.Copy + std.Storable>(s: ColumnSource, zero: T, type_name: str, mut flags: Vec<u8>, parse: [u8] -> Option<T>) -> (Vec<T>, Option<col.Bits>) fails { Error } {
+    let rows = s.records.rows
+    let v: Vec<T> = Vec.filled(rows, zero.clone())
+    let nulls: u64 = 0
+    for r in 0..rows {
+        let t = s.text(r)
+        if s.is_null(t) { flags[r] = 0; nulls += 1; continue }
+        let .Some(x) = parse(t) else {
+            for i in 0..rows { flags[i] = 1 }
+            fail s.bad_value(r, type_name)
+        }
+        v[r] = x
+    }
+    (move v, nulls_of(mut flags, rows, nulls))
+}
+
+fn read_column(s: ColumnSource, t: col.DataType, mut clock: cal.TimestampParser, mut flags: Vec<u8>) -> col.Column fails { Error } {
+    let rows = s.records.rows
+    let name: str = "$t"
+    match t {
+        .Null => col.Column.new_null(.Null, rows)
+        .Boolean => {
+            let (v, nulls) = read_plain(s, false, "Boolean", mut flags, |x| parse_bool(x))?
+            col.Column.new(.Boolean, move nulls, .Bool(col.Bits.from_bools(v)))
+        }
+        .Int8 => {
+            let (v, nulls) = read_plain(s, 0i8, name, mut flags, |x| match parse_int(x, -128, 127) { .Some(i) => .Some(i.to_i8()), .None => .None })?
+            col.Column.new(.Int8, move nulls, .I8(move v))
+        }
+        .Int16 => {
+            let (v, nulls) = read_plain(s, 0i16, name, mut flags, |x| match parse_int(x, -32768, 32767) { .Some(i) => .Some(i.to_i16()), .None => .None })?
+            col.Column.new(.Int16, move nulls, .I16(move v))
+        }
+        .Int32 => {
+            let (v, nulls) = read_plain(s, 0i32, name, mut flags, |x| match parse_int(x, -2147483648, 2147483647) { .Some(i) => .Some(i.to_i32()), .None => .None })?
+            col.Column.new(.Int32, move nulls, .I32(move v))
+        }
+        .Int64 => {
+            let (v, nulls) = read_plain(s, 0i64, name, mut flags, |x| parse_int(x, std.i64.MIN, std.i64.MAX))?
+            col.Column.new(.Int64, move nulls, .I64(move v))
+        }
+        .UInt8 => {
+            let (v, nulls) = read_plain(s, 0u8, name, mut flags, |x| match parse_uint(x, 255) { .Some(i) => .Some(i.to_u8()), .None => .None })?
+            col.Column.new(.UInt8, move nulls, .U8(move v))
+        }
+        .UInt16 => {
+            let (v, nulls) = read_plain(s, 0u16, name, mut flags, |x| match parse_uint(x, 65535) { .Some(i) => .Some(i.to_u16()), .None => .None })?
+            col.Column.new(.UInt16, move nulls, .U16(move v))
+        }
+        .UInt32 => {
+            let (v, nulls) = read_plain(s, 0u32, name, mut flags, |x| match parse_uint(x, 0xffff_ffff) { .Some(i) => .Some(i.to_u32()), .None => .None })?
+            col.Column.new(.UInt32, move nulls, .U32(move v))
+        }
+        .UInt64 => {
+            let (v, nulls) = read_plain(s, 0u64, name, mut flags, |x| parse_uint(x, std.u64.MAX))?
+            col.Column.new(.UInt64, move nulls, .U64(move v))
+        }
+        .Float16 => {
+            let (v, nulls) = read_plain(s, (0.0f32).to_f16(), name, mut flags, |x| match parse_float(x) { .Some(f) => .Some(f.to_f32().to_f16()), .None => .None })?
+            col.Column.new(.Float16, move nulls, .F16(move v))
+        }
+        .Float32 => {
+            let (v, nulls) = read_plain(s, 0.0f32, name, mut flags, |x| parse_float32(x))?
+            col.Column.new(.Float32, move nulls, .F32(move v))
+        }
+        .Float64 => {
+            let (v, nulls) = read_plain(s, 0.0f64, name, mut flags, |x| parse_float(x))?
+            col.Column.new(.Float64, move nulls, .F64(move v))
+        }
+        .Date32 => {
+            let (v, nulls) = read_plain(s, 0i32, name, mut flags, |x| parse_date(x))?
+            col.Column.new(.Date32, move nulls, .I32(move v))
+        }
+        .Date64 => {
+            let (v, nulls) = read_plain(s, 0i64, name, mut flags, |x| parse_datetime64(x))?
+            col.Column.new(.Date64, move nulls, .I64(move v))
+        }
+        .Time32 { unit } => {
+            let per = per_second(unit)
+            let (v, nulls) = read_plain(s, 0i32, name, mut flags, |x| match parse_clock(x, per) { .Some(i) => .Some(i.to_i32()), .None => .None })?
+            col.Column.new(t.clone(), move nulls, .I32(move v))
+        }
+        .Time64 { unit } => {
+            let per = per_second(unit)
+            let (v, nulls) = read_plain(s, 0i64, name, mut flags, |x| parse_clock(x, per))?
+            col.Column.new(t.clone(), move nulls, .I64(move v))
+        }
+        .Timestamp { unit, .. } => read_timestamps(s, t, per_second(unit), mut clock, mut flags)?
+        .Decimal32 { precision, scale } | .Decimal64 { precision, scale } | .Decimal128 { precision, scale } | .Decimal256 { precision, scale } =>
+            read_decimals(s, t, precision, scale, mut flags)?
+        .Utf8 | .LargeUtf8 | .Utf8View => read_texts(s, t, mut flags)
+        .Dictionary { value, .. } => {
+            if !value.view().is_text() { fail .Parse("Unsupported data type $t") }
+            read_dictionary(s, t, mut flags)
+        }
+        _ => fail .Parse("Unsupported data type $t")
+    }
+}
+
+/// `true` or `false` in any case.
+fn parse_bool(t: [u8]) -> Option<bool> {
+    let word: str = if t.len() == 4 { "true" } else { "false" }
+    if t.len() != word.len() { return .None }
+    for i in 0..t.len() { if t[i] | 32 != word.byte(i) { return .None } }
+    .Some(t.len() == 4)
+}
+
+/// An `f32`. Going through `f64` could round twice, so the text is only parsed that way when the
+/// `f64` is exact.
+@inline
+fn parse_float32(t: [u8]) -> Option<f32> {
+    let .Some(x) = parse_float(t) else { return .None }
+    .Some(narrow_float(t, x))
+}
+
+/// The `f32` nearest to the number written in `t`, whose nearest `f64` is `x`.
+@inline
+@overflow(wrap)
+fn narrow_float(t: [u8], x: f64) -> f32 {
+    let y = x.to_f32()
+    // Rounding twice is only wrong when `x` lies exactly halfway between two `f32`.
+    if x.to_bits() & 0x1fff_ffff != 0x1000_0000 { return y }
+    narrow_halfway(t, x, y)
+}
+
+@cold
+@overflow(wrap)
+fn narrow_halfway(t: [u8], x: f64, y: f32) -> f32 {
+    // Compare the text with the halfway value `x`: read again with a digit more or less.
+    match compare_with(t, x) {
+        .Equal => y
+        c => {
+            let bits = x.to_bits()
+            std.f64.from_bits(if (c is .Greater) == (x > 0.0) { bits + 1 } else { bits - 1 }).to_f32()
+        }
+    }
+}
+
+/// How the number written in `t` compares with `x`, exactly.
+fn compare_with(t: [u8], x: f64) -> Ordering {
+    let exact = col.parse_decimal(t, 76, 38) catch { _ => return .Equal }
+    let half = col.parse_decimal("$x", 76, 38) catch { _ => return .Equal }
+    exact.cmp(half)
+}
+
+/// Days since 1970.
+@inline
+fn parse_date(t: [u8]) -> Option<i32> {
+    if t.len() == 10 && plain_date(t) is .Some(d) { return .Some(d.to_i32()) }
+    parse_date_slow(t)
+}
+
+@cold
+fn parse_date_slow(t: [u8]) -> Option<i32> { cal.parse_date32(col.text_of(t)) }
+
+fn parse_datetime64(t: [u8]) -> Option<i64> {
+    if t.len() == 10 && plain_date(t) is .Some(d) { return .Some(d * 86_400_000) }
+    cal.parse_date64(col.text_of(t))
+}
+
+fn parse_clock(t: [u8], per_sec: i64) -> Option<i64> { cal.parse_time(col.text_of(t), per_sec) }
+
+fn read_timestamps(s: ColumnSource, t: col.DataType, per_sec: i64, mut clock: cal.TimestampParser, mut flags: Vec<u8>) -> col.Column fails { Error } {
+    let rows = s.records.rows
+    let v: Vec<i64> = Vec.filled(rows, 0)
+    let nulls: u64 = 0
+    let offset: Option<i64> = match clock.zone.fixed_offset() { .Some(o) => .Some(o.to_i64()), .None => .None }
+    for r in 0..rows {
+        let text = s.text(r)
+        if s.is_null(text) { flags[r] = 0; nulls += 1; continue }
+        if offset is .Some(o) && plain_datetime(text) is .Some(x) {
+            if cal.DateTime.ticks(cal.DateTime { secs: x.secs - o, nanos: x.nanos }, per_sec) is .Some(ticks) { v[r] = ticks; continue }
+        }
+        v[r] = slow_timestamp(text, per_sec, mut clock) catch {
+            e => {
+                for i in 0..rows { flags[i] = 1 }
+                fail .Parse("Error parsing column ${s.column} at line ${s.line + r}: ${cal_text(e)}")
+            }
+        }
+    }
+    col.Column.new(t.clone(), nulls_of(mut flags, rows, nulls), .I64(move v))
+}
+
+/// A timestamp in any form that arrow-rs reads.
+fn slow_timestamp(t: [u8], per_sec: i64, mut p: cal.TimestampParser) -> i64 fails { cal.Error } {
+    let text = col.text_of(t)
+    let x = p.parse(text)?
+    if x.ticks(per_sec) is .Some(v) { return v }
+    let out = std.bytes.Bytes.new()
+    cal.push_rfc3339(mut out, x, 0)
+    fail .Parse("${std.text.from_utf8_lossy(out)} would overflow 64-bit signed nanoseconds")
+}
+
+/// A decimal written as plain digits with at most one point, as an integer with `scale` digits after
+/// the point. `.None` when that needs more than 18 digits, or rounding.
+@inline
+@overflow(wrap)
+fn plain_decimal(t: [u8], scale: u64) -> Option<i64> {
+    let n = t.len()
+    if n == 0 || n > 19 || scale > 18 { return .None }
+    let from: u64 = if t[0] == '-' { 1 } else { 0 }
+    let point = from
+    while point < n && t[point] != '.' { point += 1 }
+    let whole: u64 = 0
+    if point > from {
+        let .Some(w) = parse_digits(t, from, point) else { return .None }
+        whole = w
+    }
+    let places = if point < n { n - point - 1 } else { 0 }
+    let fraction: u64 = 0
+    if places > 0 {
+        let .Some(f) = parse_digits(t, point + 1, n) else { return .None }
+        fraction = f
+    }
+    if places > scale || point - from + scale > 18 || point - from + places == 0 { return .None }
+    let v = (whole * POW10[scale] + fraction * POW10[scale - places]).to_i64()
+    .Some(if from == 1 { 0 - v } else { v })
+}
+
+const POW10: [u64; 19] = [
+    1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000,
+    1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000,
+    100_000_000_000_000_000, 1_000_000_000_000_000_000,
+]
+
+/// A decimal of any form, with the text of arrow-rs's errors.
+fn full_decimal(t: [u8], kind: col.DataType, precision: u8, scale: i8) -> col.I256 fails { Error } {
+    col.parse_decimal(t, precision, scale) catch {
+        col.Error.Overflow => fail .Parse("${debug_text(t)} does not fit in $kind")
+        _ => fail .Parse("Invalid decimal format: ${debug_text(t)}")
+    }
+}
+
+/// Text in double quotes, as Rust's `{:?}` prints it.
+fn debug_text(t: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    cal.push_debug(mut out, col.text_of(t))
+    std.text.from_utf8_lossy(out)
+}
+
+fn read_decimals(s: ColumnSource, t: col.DataType, precision: u8, scale: i8, mut flags: Vec<u8>) -> col.Column fails { Error } {
+    let rows = s.records.rows
+    let nulls: u64 = 0
+    let limit: i64 = if precision <= 18 { POW10[precision.to_u64()].to_i64() } else { std.i64.MAX }
+    let small: Vec<i64> = Vec.filled(rows, 0)
+    // Values past 18 digits, from the first one on.
+    let wide: Vec<col.I256> = []
+    for r in 0..rows {
+        let text = s.text(r)
+        if s.is_null(text) {
+            flags[r] = 0
+            nulls += 1
+            if !wide.is_empty() { wide[r] = col.I256.ZERO }
+            continue
+        }
+        if scale >= 0 && plain_decimal(text, scale.to_u64()) is .Some(v) {
+            if v < limit && v > -limit {
+                small[r] = v
+                if !wide.is_empty() { wide[r] = col.I256.from_i64(v) }
+                continue
+            }
+        }
+        let x = full_decimal(text, t, precision, scale) catch {
+            e => { for i in 0..rows { flags[i] = 1 }; fail e }
+        }
+        if x.to_i64() is .Some(v) { small[r] = v } else if wide.is_empty() {
+            wide = Vec.filled(rows, col.I256.ZERO)
+            for i in 0..r { wide[i] = col.I256.from_i64(small[i]) }
+        }
+        if !wide.is_empty() { wide[r] = x }
+    }
+    let valid = nulls_of(mut flags, rows, nulls)
+    let data: col.ColumnData = match t {
+        .Decimal32 { .. } => {
+            let v: Vec<i32> = Vec.filled(rows, 0)
+            for i in 0..rows { v[i] = small[i].to_i32() }
+            .I32(move v)
+        }
+        .Decimal64 { .. } => .I64(move small)
+        .Decimal128 { .. } => {
+            let v: Vec<col.I128> = Vec.filled(rows, col.I128.ZERO)
+            if wide.is_empty() { for i in 0..rows { v[i] = col.I128.from_i64(small[i]) } }
+            else { for i in 0..rows { v[i] = wide[i].to_i128() ?? col.I128.ZERO } }
+            .I128(move v)
+        }
+        _ => {
+            if wide.is_empty() {
+                wide = Vec.filled(rows, col.I256.ZERO)
+                for i in 0..rows { wide[i] = col.I256.from_i64(small[i]) }
+            }
+            .I256(move wide)
+        }
+    }
+    col.Column.new(t.clone(), move valid, move data)
+}
+
+@overflow(wrap)
+fn read_texts(s: ColumnSource, t: col.DataType, mut flags: Vec<u8>) -> col.Column {
+    let rows = s.records.rows
+    let offsets: Vec<u64> = Vec.filled(rows + 1, 0)
+    let total: u64 = 0
+    let nulls: u64 = 0
+    for r in 0..rows {
+        let text = s.text(r)
+        if s.is_null(text) { flags[r] = 0; nulls += 1 } else { total += text.len() }
+        offsets[r + 1] = total
+    }
+    let bytes: Vec<u8> = Vec.filled(total, 0)
+    let out: [u8] = bytes.slice_mut(0, total)
+    for r in 0..rows {
+        let n = offsets[r + 1] - offsets[r]
+        if n != 0 { col.copy_bytes_loose(mut out, offsets[r], s.text(r), 0, n) }
+    }
+    col.Column.new(t.clone(), nulls_of(mut flags, rows, nulls), .Bytes(col.BytesData { offsets: move offsets, bytes: move bytes }))
+}
+
+fn read_dictionary(s: ColumnSource, t: col.DataType, mut flags: Vec<u8>) -> col.Column {
+    let rows = s.records.rows
+    let seen: Map<str, u32> = Map.new()
+    let offsets: Vec<u64> = [0]
+    let bytes: Vec<u8> = []
+    let keys: Vec<u32> = Vec.filled(rows, 0)
+    let nulls: u64 = 0
+    for r in 0..rows {
+        let text = s.text(r)
+        if s.is_null(text) { flags[r] = 0; nulls += 1; continue }
+        let word = col.text_of(text)
+        match seen.lookup(word) {
+            .Some(k) => keys[r] = k
+            .None => {
+                keys[r] = (offsets.len() - 1).to_u32()
+                col.append_slice(mut bytes, text)
+                offsets.push(bytes.len())
+                seen.insert(move word, keys[r])
+            }
+        }
+    }
+    let value: col.DataType = match t { .Dictionary { value, .. } => value.get(), _ => .Utf8 }
+    let words = col.Column.new(move value, .None, .Bytes(col.BytesData { offsets: move offsets, bytes: move bytes }))
+    col.Column.new(t.clone(), nulls_of(mut flags, rows, nulls), .Dict(col.DictData { keys: move keys, values: std.Box.new(move words) }))
+}
+
+/// Cuts `data[from..]` into at most `parts` ranges of about the same size, each starting after the end
+/// of a line. Only for text without line breaks inside quotes.
+pub fn split_lines(data: [u8], from: u64, parts: u64, terminator: Option<u8>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let end = terminator ?? '\n'
+    let start = from
+    for i in 1..parts + 1 {
+        if start >= data.len() { break }
+        let stop = if i == parts { data.len() } else { std.num.max(start, from + (data.len() - from) / parts * i) }
+        while stop < data.len() && stop > 0 && data[stop - 1] != end { stop += 1 }
+        if stop > start { out.push((start, stop)) }
+        start = stop
+    }
+    out
+}
