@@ -1,10 +1,341 @@
 /// Map functions: definitions, and evaluation by code.
+///
+/// A map column is a list column whose items are structs of a key and a value.
 namespace func
 
-/// Add this family's functions.
-pub fn register_map(mut r: expr.Registry) {}
+const MAP_NEW: u32 = 0
+const MAP_ENTRIES: u32 = 1
+const MAP_KEYS: u32 = 2
+const MAP_VALUES: u32 = 3
+const MAP_EXTRACT: u32 = 4
+
+/// Add this family's functions, and the struct and union functions.
+pub fn register_map(mut r: expr.Registry) {
+    register_struct(mut r)
+    let one: str = "Map expression. Can be a constant, column, or function, and any combination of map operators."
+    r.add_scalar(expr.ScalarDef {
+        name: "map"
+        signature: expr.Signature.new(.VariadicAny, .Immutable)
+        family: expr.FAMILY_MAP
+        code: MAP_NEW
+        return_type: .Some(map_new_type)
+        doc: .Some(expr.Documentation {
+            section: "Map Functions"
+            description: "Returns an Arrow map with the specified key-value pairs.\n\nThe `make_map` function creates a map from two lists: one for keys and one for values. Each key must be unique and non-null."
+            syntax: "map(key, value)\nmap {key: value}\nmake_map(['key1', 'key2'], ['value1', 'value2'])"
+            arguments: [
+                ("key", "For `map`: Expression to be used for key. Can be a constant, column, function, or any combination of arithmetic or string operators.\n                        For `make_map`: The list of keys to be used in the map. Each key must be unique and non-null."),
+                ("value", "For `map`: Expression to be used for value. Can be a constant, column, function, or any combination of arithmetic or string operators.\n                        For `make_map`: The list of values to be mapped to the corresponding keys."),
+            ]
+        })
+    })
+    r.add_scalar(expr.ScalarDef {
+        name: "map_entries"
+        signature: expr.Signature.new(.MapArray, .Immutable)
+        family: expr.FAMILY_MAP
+        code: MAP_ENTRIES
+        return_type: .Some(map_entries_type)
+        doc: .Some(expr.Documentation {
+            section: "Map Functions"
+            description: "Returns a list of all entries in the map."
+            syntax: "map_entries(map)"
+            arguments: [("map", one.clone())]
+        })
+    })
+    r.add_scalar(expr.ScalarDef {
+        name: "map_keys"
+        signature: expr.Signature.new(.MapArray, .Immutable)
+        family: expr.FAMILY_MAP
+        code: MAP_KEYS
+        return_field: .Some(map_keys_field)
+        doc: .Some(expr.Documentation {
+            section: "Map Functions"
+            description: "Returns a list of all keys in the map."
+            syntax: "map_keys(map)"
+            arguments: [("map", one.clone())]
+        })
+    })
+    r.add_scalar(expr.ScalarDef {
+        name: "map_values"
+        signature: expr.Signature.new(.MapArray, .Immutable)
+        family: expr.FAMILY_MAP
+        code: MAP_VALUES
+        return_field: .Some(map_values_field)
+        doc: .Some(expr.Documentation {
+            section: "Map Functions"
+            description: "Returns a list of all values in the map."
+            syntax: "map_values(map)"
+            arguments: [("map", one.clone())]
+        })
+    })
+    r.add_scalar(expr.ScalarDef {
+        name: "map_extract"
+        aliases: ["element_at"]
+        signature: expr.Signature.user_defined(.Immutable)
+        family: expr.FAMILY_MAP
+        code: MAP_EXTRACT
+        return_type: .Some(map_extract_type)
+        coerce_types: .Some(map_extract_coerce)
+        doc: .Some(expr.Documentation {
+            section: "Map Functions"
+            description: "Returns a list containing the value for the given key or an empty list if the key is not present in the map."
+            syntax: "map_extract(map, key)"
+            arguments: [
+                ("map", one.clone()),
+                ("key", "Key to extract from the map. Can be a constant, column, or function, any combination of arithmetic or string operators, or a named expression of the previously listed."),
+            ]
+        })
+    })
+}
+
+// ---- types
+
+/// The fields of a struct type.
+fn struct_fields(t: view col.DataType) -> Option<view Vec<col.Field>> from { t } {
+    match t {
+        .Struct { fields } => .Some(fields)
+        _ => .None
+    }
+}
+
+/// The struct field of a map type.
+priv fn map_entry(t: view col.DataType) -> Option<view col.Field> {
+    match t.item() {
+        .Some(f) => .Some(f.view())
+        .None => .None
+    }
+}
+
+/// The entry fields of a map type: key and value.
+fn map_fields(t: view col.DataType) -> view Vec<col.Field> from { t } fails { expr.SqlError } {
+    if !(t is .Map { .. }) { fail expr.SqlError.Plan("Expected a Map type, got $t") }
+    let .Some(entries) = map_entry(t) else { fail expr.SqlError.Internal("a map without entries") }
+    let .Some(fields) = struct_fields(entries.data_type) else {
+        fail expr.SqlError.Internal("Expected a Struct type, got ${entries.data_type}")
+    }
+    fields
+}
+
+priv fn map_item_field(t: col.DataType, name: str, nullable: bool) -> col.Field fails { expr.SqlError } {
+    if is_classic_list(t) && list_item(t) is .Some(f) {
+        return col.Field { name: name.clone(), data_type: f.data_type.clone(), nullable, metadata: f.metadata.clone() }
+    }
+    fail expr.SqlError.Execution("Expected list, large_list or fixed_size_list, got $t")
+}
+
+fn map_new_type(ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> { try map_new_type_or_fail(ts) }
+
+priv fn map_new_type_or_fail(ts: [col.DataType]) -> col.DataType fails { expr.SqlError } {
+    if ts.len() != 2 { fail arg_count_error("map", 2, ts.len()) }
+    let fields: Vec<col.Field> = [map_item_field(ts[0], "key", false)?, map_item_field(ts[1], "value", true)?]
+    .Map { entries: Box.new(col.Field.new("entries", .Struct { fields: move fields }, false)), sorted: false }
+}
+
+fn map_entries_type(ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> { try map_entries_type_or_fail(ts) }
+
+priv fn map_entries_type_or_fail(ts: [col.DataType]) -> col.DataType fails { expr.SqlError } {
+    if ts.len() != 1 { fail arg_count_error("map_entries", 1, ts.len()) }
+    let f: view Vec<col.Field> = map_fields(ts[0])?
+    let kv: Vec<col.Field> = [
+        col.Field.new("key", f[0].data_type.clone(), false), col.Field.new("value", f[1].data_type.clone(), true),
+    ]
+    .List { item: Box.new(col.Field.new("item", .Struct { fields: move kv }, false)) }
+}
+
+/// A list of keys (`k` = 0) or values (`k` = 1), with the metadata of the entry field.
+priv fn map_side_field(name: str, a: expr.ReturnArgs, k: u64) -> col.Field fails { expr.SqlError } {
+    if a.fields.len() != 1 { fail arg_count_error(name, 1, a.fields.len()) }
+    let f: view Vec<col.Field> = map_fields(a.fields[0].data_type)?
+    let item: col.Field = col.Field { name: "item", data_type: f[k].data_type.clone(), nullable: true, metadata: f[k].metadata.clone() }
+    col.Field.new(name, .List { item: Box.new(move item) }, a.fields[0].nullable)
+}
+
+fn map_keys_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> { try map_keys_field_or_fail(a) }
+
+priv fn map_keys_field_or_fail(a: expr.ReturnArgs) -> col.Field fails { expr.SqlError } { map_side_field("map_keys", a, 0)? }
+
+fn map_values_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> { try map_values_field_or_fail(a) }
+
+priv fn map_values_field_or_fail(a: expr.ReturnArgs) -> col.Field fails { expr.SqlError } { map_side_field("map_values", a, 1)? }
+
+fn map_extract_type(ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> { try map_extract_type_or_fail(ts) }
+
+priv fn map_extract_type_or_fail(ts: [col.DataType]) -> col.DataType fails { expr.SqlError } {
+    if ts.len() != 2 { fail arg_count_error("map_extract", 2, ts.len()) }
+    if ts[0] is .Null { return .Null }
+    col.DataType.list_of(map_fields(ts[0])?[1].data_type.clone())
+}
+
+fn map_extract_coerce(ts: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { try map_extract_coerce_or_fail(ts) }
+
+priv fn map_extract_coerce_or_fail(ts: [col.DataType]) -> Vec<col.DataType> fails { expr.SqlError } {
+    if ts.len() != 2 { fail arg_count_error("map_extract", 2, ts.len()) }
+    if ts[0] is .Null { return [t.clone() for t in ts] }
+    [ts[0].clone(), map_fields(ts[0])?[0].data_type.clone()]
+}
+
+// ---- evaluation
 
 /// Evaluate function `code` of this family.
 pub fn eval_map(code: u32, a: EvalArgs) -> col.Datum fails { expr.SqlError } {
-    fail expr.SqlError.Internal("no function $code in family map")
+    let data_type: view col.DataType = a.return_field.data_type
+    if data_type is .Null { return .Scalar(col.Scalar.null(.Null)) }
+    let made: Vec<col.Column> = constant_columns(a.args)?
+    let constant: bool = all_constant(a.args)
+    let n: u64 = if constant { 1 } else { a.rows }
+    let args: Vec<ColArg> = col_args(a.args, made)
+    let out: col.Column = if code >= STRUCT_FIRST { struct_column(code, args, a, n)? } else {
+        match code {
+            MAP_NEW => map_new(args, n, data_type, constant)?
+            MAP_ENTRIES => retype(args[0].col.to_owned(), data_type)
+            MAP_KEYS => map_side(args[0], 0, data_type)?
+            MAP_VALUES => map_side(args[0], 1, data_type)?
+            MAP_EXTRACT => map_extract(args, n, data_type)?
+            _ => { fail expr.SqlError.Internal("no function $code in family map") }
+        }
+    }
+    if constant { .Scalar(out.scalar(0)) } else { .Column(move out) }
+}
+
+/// The columns of a struct column.
+fn as_struct(d: view col.ColumnData) -> Option<view Vec<col.Column>> from { d } {
+    match d {
+        .Struct(kids) => .Some(kids)
+        _ => .None
+    }
+}
+
+/// The keys or the values as lists.
+priv fn map_side(m: ColArg, side: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let l: ListArg = list_arg(m)?
+    let .Some(kv) = as_struct(l.items.data) else { fail wrong_layout("a map", m) }
+    list_column(data_type, col.copy_vec(l.offsets), m.col.nulls.clone(), kv[side].clone())
+}
+
+/// `map(keys, values)`. A null list of keys gives a null map, or an empty one if both lists are constant.
+priv fn map_new(args: [ColArg], n: u64, data_type: col.DataType, constant: bool) -> col.Column fails { expr.SqlError } {
+    let keys: ListArg = list_arg(args[0])?
+    let values: ListArg = list_arg(args[1])?
+    let k: ListRows = ListRows.new(n, keys.items.len)
+    let v: Vec<u32> = Vec.with_capacity(keys.items.len)
+    for i in 0..n {
+        if keys.is_null(i) && !constant {
+            k.end_null()
+            continue
+        }
+        if keys.len(i) != values.len(i) || (values.is_null(i) && !constant) {
+            fail expr.SqlError.Execution("map requires key and value lists to have the same length")
+        }
+        k.add_range(keys.start(i), keys.end(i))
+        for x in values.start(i)..values.end(i) { v.push(x.to_u32()) }
+        k.end_list()
+    }
+    check_map_keys(k, keys.items)?
+    let ListRows { rows, offsets, valid } = move k
+    let fields: view Vec<col.Field> = map_fields(data_type)?
+    let kids: Vec<col.Column> = [
+        retype(keys.items.take(rows), fields[0].data_type), retype(values.items.take(v), fields[1].data_type),
+    ]
+    let entries: col.Column = col.Column.with_len(.Struct { fields: fields.to_owned() }, v.len(), .None, .Struct(move kids))
+    list_column(data_type, move offsets, .Some(move valid), move entries)
+}
+
+/// Keys must be unique within a map, and not null.
+priv fn check_map_keys(k: ListRows, items: view col.Column) fails { expr.SqlError } {
+    if k.rows.len() == 0 { return }
+    if items.null_count() > 0 {
+        for r in k.rows { if items.is_null(r.to_u64()) { fail expr.SqlError.Execution("map key cannot be null") } }
+    }
+    let (codes, count): (Vec<u32>, u64) = item_codes(items)
+    let seen: Vec<u32> = Vec.filled(count, 0)
+    for i in 0..k.offsets.len() - 1 {
+        let mark: u32 = i.to_u32() + 1
+        for x in k.offsets[i]..k.offsets[i + 1] {
+            let r: u64 = k.rows[x].to_u64()
+            let c: u64 = codes[r].to_u64()
+            if seen[c] == mark {
+                let text: str = map_key_text(items, r)
+                fail expr.SqlError.Execution("map key must be unique, duplicate key found: $text")
+            }
+            seen[c] = mark
+        }
+    }
+}
+
+/// How an error shows a key: numbers of dates as numbers, bytes as a list.
+priv fn map_key_text(c: view col.Column, r: u64) -> str {
+    match c.value(r) {
+        .Int(x) => "$x"
+        .Bytes(b) => {
+            let s: str = "["
+            for i in 0..b.len() {
+                if i > 0 { s.push(", ") }
+                s.push("${b[i]}")
+            }
+            s.push("]")
+            s
+        }
+        _ => expr.scalar_text(c.scalar(r))
+    }
+}
+
+/// The item of `values` that belongs to the key of each row, or `NULL_ROW`. A null key matches nothing.
+fn map_lookup(m: ColArg, key: ColArg, n: u64) -> Vec<u32> fails { expr.SqlError } {
+    let out: Vec<u32> = Vec.filled(n, col.NULL_ROW)
+    if key.col.data_type is .Null { return out }
+    let l: ListArg = list_arg(m)?
+    let .Some(kv) = as_struct(l.items.data) else { fail wrong_layout("a map", m) }
+    let keys: view col.Column = kv[0]
+    let have: col.DataType = plain_type(keys.data_type)
+    let wanted: col.DataType = plain_type(key.col.data_type)
+    let fits: bool = if expr.is_nested(have) { expr.is_nested(wanted) } else { expr.equals_datatype(have, wanted) }
+    if !fits {
+        fail expr.SqlError.Execution("The key type ${key.col.data_type} does not match the map key type ${keys.data_type}")
+    }
+    // Compare every key at once, then pick the matches.
+    let same: Vec<bool> = Vec.filled(keys.len, true)
+    let against: Vec<u32> = Vec.filled(keys.len, 0)
+    if key.step == 1 {
+        for i in 0..n { for k in l.start(i)..l.end(i) { against[k] = i.to_u32() } }
+    }
+    keys.eq_pairs(col.identity(keys.len), key.col, against, mut same)
+    for i in 0..n {
+        if l.is_null(i) || key.is_null(i) { continue }
+        for k in l.start(i)..l.end(i) {
+            if same[k] {
+                out[i] = k.to_u32()
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The type of the values behind a dictionary encoding.
+priv fn plain_type(t: col.DataType) -> col.DataType {
+    match t {
+        .Dictionary { value, .. } => value.view().to_owned()
+        _ => t.clone()
+    }
+}
+
+/// The value of a key as a list of one item, or of none if the map lacks the key.
+priv fn map_extract(args: [ColArg], n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    if args[0].step == 0 && args[1].step == 1 {
+        let repeated: col.Column = list_expand(args[0], n)
+        return extract_from(ColArg { col: repeated, step: 1 }, args[1], n, data_type)?
+    }
+    extract_from(args[0], args[1], n, data_type)?
+}
+
+priv fn extract_from(m: ColArg, key: ColArg, n: u64, data_type: col.DataType) -> col.Column fails { expr.SqlError } {
+    let found: Vec<u32> = map_lookup(m, key, n)?
+    let l: ListArg = list_arg(m)?
+    let .Some(kv) = as_struct(l.items.data) else { fail wrong_layout("a map", m) }
+    let out: ListRows = ListRows.new(n, n)
+    for i in 0..n {
+        if found[i] != col.NULL_ROW { out.rows.push(found[i]) }
+        if l.is_null(i) { out.end_null() } else { out.end_list() }
+    }
+    out.finish(data_type, kv[1])
 }

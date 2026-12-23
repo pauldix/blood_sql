@@ -1,0 +1,399 @@
+/// Functions that make and read structs and unions. They belong to the family of the map functions, with codes
+/// from `STRUCT_FIRST`.
+namespace func
+
+const STRUCT_FIRST: u32 = 100
+const STRUCT_NEW: u32 = 100
+const STRUCT_NAMED: u32 = 101
+const STRUCT_GET_FIELD: u32 = 102
+const UNION_EXTRACT: u32 = 103
+const UNION_TAG: u32 = 104
+
+fn register_struct(mut r: expr.Registry) {
+    r.add_scalar(expr.ScalarDef {
+        name: "struct"
+        aliases: ["row"]
+        signature: expr.Signature.new(.VariadicAny, .Immutable)
+        family: expr.FAMILY_MAP
+        code: STRUCT_NEW
+        return_field: .Some(struct_new_field)
+        doc: .Some(expr.Documentation {
+            section: "Struct Functions"
+            description: "Returns an Arrow struct using the specified input expressions optionally named.\nFields in the returned struct use the optional name or the `cN` naming convention.\nFor example: `c0`, `c1`, `c2`, etc.\nFor information on comparing and ordering struct values (including `NULL` handling),\nsee [Comparison and Ordering](struct_coercion.md#comparison-and-ordering)."
+            syntax: "struct(expression1[, ..., expression_n])"
+            arguments: [
+                ("expression1, expression_n", "Expression to include in the output struct. Can be a constant, column, or function, any combination of arithmetic or string operators."),
+            ]
+        })
+    })
+    r.add_scalar(expr.ScalarDef {
+        name: "named_struct"
+        signature: expr.Signature.new(.VariadicAny, .Immutable)
+        family: expr.FAMILY_MAP
+        code: STRUCT_NAMED
+        return_field: .Some(named_struct_field)
+        doc: .Some(expr.Documentation {
+            section: "Struct Functions"
+            description: "Returns an Arrow struct using the specified name and input expressions pairs.\nFor information on comparing and ordering struct values (including `NULL` handling),\nsee [Comparison and Ordering](struct_coercion.md#comparison-and-ordering)."
+            syntax: "named_struct(expression1_name, expression1_input[, ..., expression_n_name, expression_n_input])"
+            arguments: [
+                ("expression_n_name", "Name of the column field. Must be a constant string."),
+                ("expression_n_input", "Expression to include in the output struct. Can be a constant, column, or function, and any combination of arithmetic or string operators."),
+            ]
+        })
+    })
+    r.add_scalar(expr.ScalarDef {
+        name: "get_field"
+        signature: expr.Signature.user_defined(.Immutable)
+        family: expr.FAMILY_MAP
+        code: STRUCT_GET_FIELD
+        return_field: .Some(get_field_field)
+        coerce_types: .Some(get_field_coerce)
+        simplify: .Some(get_field_simplify)
+        placement: .Some(get_field_placement)
+        doc: .Some(expr.Documentation {
+            section: "Other Functions"
+            description: "Returns a field within a map or a struct with the given key.\n    Supports nested field access by providing multiple field names.\n    Note: most users invoke `get_field` indirectly via field access\n    syntax such as `my_struct_col['field_name']` which results in a call to\n    `get_field(my_struct_col, 'field_name')`.\n    Nested access like `my_struct['a']['b']` is optimized to a single call:\n    `get_field(my_struct, 'a', 'b')`."
+            syntax: "get_field(expression, field_name[, field_name2, ...])"
+            arguments: [
+                ("expression", "The map or struct to retrieve a field from."),
+                ("field_name", "The field name(s) to access, in order for nested access. Must evaluate to strings."),
+            ]
+        })
+    })
+    r.add_scalar(expr.ScalarDef {
+        name: "union_extract"
+        signature: expr.Signature.any(2, .Immutable)
+        family: expr.FAMILY_MAP
+        code: UNION_EXTRACT
+        return_field: .Some(union_extract_field)
+        doc: .Some(expr.Documentation {
+            section: "Union Functions"
+            description: "Returns the value of the given field in the union when selected, or NULL otherwise."
+            syntax: "union_extract(union, field_name)"
+            arguments: [
+                ("union", "Union expression to operate on. Can be a constant, column, or function, and any combination of operators."),
+                ("field_name", "String expression to operate on. Must be a constant."),
+            ]
+        })
+    })
+    r.add_scalar(expr.ScalarDef {
+        name: "union_tag"
+        signature: expr.Signature.any(1, .Immutable)
+        family: expr.FAMILY_MAP
+        code: UNION_TAG
+        return_type: .Some(union_tag_type)
+        doc: .Some(expr.Documentation {
+            section: "Union Functions"
+            description: "Returns the name of the currently selected field in the union"
+            syntax: "union_tag(union_expression)"
+            arguments: [
+                ("union", "Union expression to operate on. Can be a constant, column, or function, and any combination of operators."),
+            ]
+        })
+    })
+}
+
+// ---- types
+
+/// The text of a constant, if it is one and not null.
+fn constant_text(s: view Option<col.Scalar>) -> Option<str> {
+    if s is .Some(v) { if v.value is .Str(x) { return .Some(x.clone()) } }
+    .None
+}
+
+priv fn struct_member(f: col.Field, move name: str) -> col.Field { col.Field { name: move name, nullable: true, ..f.clone() } }
+
+fn struct_new_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> { try struct_new_field_or_fail(a) }
+
+priv fn struct_new_field_or_fail(a: expr.ReturnArgs) -> col.Field fails { expr.SqlError } {
+    if a.fields.len() == 0 { fail expr.SqlError.Execution("struct requires at least one argument, got 0 instead") }
+    let fields: Vec<col.Field> = [struct_member(a.fields[i], "c$i") for i in 0..a.fields.len()]
+    col.Field.new("struct", .Struct { fields: move fields }, false)
+}
+
+fn named_struct_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> { try named_struct_field_or_fail(a) }
+
+priv fn named_struct_field_or_fail(a: expr.ReturnArgs) -> col.Field fails { expr.SqlError } {
+    let n: u64 = a.fields.len()
+    if n == 0 { fail expr.SqlError.Execution("named_struct requires at least one pair of arguments, got 0 instead") }
+    if n % 2 != 0 { fail expr.SqlError.Execution("named_struct requires an even number of arguments, got $n instead") }
+    let fields: Vec<col.Field> = []
+    for i in 0..n / 2 {
+        let name: str = constant_text(a.scalars[i * 2]) ?? ""
+        if name.len() == 0 {
+            fail expr.SqlError.Execution("named_struct requires ${i * 2}-th (0-indexed) field name as non-empty constant string")
+        }
+        fields.push(struct_member(a.fields[i * 2 + 1], move name))
+    }
+    col.Field.new("named_struct", .Struct { fields: move fields }, false)
+}
+
+fn get_field_coerce(ts: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { try get_field_coerce_or_fail(ts) }
+
+priv fn get_field_coerce_or_fail(ts: [col.DataType]) -> Vec<col.DataType> fails { expr.SqlError } {
+    if ts.len() < 2 { fail expr.SqlError.Execution("get_field requires at least 2 arguments, got ${ts.len()}") }
+    [t.clone() for t in ts]
+}
+
+/// The field `name` of a struct, nullable if the struct is.
+priv fn member_field(fields: [col.Field], name: Option<str>, nullable: bool) -> col.Field fails { expr.SqlError } {
+    let wanted: str = name ?? ""
+    if wanted.len() == 0 { fail expr.SqlError.Execution("Field name must be a non-empty string") }
+    for f in fields { if f.name == wanted { return col.Field { nullable: nullable || f.nullable, ..f.clone() } } }
+    fail expr.SqlError.Plan("Field $wanted not found in struct")
+}
+
+fn get_field_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> { try get_field_field_or_fail(a) }
+
+priv fn get_field_field_or_fail(a: expr.ReturnArgs) -> col.Field fails { expr.SqlError } {
+    if a.fields.len() < 2 { fail expr.SqlError.Execution("get_field requires at least 2 arguments, got ${a.fields.len()}") }
+    let at: col.Field = a.fields[0].clone()
+    for i in 1..a.fields.len() {
+        let name: Option<str> = constant_text(a.scalars[i])
+        let next: col.Field = match at.data_type {
+            .Map { entries, .. } => {
+                let .Struct { fields } = entries.view().data_type else { fail bad_map_fields() }
+                if fields.len() != 2 { fail bad_map_fields() }
+                col.Field { nullable: true, ..fields[1].clone() }
+            }
+            .Dictionary { key, value } => {
+                let .Struct { fields } = value.view() else { fail no_field_access(i, at.data_type) }
+                let f: col.Field = member_field(fields, name, at.nullable)?
+                f.data_type = col.DataType.dict_of(key.view().to_owned(), f.data_type.clone())
+                f
+            }
+            .Struct { fields } => member_field(fields, name, at.nullable)?
+            .Null => return col.Field.new("get_field", .Null, true)
+            _ => fail no_field_access(i, at.data_type)
+        }
+        at = next
+    }
+    at
+}
+
+priv fn bad_map_fields() -> expr.SqlError { .Execution("Map fields must contain a Struct with exactly 2 fields") }
+
+priv fn no_field_access(i: u64, t: col.DataType) -> expr.SqlError {
+    .Execution("Cannot access field at argument $i: type $t is not Struct, Map, or Null")
+}
+
+/// Which member of the union has the name.
+priv fn union_member(t: col.DataType, name: str) -> u64 fails { expr.SqlError } {
+    if t is .Union { fields, .. } {
+        for i in 0..fields.len() { if fields[i].field.name == name { return i } }
+    }
+    fail expr.SqlError.Execution("field $name not found on union")
+}
+
+fn union_extract_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> { try union_extract_field_or_fail(a) }
+
+priv fn union_extract_field_or_fail(a: expr.ReturnArgs) -> col.Field fails { expr.SqlError } {
+    if a.fields.len() != 2 { fail expr.SqlError.Execution("union_extract expects 2 arguments, got ${a.fields.len()} instead") }
+    let .Union { fields, .. } = a.fields[0].data_type else {
+        fail expr.SqlError.Execution("union_extract first argument must be a union, got ${a.fields[0].data_type} instead")
+    }
+    let .Some(name) = constant_text(a.scalars[1]) else {
+        fail expr.SqlError.Execution("union_extract second argument must be a non-null string literal, got ${a.fields[1].data_type} instead")
+    }
+    let k: u64 = union_member(a.fields[0].data_type, name)?
+    col.Field.new("union_extract", fields[k].field.data_type.clone(), true)
+}
+
+fn union_tag_type(_ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(col.DataType.dict_of(.Int8, .Utf8)) }
+
+// ---- planning
+
+/// `get_field(get_field(x, 'a'), 'b')` becomes `get_field(x, 'a', 'b')`, and the field of a struct that is made
+/// on the spot becomes the value it was made from.
+fn get_field_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> { try get_field_simplify_or_fail(args, info) }
+
+priv fn get_field_simplify_or_fail(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> expr.Simplified fails { expr.SqlError } {
+    if args.len() < 2 { return .Original(args.clone()) }
+    let merged: Vec<expr.Expr> = get_field_path(args)
+    if constructed_value(merged) is .Some(k) {
+        let made: expr.Expr = merged[0].args[k].clone()
+        if merged.len() == 2 { return .Expr(move made) }
+        let rest: Vec<expr.Expr> = [move made]
+        for i in 2..merged.len() { rest.push(merged[i].clone()) }
+        return .Expr(get_field_call(info, move rest)?)
+    }
+    if merged.len() > args.len() { return .Expr(get_field_call(info, move merged)?) }
+    .Original(args.clone())
+}
+
+priv fn get_field_call(info: expr.SimplifyInfo, move args: Vec<expr.Expr>) -> expr.Expr fails { expr.SqlError } {
+    let .Some(f) = info.registry.scalar("get_field") else { fail expr.SqlError.Internal("no function get_field") }
+    expr.Expr.call(move f, move args)
+}
+
+/// The arguments with nested calls of `get_field` merged into one.
+priv fn get_field_path(args: [expr.Expr]) -> Vec<expr.Expr> {
+    let out: Vec<expr.Expr> = if args[0].kind is .ScalarFn(f) && f.name == "get_field" && args[0].args.len() >= 2 {
+        get_field_path(args[0].args)
+    } else {
+        [args[0].clone()]
+    }
+    for i in 1..args.len() { out.push(args[i].clone()) }
+    out
+}
+
+/// If `args[0]` makes a struct, which of its arguments is the field that `args[1]` names.
+priv fn constructed_value(args: [expr.Expr]) -> Option<u64> {
+    let .ScalarFn(f) = args[0].kind else { return .None }
+    let .Some(name) = literal_text(args[1]) else { return .None }
+    let made: view Vec<expr.Expr> = args[0].args
+    if f.name == "struct" {
+        for i in 0..made.len() { if name == "c$i" { return .Some(i) } }
+    }
+    if f.name != "named_struct" || made.len() % 2 != 0 || name.len() == 0 { return .None }
+    let found: Option<u64> = .None
+    for i in 0..made.len() / 2 {
+        let .Some(x) = literal_text(made[i * 2]) else { return .None }
+        if found.is_none() && x == name { found = .Some(i * 2 + 1) }
+    }
+    found
+}
+
+priv fn literal_text(e: expr.Expr) -> Option<str> {
+    if e.kind is .Literal(l) { if l.value.value is .Str(x) { return .Some(x.clone()) } }
+    .None
+}
+
+/// Reading a field of a column is cheap and makes rows smaller, so it moves towards the scan.
+fn get_field_placement(args: [expr.Placement]) -> expr.Placement {
+    if args.len() == 0 || !(args[0] is .Column | .MoveTowardsLeafNodes) { return .KeepInPlace }
+    for i in 1..args.len() { if !(args[i] is .Literal) { return .KeepInPlace } }
+    .MoveTowardsLeafNodes
+}
+
+// ---- evaluation
+
+/// Evaluate a function of this file over `n` rows.
+fn struct_column(code: u32, args: [ColArg], a: EvalArgs, n: u64) -> col.Column fails { expr.SqlError } {
+    let t: view col.DataType = a.return_field.data_type
+    match code {
+        STRUCT_NEW => struct_of(args, 0, 1, n, t)
+        STRUCT_NAMED => struct_of(args, 1, 2, n, t)
+        STRUCT_GET_FIELD => get_field(args, a, n)?
+        UNION_EXTRACT => union_extract(args, a, n)?
+        UNION_TAG => union_tag(args[0], n, t)?
+        _ => fail expr.SqlError.Internal("no function $code in family map")
+    }
+}
+
+/// The argument as a column of `n` rows.
+fn full_column(a: ColArg, n: u64) -> col.Column {
+    if a.step == 1 || (n == 1 && a.col.len == 1) { return a.col.to_owned() }
+    let rows: Vec<u32> = Vec.filled(n, 0)
+    a.col.take(rows)
+}
+
+/// A struct of every `step`th argument from `first`.
+priv fn struct_of(args: [ColArg], first: u64, step: u64, n: u64, t: col.DataType) -> col.Column {
+    let kids: Vec<col.Column> = []
+    if t is .Struct { fields } {
+        for i in 0..fields.len() { kids.push(retype(full_column(args[first + i * step], n), fields[i].data_type)) }
+    }
+    col.Column.with_len(t.clone(), n, .None, .Struct(move kids))
+}
+
+/// `c` with the rows null that are null in `parent`.
+priv fn under(move c: col.Column, parent: view Option<col.Bits>) -> col.Column {
+    if parent.is_none() { return c }
+    if c.data is .Union(_) | .Run(_) | .Null { return c }
+    c.nulls = col.union_nulls(c.nulls, parent)
+    c
+}
+
+priv fn get_field(args: [ColArg], a: EvalArgs, n: u64) -> col.Column fails { expr.SqlError } {
+    for i in 1..args.len() {
+        if args[i].step == 1 { fail expr.SqlError.Execution("get_field function requires all field_name arguments to be scalars") }
+    }
+    let at: col.Column = one_field(args[0].col, args[1])?
+    for i in 2..args.len() { at = one_field(at, args[i])? }
+    // A constant struct with a column among the names cannot be, so either all is constant or `at` has all rows.
+    retype(full_column(ColArg { col: at, step: args[0].step }, n), a.return_field.data_type)
+}
+
+priv fn one_field(c: view col.Column, name: ColArg) -> col.Column fails { expr.SqlError } {
+    match c.data_type {
+        .Null => col.Column.new_null(.Null, c.len)
+        .Map { .. } => {
+            let m: ColArg = ColArg { col: c, step: 1 }
+            let found: Vec<u32> = map_lookup(m, name, c.len)?
+            if as_lists(c.data) is .Some(l) { if as_struct(l.items.view().data) is .Some(kv) { return kv[1].take_or_null(found) } }
+            fail wrong_layout("a map", m)
+        }
+        .Struct { fields } => {
+            let k: u64 = member_at(fields, name.col, "struct")?
+            if as_struct(c.data) is .Some(kids) { return under(kids[k].clone(), c.nulls) }
+            fail wrong_layout("a struct", ColArg { col: c, step: 1 })
+        }
+        .Dictionary { key, value } => {
+            if value.view() is .Struct { fields } && c.data is .Dict(d) {
+                let k: u64 = member_at(fields, name.col, "dictionary struct")?
+                if as_struct(d.values.view().data) is .Some(kids) {
+                    let part: col.Column = under(kids[k].clone(), d.values.view().nulls)
+                    let t: col.DataType = col.DataType.dict_of(key.view().to_owned(), part.data_type.clone())
+                    return col.Column.new(move t, c.nulls.clone(), .Dict(col.DictData { keys: d.keys.clone(), values: Box.new(move part) }))
+                }
+            }
+            fail bad_access(c, name.col)
+        }
+        _ => fail bad_access(c, name.col)
+    }
+}
+
+priv fn bad_access(c: view col.Column, name: view col.Column) -> expr.SqlError {
+    .Execution("get_field is only possible on maps or structs. Received ${c.data_type} with ${expr.scalar_debug(name.scalar(0))} index")
+}
+
+/// The position of the field that the constant `name` names.
+priv fn member_at(fields: [col.Field], name: view col.Column, what: str) -> u64 fails { expr.SqlError } {
+    let .Str(x) = name.value(0) else {
+        fail expr.SqlError.Execution("get_field is only possible on struct with utf8 indexes.                              Received with ${expr.scalar_debug(name.scalar(0))} index")
+    }
+    for i in 0..fields.len() { if fields[i].name == x { return i } }
+    fail expr.SqlError.Execution("Field $x not found in $what")
+}
+
+fn union_fields(t: view col.DataType) -> Option<view Vec<col.UnionField>> from { t } {
+    match t {
+        .Union { fields, .. } => .Some(fields)
+        _ => .None
+    }
+}
+
+priv fn union_extract(args: [ColArg], a: EvalArgs, n: u64) -> col.Column fails { expr.SqlError } {
+    let c: view col.Column = args[0].col
+    let .Some(fields) = union_fields(c.data_type) else {
+        fail expr.SqlError.Execution("union_extract first argument must be a union, got ${args[0].col.data_type} instead")
+    }
+    if args[1].step == 1 || !(args[1].col.data_type is .Utf8) {
+        fail expr.SqlError.Execution("union_extract second argument must be a non-null string literal, got ${args[1].col.data_type} instead")
+    }
+    let .Str(name) = args[1].col.value(0) else {
+        fail expr.SqlError.Execution("union_extract second argument must be a non-null string literal, got a null instead")
+    }
+    let k: u64 = union_member(c.data_type, name)?
+    let .Union(u) = c.data else { fail wrong_layout("a union", args[0]) }
+    let rows: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let at: u64 = i * args[0].step
+        rows.push(if u.type_ids[at] == fields[k].type_id { u.offsets[at] } else { col.NULL_ROW })
+    }
+    u.children[k].take_or_null(rows)
+}
+
+priv fn union_tag(a: ColArg, n: u64, t: col.DataType) -> col.Column fails { expr.SqlError } {
+    let .Union { fields, .. } = a.col.data_type else {
+        fail expr.SqlError.Execution("union_tag only support unions, got ${a.col.data_type}")
+    }
+    let .Union(u) = a.col.data else { fail wrong_layout("a union", a) }
+    let names: col.Builder = col.Builder.new(.Utf8, fields.len())
+    for f in fields { list_try(try names.push_str(f.field.name))? }
+    let at: [u8; 128] = a.col.data_type.union_positions()
+    let keys: Vec<u32> = [at[u.type_ids[i * a.step].to_u64()].to_u32() for i in 0..n]
+    col.Column.new(t.clone(), .None, .Dict(col.DictData { keys: move keys, values: Box.new(names.finish()) }))
+}
