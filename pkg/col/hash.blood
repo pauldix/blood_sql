@@ -1,0 +1,164 @@
+/// Row hashes for grouping, joins and repartitioning.
+///
+/// Rows that `Column.eq_rows` calls equal hash equally, also across encodings: a dictionary column hashes
+/// like its plain values, all integer widths hash like `i64`, and floats like `f64`. The hash is a
+/// multiply-and-fold, fast and well spread but not safe against an attacker who picks the keys.
+namespace col
+
+/// What `hash_columns` starts every row with.
+pub const HASH_SEED: u64 = 0x243f_6a88_85a3_08d3
+priv const HASH_K: u64 = 0x9e37_79b9_7f4a_7c15
+priv const HASH_K2: u64 = 0xa409_3822_299f_31d1
+/// Stands for a null.
+priv const HASH_NULL: u64 = 0x1319_8a2e_0370_7344
+
+/// Mix one more 64-bit value into a hash. `h` must already be mixed, or a constant: with two raw values,
+/// all pairs with the same `h ^ x` would collide.
+@inline(always)
+pub fn hash_mix(h: u64, x: u64) -> u64 {
+    let w: std.u64.Wide = (h ^ x).mul_wide(HASH_K)
+    w.lo ^ w.hi
+}
+
+/// Hash the rows of several columns together. `hashes` has one item per row and is overwritten.
+pub fn hash_columns(columns: [view Column], mut hashes: [u64]) {
+    for h in mut hashes { h = HASH_SEED }
+    for c in columns { c.hash_into(mut hashes) }
+}
+
+/// Mix every row of a column into the hash that `hashes` holds for it. Traps when the lengths differ.
+pub fn Column.hash_into(c: Column, mut hashes: [u64]) {
+    assert hashes.len() == c.len
+    if c.nulls.is_none() {
+        match c.data {
+            .I32(v) => return hash_each(v, mut hashes) { x => x.to_i64().to_u64() }
+            .I64(v) => return hash_each(v, mut hashes) { x => x.to_u64() }
+            .U64(v) => return hash_each(v, mut hashes) { x => x }
+            .F64(v) => return hash_each(v, mut hashes) { x => f64_key(x).to_u64() }
+            .I128(v) => return hash_each(v, mut hashes) { x => digest_i128(x) }
+            .Bytes(b) => return hash_bytes(b, mut hashes)
+            _ => {}
+        }
+    }
+    let all: Vec<u64> = c.digests()
+    let xs: [u64] = all[0..hashes.len()]
+    for i in 0..hashes.len() { hashes[i] = hash_mix(hashes[i], xs[i]) }
+}
+
+@inline(always)
+priv fn hash_each<T: std.Copy + std.Storable>(v: [T], mut hashes: [u64], digest: T -> u64) {
+    let n: u64 = hashes.len()
+    let xs: [T] = v[0..n]
+    for i in 0..n { hashes[i] = hash_mix(hashes[i], digest(xs[i])) }
+}
+
+priv fn hash_bytes(b: BytesData, mut hashes: [u64]) {
+    let bytes: [u8] = b.bytes
+    let offsets: [u64] = b.offsets
+    for i in 0..hashes.len() { hashes[i] = hash_mix(hashes[i], digest_range(bytes, offsets[i], offsets[i + 1])) }
+}
+
+@inline
+priv fn digest_i128(x: I128) -> u64 {
+    if x.fits_i64() { x.lo } else { hash_mix(hash_mix(HASH_K2, x.lo), x.hi.to_u64()) }
+}
+
+@inline
+priv fn digest_i256(x: I256) -> u64 {
+    if x.fits_i128() { return digest_i128(I128 { lo: x.w0, hi: x.w1.to_i64() }) }
+    hash_mix(hash_mix(hash_mix(hash_mix(HASH_K2, x.w0), x.w1), x.w2), x.w3.to_u64())
+}
+
+/// The digest of a byte string, to be mixed into a hash: `hash_mix(h, digest_bytes(b))`.
+@inline
+pub fn digest_bytes(b: [u8]) -> u64 { digest_range(b, 0, b.len()) }
+
+/// Up to 16 bytes are read as two words that may overlap. Longer text goes to wyhash.
+@inline(always)
+@overflow(wrap)
+priv fn digest_range(b: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = to - from
+    let lo: u64 = 0
+    let hi: u64 = 0
+    if n >= 8 {
+        if n > 16 { return std.hash.wyhash(b[from..to], HASH_K2) }
+        lo = std.bytes.load_u64_le(b, from)
+        hi = std.bytes.load_u64_le(b, to - 8)
+    } else if n >= 4 {
+        lo = std.bytes.load_u32_le(b, from).to_u64()
+        hi = std.bytes.load_u32_le(b, to - 4).to_u64()
+    } else if n > 0 {
+        lo = (b[from].to_u64() << 16) | (b[from + (n >> 1)].to_u64() << 8) | b[to - 1].to_u64()
+    }
+    let w: std.u64.Wide = (lo ^ HASH_K2).mul_wide(hi ^ HASH_K)
+    w.lo ^ w.hi ^ n
+}
+
+/// One 64-bit digest per row, which does not depend on the rows of other columns.
+pub fn Column.digests(c: Column) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(c.len, HASH_NULL)
+    match c.data {
+        .Null => {}
+        .Bool(b) => for i in 0..c.len { if b.get(i) { out[i] = 1 } else { out[i] = 0 } }
+        .I8(v) => for i in 0..c.len { out[i] = v[i].to_i64().to_u64() }
+        .I16(v) => for i in 0..c.len { out[i] = v[i].to_i64().to_u64() }
+        .I32(v) => for i in 0..c.len { out[i] = v[i].to_i64().to_u64() }
+        .I64(v) => for i in 0..c.len { out[i] = v[i].to_u64() }
+        .U8(v) => for i in 0..c.len { out[i] = v[i].to_u64() }
+        .U16(v) => for i in 0..c.len { out[i] = v[i].to_u64() }
+        .U32(v) => for i in 0..c.len { out[i] = v[i].to_u64() }
+        .U64(v) => for i in 0..c.len { out[i] = v[i] }
+        .F16(v) => for i in 0..c.len { out[i] = f64_key(v[i].to_f64()).to_u64() }
+        .F32(v) => for i in 0..c.len { out[i] = f64_key(v[i].to_f64()).to_u64() }
+        .F64(v) => for i in 0..c.len { out[i] = f64_key(v[i]).to_u64() }
+        .I128(v) => for i in 0..c.len { out[i] = digest_i128(v[i]) }
+        .I256(v) => for i in 0..c.len { out[i] = digest_i256(v[i]) }
+        .DayTime(v) => for i in 0..c.len {
+            out[i] = hash_mix(hash_mix(HASH_K2, v[i].days.to_i64().to_u64()), v[i].millis.to_i64().to_u64())
+        }
+        .MonthDayNano(v) => for i in 0..c.len {
+            let h: u64 = hash_mix(hash_mix(HASH_K2, v[i].months.to_i64().to_u64()), v[i].days.to_i64().to_u64())
+            out[i] = hash_mix(h, v[i].nanos.to_u64())
+        }
+        .Bytes(b) => for i in 0..c.len { out[i] = digest_range(b.bytes, b.offsets[i], b.offsets[i + 1]) }
+        .List(l) => {
+            let items: Vec<u64> = l.items.view().digests()
+            for i in 0..c.len {
+                let h: u64 = hash_mix(HASH_K2, l.offsets[i + 1] - l.offsets[i])
+                for k in l.offsets[i]..l.offsets[i + 1] { h = hash_mix(h, items[k]) }
+                out[i] = h
+            }
+        }
+        .Struct(kids) => {
+            for i in 0..c.len { out[i] = HASH_K2 }
+            for k in kids {
+                let field: Vec<u64> = k.digests()
+                for i in 0..c.len { out[i] = hash_mix(out[i], field[i]) }
+            }
+        }
+        .Union(u) => {
+            let pos: [u8; 128] = c.data_type.union_positions()
+            let kids: Vec<Vec<u64>> = [k.digests() for k in u.children]
+            for i in 0..c.len {
+                let id: u64 = u.type_ids[i].to_u64()
+                out[i] = hash_mix(hash_mix(HASH_K2, id), kids[pos[id].to_u64()][u.offsets[i].to_u64()])
+            }
+        }
+        .Dict(d) => {
+            let values: Vec<u64> = d.values.view().digests()
+            for i in 0..c.len { out[i] = values[d.keys[i].to_u64()] }
+        }
+        .Run(r) => {
+            let values: Vec<u64> = r.values.view().digests()
+            let at: u64 = 0
+            for k in 0..r.ends.len() {
+                while at < r.ends[k] {
+                    out[at] = values[k]
+                    at += 1
+                }
+            }
+        }
+    }
+    if c.nulls is .Some(b) { for i in 0..c.len { if !b.get(i) { out[i] = HASH_NULL } } }
+    out
+}

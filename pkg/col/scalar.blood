@@ -1,0 +1,118 @@
+/// Single values: reading them from a column, repeating them, comparing and hashing them.
+namespace col
+
+/// A null of the given type.
+pub fn Scalar.null(move data_type: DataType) -> Scalar { Scalar { data_type: move data_type, value: .Null } }
+
+/// A value of the given type. Nothing checks that they fit together until the scalar meets a column.
+pub fn Scalar.new(move data_type: DataType, move value: Value) -> Scalar {
+    Scalar { data_type: move data_type, value: move value }
+}
+
+/// Whether the value is null.
+@inline
+pub fn Scalar.is_null(s: Scalar) -> bool { s.value is .Null }
+
+/// Row `i` with its type.
+pub fn Column.scalar(c: Column, i: u64) -> Scalar { Scalar { data_type: c.data_type.clone(), value: c.value(i) } }
+
+/// Row `i`. This copies text and nested values.
+pub fn Column.value(c: Column, i: u64) -> Value {
+    assert i < c.len
+    if c.is_null(i) {
+        // A union still says which of its types the null has.
+        if c.data is .Union(_) { return c.union_value(i) }
+        return .Null
+    }
+    match c.data {
+        .Null => .Null
+        .Bool(b) => .Bool(b.get(i))
+        .I8(v) => .Int(v[i].to_i64())
+        .I16(v) => .Int(v[i].to_i64())
+        .I32(v) => .Int(v[i].to_i64())
+        .I64(v) => .Int(v[i])
+        .U8(v) => .UInt(v[i].to_u64())
+        .U16(v) => .UInt(v[i].to_u64())
+        .U32(v) => .UInt(v[i].to_u64())
+        .U64(v) => .UInt(v[i])
+        .F16(v) => .Float(v[i].to_f64())
+        .F32(v) => .Float(v[i].to_f64())
+        .F64(v) => .Float(v[i])
+        .I128(v) => .I128(v[i])
+        .I256(v) => .I256(v[i])
+        .DayTime(v) => .DayTime(v[i])
+        .MonthDayNano(v) => .MonthDayNano(v[i])
+        .Bytes(b) => if c.data_type.is_text() { .Str(text_of(b.row(i))) } else { .Bytes(copy_vec(b.row(i))) }
+        .List(l) => .List(Box.new(l.items.view().slice(l.offsets[i], l.offsets[i + 1] - l.offsets[i])))
+        .Struct(kids) => {
+            let out: Vec<Scalar> = []
+            for k in kids { out.push(k.scalar(i)) }
+            .Struct(move out)
+        }
+        .Union(_) => c.union_value(i)
+        .Dict(d) => d.values.view().value(d.keys[i].to_u64())
+        .Run(r) => r.values.view().value(r.find(i))
+    }
+}
+
+priv fn Column.union_value(c: Column, i: u64) -> Value {
+    let .Union(u) = c.data else { return .Null }
+    let k: u64 = c.data_type.union_positions()[u.type_ids[i].to_u64()].to_u64()
+    .Union { type_id: u.type_ids[i], value: Box.new(u.children[k].scalar(u.offsets[i].to_u64())) }
+}
+
+/// Bytes of a text column as an owned `str`. Bad UTF-8 would be a bug elsewhere; it is replaced, not kept.
+pub fn text_of(b: [u8]) -> str { std.text.from_utf8_slice(b) ?? std.text.from_utf8_lossy(b) }
+
+/// Text of row `i` of a text or binary column. Prefer `BytesData.row`, which does not copy.
+pub fn BytesData.text(b: BytesData, i: u64) -> str { text_of(b.row(i)) }
+
+/// A column of `n` rows that all have this value. Fails when the value does not belong to the type.
+pub fn Scalar.to_column(s: Scalar, n: u64) -> Column fails { Error } {
+    let t: DataType = s.data_type.clone()
+    // The common cases directly; everything else as one row that `take` repeats.
+    match (s.value, t.layout()) {
+        (.Null, .Null) => return Column.new_null(move t, n)
+        (.Bool(x), .Bool) => return Column.new(move t, .None, .Bool(Bits.filled(n, x)))
+        (.Int(x), .I32) => return Column.new(move t, .None, .I32(Vec.filled(n, x.to_i32())))
+        (.Int(x), .I64) => return Column.new(move t, .None, .I64(Vec.filled(n, x)))
+        (.Float(x), .F64) => return Column.new(move t, .None, .F64(Vec.filled(n, x)))
+        (.I128(x), .I128) => return Column.new(move t, .None, .I128(Vec.filled(n, x)))
+        _ => {}
+    }
+    let b: Builder = Builder.new(move t, 1)
+    b.push_scalar(s)?
+    let one: Column = b.finish()
+    if n == 1 { return one }
+    one.take(Vec.filled(n, 0u32))
+}
+
+/// The order of two values of the same type, nulls last: see `Column.cmp_rows`.
+pub fn Scalar.cmp(a: Scalar, b: Scalar) -> Ordering fails { Error } {
+    match (a.value, b.value) {
+        (.Bool(x), .Bool(y)) => if x == y { .Equal } else if y { .Less } else { .Greater }
+        (.Int(x), .Int(y)) => order(x, y)
+        (.UInt(x), .UInt(y)) => order(x, y)
+        (.Float(x), .Float(y)) => order(f64_key(x), f64_key(y))
+        (.Str(x), .Str(y)) => x.cmp(y)
+        (.I128(x), .I128(y)) => x.cmp(y)
+        _ => a.to_column(1)?.cmp_rows(0, b.to_column(1)?, 0, SortOptions {})
+    }
+}
+
+/// Scalars are equal when their types and values are; two nulls of one type are equal, as are two NaN.
+impl std.Eq for Scalar {
+    fn eq(a: Self, b: Self) -> bool {
+        a.data_type == b.data_type && (a.cmp(b) ?? Ordering.Less) is .Equal
+    }
+}
+
+/// The hash that `hash_columns` gives a row with this value.
+impl std.Hash for Scalar {
+    fn hash(v: Self) -> u64 {
+        let one: Column = v.to_column(1) ?? Column.new_null(.Null, 1)
+        let h: [u64; 1] = [HASH_SEED]
+        one.hash_into(mut h)
+        h[0]
+    }
+}

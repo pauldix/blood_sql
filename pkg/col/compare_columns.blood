@@ -1,0 +1,263 @@
+/// Comparing whole columns, with a boolean column as the result.
+namespace col
+
+/// The comparison operators of SQL. The last two treat null as an ordinary value and never return null.
+@derive(Copy, Eq, Show)
+pub enum CmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    /// `IS DISTINCT FROM`
+    Distinct
+    /// `IS NOT DISTINCT FROM`
+    NotDistinct
+}
+
+/// The operator that gives the same answer with the sides exchanged.
+pub fn CmpOp.flip(op: CmpOp) -> CmpOp {
+    match op {
+        .Lt => .Gt
+        .Le => .Ge
+        .Gt => .Lt
+        .Ge => .Le
+        _ => op
+    }
+}
+
+/// `a op b` for each row, null where either side is null, except for the `Distinct` operators.
+/// The sides must have the same type apart from dictionary and run-end encoding; `len` is the number of
+/// rows, which a scalar does not know. See `compare.blood` for the order.
+pub fn compare(op: CmpOp, a: Arg, b: Arg, len: u64) -> Column fails { Error } {
+    match (a, b) {
+        (.Column(x), .Column(y)) => {
+            if x.len != len || y.len != len {
+                fail .Invalid { message: "Cannot compare arrays of different lengths, got ${x.len} vs ${y.len}" }
+            }
+            compare_columns(op, x, y)?
+        }
+        (.Column(x), .Scalar(y)) => compare_scalar(op, x, y)?
+        (.Scalar(x), .Column(y)) => compare_scalar(op.flip(), y, x)?
+        (.Scalar(x), .Scalar(y)) => compare_scalar(op, x.to_column(1)?, y)?.take(Vec.filled(len, 0u32))
+    }
+}
+
+priv fn mismatch(a: DataType, op: CmpOp, b: DataType) -> Error {
+    .Invalid { message: "Invalid comparison operation: $a $op $b" }
+}
+
+/// The three operators the loops know. The others are their negations, as the order is total.
+@derive(Copy, Eq)
+priv enum Basic {
+    Eq
+    Lt
+    Le
+}
+
+priv fn CmpOp.basic(op: CmpOp) -> (Basic, bool) {
+    match op {
+        .Eq | .NotDistinct => (.Eq, false)
+        .Ne | .Distinct => (.Eq, true)
+        .Lt => (.Lt, false)
+        .Ge => (.Lt, true)
+        .Le => (.Le, false)
+        .Gt => (.Le, true)
+    }
+}
+
+priv fn compare_columns(op: CmpOp, a: Column, b: Column) -> Column fails { Error } {
+    if a.data is .Dict(_) | .Run(_) { return compare_columns(op, a.flatten(), b)? }
+    if b.data is .Dict(_) | .Run(_) { return compare_columns(op, a, b.flatten())? }
+    let (basic, negate) = op.basic()
+    let bits: Bits = match (a.data, b.data) {
+        (.I8(x), .I8(y)) => cmp_slices(basic, x, y)
+        (.I16(x), .I16(y)) => cmp_slices(basic, x, y)
+        (.I32(x), .I32(y)) => cmp_slices(basic, x, y)
+        (.I64(x), .I64(y)) => cmp_slices(basic, x, y)
+        (.U8(x), .U8(y)) => cmp_slices(basic, x, y)
+        (.U16(x), .U16(y)) => cmp_slices(basic, x, y)
+        (.U32(x), .U32(y)) => cmp_slices(basic, x, y)
+        (.U64(x), .U64(y)) => cmp_slices(basic, x, y)
+        (.F32(x), .F32(y)) => cmp_slices(basic, f32_keys(x), f32_keys(y))
+        (.F64(x), .F64(y)) => cmp_slices(basic, f64_keys(x), f64_keys(y))
+        (.I128(x), .I128(y)) => cmp_slices(basic, x, y)
+        (.Bytes(x), .Bytes(y)) => match basic {
+            .Eq => pack(a.len) { i => std.slice.eq(x.row(i), y.row(i)) }
+            .Lt => pack(a.len) { i => std.slice.cmp(x.row(i), y.row(i)) is .Less }
+            .Le => pack(a.len) { i => !(std.slice.cmp(x.row(i), y.row(i)) is .Greater) }
+        }
+        _ => {
+            if a.data.layout() != b.data.layout() { fail mismatch(a.data_type, op, b.data_type) }
+            pack(a.len) { i => a.is_valid(i) && b.is_valid(i) && holds(basic, cmp_valid(a, i, b, i, false)) }
+        }
+    }
+    if negate { bits = bits.not() }
+    if op is .Distinct | .NotDistinct {
+        // Different validity: distinct. Both null: not distinct.
+        if a.nulls.is_some() || b.nulls.is_some() {
+            let (va, vb) = (a.validity(), b.validity())
+            let both: Bits = va.and(vb)
+            let either: Bits = va.or(vb)
+            bits = if op is .Distinct { bits.and(both).or(either.and_not(both)) } else { bits.and(both).or(either.not()) }
+        }
+        return Column.new(.Boolean, .None, .Bool(move bits))
+    }
+    Column.new(.Boolean, union_nulls(a.nulls, b.nulls), .Bool(move bits))
+}
+
+@inline(always)
+priv fn holds(op: Basic, r: Ordering) -> bool {
+    match op {
+        .Eq => r is .Equal
+        .Lt => r is .Less
+        .Le => !(r is .Greater)
+    }
+}
+
+priv fn compare_scalar(op: CmpOp, a: Column, s: Scalar) -> Column fails { Error } {
+    if s.is_null() {
+        let valid: Bits = a.validity()
+        return match op {
+            .Distinct => Column.new(.Boolean, .None, .Bool(move valid))
+            .NotDistinct => Column.new(.Boolean, .None, .Bool(valid.not()))
+            _ => Column.new_null(.Boolean, a.len)
+        }
+    }
+    let (basic, negate) = op.basic()
+    let bits: Bits = match (a.data, s.value) {
+        (.Bool(x), .Bool(k)) => match basic {
+            .Eq => if k { x.clone() } else { x.not() }
+            .Lt => if k { x.not() } else { Bits.filled(a.len, false) }
+            .Le => if k { Bits.filled(a.len, true) } else { x.not() }
+        }
+        (.I8(x), .Int(k)) => cmp_const(basic, x, k.to_i8())
+        (.I16(x), .Int(k)) => cmp_const(basic, x, k.to_i16())
+        (.I32(x), .Int(k)) => cmp_const(basic, x, k.to_i32())
+        (.I64(x), .Int(k)) => cmp_const(basic, x, k)
+        (.U8(x), .UInt(k)) => cmp_const(basic, x, k.to_u8())
+        (.U16(x), .UInt(k)) => cmp_const(basic, x, k.to_u16())
+        (.U32(x), .UInt(k)) => cmp_const(basic, x, k.to_u32())
+        (.U64(x), .UInt(k)) => cmp_const(basic, x, k)
+        (.F32(x), .Float(k)) => cmp_const(basic, f32_keys(x), f32_key(k.to_f32()))
+        (.F64(x), .Float(k)) => cmp_const(basic, f64_keys(x), f64_key(k))
+        (.I128(x), .I128(k)) => cmp_const(basic, x, k)
+        (.Bytes(x), .Str(k)) => cmp_bytes_const(basic, x, k)
+        (.Bytes(x), .Bytes(k)) => cmp_bytes_const(basic, x, k)
+        (.Dict(d), _) => {
+            // Compare each dictionary value once.
+            let r: Column = compare_scalar(if negate { basic.negated() } else { basic.positive() }, d.values.view(), s)?
+            negate = false
+            let .Bool(hits) = r.data else { fail mismatch(a.data_type, op, s.data_type) }
+            hits.take(d.keys)
+        }
+        _ => {
+            let one: Column = s.to_column(1)?
+            let (l, r) = (if a.data is .Run(_) { a.flatten() } else { a.clone() }, one.flatten())
+            if l.data.layout() != r.data.layout() { fail mismatch(a.data_type, op, s.data_type) }
+            pack(a.len) { i => l.is_valid(i) && holds(basic, cmp_valid(l, i, r, 0, false)) }
+        }
+    }
+    if negate { bits = bits.not() }
+    match op {
+        .Distinct => {
+            if a.nulls is .Some(v) { bits = bits.or(v.not()) }
+            Column.new(.Boolean, .None, .Bool(move bits))
+        }
+        .NotDistinct => {
+            if a.nulls is .Some(v) { bits = bits.and(v) }
+            Column.new(.Boolean, .None, .Bool(move bits))
+        }
+        _ => Column.new(.Boolean, a.nulls.clone(), .Bool(move bits))
+    }
+}
+
+priv fn Basic.positive(op: Basic) -> CmpOp {
+    match op {
+        .Eq => .Eq
+        .Lt => .Lt
+        .Le => .Le
+    }
+}
+
+priv fn Basic.negated(op: Basic) -> CmpOp {
+    match op {
+        .Eq => .Ne
+        .Lt => .Ge
+        .Le => .Gt
+    }
+}
+
+priv fn cmp_slices<T: std.Ord + std.Eq + std.Copy + std.Storable>(op: Basic, a: [T], b: [T]) -> Bits {
+    let n: u64 = a.len()
+    let x: [T] = a[0..n]
+    let y: [T] = b[0..n]
+    match op {
+        .Eq => pack(n) { i => x[i] == y[i] }
+        .Lt => pack(n) { i => x[i] < y[i] }
+        .Le => pack(n) { i => x[i] <= y[i] }
+    }
+}
+
+priv fn cmp_const<T: std.Ord + std.Eq + std.Copy + std.Storable>(op: Basic, a: [T], k: T) -> Bits {
+    let n: u64 = a.len()
+    let x: [T] = a[0..n]
+    match op {
+        .Eq => pack(n) { i => x[i] == k }
+        .Lt => pack(n) { i => x[i] < k }
+        .Le => pack(n) { i => x[i] <= k }
+    }
+}
+
+priv fn cmp_bytes_const(op: Basic, a: BytesData, k: [u8]) -> Bits {
+    let n: u64 = a.offsets.len() - 1
+    match op {
+        .Eq => pack(n) { i => a.offsets[i + 1] - a.offsets[i] == k.len() && std.slice.eq(a.row(i), k) }
+        .Lt => pack(n) { i => std.slice.cmp(a.row(i), k) is .Less }
+        .Le => pack(n) { i => !(std.slice.cmp(a.row(i), k) is .Greater) }
+    }
+}
+
+priv fn f64_keys(xs: [f64]) -> Vec<i64> {
+    let v: Vec<i64> = Vec.filled(xs.len(), 0)
+    let out: [i64] = v.slice_mut(0, xs.len())
+    for i in 0..xs.len() { out[i] = f64_key(xs[i]) }
+    v
+}
+
+priv fn f32_keys(xs: [f32]) -> Vec<i32> {
+    let v: Vec<i32> = Vec.filled(xs.len(), 0)
+    let out: [i32] = v.slice_mut(0, xs.len())
+    for i in 0..xs.len() { out[i] = f32_key(xs[i]) }
+    v
+}
+
+/// For each `k`, clear `same[k]` unless row `ra[k]` of `a` equals row `rb[k]` of `b`, nulls being equal:
+/// the check after a hash table lookup, a column at a time.
+pub fn Column.eq_pairs(a: Column, ra: [u32], b: Column, rb: [u32], mut same: [bool]) {
+    assert ra.len() == same.len() && rb.len() == same.len()
+    let plain: bool = a.nulls.is_none() && b.nulls.is_none()
+    if plain {
+        match (a.data, b.data) {
+            (.I32(x), .I32(y)) => return eq_gathered(x, ra, y, rb, mut same)
+            (.I64(x), .I64(y)) => return eq_gathered(x, ra, y, rb, mut same)
+            (.U64(x), .U64(y)) => return eq_gathered(x, ra, y, rb, mut same)
+            (.I128(x), .I128(y)) => return eq_gathered(x, ra, y, rb, mut same)
+            _ => {}
+        }
+    }
+    match (a.data, b.data) {
+        (.Bytes(x), .Bytes(y)) => for k in 0..same.len() {
+            if !same[k] { continue }
+            let (i, j) = (ra[k].to_u64(), rb[k].to_u64())
+            let (va, vb) = (a.is_valid(i), b.is_valid(j))
+            same[k] = va == vb && (!va || std.slice.eq(x.row(i), y.row(j)))
+        }
+        _ => for k in 0..same.len() { if same[k] { same[k] = a.eq_rows(ra[k].to_u64(), b, rb[k].to_u64()) } }
+    }
+}
+
+priv fn eq_gathered<T: std.Eq + std.Copy + std.Storable>(x: [T], ra: [u32], y: [T], rb: [u32], mut same: [bool]) {
+    for k in 0..same.len() { if x[ra[k].to_u64()] != y[rb[k].to_u64()] { same[k] = false } }
+}

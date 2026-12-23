@@ -1,0 +1,238 @@
+namespace col
+
+priv fn floats(xs: [f64]) -> Column { Column.new(.Float64, .None, .F64(copy_vec(xs))) }
+
+test "float order: NaN on top, equal zeros" {
+    let c: Column = floats([std.f64.NEG_INFINITY, -1.5, -0.0, 0.0, 1.0e-300, 2.0, std.f64.INFINITY, std.f64.NAN])
+    for i in 0u64..8 {
+        for j in 0u64..8 {
+            let r: Ordering = c.cmp_rows(i, c, j, SortOptions {})
+            let (x, y): (u64, u64) = (if i == 3 { 2 } else { i }, if j == 3 { 2 } else { j })
+            assert r == x.cmp(y)
+        }
+    }
+    let other_nan: f64 = std.f64.from_bits(0xfff8_0000_0000_0001)
+    assert f64_key(other_nan) == f64_key(std.f64.NAN) && f32_key(-0.0) == f32_key(0.0)
+    assert f32_key(-3.5) < f32_key(-3.25) && f32_key(-1.0) < f32_key(0.0) && f32_key(5.0) < f32_key(std.f32.NAN)
+}
+
+test "nulls and descending" {
+    let b: Builder = Builder.new(.Int32, 3)
+    b.push_int(1)?
+    b.push_int(2)?
+    b.push_null()
+    let c: Column = b.finish()
+    let asc: SortOptions = SortOptions {}
+    let desc_first: SortOptions = SortOptions { descending: true, nulls_first: true }
+    assert c.cmp_rows(0, c, 1, asc) is .Less && c.cmp_rows(0, c, 1, desc_first) is .Greater
+    assert c.cmp_rows(2, c, 1, asc) is .Greater && c.cmp_rows(2, c, 1, desc_first) is .Less
+    assert c.cmp_rows(1, c, 2, desc_first) is .Greater && c.cmp_rows(2, c, 2, desc_first) is .Equal
+    assert c.eq_rows(2, c, 2) && !c.eq_rows(0, c, 2)
+}
+
+priv fn int_list(xs: [Option<i64>]) -> Value {
+    let b: Builder = Builder.new(.Int64, xs.len())
+    for x in xs {
+        match x {
+            .None => b.push_null()
+            .Some(v) => b.push_int(v) ?? ()
+        }
+    }
+    .List(Box.new(b.finish()))
+}
+
+test "lists compare item by item, and nulls inside follow the options" {
+    let b: Builder = Builder.new(DataType.list_of(.Int64), 5)
+    b.push_value(int_list([.Some(1), .Some(2)]))?
+    b.push_value(int_list([.Some(1), .Some(2), .Some(0)]))?
+    b.push_value(int_list([.Some(1), .None]))?
+    b.push_value(int_list([]))?
+    let c: Column = b.finish()
+    let asc: SortOptions = SortOptions {}
+    assert c.cmp_rows(0, c, 1, asc) is .Less && c.cmp_rows(3, c, 0, asc) is .Less
+    // Nulls last: [1, NULL] after [1, 2], ascending and descending alike.
+    assert c.cmp_rows(2, c, 0, asc) is .Greater
+    assert c.cmp_rows(2, c, 0, SortOptions { descending: true, nulls_first: false }) is .Greater
+    assert c.cmp_rows(2, c, 0, SortOptions { descending: true, nulls_first: true }) is .Less
+    assert c.cmp_rows(2, c, 0, SortOptions { descending: false, nulls_first: true }) is .Less
+}
+
+priv const ALL_OPS: [CmpOp; 8] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge, .Distinct, .NotDistinct]
+
+/// The answer for one pair of rows, from `cmp_rows`: 0 false, 1 true, 2 null.
+priv fn expected(op: CmpOp, a: Column, i: u64, b: Column, j: u64) -> u8 {
+    let nulls: bool = a.is_null(i) || b.is_null(j)
+    let r: Ordering = a.cmp_rows(i, b, j, SortOptions {})
+    let yes: bool = match op {
+        .Eq | .NotDistinct => r is .Equal
+        .Ne | .Distinct => !(r is .Equal)
+        .Lt => r is .Less
+        .Le => !(r is .Greater)
+        .Gt => r is .Greater
+        .Ge => !(r is .Less)
+    }
+    if nulls && !(op is .Distinct | .NotDistinct) { 2 } else if yes { 1 } else { 0 }
+}
+
+priv fn answer(c: Column, i: u64) -> u8 {
+    if c.is_null(i) { return 2 }
+    if c.data is .Bool(b) && b.get(i) { 1 } else { 0 }
+}
+
+test "column comparisons agree with cmp_rows for every type and operator" {
+    for dt in sample_types() {
+        for null_one_in in [0u64, 4] {
+            let a: Column = random_column(dt, 130, 21, null_one_in)
+            let b: Column = random_column(dt, 130, 22, null_one_in)
+            let s: Scalar = b.scalar(3)
+            let nothing: Scalar = Scalar.null(dt.clone())
+            for op in ALL_OPS {
+                let cc: Column = compare(op, .Column(a), .Column(b), 130)?
+                let cs: Column = compare(op, .Column(a), .Scalar(s), 130)?
+                let sc: Column = compare(op, .Scalar(s), .Column(a), 130)?
+                let cn: Column = compare(op, .Column(a), .Scalar(nothing), 130)?
+                let ss: Column = compare(op, .Scalar(s), .Scalar(s), 2)?
+                check_column(cc)
+                check_column(cs)
+                let blank: Column = Column.new_null(dt.clone(), 1)
+                for i in 0u64..130 {
+                    assert answer(cc, i) == expected(op, a, i, b, i)
+                    assert answer(cs, i) == expected(op, a, i, b, 3)
+                    assert answer(sc, i) == expected(op, b, 3, a, i)
+                    assert answer(cn, i) == expected(op, a, i, blank, 0)
+                }
+                assert ss.len == 2 && answer(ss, 1) == expected(op, b, 3, b, 3)
+            }
+            assert compare(.Eq, .Column(a.slice(0, 0)), .Column(b.slice(0, 0)), 0)?.len == 0
+        }
+    }
+}
+
+test "comparing different types or lengths fails" {
+    let a: Column = random_column(.Int32, 3, 1, 0)
+    let b: Column = random_column(.Utf8, 3, 1, 0)
+    assert (try compare(.Eq, .Column(a), .Column(b), 3)).is_err()
+    assert (try compare(.Eq, .Column(a), .Column(a.slice(0, 2)), 3)).is_err()
+    let d: Column = random_column(DataType.dict_of(.Int8, .Utf8), 3, 1, 0)
+    assert compare(.Eq, .Column(d), .Column(d.flatten()), 3)?.true_rows()?.all()
+}
+
+test "eq_pairs agrees with eq_rows" {
+    for dt in sample_types() {
+        for null_one_in in [0u64, 4] {
+            let a: Column = random_column(dt, 40, 31, null_one_in)
+            let b: Column = random_column(dt, 40, 32, null_one_in)
+            let r: Rng = Rng { s: 1 }
+            let ra: Vec<u32> = [(rng_next(mut r) % 40).to_u32() for _i in 0u64..200]
+            let rb: Vec<u32> = [(rng_next(mut r) % 40).to_u32() for _i in 0u64..200]
+            let same: Vec<bool> = [i % 5 != 0 for i in 0u64..200]
+            a.eq_pairs(ra, b, rb, mut same.slice_mut(0, 200))
+            for i in 0u64..200 { assert same[i] == (i % 5 != 0 && a.eq_rows(ra[i].to_u64(), b, rb[i].to_u64())) }
+        }
+    }
+}
+
+test "equal rows hash equally, and different ones almost never do" {
+    for dt in sample_types() {
+        let a: Column = random_column(dt, 200, 41, 6)
+        let f: Column = a.flatten()
+        let ha: Vec<u64> = Vec.filled(200, 0)
+        let hf: Vec<u64> = Vec.filled(200, 0)
+        hash_columns([a], mut ha.slice_mut(0, 200))
+        hash_columns([f], mut hf.slice_mut(0, 200))
+        assert ha == hf
+        for i in 0u64..200 {
+            for j in 0..i { if (ha[i] == ha[j]) != a.eq_rows(i, a, j) { assert "$dt $i $j" == "" } }
+            if i < 20 { assert a.scalar(i).hash() == ha[i] }
+        }
+    }
+}
+
+test "hashing without nulls takes the same path to the same result" {
+    for dt in sample_types() {
+        let a: Column = random_column(dt, 100, 42, 0)
+        let b: Column = concat(dt, [a, Column.new_null(dt.clone(), 1)])?
+        let ha: Vec<u64> = Vec.filled(100, 7)
+        let hb: Vec<u64> = Vec.filled(101, 7)
+        a.hash_into(mut ha.slice_mut(0, 100))
+        b.hash_into(mut hb.slice_mut(0, 101))
+        hb.truncate(100)
+        assert ha == hb
+    }
+}
+
+test "text hashes at every length, and column order matters" {
+    let b: Builder = Builder.new(.Utf8, 0)
+    let s: str = ""
+    for _i in 0u64..60 {
+        b.push_str(s)?
+        s.push("a")
+    }
+    let c: Column = b.finish()
+    let h: Vec<u64> = Vec.filled(60, 0)
+    hash_columns([c], mut h.slice_mut(0, 60))
+    let seen: Set<u64> = Set.new()
+    for x in h { assert seen.insert(x) }
+    let (x, y): (Column, Column) = (random_column(.Int64, 30, 1, 0), random_column(.Int64, 30, 2, 0))
+    let hx: Vec<u64> = Vec.filled(30, 0)
+    let hy: Vec<u64> = Vec.filled(30, 0)
+    hash_columns([x, y], mut hx.slice_mut(0, 30))
+    hash_columns([y, x], mut hy.slice_mut(0, 30))
+    for i in 0u64..30 { assert (hx[i] == hy[i]) == x.eq_rows(i, y, i) }
+}
+
+test "scalars read, repeat and compare" {
+    for dt in sample_types() {
+        let c: Column = random_column(dt, 40, 51, 5)
+        for i in 0u64..40 {
+            let s: Scalar = c.scalar(i)
+            for n in [0u64, 1, 3] {
+                let many: Column = s.to_column(n)?
+                check_column(many)
+                assert many.len == n && many.data_type == dt
+                for k in 0..n { assert many.eq_rows(k, c, i) }
+            }
+            assert (s == c.scalar(0)) == c.eq_rows(i, c, 0)
+            assert s.cmp(c.scalar(0))? == c.cmp_rows(i, c, 0, SortOptions {})
+        }
+        assert Scalar.null(dt.clone()) == Scalar.null(dt.clone())
+        assert Scalar.null(dt.clone()).to_column(5)?.null_count() == 5
+    }
+    assert Scalar.null(.Int64) != Scalar.null(.Int32)
+}
+
+test "select takes each row from the right side" {
+    for dt in sample_types() {
+        for null_one_in in [0u64, 4] {
+            let a: Column = random_column(dt, 100, 61, null_one_in)
+            let b: Column = random_column(dt, 100, 62, null_one_in)
+            let m: Bits = Bits.from_bools(random_bools(100, 63))
+            let s: Scalar = b.scalar(7)
+            let nothing: Scalar = Scalar.null(.Null)
+            let cc: Column = select(dt, m, .Column(a), .Column(b))?
+            let cs: Column = select(dt, m, .Column(a), .Scalar(s))?
+            let sn: Column = select(dt, m, .Scalar(s), .Scalar(nothing))?
+            check_column(cc)
+            check_column(cs)
+            check_column(sn)
+            for i in 0u64..100 {
+                if m.get(i) {
+                    assert cc.eq_rows(i, a, i) && cs.eq_rows(i, a, i) && sn.eq_rows(i, b, 7)
+                } else {
+                    assert cc.eq_rows(i, b, i) && cs.eq_rows(i, b, 7) && sn.is_null(i)
+                }
+            }
+        }
+    }
+}
+
+test "null tests" {
+    let c: Column = random_column(.Utf8, 100, 1, 3)
+    let yes: Bits = is_null(.Column(c), 100).true_rows()?
+    let no: Bits = is_not_null(.Column(c), 100).true_rows()?
+    for i in 0u64..100 { assert yes.get(i) == c.is_null(i) && no.get(i) != yes.get(i) }
+    assert is_null(.Scalar(Scalar.null(.Int8)), 3).true_rows()?.count() == 3
+    let b: Column = random_column(.Boolean, 100, 1, 3)
+    let t: Bits = b.true_rows()?
+    for i in 0u64..100 { assert t.get(i) == (answer(b, i) == 1) }
+}
