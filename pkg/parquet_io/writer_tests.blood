@@ -1,0 +1,233 @@
+namespace parquet_io
+
+priv struct Rows { schema: col.Schema, batch: col.Batch }
+
+priv fn add(mut t: Rows, name: str, move c: col.Column) {
+    t.schema.fields.push(col.Field.new(name, c.data_type.clone(), true))
+    t.batch.len = c.len
+    t.batch.columns.push(move c)
+}
+
+/// `n` rows of type `t`; every seventh is null, and values repeat after `distinct` rows.
+priv fn sample(move t: col.DataType, n: u64, distinct: u64) -> col.Column fails { col.Error } {
+    let b: col.Builder = col.Builder.new(t.clone(), n)
+    for i in 0..n {
+        if i % 7 == 3 { b.push_null() } else { push_sample(mut b, t, i % distinct)? }
+    }
+    b.finish()
+}
+
+priv fn push_sample(mut b: col.Builder, t: col.DataType, i: u64) fails { col.Error } {
+    let x: i64 = i.to_i64() * 37 - 40
+    match t {
+        .Boolean => b.push_bool(i % 3 == 0)?
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 => b.push_uint(i % 200)?
+        .Int8 => b.push_int(x % 100)?
+        .Float16 | .Float32 | .Float64 => b.push_float(x.to_f64() / 4.0)?
+        .Utf8 | .LargeUtf8 | .Utf8View => b.push_str("value $i")?
+        .Binary | .LargeBinary | .BinaryView => b.push_bytes([(i & 255).to_u8(), 0xff, 0])?
+        .FixedSizeBinary(k) => b.push_bytes(Vec.filled(k, (i & 255).to_u8()))?
+        .Decimal128 { .. } => b.push_i128(col.I128.from_i64(x * 1_000_003))?
+        .Decimal256 { .. } => b.push_i256(col.I256.from_i64(x * 1_000_003))?
+        _ => b.push_int(x)?
+    }
+}
+
+priv fn everything(n: u64) -> Rows fails { col.Error } {
+    let t: Rows = Rows { schema: col.Schema.new([]), batch: col.Batch { columns: [], len: n } }
+    let types: Vec<col.DataType> = [
+        .Boolean, .Int8, .Int16, .Int32, .Int64, .UInt8, .UInt16, .UInt32, .UInt64, .Float16, .Float32, .Float64,
+        .Utf8, .LargeUtf8, .Utf8View, .Binary, .LargeBinary, .BinaryView, .FixedSizeBinary { size: 5 }, .Date32, .Date64,
+        .Time32(.Second), .Time32(.Millisecond), .Time64(.Microsecond), .Time64(.Nanosecond),
+        .Timestamp { unit: .Second, tz: .None }, .Timestamp { unit: .Millisecond, tz: .Some("UTC") },
+        .Timestamp { unit: .Microsecond, tz: .Some("Europe/Paris") }, .Timestamp { unit: .Nanosecond, tz: .None },
+        .Duration(.Millisecond), .Interval(.YearMonth), .Decimal32 { precision: 9, scale: 2 }, .Decimal64 { precision: 18, scale: 3 },
+        .Decimal128 { precision: 15, scale: 2 }, .Decimal128 { precision: 38, scale: 10 }, .Decimal256 { precision: 60, scale: 5 },
+    ]
+    for i in 0..types.len() {
+        let c: col.Column = sample(types[i].clone(), n, if i % 2 == 0 { 50 } else { n })?
+        add(mut t, "c$i", move c)
+    }
+    t
+}
+
+priv fn encode(t: Rows, move o: WriteOptions, pieces: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let w: ParquetWriter = ParquetWriter.new(t.schema.clone(), move o)?
+    let at: u64 = 0
+    while at < t.batch.len {
+        let k: u64 = std.num.min(pieces, t.batch.len - at)
+        w.write(t.batch.slice(at, k))?
+        at += k
+    }
+    w.finish()?
+    w.take_bytes()
+}
+
+priv fn plain_views() -> SchemaOptions { SchemaOptions { view_types: false } }
+
+/// Reads a file whole, and checks each column against the table.
+priv fn expect_same(file: [u8], t: Rows, batch: u64) fails { Error } {
+    let f: ParquetFile = open(file, plain_views())?
+    assert f.meta.num_rows == t.batch.len
+    assert f.schema.schema.fields.len() == t.schema.fields.len()
+    let s: Source = f.source(file)
+    for i in 0..t.schema.fields.len() {
+        assert f.schema.schema.fields[i].data_type == t.schema.fields[i].data_type
+        let row: u64 = 0
+        for g in 0..f.meta.row_groups.len() {
+            let r: ColumnReader = ColumnReader.new(s, g, i, ReadOptions { check_crc: true })?
+            while r.rows_left > 0 {
+                let c: col.Column = r.read(s, std.num.min(batch, r.rows_left))?
+                for k in 0..c.len {
+                    assert c.eq_rows(k, t.batch.columns[i], row + k) || (c.is_null(k) && t.batch.columns[i].is_null(row + k))
+                }
+                row += c.len
+            }
+        }
+        assert row == t.batch.len
+    }
+}
+
+test "every type survives a round trip" {
+    provide { std.tasks.PoolTasks } {
+        let t: Rows = everything(1500)?
+        expect_same(encode(t, WriteOptions { checksums: true }, 400)?, t, 700)?
+        let small: WriteOptions = WriteOptions {
+            version_2: true, compression: Compression { codec: .Snappy }, data_page_rows: 90, row_group_rows: 611, write_batch_size: 30,
+        }
+        expect_same(encode(t, move small, 1000)?, t, 256)?
+        expect_same(encode(t, WriteOptions { dictionary: false, compression: Compression { codec: .Brotli } }, 1500)?, t, 1500)?
+    }
+}
+
+test "without the Arrow schema, types come from the file" {
+    provide { std.tasks.PoolTasks } {
+        let t: Rows = everything(20)?
+        let file: Vec<u8> = encode(t, WriteOptions { skip_arrow_schema: true }, 20)?
+        let f: ParquetFile = open(file, SchemaOptions {})?
+        assert f.schema.schema.fields[12].data_type == .Utf8View
+        assert f.schema.schema.fields[20].data_type == .Int64
+        assert f.schema.schema.fields[27].data_type == .Timestamp { unit: .Microsecond, tz: .Some("UTC") }
+        assert f.schema.schema.fields[31].data_type == .Decimal128 { precision: 9, scale: 2 }
+        let narrow: ParquetFile = open(file, SchemaOptions { narrow_decimals: true })?
+        assert narrow.schema.schema.fields[33].data_type == .Decimal64 { precision: 15, scale: 2 }
+    }
+}
+
+test "the Arrow schema survives a round trip" {
+    let s: col.Schema = everything(1)?.schema
+    s.metadata.push(col.Meta { key: "owner", value: "tests" })
+    s.fields[2].metadata.push(col.Meta { key: "k", value: "v" })
+    s.fields[3].nullable = false
+    s.fields.push(col.Field.new("list", col.DataType.list_of(.Int32), true))
+    s.fields.push(col.Field.new("map", col.DataType.map_of(.Utf8, .Float64), true))
+    s.fields.push(col.Field.new("dict", col.DataType.dict_of(.Int8, .Utf8), true))
+    s.fields.push(col.Field.new("st", .Struct([col.Field.new("a", .Null, true), col.Field.new("b", .LargeBinary, false)]), true))
+    s.fields.push(col.Field.new("fsl", .FixedSizeList { item: Box.new(col.Field.item(.Int64)), size: 3 }, true))
+    assert decode_arrow_schema(encode_arrow_schema(s))? == s
+}
+
+test "selected and skipped rows" {
+    provide { std.tasks.PoolTasks } {
+        let t: Rows = everything(3000)?
+        let o: WriteOptions = WriteOptions { data_page_rows: 128, write_batch_size: 64, dictionary_page_size: 400 }
+        let file: Vec<u8> = encode(t, move o, 3000)?
+        let f: ParquetFile = open(file, plain_views())?
+        let s: Source = f.source(file)
+        for i in 0..t.schema.fields.len() {
+            let r: ColumnReader = ColumnReader.new(s, 0, i, ReadOptions {})?
+            r.skip(s, 700)?
+            let rows: [u32; 6] = [0, 1, 5, 600, 601, 999]
+            let c: col.Column = r.read_selected(s, 1000, rows)?
+            assert c.len == 6
+            for k: u64 in 0..6 {
+                let want: u64 = 700 + rows[k].to_u64()
+                assert c.is_null(k) == t.batch.columns[i].is_null(want)
+                assert c.is_null(k) || c.eq_rows(k, t.batch.columns[i], want)
+            }
+            assert r.read(s, 1300)?.len == 1300
+            assert (try r.read(s, 1)) is .Err(_)
+        }
+    }
+}
+
+test "bounds and bloom filters hold for every value" {
+    provide { std.tasks.PoolTasks } {
+        let t: Rows = everything(2000)?
+        let o: WriteOptions = WriteOptions { data_page_rows: 100, write_batch_size: 50, row_group_rows: 900, bloom_filter: true }
+        let file: Vec<u8> = encode(t, move o, 2000)?
+        let f: ParquetFile = open(file, plain_views())?
+        let s: Source = f.source(file)
+        for i in 0..t.schema.fields.len() {
+            let c: view col.Column = t.batch.columns[i]
+            let whole: Bounds = f.group_bounds(i)?
+            for g in 0..f.meta.row_groups.len() {
+                let start: u64 = g * 900
+                let nulls: u64 = c.slice(start, whole.rows[g]).null_count()
+                let counts: col.ColumnData = whole.null_count.data.clone()
+                if counts is .U64(v) { assert v[g] == nulls }
+                inside(c, whole, g, start, whole.rows[g])
+                if s.page_bounds(g, i)? is .Some(b) {
+                    let pages: PageRows = s.page_rows(g, i)?.get()?
+                    for p in 0..b.rows.len() { inside(c, b, p, start + pages.first_row[p], b.rows[p]) }
+                } else { assert c.data_type is .Interval(_) }
+                if s.bloom_filter(g, i)? is .Some(bloom) {
+                    let some: col.Column = c.slice(start + 4, 2)
+                    if f.bloom_hashes(i, some)? is .Some(hs) { for h in hs { assert bloom.may_contain(h) } }
+                }
+            }
+        }
+    }
+}
+
+priv fn inside(c: col.Column, b: Bounds, at: u64, from: u64, n: u64) {
+    let o: col.SortOptions = col.SortOptions { descending: false, nulls_first: false }
+    for i in from..from + n {
+        if c.is_null(i) { continue }
+        if !b.min.is_null(at) { assert b.min.cmp_rows(at, c, i, o) != .Greater }
+        if !b.max.is_null(at) { assert b.max.cmp_rows(at, c, i, o) != .Less }
+    }
+}
+
+test "long text bounds are shortened but still hold" {
+    provide { std.tasks.PoolTasks } {
+        let t: Rows = Rows { schema: col.Schema.new([]), batch: col.Batch { columns: [], len: 0 } }
+        let b: col.Builder = col.Builder.new(.Utf8, 3)
+        b.push_str(std.text.repeat("\u{e9}", 60))?
+        b.push_str("${std.text.repeat("a", 63)}\u{4e2d}\u{4e2d}")?
+        b.push_str(std.text.repeat("\u{10ffff}", 40))?
+        add(mut t, "s", b.finish())
+        let file: Vec<u8> = encode(t, WriteOptions {}, 3)?
+        let f: ParquetFile = open(file, plain_views())?
+        let x: Bounds = f.group_bounds(0)?
+        assert !x.exact[0]
+        inside(t.batch.columns[0], x, 0, 0, 3)
+        if x.min.data is .Bytes(d) { assert d.row(0).len() == 63 }
+    }
+}
+
+test "a damaged file is an error" {
+    provide { std.tasks.PoolTasks } {
+        let t: Rows = everything(30)?
+        let file: Vec<u8> = encode(t, WriteOptions {}, 30)?
+        let n: u64 = file.len()
+        for cut in 0..200u64 { assert (try open(file.view_of()[0..n - 1 - cut * (n / 201)], SchemaOptions {})) is .Err(_) }
+    }
+}
+
+test "a null in a required column is refused" {
+    provide { std.tasks.PoolTasks } {
+        let t: Rows = everything(30)?
+        t.schema.fields[4].nullable = false
+        assert (try encode(t, WriteOptions {}, 30)) is .Err(Error.Invalid(_))
+    }
+}
+
+test "settings are parsed as DataFusion spells them" {
+    assert parse_compression("ZSTD(3)")? == Compression { codec: .Zstd, level: .Some(3) }
+    assert parse_compression("lz4_raw")?.codec == .Lz4Raw
+    assert (try parse_compression("gzip(10)")) is .Err(_)
+    assert (try parse_compression("zip")) is .Err(_)
+    assert parse_encoding("Delta_Byte_Array")? == .DeltaByteArray
+    assert parse_stats_level("page")? == .Page
+}
