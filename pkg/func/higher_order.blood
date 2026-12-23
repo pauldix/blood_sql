@@ -1,5 +1,310 @@
-/// Functions that take lambdas: definitions.
+/// Functions with lambda arguments: definitions, and evaluation in two steps.
+///
+/// All of them take a list and one lambda over its items. The executor calls `lambda_items`, evaluates the
+/// lambda's body once over all the items, with the columns that the body reads repeated by `rows`, and passes
+/// the result to `eval_higher_order`.
 namespace func
 
+const LAMBDA_ANY_MATCH: u32 = 0
+const LAMBDA_FILTER: u32 = 1
+const LAMBDA_FIRST: u32 = 2
+const LAMBDA_TRANSFORM: u32 = 3
+
+const ARRAY_ARGUMENT: str = "Array expression. Can be a constant, column, or function, and any combination of array operators."
+
 /// Add this family's functions.
-pub fn register_higher_order(mut r: expr.Registry) {}
+pub fn register_higher_order(mut r: expr.Registry) {
+    r.add_higher_order(expr.HigherOrderDef {
+        name: "array_any_match"
+        aliases: ["any_match", "list_any_match"]
+        lambda_args: [false, true]
+        family: expr.FAMILY_HIGHER_ORDER
+        code: LAMBDA_ANY_MATCH
+        coerce_types: .Some(any_match_coerce)
+        lambda_parameters: any_match_parameters
+        return_field: any_match_field
+        doc: .Some(expr.Documentation {
+            section: "Array Functions"
+            description: "Returns whether any elements of an array match the given predicate. Returns true if one or more elements match, false if no elements match (or the array is empty), and NULL if the predicate returns NULL for one or more elements and false for all others."
+            syntax: "any_match(array, predicate)"
+            arguments: [("array", ARRAY_ARGUMENT), ("predicate", "Lambda predicate that returns a boolean")]
+        })
+    })
+    r.add_higher_order(expr.HigherOrderDef {
+        name: "array_filter"
+        aliases: ["list_filter"]
+        lambda_args: [false, true]
+        family: expr.FAMILY_HIGHER_ORDER
+        code: LAMBDA_FILTER
+        coerce_types: .Some(filter_coerce)
+        lambda_parameters: filter_parameters
+        return_field: filter_field
+        doc: .Some(expr.Documentation {
+            section: "Array Functions"
+            description: "filters the values of an array using a boolean lambda"
+            syntax: "array_filter(array, x -> x > 2)"
+            arguments: [
+                ("array", ARRAY_ARGUMENT),
+                ("lambda", "Lambda that returns a boolean. Elements for which the lambda returns true are kept."),
+            ]
+        })
+    })
+    r.add_higher_order(expr.HigherOrderDef {
+        name: "array_first"
+        aliases: ["list_first"]
+        lambda_args: [false, true]
+        family: expr.FAMILY_HIGHER_ORDER
+        code: LAMBDA_FIRST
+        coerce_types: .Some(first_coerce)
+        lambda_parameters: first_parameters
+        return_field: first_field
+        doc: .Some(expr.Documentation {
+            section: "Array Functions"
+            description: "Returns the first element of an array that satisfies the given predicate. Returns null if the array is empty or no element matches."
+            syntax: "array_first(array, predicate)"
+            arguments: [
+                ("array", ARRAY_ARGUMENT),
+                ("predicate", "Lambda predicate that returns a boolean. The first element for which it returns true is returned."),
+            ]
+        })
+    })
+    r.add_higher_order(expr.HigherOrderDef {
+        name: "array_transform"
+        aliases: ["list_transform"]
+        lambda_args: [false, true]
+        family: expr.FAMILY_HIGHER_ORDER
+        code: LAMBDA_TRANSFORM
+        coerce_types: .Some(transform_coerce)
+        lambda_parameters: transform_parameters
+        return_field: transform_field
+        doc: .Some(expr.Documentation {
+            section: "Array Functions"
+            description: "transforms the values of an array"
+            syntax: "array_transform(array, lambda)"
+            arguments: [
+                ("array", ARRAY_ARGUMENT),
+                ("lambda", "The lambda function used to transform each value of the array."),
+            ]
+        })
+    })
+}
+
+// ---- types
+
+/// Lists stay as they are, other kinds of lists become `List` or `LargeList`.
+priv fn coerce_one_list(name: str, ts: [col.DataType]) -> Vec<col.DataType> fails { expr.SqlError } {
+    if ts.len() != 1 { fail expr.SqlError.Plan("$name function requires 1 value arguments, got ${ts.len()}") }
+    let t: view col.DataType = ts[0]
+    match t {
+        .List { .. } | .LargeList { .. } => [ts[0].clone()]
+        .ListView { item } | .FixedSizeList { item, .. } => [list_type_of(item.view().to_owned())]
+        .LargeListView { item } => [large_list_type_of(item.view().to_owned())]
+        .Null => [col.DataType.list_of(.Null)]
+        _ => fail expr.SqlError.Plan("$name expected a list as first argument, got ${ts[0]}")
+    }
+}
+
+/// The list's field, after checking that a list and a lambda were given.
+priv fn list_argument(name: str, args: [expr.ValueOrLambda]) -> view col.Field from { args } fails { expr.SqlError } {
+    if args.len() != 2 { fail arg_count_error(name, 2, args.len()) }
+    if args[1] is .Value(_) { fail expr.SqlError.Plan("$name expects a value followed by a lambda") }
+    let .Some(f) = value_field(args[0]) else { fail expr.SqlError.Plan("$name expects a value followed by a lambda") }
+    f
+}
+
+priv fn value_field(a: view expr.ValueOrLambda) -> Option<view col.Field> from { a } {
+    match a {
+        .Value(f) => .Some(f)
+        .Lambda(_) => .None
+    }
+}
+
+/// The type of the lambda's result.
+priv fn body_field(name: str, args: [expr.ValueOrLambda]) -> col.Field fails { expr.SqlError } {
+    if args[1] is .Lambda(b) { if b is .Some(f) { return f.clone() } }
+    fail expr.SqlError.Internal("$name: the type of the lambda is not known")
+}
+
+/// The item field of a `List` or `LargeList` argument, which is the lambda's parameter.
+priv fn item_field(f: col.Field) -> col.Field fails { expr.SqlError } {
+    if f.data_type is .List { .. } | .LargeList { .. } { if list_item(f.data_type) is .Some(i) { return i.to_owned() } }
+    fail expr.SqlError.Plan("expected list, got ${f.data_type}")
+}
+
+priv fn one_parameter(name: str, args: [expr.ValueOrLambda]) -> Vec<Option<Vec<col.Field>>> fails { expr.SqlError } {
+    let f: col.Field = list_argument(name, args)?.to_owned()
+    [.Some([item_field(f)?])]
+}
+
+priv fn predicate_field(args: [expr.ValueOrLambda]) -> col.Field fails { expr.SqlError } {
+    let list: col.Field = list_argument("array_any_match", args)?.to_owned()
+    let body: col.Field = body_field("array_any_match", args)?
+    col.Field.new("", .Boolean, list.nullable || body.nullable)
+}
+
+priv fn kept_field(args: [expr.ValueOrLambda]) -> col.Field fails { expr.SqlError } {
+    let list: col.Field = list_argument("array_filter", args)?.to_owned()
+    col.Field.new("", list.data_type.clone(), list.nullable)
+}
+
+priv fn chosen_field(args: [expr.ValueOrLambda]) -> col.Field fails { expr.SqlError } {
+    let list: col.Field = list_argument("array_first", args)?.to_owned()
+    let .Some(item) = list_item(list.data_type) else {
+        fail expr.SqlError.Plan("array_first expected a list as first argument, got ${list.data_type}")
+    }
+    col.Field { name: "", data_type: item.data_type.clone(), nullable: true, metadata: item.metadata.clone() }
+}
+
+priv fn mapped_field(args: [expr.ValueOrLambda]) -> col.Field fails { expr.SqlError } {
+    let list: col.Field = list_argument("array_transform", args)?.to_owned()
+    let body: col.Field = body_field("array_transform", args)?
+    body.name = "item"
+    let t: col.DataType = match list.data_type {
+        .List { .. } => list_type_of(body)
+        .LargeList { .. } => large_list_type_of(body)
+        _ => fail expr.SqlError.Plan("expected list, got ${list.data_type}")
+    }
+    col.Field.new("", move t, list.nullable)
+}
+
+fn any_match_coerce(ts: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { try coerce_one_list("array_any_match", ts) }
+
+fn filter_coerce(ts: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { try coerce_one_list("array_filter", ts) }
+
+fn first_coerce(ts: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { try coerce_one_list("array_first", ts) }
+
+fn transform_coerce(ts: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { try coerce_one_list("array_transform", ts) }
+
+fn any_match_parameters(_step: u64, args: [expr.ValueOrLambda]) -> Result<Vec<Option<Vec<col.Field>>>, expr.SqlError> {
+    try one_parameter("array_any_match", args)
+}
+
+fn filter_parameters(_step: u64, args: [expr.ValueOrLambda]) -> Result<Vec<Option<Vec<col.Field>>>, expr.SqlError> {
+    try one_parameter("array_filter", args)
+}
+
+fn first_parameters(_step: u64, args: [expr.ValueOrLambda]) -> Result<Vec<Option<Vec<col.Field>>>, expr.SqlError> {
+    try one_parameter("array_first", args)
+}
+
+fn transform_parameters(_step: u64, args: [expr.ValueOrLambda]) -> Result<Vec<Option<Vec<col.Field>>>, expr.SqlError> {
+    try one_parameter("array_transform", args)
+}
+
+fn any_match_field(args: [expr.ValueOrLambda]) -> Result<col.Field, expr.SqlError> { try predicate_field(args) }
+
+fn filter_field(args: [expr.ValueOrLambda]) -> Result<col.Field, expr.SqlError> { try kept_field(args) }
+
+fn first_field(args: [expr.ValueOrLambda]) -> Result<col.Field, expr.SqlError> { try chosen_field(args) }
+
+fn transform_field(args: [expr.ValueOrLambda]) -> Result<col.Field, expr.SqlError> { try mapped_field(args) }
+
+// ---- evaluation
+
+/// The items of all lists, one after the other: the lambda's argument. Items of null lists are left out.
+pub struct LambdaItems {
+    pub items: col.Column
+    /// The row whose list each item is in.
+    pub rows: Vec<u32>
+    /// List `i` has the items `offsets[i]..offsets[i + 1]`.
+    pub offsets: Vec<u64>
+    /// Which lists are not null.
+    pub valid: col.Bits
+}
+
+/// Spread the lists of `n` rows. If there are no items, the lambda need not be evaluated: pass an empty column
+/// of the type of its result.
+pub fn lambda_items(list: col.Arg, n: u64) -> LambdaItems fails { expr.SqlError } {
+    let made: Vec<col.Column> = constant_columns([list])?
+    let args: Vec<ColArg> = col_args([list], made)
+    let l: ListArg = list_arg(args[0])?
+    let from: Vec<u32> = []
+    let rows: Vec<u32> = []
+    let offsets: Vec<u64> = Vec.with_capacity(n + 1)
+    offsets.push(0)
+    let valid: col.Bits = col.Bits.filled(n, true)
+    for i in 0..n {
+        if l.is_null(i) { valid.set(i, false) } else {
+            for k in l.start(i)..l.end(i) {
+                from.push(k.to_u32())
+                rows.push(i.to_u32())
+            }
+        }
+        offsets.push(from.len())
+    }
+    LambdaItems { items: l.items.take(from), rows: move rows, offsets: move offsets, valid: move valid }
+}
+
+/// Finish function `code` of this family from the lambda's result for each item.
+pub fn eval_higher_order(code: u32, x: LambdaItems, result: col.Arg, return_field: col.Field) -> col.Column fails { expr.SqlError } {
+    let made: Vec<col.Column> = constant_columns([result])?
+    let args: Vec<ColArg> = col_args([result], made)
+    let body: ColArg = args[0]
+    let t: view col.DataType = return_field.data_type
+    if code == LAMBDA_TRANSFORM {
+        return list_column(t, x.offsets.clone(), .Some(x.valid.clone()), full_column(body, x.items.len))
+    }
+    let .Some(yes) = as_bits(body.col.data) else {
+        let name: str = match code {
+            LAMBDA_ANY_MATCH => "array_any_match"
+            LAMBDA_FILTER => "array_filter"
+            _ => "array_first"
+        }
+        fail expr.SqlError.Execution("$name lambda must return boolean, got ${body.col.data_type}")
+    }
+    match code {
+        LAMBDA_ANY_MATCH => any_match(x, body, yes)
+        LAMBDA_FILTER => filter_items(x, body, yes, t)
+        LAMBDA_FIRST => retype(first_match(x, body, yes), t)
+        _ => fail expr.SqlError.Internal("no function $code in family higher_order")
+    }
+}
+
+priv fn as_bits(d: view col.ColumnData) -> Option<view col.Bits> from { d } {
+    match d {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+/// True if the predicate holds for an item, else null if it is null for one.
+priv fn any_match(x: LambdaItems, body: ColArg, yes: view col.Bits) -> col.Column {
+    let n: u64 = x.valid.len
+    let valid: col.Bits = x.valid.clone()
+    let found: col.Bits = col.Bits.filled(n, false)
+    for i in 0..n {
+        let unknown: bool = false
+        for k in x.offsets[i]..x.offsets[i + 1] {
+            if body.is_null(k) { unknown = true } else if yes.get(k * body.step) {
+                found.set(i, true)
+                break
+            }
+        }
+        if unknown && !found.get(i) { valid.set(i, false) }
+    }
+    col.Column.new(.Boolean, .Some(move valid), .Bool(move found))
+}
+
+priv fn filter_items(x: LambdaItems, body: ColArg, yes: view col.Bits, t: col.DataType) -> col.Column {
+    let keep: Vec<u32> = []
+    let offsets: Vec<u64> = Vec.with_capacity(x.offsets.len())
+    offsets.push(0)
+    for i in 0..x.valid.len {
+        for k in x.offsets[i]..x.offsets[i + 1] { if !body.is_null(k) && yes.get(k * body.step) { keep.push(k.to_u32()) } }
+        offsets.push(keep.len())
+    }
+    list_column(t, move offsets, .Some(x.valid.clone()), x.items.take(keep))
+}
+
+priv fn first_match(x: LambdaItems, body: ColArg, yes: view col.Bits) -> col.Column {
+    let rows: Vec<u32> = Vec.filled(x.valid.len, col.NULL_ROW)
+    for i in 0..x.valid.len {
+        for k in x.offsets[i]..x.offsets[i + 1] {
+            if !body.is_null(k) && yes.get(k * body.step) {
+                rows[i] = k.to_u32()
+                break
+            }
+        }
+    }
+    x.items.take_or_null(rows)
+}
