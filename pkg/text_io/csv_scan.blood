@@ -27,39 +27,46 @@ pub struct CsvFormat {
 }
 
 /// Set in a field's start when its bytes are in `Records.decoded` and not in the input.
-const DECODED: u32 = 0x8000_0000
+const DECODED: u64 = 0x8000_0000
 
 /// How far from the first record a batch of records may reach.
 const MAX_SPAN: u64 = 0x7fff_ff00
 
-/// The fields of some records, row by row, `columns` to a row.
+/// The fields of some records. They are stored column by column, because that is how they are read.
 pub struct Records {
     pub columns: u64
     pub rows: u64
     /// Where in the input positions count from.
     base: u64
-    starts: Vec<u32>
-    ends: Vec<u32>
+    /// Field `c` of record `r` is at `c * stride + r`: its start, and its end in the upper half.
+    spans: Vec<u64>
+    stride: u64
     /// Fields with doubled quotes, escapes or text after the closing quote, without them.
     decoded: Vec<u8>
 }
 
 /// No records.
 pub fn Records.new(columns: u64) -> Records {
-    Records { columns, rows: 0, base: 0, starts: [], ends: [], decoded: [] }
+    Records { columns, rows: 0, base: 0, spans: [], stride: 0, decoded: [] }
 }
 
 /// Field `c` of record `r`. `data` is the input that was scanned.
 @inline
 pub fn Records.field(x: view Records, data: [u8], r: u64, c: u64) -> [u8] from { x, data } {
-    let i = r * x.columns + c
-    let from = x.starts[i]
-    if from & DECODED == 0 {
-        data[x.base + from.to_u64()..x.base + x.ends[i].to_u64()]
-    } else {
-        x.decoded[(from ^ DECODED).to_u64()..x.ends[i].to_u64()]
-    }
+    x.span_text(data, x.spans[c * x.stride + r])
 }
+
+/// The bytes that an item of `spans` stands for.
+@inline(always)
+@overflow(wrap)
+fn Records.span_text(x: view Records, data: [u8], span: u64) -> [u8] from { x, data } {
+    let from = span & 0xffff_ffff
+    let to = span >> 32
+    if from & DECODED == 0 { data[x.base + from..x.base + to] } else { x.decoded[from ^ DECODED..to] }
+}
+
+/// The spans of column `c`, one for each record.
+fn Records.column_spans(x: view Records, c: u64) -> [u64] from { x } { x.spans[c * x.stride..c * x.stride + x.rows] }
 
 /// What stopped a scan.
 enum Stop {
@@ -116,124 +123,97 @@ fn Marks.block(m: Marks, data: [u8], from: u64) -> Block {
 @overflow(wrap)
 fn scan(m: Marks, data: [u8], from: u64, want: u64, last: bool, truncated: bool, mut out: Records) -> (u64, Stop) {
     let columns = out.columns
-    let room = want * columns
     out.base = from
     out.rows = 0
     out.decoded.clear()
-    if out.starts.len() < room {
-        out.starts = Vec.filled(room, 0)
-        out.ends = Vec.filled(room, 0)
+    if want == 0 || columns == 0 { return (from, .Done) }
+    if out.stride < want {
+        // Columns a power of two apart would compete for the same cache lines.
+        out.stride = want + 72
+        out.spans = Vec.filled(out.stride * columns, 0)
     }
-    let at = from
-    // Fields written, and how many of them before the record being read.
-    let n: u64 = 0
-    let row_first: u64 = 0
+    let stride = out.stride
+    // The number of the current field in its record, and its place in `spans`.
+    let c: u64 = 0
+    let slot: u64 = 0
     let rows: u64 = 0
     // Where the current field and the current record start.
-    let field = at
-    let record = at
-    if want == 0 || columns == 0 { return (at, .Done) }
-    if m.comment is .Some(c) { field = skip_comments(m, data, at, c); record = field }
+    let field = from
+    if m.comment is .Some(mark) { field = skip_comments(m, data, from, mark) }
+    let record = field
     if field >= data.len() { return (data.len(), .Done) }
     let b = m.block(data, field)
     loop {
         let hits = b.ends | b.quotes
+        // The byte that ends the current field, and where the field is.
+        let i: u64 = 0
+        let span: u64 = 0
         if hits == 0 {
             let next = b.from + 64
             if next < data.len() { b = m.block(data, next); continue }
-            // The input ends here.
+            // The input ends in this record.
             if !last { out.rows = rows; return (record, .Done) }
-            if n == row_first && field >= data.len() { out.rows = rows; return (data.len(), .Done) }
-            if n >= room { return (record, .TooMany { got: n - row_first }) }
-            out.starts[n] = (field - from).to_u32()
-            out.ends[n] = (data.len() - from).to_u32()
-            n += 1
-            let fill = finish_record(mut out, columns, row_first, mut n, truncated)
-            if fill is .Some(got) { return (record, .Wrong { got }) }
-            out.rows = rows + 1
-            return (data.len(), .Done)
-        }
-        let bit = hits & (0 - hits)
-        let i = b.from + hits.trailing_zeros()
-        if i - from >= MAX_SPAN { return (record, .Span) }
-        if b.quotes & bit != 0 {
-            b.quotes ^= bit
-            // A quote inside an unquoted field means nothing.
-            if i != field { continue }
-            if n >= room { return (record, .TooMany { got: n - row_first }) }
-            let q = quoted(m, data, i, from, mut out.decoded)
-            if q.end - from >= MAX_SPAN { return (record, .Span) }
-            if q.end == data.len() {
-                if !last { out.rows = rows; return (record, .Done) }
-                out.starts[n] = q.start
-                out.ends[n] = q.stop
-                n += 1
-                let fill = finish_record(mut out, columns, row_first, mut n, truncated)
-                if fill is .Some(got) { return (record, .Wrong { got }) }
-                out.rows = rows + 1
-                return (data.len(), .Done)
-            }
-            out.starts[n] = q.start
-            out.ends[n] = q.stop
-            n += 1
-            // Go on after the byte that ended the field, which `after` looks at below.
-            if q.end - b.from >= 64 { b = m.block(data, q.end) }
-            let passed = q.end - b.from
-            let clear = ~(((1 << passed) << 1) - 1)
-            b.ends &= clear
-            b.quotes &= clear
-            i = q.end
+            if c == 0 && field >= data.len() { out.rows = rows; return (data.len(), .Done) }
+            i = data.len()
+            span = (i - from) << 32 | (field - from)
         } else {
-            b.ends ^= bit
-            if i == field && n == row_first && data[i] != m.delimiter {
-                // An empty line, or the second half of `\r\n`.
-                field = i + 1
-                record = field
-                if m.comment is .Some(c) && field < data.len() && data[field] == c {
-                    field = skip_comments(m, data, field, c)
+            let bit = hits & (0 - hits)
+            i = b.from + hits.trailing_zeros()
+            if b.quotes & bit == 0 {
+                b.ends ^= bit
+                if i == field && c == 0 && data[i] != m.delimiter {
+                    // An empty line, or the second half of `\r\n`.
+                    field = i + 1
                     record = field
-                    if field >= data.len() { out.rows = rows; return (data.len(), .Done) }
-                    b = m.block(data, field)
+                    if m.comment is .Some(mark) && field < data.len() && data[field] == mark {
+                        field = skip_comments(m, data, field, mark)
+                        record = field
+                        if field >= data.len() { out.rows = rows; return (data.len(), .Done) }
+                        b = m.block(data, field)
+                    }
+                    continue
                 }
-                continue
+                span = (i - from) << 32 | (field - from)
+            } else {
+                b.quotes ^= bit
+                // A quote inside an unquoted field means nothing.
+                if i != field { continue }
+                let q = quoted(m, data, i, from, mut out.decoded)
+                i = q.end
+                span = q.span
+                if i < data.len() {
+                    // Go on after the byte that ended the field.
+                    if i - b.from >= 64 { b = m.block(data, i) }
+                    let clear = ~(((1 << (i - b.from)) << 1) - 1)
+                    b.ends &= clear
+                    b.quotes &= clear
+                } else if !last { out.rows = rows; return (record, .Done) }
             }
-            if n >= room { return (record, .TooMany { got: n - row_first }) }
-            out.starts[n] = (field - from).to_u32()
-            out.ends[n] = (i - from).to_u32()
-            n += 1
         }
+        if i - from >= MAX_SPAN { return (record, .Span) }
+        if c < columns { out.spans[slot] = span } else if c >= (want - rows) * columns { return (record, .TooMany { got: c }) }
+        c += 1
+        slot += stride
         field = i + 1
-        if data[i] == m.delimiter { continue }
+        if i < data.len() && data[i] == m.delimiter { continue }
         // The record is complete.
-        if n - row_first != columns {
-            let fill = finish_record(mut out, columns, row_first, mut n, truncated)
-            if fill is .Some(got) { return (record, .Wrong { got }) }
+        if c != columns {
+            if c > columns || !truncated { out.rows = rows; return (record, .Wrong { got: c }) }
+            while c < columns { out.spans[slot] = 0; slot += stride; c += 1 }
         }
         rows += 1
-        row_first = n
+        c = 0
+        slot = rows
         record = field
+        if i >= data.len() { out.rows = rows; return (data.len(), .Done) }
         if rows == want { out.rows = rows; return (field, .Done) }
-        if m.comment is .Some(c) && field < data.len() && data[field] == c {
-            field = skip_comments(m, data, field, c)
+        if m.comment is .Some(mark) && field < data.len() && data[field] == mark {
+            field = skip_comments(m, data, field, mark)
             record = field
             if field >= data.len() { out.rows = rows; return (data.len(), .Done) }
             b = m.block(data, field)
         }
     }
-}
-
-/// Checks the number of fields of the record at `row_first`, and fills it up if that is allowed.
-/// `.Some` is a wrong number.
-fn finish_record(mut out: Records, columns: u64, row_first: u64, mut n: u64, truncated: bool) -> Option<u64> {
-    let got = n - row_first
-    if got == columns { return .None }
-    if got > columns || !truncated { return .Some(got) }
-    for _ in got..columns {
-        out.starts[n] = 0
-        out.ends[n] = 0
-        n += 1
-    }
-    .None
 }
 
 /// The position after empty lines and comments, from the start of a record.
@@ -250,7 +230,7 @@ fn skip_comments(m: Marks, data: [u8], from: u64, comment: u8) -> u64 {
 
 /// A quoted field: where its text is, as `Records` stores it, and the byte that ended it.
 @derive(Copy)
-struct Quoted { start: u32, stop: u32, end: u64 }
+struct Quoted { span: u64, end: u64 }
 
 /// Reads the field whose opening quote is at `open`.
 fn quoted(m: Marks, data: [u8], open: u64, base: u64, mut decoded: Vec<u8>) -> Quoted {
@@ -260,12 +240,12 @@ fn quoted(m: Marks, data: [u8], open: u64, base: u64, mut decoded: Vec<u8>) -> Q
     if i < data.len() && data[i] == m.quote {
         if i + 1 == data.len() || data[i + 1] == m.delimiter || m.is_term(data[i + 1]) {
             if data.len() <= i + 1 || data[i + 1] != m.quote {
-                return Quoted { start: (first - base).to_u32(), stop: (i - base).to_u32(), end: i + 1 }
+                return Quoted { span: (i - base) << 32 | (first - base), end: i + 1 }
             }
         }
     }
     if i >= data.len() {
-        return Quoted { start: (first - base).to_u32(), stop: (data.len() - base).to_u32(), end: data.len() }
+        return Quoted { span: (data.len() - base) << 32 | (first - base), end: data.len() }
     }
     let start = decoded.len()
     let from = first
@@ -292,7 +272,7 @@ fn quoted(m: Marks, data: [u8], open: u64, base: u64, mut decoded: Vec<u8>) -> Q
         }
         i = next_mark(m, data, from)
     }
-    Quoted { start: start.to_u32() | DECODED, stop: decoded.len().to_u32(), end }
+    Quoted { span: decoded.len() << 32 | start | DECODED, end }
 }
 
 /// The next quote or escape at or after `from`, or the end of the input.
