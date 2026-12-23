@@ -1,0 +1,356 @@
+/// Encodes one column chunk: its dictionary, pages, statistics and bloom filter.
+namespace parquet_io
+
+/// What the page index says about a page. Offsets count from the start of the chunk.
+priv struct PageInfo {
+    offset: u64
+    /// Stored size, header included.
+    size: u64
+    first_row: u64
+    nulls: u64
+    /// The page has no values that statistics cover: all null, or all NaN.
+    empty: bool
+    min: Vec<u8> = []
+    max: Vec<u8> = []
+}
+
+/// An encoded column chunk, not yet placed in a file.
+struct EncodedChunk {
+    bytes: Vec<u8> = []
+    /// Size of the dictionary page, or 0.
+    dictionary_size: u64 = 0
+    /// Level entries.
+    entries: u64 = 0
+    nulls: u64 = 0
+    /// Size of all pages before compression, headers included.
+    plain_size: u64 = 0
+    /// Bit `1 << code` for each encoding.
+    encodings: u32 = 0
+    dictionary_pages: u64 = 0
+    /// Data pages with a dictionary, and the others with their encoding.
+    coded_pages: u64 = 0
+    other_pages: u64 = 0
+    other_encoding: Encoding = .Plain
+    has_stats: bool = false
+    has_bounds: bool = false
+    min: Vec<u8> = []
+    max: Vec<u8> = []
+    min_exact: bool = true
+    max_exact: bool = true
+    distinct: Option<u64> = .None
+    pages: Vec<PageInfo> = []
+    bloom: Option<Bloom> = .None
+    /// The column index can be written: every page with values has bounds.
+    indexable: bool = true
+    /// Bounds never fall, or never rise, from page to page.
+    rising: bool = true
+    falling: bool = true
+}
+
+/// Encodes the levels and values of a leaf.
+fn encode_chunk(l: LeafPlan, o: WriteOptions, sh: Shredded) -> EncodedChunk fails { Error } {
+    let out: EncodedChunk = EncodedChunk { entries: sh.entries, nulls: sh.entries - sh.values.len }
+    let s: view Stored = sh.values
+    let scratch: PressScratch = PressScratch.new()
+    let dict: Dictionary = Dictionary {}
+    let coded: u64 = 0
+    if l.dictionary && l.physical != .Boolean && s.len > 0 {
+        dict = find_distinct(s, o.dictionary_page_size)
+        coded = dict.codes.len()
+        let bw: u64 = code_width(dict.firsts.len())
+        // A dictionary that covers little, or that does not make the values smaller, is not worth keeping.
+        if coded * 2 < s.len || dict.size + coded * bw / 8 >= s.plain_size(0, coded) { coded = 0 }
+    }
+    if coded > 0 { write_dictionary(l, o, s, dict, mut scratch, mut out)? }
+    if coded == s.len && coded > 0 { out.distinct = .Some(dict.firsts.len()) }
+    let bw: u64 = 0
+    out.has_stats = l.statistics != .None
+    let body: Vec<u8> = []
+    let best: Option<(u64, u64)> = .None
+    let before: Option<(u64, u64)> = .None
+    // Entry, value and row at which the current page starts.
+    let e0: u64 = 0
+    let v0: u64 = 0
+    let r0: u64 = 0
+    while e0 < sh.entries {
+        // Grow the page by batches of rows until a limit is reached.
+        let e1: u64 = e0
+        let v1: u64 = v0
+        let r1: u64 = r0
+        let with_codes: bool = v0 < coded || (coded == s.len && coded > 0)
+        while e1 < sh.entries {
+            let rows: u64 = std.num.min(o.write_batch_size, o.data_page_rows - (r1 - r0))
+            let (e2, taken): (u64, u64) = after_rows(l, sh, e1, rows)
+            let v2: u64 = v1 + present(l, sh, e1, e2)
+            // Values past the dictionary's reach start another page.
+            if with_codes && v2 > coded {
+                if e1 > e0 { break }
+                with_codes = false
+            }
+            e1 = e2
+            v1 = v2
+            r1 += taken
+            let size: u64 = if with_codes { (v1 - v0) * code_width(dict.firsts.len()) / 8 } else { s.plain_size(v0, v1) }
+            if size >= o.data_page_size || r1 - r0 >= o.data_page_rows { break }
+        }
+        let enc: Encoding = if with_codes { .RleDictionary } else { other_encoding(l, o) }
+        body.clear()
+        let defs: u64 = 0
+        let reps: u64 = 0
+        if o.version_2 {
+            if l.max_rep > 0 { push_hybrid(sh.reps.view_of()[e0..e1], level_bits(l.max_rep), mut body) }
+            reps = body.len()
+            if l.max_def > 0 { push_hybrid(sh.defs.view_of()[e0..e1], level_bits(l.max_def), mut body) }
+            defs = body.len() - reps
+        } else {
+            if l.max_rep > 0 { push_sized(sh.reps.view_of()[e0..e1], level_bits(l.max_rep), mut body) }
+            if l.max_def > 0 { push_sized(sh.defs.view_of()[e0..e1], level_bits(l.max_def), mut body) }
+        }
+        if with_codes {
+            let codes: [u32] = dict.codes.view_of()[v0..v1]
+            let any: u32 = 0
+            for c in codes { any |= c }
+            bw = level_bits(any.to_u64())
+            body.push(bw.to_u8())
+            push_hybrid(codes, bw, mut body)
+            out.coded_pages += 1
+        } else {
+            s.encode(enc, v0, v1, mut body)?
+            out.other_pages += 1
+            out.other_encoding = enc
+        }
+        out.encodings |= 1u32 << encoding_code(enc).to_u32()
+        if l.max_def > 0 || l.max_rep > 0 { out.encodings |= 1u32 << encoding_code(.Rle).to_u32() }
+        let h: PageHeader = PageHeader {
+            kind: if o.version_2 { .DataV2 } else { .DataV1 }, encoding: enc, num_values: e1 - e0,
+            num_nulls: (e1 - e0) - (v1 - v0), num_rows: r1 - r0, def_len: defs, rep_len: reps,
+        }
+        let at: u64 = out.bytes.len()
+        push_page(mut h, l.compression, o.checksums, body, mut scratch, mut out)?
+        let info: PageInfo = PageInfo {
+            offset: at, size: out.bytes.len() - at, first_row: r0, nulls: h.num_nulls, empty: true,
+        }
+        if l.statistics != .Page || (l.order == .None && v1 > v0) { out.indexable = false }
+        if l.statistics != .None {
+            if s.bounds(l.order, v0, v1) is .Some(b) {
+                if l.statistics == .Page {
+                    info.empty = false
+                    let whole: bool = bound_bytes(l, s, b.0, false, o.column_index_truncate, mut info.min)
+                    whole = bound_bytes(l, s, b.1, true, o.column_index_truncate, mut info.max) && whole
+                    // Shortened bounds need not keep the order.
+                    if !whole {
+                        out.rising = false
+                        out.falling = false
+                    }
+                    if before is .Some(x) {
+                        if s.less(l.order, b.0, x.0) || s.less(l.order, b.1, x.1) { out.rising = false }
+                        if s.less(l.order, x.0, b.0) || s.less(l.order, x.1, b.1) { out.falling = false }
+                    }
+                    before = .Some(b)
+                }
+                best = match best {
+                    .None => .Some(b)
+                    .Some(x) => .Some((if s.less(l.order, b.0, x.0) { b.0 } else { x.0 }, if s.less(l.order, x.1, b.1) { b.1 } else { x.1 }))
+                }
+            } else if v1 > v0 { out.indexable = false }
+        }
+        out.pages.push(move info)
+        e0 = e1
+        v0 = v1
+        r0 = r1
+    }
+    if best is .Some(b) {
+        out.has_bounds = true
+        out.min_exact = bound_bytes(l, s, b.0, false, o.statistics_truncate, mut out.min)
+        out.max_exact = bound_bytes(l, s, b.1, true, o.statistics_truncate, mut out.max)
+    }
+    if o.distinct_counts && out.distinct.is_none() && l.physical != .Boolean {
+        out.distinct = .Some(find_distinct(s, std.u64.MAX).firsts.len())
+    }
+    if l.bloom && s.len > 0 && l.physical != .Boolean {
+        out.bloom = .Some(make_bloom(l, s, dict, coded))
+    }
+    out
+}
+
+priv fn make_bloom(l: LeafPlan, s: Stored, dict: Dictionary, coded: u64) -> Bloom {
+    let all: bool = coded == s.len
+    let b: Bloom = Bloom.new(std.num.min(l.ndv, if all { dict.firsts.len() } else { s.len }), l.fpp)
+    let x: Vec<u8> = []
+    let n: u64 = if all { dict.firsts.len() } else { s.len }
+    for i in 0..n {
+        x.clear()
+        s.push_plain(if all { dict.firsts[i].to_u64() } else { i }, mut x)
+        b.insert(bloom_hash(x))
+    }
+    b
+}
+
+/// Bits of a code when there are `n` codes.
+fn code_width(n: u64) -> u64 { if n <= 1 { 0 } else { level_bits(n - 1) } }
+
+priv fn other_encoding(l: LeafPlan, o: WriteOptions) -> Encoding {
+    if l.encoding is .Some(e) { return e }
+    if !o.version_2 { return .Plain }
+    match l.physical {
+        .Boolean => .Rle
+        .Int32 | .Int64 => .DeltaBinaryPacked
+        .ByteArray | .FixedLenByteArray => .DeltaByteArray
+        _ => .Plain
+    }
+}
+
+/// The entry at which the page ends when it takes up to `rows` more rows from entry `e`, and the rows taken.
+priv fn after_rows(l: LeafPlan, sh: Shredded, e: u64, rows: u64) -> (u64, u64) {
+    let n: u64 = sh.entries
+    if l.max_rep == 0 {
+        let k: u64 = std.num.min(rows, n - e)
+        return (e + k, k)
+    }
+    let seen: u64 = 0
+    let i: u64 = e
+    while i < n {
+        if sh.reps[i] == 0 {
+            if seen == rows { break }
+            seen += 1
+        }
+        i += 1
+    }
+    (i, seen)
+}
+
+/// Entries of `a..b` that have a value.
+priv fn present(l: LeafPlan, sh: Shredded, a: u64, b: u64) -> u64 {
+    if l.max_def == 0 { return b - a }
+    let d: u8 = l.max_def.to_u8()
+    let n: u64 = 0
+    for x in sh.defs.view_of()[a..b] { if x == d { n += 1 } }
+    n
+}
+
+priv fn write_dictionary(
+    l: LeafPlan, o: WriteOptions, s: Stored, dict: Dictionary, mut scratch: PressScratch, mut out: EncodedChunk,
+) fails { Error } {
+    let body: Vec<u8> = Vec.with_capacity(dict.size)
+    for i in dict.firsts {
+        if s.physical == .ByteArray { push_u32(mut body, s.row(i.to_u64()).len().to_u32()) }
+        s.push_plain(i.to_u64(), mut body)
+    }
+    let h: PageHeader = PageHeader { kind: .Dictionary, encoding: .Plain, num_values: dict.firsts.len() }
+    push_page(mut h, l.compression, o.checksums, body, mut scratch, mut out)?
+    out.dictionary_size = out.bytes.len()
+    out.dictionary_pages = 1
+    out.encodings |= 1u32 << encoding_code(.Plain).to_u32()
+}
+
+/// Compresses a page body and appends the page.
+priv fn push_page(
+    mut h: PageHeader, c: Compression, crc: bool, body: [u8], mut scratch: PressScratch, mut out: EncodedChunk,
+) fails { Error } {
+    if body.len() > MAX_PAGE { fail .TooLarge("page") }
+    h.uncompressed = body.len()
+    let levels: u64 = h.def_len + h.rep_len
+    let packed: Vec<u8> = []
+    let raw: bool = c.codec == .Uncompressed
+    if !raw {
+        // The levels of version 2 pages stay uncompressed, and so do values that do not get smaller.
+        packed.push_bytes(body[0..levels])
+        compress(c, body[levels..], mut scratch, mut packed)?
+        if h.kind == .DataV2 && packed.len() >= body.len() { raw = true }
+    }
+    h.is_compressed = !raw
+    let page: [u8] = if raw { body } else { packed.view_of() }
+    if page.len() > MAX_PAGE { fail .TooLarge("page") }
+    h.compressed = page.len()
+    if crc { h.crc = .Some(std.hash.crc32(page)) }
+    let at: u64 = out.bytes.len()
+    write_page_header(h, mut out.bytes)
+    out.plain_size += out.bytes.len() - at + body.len()
+    out.bytes.push_bytes(page)
+}
+
+fn write_page_header(h: PageHeader, mut out: Vec<u8>) {
+    let w: ThriftWriter = ThriftWriter.new()
+    w.begin()
+    w.i32(1, match h.kind {
+        .DataV1 => 0
+        .Index => 1
+        .Dictionary => 2
+        .DataV2 => 3
+    })
+    w.i32(2, h.uncompressed.to_i32())
+    w.i32(3, h.compressed.to_i32())
+    if h.crc is .Some(x) { w.i32(4, x.to_i32()) }
+    match h.kind {
+        .DataV1 => {
+            w.struct_field(5)
+            w.i32(1, h.num_values.to_i32())
+            w.i32(2, encoding_code(h.encoding))
+            w.i32(3, encoding_code(.Rle))
+            w.i32(4, encoding_code(.Rle))
+            w.end()
+        }
+        .Dictionary => {
+            w.struct_field(7)
+            w.i32(1, h.num_values.to_i32())
+            w.i32(2, encoding_code(h.encoding))
+            w.end()
+        }
+        .DataV2 => {
+            w.struct_field(8)
+            w.i32(1, h.num_values.to_i32())
+            w.i32(2, h.num_nulls.to_i32())
+            w.i32(3, h.num_rows.to_i32())
+            w.i32(4, encoding_code(h.encoding))
+            w.i32(5, h.def_len.to_i32())
+            w.i32(6, h.rep_len.to_i32())
+            w.bool(7, h.is_compressed)
+            w.end()
+        }
+        .Index => {}
+    }
+    w.end()
+    out.push_bytes(w.out)
+}
+
+/// Appends a statistics bound. False when it was shortened: a lower bound then sorts before the value, and
+/// an upper bound after it.
+fn bound_bytes(l: LeafPlan, s: Stored, i: u64, upper: bool, limit: Option<u64>, mut out: Vec<u8>) -> bool {
+    out.clear()
+    s.push_plain(i, mut out)
+    // Zeros compare equal whatever their sign, so bounds use the sign that covers both.
+    if l.order is .Float | .HalfFloat {
+        let n: u64 = out.len()
+        let zero: bool = out[n - 1] & 0x7f == 0
+        for k in 0..n - 1 { zero = zero && out[k] == 0 }
+        if zero { out[n - 1] = if upper { 0 } else { 0x80 } }
+        return true
+    }
+    let .Some(most) = limit else { return true }
+    if l.order != .Bytes || l.physical != .ByteArray || out.len() <= most || most == 0 { return true }
+    let whole: Vec<u8> = out.clone()
+    let k: u64 = most
+    // Text is cut between characters.
+    if l.text { while k > 0 && whole[k] & 0xc0 == 0x80 { k -= 1 } }
+    if k == 0 { return true }
+    out.truncate(k)
+    if !upper { return false }
+    // Raise the last character that can be raised, and drop what follows it.
+    while out.len() > 0 {
+        let e: u64 = out.len() - 1
+        if l.text {
+            // Only ASCII is raised, which keeps the text valid.
+            if out[e] < 0x7f {
+                out[e] += 1
+                return false
+            }
+        } else if out[e] < 0xff {
+            out[e] += 1
+            return false
+        }
+        out.truncate(e)
+        if l.text { while out.len() > 0 && whole[out.len()] & 0xc0 == 0x80 { out.truncate(out.len() - 1) } }
+    }
+    out = move whole
+    true
+}

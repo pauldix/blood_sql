@@ -1,0 +1,231 @@
+/// Value and level encoders.
+namespace parquet_io
+
+/// Numbers small enough for the hybrid encoding.
+trait Code { fn wide(x: Self) -> u64 }
+impl Code for u8 { @inline(always) fn wide(x: u8) -> u64 { x.to_u64() } }
+impl Code for u32 { @inline(always) fn wide(x: u32) -> u64 { x.to_u64() } }
+
+/// Appends `xs` in the RLE and bit-packing hybrid.
+@overflow(wrap)
+fn push_hybrid<T: Code + std.Copy + std.Eq>(xs: [T], bw: u64, mut out: Vec<u8>) {
+    let n: u64 = xs.len()
+    // Values before `packed` are written; those up to `i` wait to be bit-packed.
+    let packed: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let x: T = xs[i]
+        let j: u64 = i + 1
+        while j < n && xs[j] == x { j += 1 }
+        // Bit-packed groups hold 8 values, so the run gives up some to fill the last one.
+        let fill: u64 = (0u64 - (i - packed)) & 7
+        if j - i >= fill + 8 {
+            push_packed(xs[packed..i + fill], bw, mut out)
+            push_uvarint(mut out, (j - i - fill) << 1)
+            let v: u64 = x.wide()
+            for b in 0..(bw + 7) / 8 { out.push(((v >> (b * 8)) & 255).to_u8()) }
+            packed = j
+        }
+        i = j
+    }
+    push_packed(xs[packed..n], bw, mut out)
+}
+
+/// Appends one bit-packed run, padded with zeros to a multiple of 8 values.
+@overflow(wrap)
+priv fn push_packed<T: Code + std.Copy>(xs: [T], bw: u64, mut out: Vec<u8>) {
+    if xs.len() == 0 { return }
+    let groups: u64 = (xs.len() + 7) / 8
+    push_uvarint(mut out, groups << 1 | 1)
+    let at: u64 = out.len()
+    let size: u64 = groups * bw
+    out.resize_u8(at + size + 8, 0)
+    let d: [u8] = out.slice_mut(at, at + size + 8)
+    let acc: u64 = 0
+    let have: u64 = 0
+    let to: u64 = 0
+    for x in xs {
+        acc |= x.wide() << have
+        have += bw
+        if have >= 32 {
+            std.bytes.store_u32_le_slice(mut d, to, (acc & 0xffff_ffff).to_u32())
+            to += 4
+            acc >>= 32
+            have -= 32
+        }
+    }
+    std.bytes.store_u64_le_slice(mut d, to, acc)
+    out.truncate(at + size)
+}
+
+/// Appends 64-bit values packed with `bw` bits each.
+@overflow(wrap)
+priv fn push_bits(xs: [u64], bw: u64, mut out: Vec<u8>) {
+    let acc: u64 = 0
+    let have: u64 = 0
+    for x in xs {
+        acc |= if have < 64 { x << have } else { 0 }
+        if have + bw >= 64 {
+            for b: u64 in 0..8 { out.push(((acc >> (b * 8)) & 255).to_u8()) }
+            let used: u64 = 64 - have
+            acc = if used < 64 { x >> used } else { 0 }
+            have = have + bw - 64
+        } else { have += bw }
+    }
+    let b: u64 = 0
+    while b < have {
+        out.push(((acc >> b) & 255).to_u8())
+        b += 8
+    }
+}
+
+priv const DELTA_BLOCK: u64 = 128
+priv const DELTA_MINI: u64 = 32
+
+/// Appends `n` numbers in DELTA_BINARY_PACKED; `at(i)` gives number `i`. With `narrow` they are 32-bit
+/// numbers and differences wrap at 32 bits.
+@overflow(wrap)
+fn push_delta(xs: [i64], narrow: bool, mut out: Vec<u8>) {
+    let n: u64 = xs.len()
+    push_uvarint(mut out, DELTA_BLOCK)
+    push_uvarint(mut out, DELTA_BLOCK / DELTA_MINI)
+    push_uvarint(mut out, n)
+    push_uvarint(mut out, zigzag(if n > 0 { xs[0] } else { 0 }))
+    let i: u64 = 1
+    let ds: [i64; 128] = [0i64; 128]
+    let us: [u64; 128] = [0u64; 128]
+    while i < n {
+        let k: u64 = std.num.min(n - i, DELTA_BLOCK)
+        let least: i64 = std.i64.MAX
+        for j in 0..k {
+            let d: i64 = xs[i + j] - xs[i + j - 1]
+            if narrow { d = d.to_i32().to_i64() }
+            ds[j] = d
+            least = std.num.min(least, d)
+        }
+        for j: u64 in 0..DELTA_BLOCK {
+            us[j] = if j < k { (ds[j] - least).to_u64() } else { 0 }
+            if narrow { us[j] &= 0xffff_ffff }
+        }
+        push_uvarint(mut out, zigzag(least))
+        let head: u64 = out.len()
+        for _ in 0..DELTA_BLOCK / DELTA_MINI { out.push(0) }
+        let m: u64 = 0
+        while m * DELTA_MINI < k {
+            let part: [u64] = us[m * DELTA_MINI..(m + 1) * DELTA_MINI]
+            let any: u64 = 0
+            for u in part { any |= u }
+            let bw: u64 = 64 - any.leading_zeros()
+            out[head + m] = bw.to_u8()
+            push_bits(part, bw, mut out)
+            m += 1
+        }
+        i += k
+    }
+}
+
+/// Appends values `a..b` in the plain encoding, as in a data page.
+fn Stored.push_values(s: Stored, a: u64, b: u64, mut out: Vec<u8>) {
+    let n: u64 = b - a
+    match s.physical {
+        .Boolean => {
+            let at: u64 = out.len()
+            out.resize_u8(at + (n + 7) / 8, 0)
+            for i in 0..n { out[at + (i >> 3)] |= (((s.bits[(a + i) >> 6] >> ((a + i) & 63)) & 1) << (i & 7)).to_u8() }
+        }
+        .Int32 | .Float => {
+            let at: u64 = out.len()
+            out.resize_u8(at + n * 4, 0)
+            store4(s.w4.view_of()[a..b], mut out.slice_mut(at, at + n * 4))
+        }
+        .Int64 | .Double => {
+            let at: u64 = out.len()
+            out.resize_u8(at + n * 8, 0)
+            store8(s.w8.view_of()[a..b], mut out.slice_mut(at, at + n * 8))
+        }
+        .ByteArray => {
+            out.reserve(s.plain_size(a, b))
+            for i in a..b {
+                let x: [u8] = s.row(i)
+                push_u32(mut out, x.len().to_u32())
+                out.push_bytes(x)
+            }
+        }
+        _ => out.push_bytes(s.bytes.view_of()[a * s.width..b * s.width])
+    }
+}
+
+@inline(never)
+priv fn store4(xs: [u32], mut d: [u8]) {
+    for i in 0..xs.len() { std.bytes.store_u32_le_slice(mut d, i * 4, xs[i]) }
+}
+
+@inline(never)
+priv fn store8(xs: [u64], mut d: [u8]) {
+    for i in 0..xs.len() { std.bytes.store_u64_le_slice(mut d, i * 8, xs[i]) }
+}
+
+/// Appends values `a..b` in encoding `e`, which must fit the type.
+fn Stored.encode(s: Stored, e: Encoding, a: u64, b: u64, mut out: Vec<u8>) fails { Error } {
+    match e {
+        .Plain => s.push_values(a, b, mut out)
+        .Rle => {
+            let xs: Vec<u8> = Vec.with_capacity(b - a)
+            for i in a..b { xs.push(((s.bits[i >> 6] >> (i & 63)) & 1).to_u8()) }
+            push_sized(xs, 1, mut out)
+        }
+        .DeltaBinaryPacked => {
+            let xs: Vec<i64> = Vec.with_capacity(b - a)
+            if s.physical == .Int32 {
+                for x in s.w4.view_of()[a..b] { xs.push(x.to_i32().to_i64()) }
+            } else {
+                for x in s.w8.view_of()[a..b] { xs.push(x.to_i64()) }
+            }
+            push_delta(xs, s.physical == .Int32, mut out)
+        }
+        .DeltaLengthByteArray => {
+            let lens: Vec<i64> = Vec.with_capacity(b - a)
+            for i in a..b { lens.push((s.offsets[i + 1] - s.offsets[i]).to_i64()) }
+            push_delta(lens, true, mut out)
+            out.push_bytes(s.bytes.view_of()[s.offsets[a]..s.offsets[b]])
+        }
+        .DeltaByteArray => {
+            let same: Vec<i64> = Vec.with_capacity(b - a)
+            let lens: Vec<i64> = Vec.with_capacity(b - a)
+            for i in a..b {
+                let x: [u8] = s.row(i)
+                let k: u64 = 0
+                if i > a {
+                    let y: [u8] = s.row(i - 1)
+                    let m: u64 = std.num.min(x.len(), y.len())
+                    while k < m && x[k] == y[k] { k += 1 }
+                }
+                same.push(k.to_i64())
+                lens.push((x.len() - k).to_i64())
+            }
+            push_delta(same, true, mut out)
+            push_delta(lens, true, mut out)
+            for i in a..b { out.push_bytes(s.row(i)[same[i - a].to_u64()..]) }
+        }
+        .ByteStreamSplit => {
+            let plain: Vec<u8> = Vec.new()
+            s.push_values(a, b, mut plain)
+            let w: u64 = s.width
+            let n: u64 = b - a
+            let at: u64 = out.len()
+            out.resize_u8(at + n * w, 0)
+            let d: [u8] = out.slice_mut(at, at + n * w)
+            for k in 0..w { for i in 0..n { d[k * n + i] = plain[i * w + k] } }
+        }
+        _ => fail .Unsupported("writing this encoding")
+    }
+}
+
+/// Appends a hybrid run with its length in front, as version 1 pages store levels.
+fn push_sized<T: Code + std.Copy + std.Eq>(xs: [T], bw: u64, mut out: Vec<u8>) {
+    let at: u64 = out.len()
+    push_u32(mut out, 0)
+    push_hybrid(xs, bw, mut out)
+    let n: u32 = (out.len() - at - 4).to_u32()
+    out.put_u32_le(at, n)
+}

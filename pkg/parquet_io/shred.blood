@@ -1,0 +1,139 @@
+/// Turns columns into levels and values: the reverse of `nested.blood`.
+namespace parquet_io
+
+/// The levels and values of one leaf for one row group.
+struct Shredded {
+    /// Level entries; for a flat required column, rows.
+    entries: u64 = 0
+    /// One byte an entry; empty when the maximum level is 0.
+    defs: Vec<u8> = []
+    reps: Vec<u8> = []
+    values: Stored
+}
+
+/// Marks an entry that ended in a null or an empty list above the current step.
+priv const GONE: u32 = 0xffff_ffff
+
+/// Appends `n` rows from row `from` of column `c`.
+fn shred(l: LeafPlan, c: col.Column, from: u64, n: u64, mut out: Shredded) fails { Error } {
+    if n == 0 { return }
+    if l.steps.len() == 1 {
+        out.entries += n
+        if c.data is .Null {
+            out.defs.resize_u8(out.defs.len() + n, 0)
+            return
+        }
+        let .Some(b) = c.nulls else {
+            if l.max_def > 0 { out.defs.resize_u8(out.defs.len() + n, 1) }
+            out.values.append(c, Pick.range(from, n, []))?
+            return
+        }
+        let rows: Vec<u32> = present_rows(b, from, n)
+        if l.max_def == 0 {
+            if rows.len() != n { fail .Invalid("null in a column that is declared not null") }
+        } else {
+            let at: u64 = out.defs.len()
+            out.defs.resize_u8(at + n, 0)
+            let d: [u8] = out.defs.slice_mut(at, at + n)
+            if rows.len() == n { std.slice.fill(mut d, 1) } else { for r in rows { d[r.to_u64() - from] = 1 } }
+        }
+        if rows.len() == n { out.values.append(c, Pick.range(from, n, []))? } else { out.values.append(c, Pick.list(rows))? }
+        return
+    }
+    let rows: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { rows.push((from + i).to_u32()) }
+    let defs: Vec<u8> = Vec.filled(n, 0u8)
+    let reps: Vec<u8> = Vec.filled(n, 0u8)
+    walk(l.steps, 0, c, move rows, move defs, move reps, mut out)?
+}
+
+/// The valid rows of `from..from + n`.
+@overflow(wrap)
+priv fn present_rows(b: col.Bits, from: u64, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = from
+    let end: u64 = from + n
+    while i < end {
+        let w: u64 = b.words[i >> 6] >> (i & 63)
+        let k: u64 = std.num.min(64 - (i & 63), end - i)
+        if k < 64 { w &= (1u64 << k) - 1 }
+        while w != 0 {
+            out.push((i + w.trailing_zeros()).to_u32())
+            w &= w - 1
+        }
+        i += k
+    }
+    out
+}
+
+/// Takes one step down. Entry `i` is at row `rows[i]` of `c`, or `GONE`.
+priv fn walk(
+    steps: [Step], at: u64, c: col.Column, move rows: Vec<u32>, move defs: Vec<u8>, move reps: Vec<u8>, mut out: Shredded,
+) fails { Error } {
+    let s: Step = steps[at]
+    let d: u8 = s.def.to_u8()
+    // Values that are null end here, one level below `d`.
+    let all_null: bool = c.data is .Null
+    if s.nullable || c.nulls.is_some() || all_null {
+        for i in 0..rows.len() {
+            if rows[i] == GONE { continue }
+            if all_null || c.is_null(rows[i].to_u64()) {
+                if !s.nullable { fail .Invalid("null in a column that is declared not null") }
+                rows[i] = GONE
+            } else { defs[i] = d }
+        }
+    }
+    match s.kind {
+        .Leaf => {
+            out.entries += rows.len()
+            out.defs.push_bytes(defs)
+            out.reps.push_bytes(reps)
+            let k: u64 = 0
+            for i in 0..rows.len() {
+                if rows[i] != GONE {
+                    rows[k] = rows[i]
+                    k += 1
+                }
+            }
+            rows.truncate(k)
+            out.values.append(c, Pick.list(rows))?
+        }
+        .Struct => {
+            let .Struct(cs) = c.data else { fail .Invalid("column data does not match its type") }
+            walk(steps, at + 1, cs[s.child], move rows, move defs, move reps, mut out)?
+        }
+        .List | .Map => {
+            let .List(l) = c.data else { fail .Invalid("column data does not match its type") }
+            let rows2: Vec<u32> = Vec.with_capacity(rows.len())
+            let defs2: Vec<u8> = Vec.with_capacity(rows.len())
+            let reps2: Vec<u8> = Vec.with_capacity(rows.len())
+            let r: u8 = (s.rep + 1).to_u8()
+            for i in 0..rows.len() {
+                let a: u64 = 0
+                let b: u64 = 0
+                if rows[i] != GONE {
+                    a = l.offsets[rows[i].to_u64()]
+                    b = l.offsets[rows[i].to_u64() + 1]
+                }
+                if a == b {
+                    rows2.push(GONE)
+                    defs2.push(defs[i])
+                    reps2.push(reps[i])
+                    continue
+                }
+                if b >= 0xffff_ffff { fail .TooLarge("list items in one batch") }
+                for k in a..b {
+                    rows2.push(k.to_u32())
+                    defs2.push(d + 1)
+                    reps2.push(if k == a { reps[i] } else { r })
+                }
+            }
+            if s.kind == .List {
+                walk(steps, at + 1, l.items.view(), move rows2, move defs2, move reps2, mut out)?
+            } else {
+                let .Struct(cs) = l.items.view().data else { fail .Invalid("map entries are not a struct") }
+                walk(steps, at + 1, cs[s.child], move rows2, move defs2, move reps2, mut out)?
+            }
+        }
+    }
+}

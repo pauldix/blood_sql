@@ -2,13 +2,17 @@
 """Compares parquet_tool with pyarrow.
 
   python3 -I scripts/parquet_compare.py SITE TOOL read [--batch N] [--every N] [--keep] FILE...
+  python3 -I scripts/parquet_compare.py SITE TOOL write [--set OPTION=VALUE]... [--duckdb CLI] FILE...
 
 SITE is the directory that holds the pyarrow package. Every column of every file is printed by both and
-compared line by line. Files that only one side can read are listed.
+compared line by line. Files that only one side can read are listed. With `write`, the tool first rewrites the
+file, and pyarrow must read the same from the copy as from the original; so must the tool, and DuckDB must be
+able to read all of it.
 """
-import struct
+import os
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, sys.argv[1])
@@ -123,22 +127,64 @@ def compare(tool, path, batch, every, keep):
     return "DIFFERENT", "%d lines, pyarrow has %d" % (len(ours), len(ref))
 
 
+def rewrite(tool, path, sets, duck):
+    with tempfile.TemporaryDirectory() as d:
+        copy = os.path.join(d, "copy.parquet")
+        p = subprocess.run([tool, "copy", path, copy] + sets, capture_output=True, timeout=600)
+        err = p.stderr.decode("utf-8", "replace").strip()
+        if p.returncode not in (0, 1):
+            return "CRASH", "exit %d: %s" % (p.returncode, err[-300:])
+        if p.returncode:
+            return "not written", err
+        try:
+            before = reference(path, 0, 1)
+        except Exception:  # noqa: BLE001
+            before = None
+        try:
+            after = reference(copy, 0, 1)
+        except Exception as e:  # noqa: BLE001
+            return ("PYARROW CANNOT READ" if before is not None else "neither read"), "%s: %s" % (type(e).__name__, str(e).splitlines()[0])
+        if before is not None and before != after:
+            for i, (x, y) in enumerate(zip(before, after)):
+                if x != y:
+                    name = next((r for r in reversed(before[:i + 1]) if r.startswith("# ")), "")
+                    return "DIFFERENT", "%s line %d\n    original %s\n    copy     %s" % (name, i, show(x), show(y))
+            return "DIFFERENT", "%d lines, copy has %d" % (len(before), len(after))
+        kind, what = compare(tool, copy, 1000, 1, False)
+        if kind != "same":
+            return "OURS " + kind.upper(), what
+        if duck:
+            q = "select count(*) from (select distinct * from '%s');" % copy
+            r = subprocess.run([duck, "-csv", "-c", q], capture_output=True, text=True)
+            if r.returncode:
+                return "DUCKDB CANNOT READ", r.stderr.strip()[:300]
+        return "same", what
+
+
 def main():
     tool = sys.argv[2]
     args = sys.argv[4:]
     batch, every, keep, files = 8192, 1, False, []
+    sets, duck = [], None
     while args:
         x = args.pop(0)
         if x == "--batch":
             batch = int(args.pop(0))
         elif x == "--every":
             every = int(args.pop(0))
+        elif x == "--set":
+            sets.append(args.pop(0))
+        elif x == "--duckdb":
+            duck = args.pop(0)
         elif x == "--keep":
             keep = True
         else:
             files.append(x)
     with ThreadPoolExecutor(4) as ex:
-        results = list(ex.map(lambda f: compare(tool, f, batch, every, keep), files))
+        if sys.argv[3] == "write":
+            results = list(ex.map(lambda f: rewrite(tool, f, sets, duck), files))
+        else:
+            results = list(ex.map(lambda f: compare(tool, f, batch, every, keep), files))
     counts = {}
     for f, (kind, what) in zip(files, results):
         counts[kind] = counts.get(kind, 0) + 1

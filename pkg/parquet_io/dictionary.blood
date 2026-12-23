@@ -1,0 +1,145 @@
+/// Finds the distinct values of a leaf for dictionary encoding.
+namespace parquet_io
+
+struct Dictionary {
+    /// The code of each value, for the first `codes.len()` values.
+    codes: Vec<u32> = []
+    /// Where each code's value first occurs.
+    firsts: Vec<u32> = []
+    /// Bytes of the dictionary page.
+    size: u64 = 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let y: u64 = x * 0x9e37_79b9_7f4a_7c15
+    y ^ (y >> 32)
+}
+
+/// A hash of a short text.
+@inline
+@overflow(wrap)
+priv fn hash_text(x: [u8]) -> u64 {
+    let n: u64 = x.len()
+    if n < 8 { return mix(load_tail(x, 0) ^ (n << 56)) }
+    if n > 64 { return std.hash.xxh64(x, 0) }
+    let h: u64 = n
+    let i: u64 = 0
+    while i + 8 <= n {
+        h = mix(h ^ std.bytes.load_u64_le(x, i))
+        i += 8
+    }
+    mix(h ^ std.bytes.load_u64_le(x, n - 8))
+}
+
+/// A table from hash to code, plus one; 0 is an empty place.
+priv struct Table {
+    slots: Vec<u32>
+    mask: u64
+}
+
+priv fn Table.new(size: u64) -> Table { Table { slots: Vec.filled(size, 0u32), mask: size - 1 } }
+
+/// Collects distinct values until the dictionary page would be larger than `limit`.
+fn find_distinct(s: Stored, limit: u64) -> Dictionary {
+    match s.physical {
+        .Int32 | .Float => distinct4(s.w4, limit)
+        .Int64 | .Double => distinct8(s.w8, limit)
+        _ => distinct_text(s, limit)
+    }
+}
+
+@overflow(wrap)
+priv fn distinct4(xs: [u32], limit: u64) -> Dictionary {
+    let d: Dictionary = Dictionary { codes: Vec.with_capacity(xs.len()) }
+    let vals: Vec<u32> = []
+    let t: Table = Table.new(1024)
+    for i in 0..xs.len() {
+        let x: u32 = xs[i]
+        let h: u64 = mix(x.to_u64()) & t.mask
+        while t.slots[h] != 0 && vals[t.slots[h].to_u64() - 1] != x { h = (h + 1) & t.mask }
+        if t.slots[h] == 0 {
+            if (vals.len() + 1) * 4 > limit { break }
+            vals.push(x)
+            d.firsts.push(i.to_u32())
+            t.slots[h] = vals.len().to_u32()
+            d.codes.push(vals.len().to_u32() - 1)
+            if vals.len() * 2 > t.slots.len() {
+                t = Table.new(t.slots.len() * 4)
+                for k in 0..vals.len() { t.place(mix(vals[k].to_u64()), k) }
+            }
+        } else { d.codes.push(t.slots[h] - 1) }
+    }
+    d.size = vals.len() * 4
+    d
+}
+
+@overflow(wrap)
+priv fn distinct8(xs: [u64], limit: u64) -> Dictionary {
+    let d: Dictionary = Dictionary { codes: Vec.with_capacity(xs.len()) }
+    let vals: Vec<u64> = []
+    let t: Table = Table.new(1024)
+    for i in 0..xs.len() {
+        let x: u64 = xs[i]
+        let h: u64 = mix(x) & t.mask
+        while t.slots[h] != 0 && vals[t.slots[h].to_u64() - 1] != x { h = (h + 1) & t.mask }
+        if t.slots[h] == 0 {
+            if (vals.len() + 1) * 8 > limit { break }
+            vals.push(x)
+            d.firsts.push(i.to_u32())
+            t.slots[h] = vals.len().to_u32()
+            d.codes.push(vals.len().to_u32() - 1)
+            if vals.len() * 2 > t.slots.len() {
+                t = Table.new(t.slots.len() * 4)
+                for k in 0..vals.len() { t.place(mix(vals[k]), k) }
+            }
+        } else { d.codes.push(t.slots[h] - 1) }
+    }
+    d.size = vals.len() * 8
+    d
+}
+
+@overflow(wrap)
+priv fn Table.place(mut t: Table, hash: u64, code: u64) {
+    let h: u64 = hash & t.mask
+    while t.slots[h] != 0 { h = (h + 1) & t.mask }
+    t.slots[h] = code.to_u32() + 1
+}
+
+@overflow(wrap)
+priv fn distinct_text(s: Stored, limit: u64) -> Dictionary {
+    let d: Dictionary = Dictionary { codes: Vec.with_capacity(s.len) }
+    let hashes: Vec<u64> = []
+    let t: Table = Table.new(1024)
+    let extra: u64 = if s.physical == .ByteArray { 4 } else { 0 }
+    for i in 0..s.len {
+        let x: [u8] = s.row(i)
+        let full: u64 = hash_text(x)
+        let h: u64 = full & t.mask
+        let found: bool = false
+        while t.slots[h] != 0 {
+            let k: u64 = t.slots[h].to_u64() - 1
+            if hashes[k] == full && std.slice.eq(s.row(d.firsts[k].to_u64()), x) {
+                found = true
+                break
+            }
+            h = (h + 1) & t.mask
+        }
+        if found {
+            d.codes.push(t.slots[h] - 1)
+            continue
+        }
+        if d.size + x.len() + extra > limit { break }
+        d.size += x.len() + extra
+        hashes.push(full)
+        d.firsts.push(i.to_u32())
+        t.slots[h] = hashes.len().to_u32()
+        d.codes.push(hashes.len().to_u32() - 1)
+        if hashes.len() * 2 > t.slots.len() {
+            t = Table.new(t.slots.len() * 4)
+            for k in 0..hashes.len() { t.place(hashes[k], k) }
+        }
+    }
+    d
+}

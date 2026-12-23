@@ -1,0 +1,369 @@
+/// From `col` types to a Parquet schema. Follows arrow-rs `arrow_to_parquet_type`.
+namespace parquet_io
+
+/// One step from a column of a batch down to a leaf.
+@derive(Copy)
+priv struct Step {
+    /// What the column at this step is: `.Leaf`, `.Struct`, `.List` or `.Map`.
+    kind: NodeKind
+    nullable: bool
+    /// Definition level of a value here that is not null.
+    def: u64
+    /// Repeated ancestors.
+    rep: u64
+    /// The child to go on with, in a struct or in a map's entries.
+    child: u64 = 0
+}
+
+/// How values of a leaf are ordered in statistics.
+@derive(Copy, Eq)
+enum Order { None, Bool, Signed, Unsigned, Float, HalfFloat, Bytes, BigEndian }
+
+/// What to write for one leaf column.
+struct LeafPlan {
+    path: Vec<str>
+    /// Index of the column in a batch.
+    column: u64
+    steps: Vec<Step>
+    physical: PhysicalType
+    width: u64
+    order: Order
+    max_def: u64
+    max_rep: u64
+    text: bool
+    version_2: bool
+    /// Settings for this column.
+    compression: Compression
+    dictionary: bool
+    encoding: Option<Encoding>
+    statistics: StatsLevel
+    bloom: bool
+    fpp: f64
+    ndv: u64
+}
+
+/// A schema prepared for writing.
+pub struct WritePlan {
+    pub schema: col.Schema
+    pub options: WriteOptions
+    elements: Vec<SchemaElement>
+    leaves: Vec<LeafPlan>
+}
+
+/// Prepares to write batches with this schema. Fails for types that Parquet cannot store.
+pub fn WritePlan.new(move schema: col.Schema, move options: WriteOptions) -> WritePlan fails { Error } {
+    if options.row_group_rows == 0 || options.write_batch_size == 0 || options.data_page_rows == 0 || options.data_page_size == 0 {
+        fail .Invalid("a size limit is zero")
+    }
+    let p: WritePlan = WritePlan { schema: move schema, options: move options, elements: [], leaves: [] }
+    p.elements.push(SchemaElement { name: "arrow_schema", num_children: p.schema.fields.len() })
+    for i in 0..p.schema.fields.len() {
+        add_field(p.schema.fields[i], i, [], [], 0, 0, mut p.elements, mut p.leaves, p.options)?
+    }
+    for s in p.options.sorting { if s.column >= p.leaves.len() { fail .Invalid("sorting column is out of range") } }
+    p
+}
+
+priv fn joined(path: [str]) -> str {
+    let s: str = ""
+    for i in 0..path.len() {
+        if i > 0 { s.push(".") }
+        s.push(path[i])
+    }
+    s
+}
+
+priv fn with_step(steps: [Step], s: Step) -> Vec<Step> {
+    let v: Vec<Step> = steps.to_vec()
+    v.push(s)
+    v
+}
+
+/// Adds the elements and leaves of a field. `def` and `rep` are the levels around it.
+priv fn add_field(
+    f: col.Field, column: u64, steps: [Step], path: [str], def: u64, rep: u64,
+    mut elements: Vec<SchemaElement>, mut leaves: Vec<LeafPlan>, o: WriteOptions,
+) fails { Error } {
+    if steps.len() > MAX_DEPTH { fail .Unsupported("schema nesting is too deep") }
+    let name: str = f.name.clone()
+    let nullable: bool = f.nullable || f.data_type is .Null
+    let e: SchemaElement = SchemaElement { name: name.clone(), repetition: if nullable { .Optional } else { .Required } }
+    for m in f.metadata {
+        if m.key == "PARQUET:field_id" {
+            let id: Option<i64> = try { .Some(std.num.parse_i64(m.value)?) } catch { _ => .None }
+            if id is .Some(x) && x >= 0 && x <= 0x7fff_ffff { e.field_id = .Some(x.to_i32()) }
+        }
+    }
+    let here: Vec<str> = [x.clone() for x in path]
+    here.push(name)
+    let d: u64 = if nullable { def + 1 } else { def }
+    match f.data_type {
+        .Struct(fs) => {
+            if fs.len() == 0 { fail .Unsupported("a struct without fields") }
+            e.num_children = fs.len()
+            elements.push(move e)
+            for i in 0..fs.len() {
+                let s: Vec<Step> = with_step(steps, Step { kind: .Struct, nullable, def: d, rep, child: i })
+                add_field(fs[i], column, s, here, d, rep, mut elements, mut leaves, o)?
+            }
+        }
+        .List(item) | .LargeList(item) | .ListView(item) | .LargeListView(item) | .FixedSizeList { item, .. } => {
+            e.num_children = 1
+            e.logical = .List
+            elements.push(move e)
+            elements.push(SchemaElement { name: "list", repetition: .Repeated, num_children: 1 })
+            here.push("list")
+            let s: Vec<Step> = with_step(steps, Step { kind: .List, nullable, def: d, rep })
+            add_field(item.view(), column, s, here, d + 1, rep + 1, mut elements, mut leaves, o)?
+        }
+        .Map { entries, .. } => {
+            let kv: view col.Field = entries.view()
+            let .Struct(fs) = kv.data_type else { fail .Unsupported("map entries that are not a struct") }
+            if fs.len() != 2 { fail .Unsupported("map entries without a key and a value") }
+            e.num_children = 1
+            e.logical = .Map
+            elements.push(move e)
+            elements.push(SchemaElement { name: kv.name.clone(), repetition: .Repeated, num_children: 2 })
+            here.push(kv.name.clone())
+            for i: u64 in 0..2 {
+                let s: Vec<Step> = with_step(steps, Step { kind: .Map, nullable, def: d, rep, child: i })
+                let c: col.Field = fs[i].clone()
+                if i == 0 { c.nullable = false }
+                add_field(c, column, s, here, d + 1, rep + 1, mut elements, mut leaves, o)?
+            }
+        }
+        _ => {
+            let t: col.DataType = value_type(f.data_type)
+            store_type(t, mut e)?
+            let physical: PhysicalType = e.physical ?? .Boolean
+            let l: LeafPlan = LeafPlan {
+                path: move here, column, steps: with_step(steps, Step { kind: .Leaf, nullable, def: d, rep }),
+                physical, order: order_of(physical, e.logical, t), max_def: d, max_rep: rep,
+                width: match physical {
+                    .Int32 | .Float => 4
+                    .Int64 | .Double => 8
+                    .FixedLenByteArray => e.type_length
+                    _ => 0
+                },
+                text: t.is_text(), version_2: o.version_2,
+                compression: o.compression, dictionary: o.dictionary, encoding: o.encoding, statistics: o.statistics,
+                bloom: o.bloom_filter, fpp: o.bloom_filter_fpp, ndv: o.bloom_filter_ndv,
+            }
+            let full: str = joined(l.path)
+            for c in o.columns { if c.path == full || c.path == l.path[0] { l.adjust(c) } }
+            check_encoding(mut l)?
+            elements.push(move e)
+            leaves.push(move l)
+        }
+    }
+}
+
+priv fn LeafPlan.adjust(mut l: LeafPlan, c: ColumnOptions) {
+    l.compression = c.compression ?? l.compression
+    l.dictionary = c.dictionary ?? l.dictionary
+    if c.encoding.is_some() { l.encoding = c.encoding }
+    l.statistics = c.statistics ?? l.statistics
+    l.bloom = c.bloom_filter ?? l.bloom
+    l.fpp = c.bloom_filter_fpp ?? l.fpp
+    l.ndv = c.bloom_filter_ndv ?? l.ndv
+}
+
+/// Whether the encoding setting is one that values can be written in, and fits the type. An encoding that does
+/// not fit a column falls back to PLAIN, so that one setting can serve a whole file.
+priv fn check_encoding(mut l: LeafPlan) fails { Error } {
+    let .Some(e) = l.encoding else { return }
+    let fits: bool = match e {
+        .Plain => true
+        .Rle => l.physical == .Boolean
+        .DeltaBinaryPacked => l.physical is .Int32 | .Int64
+        .DeltaLengthByteArray => l.physical == .ByteArray
+        .DeltaByteArray => l.physical is .ByteArray | .FixedLenByteArray
+        .ByteStreamSplit => l.physical is .Int32 | .Int64 | .Float | .Double | .FixedLenByteArray
+        .PlainDictionary | .RleDictionary => fail .Invalid("dictionary encoding is chosen with the `dictionary` option")
+        .BitPacked => fail .Invalid("BIT_PACKED cannot encode values")
+    }
+    if !fits { l.encoding = .Some(.Plain) }
+}
+
+/// Bytes a decimal of this many digits needs.
+priv fn decimal_width(precision: u8) -> u64 {
+    let bits: f64 = precision.to_f64() * 3.321928094887362 + 1.0
+    ((bits + 7.0) / 8.0).to_u64()
+}
+
+/// Fills in how a leaf of type `t` is stored.
+priv fn store_type(t: col.DataType, mut e: SchemaElement) fails { Error } {
+    let (p, l): (PhysicalType, LogicalType) = match t {
+        .Null => (.Int32, .Null)
+        .Boolean => (.Boolean, .None)
+        .Int8 => (.Int32, .Integer { bits: 8, signed: true })
+        .Int16 => (.Int32, .Integer { bits: 16, signed: true })
+        .Int32 => (.Int32, .None)
+        .Int64 => (.Int64, .None)
+        .UInt8 => (.Int32, .Integer { bits: 8, signed: false })
+        .UInt16 => (.Int32, .Integer { bits: 16, signed: false })
+        .UInt32 => (.Int32, .Integer { bits: 32, signed: false })
+        .UInt64 => (.Int64, .Integer { bits: 64, signed: false })
+        .Float16 => {
+            e.type_length = 2
+            (.FixedLenByteArray, .Float16)
+        }
+        .Float32 => (.Float, .None)
+        .Float64 => (.Double, .None)
+        .Utf8 | .LargeUtf8 | .Utf8View => (.ByteArray, .String)
+        .Binary | .LargeBinary | .BinaryView => (.ByteArray, .None)
+        .FixedSizeBinary(n) => {
+            if n == 0 || n > MAX_PAGE { fail .Unsupported("fixed-size binary of this size") }
+            e.type_length = n
+            (.FixedLenByteArray, .None)
+        }
+        .Date32 => (.Int32, .Date)
+        // Only the Arrow schema says what these are, as in arrow-rs.
+        .Date64 | .Duration(_) | .Timestamp { unit: .Second, .. } => (.Int64, .None)
+        .Time32(.Second) => (.Int32, .None)
+        .Time32(_) => (.Int32, .Time { unit: .Millis, utc: false })
+        .Time64(u) => (.Int64, .Time { unit: if u == .Nanosecond { .Nanos } else { .Micros }, utc: false })
+        .Timestamp { unit, tz } => (.Int64, .Timestamp {
+            unit: match unit {
+                .Millisecond => .Millis
+                .Microsecond => .Micros
+                _ => .Nanos
+            },
+            utc: tz is .Some(z) && !z.is_empty(),
+        })
+        .Interval(_) => {
+            e.type_length = 12
+            (.FixedLenByteArray, .Interval)
+        }
+        .Decimal32 { precision, scale } | .Decimal64 { precision, scale } | .Decimal128 { precision, scale }
+        | .Decimal256 { precision, scale } => {
+            if scale < 0 { fail .Unsupported("decimal with a negative scale") }
+            let l: LogicalType = .Decimal { precision: precision.to_u32(), scale: scale.to_i32() }
+            if precision <= 9 { (.Int32, l) } else if precision <= 18 { (.Int64, l) } else {
+                e.type_length = decimal_width(precision)
+                (.FixedLenByteArray, l)
+            }
+        }
+        .Dictionary { .. } => fail .Unsupported("a dictionary of dictionaries")
+        .Union { .. } => fail .Unsupported("unions in Parquet files")
+        .RunEndEncoded { .. } => fail .Unsupported("run-end encoded columns in Parquet files")
+        _ => fail .Unsupported("a dictionary of nested values")
+    }
+    e.physical = .Some(p)
+    e.logical = l
+}
+
+priv fn order_of(p: PhysicalType, l: LogicalType, t: col.DataType) -> Order {
+    if t is .Null | .Interval(_) { return .None }
+    match p {
+        .Boolean => .Bool
+        .Int32 | .Int64 => if l is .Integer { signed: false, .. } { .Unsigned } else { .Signed }
+        .Float | .Double => .Float
+        .ByteArray => .Bytes
+        .Int96 => .None
+        .FixedLenByteArray => match l {
+            .Decimal { .. } => .BigEndian
+            .Float16 => .HalfFloat
+            _ => .Bytes
+        }
+    }
+}
+
+/// Writes the schema as the elements of a Thrift list.
+fn write_elements(mut w: ThriftWriter, id: i32, elements: [SchemaElement]) {
+    w.list(id, T_STRUCT, elements.len())
+    for i in 0..elements.len() {
+        let e: view SchemaElement = elements[i]
+        w.begin()
+        if e.physical is .Some(p) { w.i32(1, physical_code(p)) }
+        if e.type_length > 0 { w.i32(2, e.type_length.to_i32()) }
+        // The root has no repetition.
+        if i > 0 {
+            w.i32(3, match e.repetition {
+                .Required => 0
+                .Optional => 1
+                .Repeated => 2
+            })
+        }
+        w.bytes(4, e.name)
+        if e.physical.is_none() { w.i32(5, e.num_children.to_i32()) }
+        if converted_code(e.logical) is .Some(c) { w.i32(6, c) }
+        if e.logical is .Decimal { precision, scale } {
+            w.i32(7, scale)
+            w.i32(8, precision.to_i32())
+        }
+        if e.field_id is .Some(x) { w.i32(9, x) }
+        write_logical(mut w, e.logical)
+        w.end()
+    }
+}
+
+/// The legacy annotation, for old readers.
+priv fn converted_code(l: LogicalType) -> Option<i32> {
+    match l {
+        .String => .Some(0)
+        .Map => .Some(1)
+        .List => .Some(3)
+        .Enum => .Some(4)
+        .Decimal { .. } => .Some(5)
+        .Date => .Some(6)
+        .Time { unit: .Millis, .. } => .Some(7)
+        .Time { unit: .Micros, .. } => .Some(8)
+        .Timestamp { unit: .Millis, .. } => .Some(9)
+        .Timestamp { unit: .Micros, .. } => .Some(10)
+        .Integer { bits, signed } => {
+            let k: i32 = if bits == 8 { 0 } else if bits == 16 { 1 } else if bits == 32 { 2 } else { 3 }
+            .Some(if signed { 15 + k } else { 11 + k })
+        }
+        .Json => .Some(19)
+        .Bson => .Some(20)
+        .Interval => .Some(21)
+        _ => .None
+    }
+}
+
+priv fn write_time(mut w: ThriftWriter, id: i32, unit: Unit, utc: bool) {
+    w.struct_field(id)
+    w.bool(1, utc)
+    w.struct_field(2)
+    w.empty_struct(match unit {
+        .Millis => 1
+        .Micros => 2
+        .Nanos => 3
+    })
+    w.end()
+    w.end()
+}
+
+priv fn write_logical(mut w: ThriftWriter, l: LogicalType) {
+    if l is .None | .Interval | .MapKeyValue | .Variant | .Geometry | .Geography { return }
+    w.struct_field(10)
+    match l {
+        .String => w.empty_struct(1)
+        .Map => w.empty_struct(2)
+        .List => w.empty_struct(3)
+        .Enum => w.empty_struct(4)
+        .Decimal { precision, scale } => {
+            w.struct_field(5)
+            w.i32(1, scale)
+            w.i32(2, precision.to_i32())
+            w.end()
+        }
+        .Date => w.empty_struct(6)
+        .Time { unit, utc } => write_time(mut w, 7, unit, utc)
+        .Timestamp { unit, utc } => write_time(mut w, 8, unit, utc)
+        .Integer { bits, signed } => {
+            w.struct_field(10)
+            w.byte(1, bits.to_i8())
+            w.bool(2, signed)
+            w.end()
+        }
+        .Null => w.empty_struct(11)
+        .Json => w.empty_struct(12)
+        .Bson => w.empty_struct(13)
+        .Uuid => w.empty_struct(14)
+        .Float16 => w.empty_struct(15)
+        _ => {}
+    }
+    w.end()
+}

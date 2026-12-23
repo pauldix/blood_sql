@@ -1,0 +1,319 @@
+/// Leaf values in their physical Parquet types: what the writer's encoders and statistics work on.
+namespace parquet_io
+
+/// The present values of a leaf, back to back.
+struct Stored {
+    physical: PhysicalType
+    /// Bytes of a fixed-length value.
+    width: u64
+    len: u64 = 0
+    /// Boolean: one bit each.
+    bits: Vec<u64> = []
+    /// Int32 and Float bits.
+    w4: Vec<u32> = []
+    /// Int64 and Double bits.
+    w8: Vec<u64> = []
+    /// Fixed-length values, or text with `offsets`.
+    bytes: Vec<u8> = []
+    offsets: Vec<u64> = [0]
+}
+
+fn Stored.new(physical: PhysicalType, width: u64) -> Stored { Stored { physical, width } }
+
+/// Which rows of a column to store: `n` rows from `from`, or those listed in `rows`.
+@derive(Copy)
+struct Pick {
+    from: u64
+    n: u64
+    rows: [u32]
+    listed: bool
+}
+
+/// `none` is an empty slice: a view cannot be made out of nothing.
+fn Pick.range(from: u64, n: u64, none: [u32]) -> Pick { Pick { from, n, rows: none, listed: false } }
+fn Pick.list(rows: [u32]) -> Pick { Pick { from: 0, n: rows.len(), rows, listed: true } }
+
+@inline(always)
+@overflow(wrap)
+fn Pick.at(p: Pick, i: u64) -> u64 { if p.listed { p.rows[i].to_u64() } else { p.from + i } }
+
+/// Makes room for `n` more items.
+fn extend<T: std.Copy>(mut v: Vec<T>, n: u64, zero: T) {
+    if v.len() == 0 {
+        v = Vec.filled(n, zero.clone())
+        return
+    }
+    v.reserve(n)
+    for _ in 0..n { v.push(zero.clone()) }
+}
+
+/// Appends `p.n` items made by `f` from the picked ones of `xs`.
+priv fn append_map<T: std.Copy + std.Storable, U: std.Copy + std.Storable>(
+    mut out: Vec<U>, xs: [T], p: Pick, none: T, zero: U, f: T -> U,
+) {
+    let at: u64 = out.len()
+    extend(mut out, p.n, zero)
+    let d: [U] = out.slice_mut(at, at + p.n)
+    let picked: Vec<T> = if p.listed { col.gather(xs, p.rows, none) } else { [] }
+    let s: [T] = if p.listed { picked.view_of() } else { xs[p.from..p.from + p.n] }
+    for i in 0..std.num.min(s.len(), d.len()) { d[i] = f(s[i]) }
+}
+
+/// Appends the picked rows of a column, none of which may be null.
+fn Stored.append(mut s: Stored, c: col.Column, p: Pick) fails { Error } {
+    if p.n == 0 { return }
+    let narrow: bool = s.physical == .Int32
+    match c.data {
+        .Null => return
+        .Bool(b) => {
+            let at: u64 = s.len
+            extend(mut s.bits, (at + p.n + 63) / 64 - s.bits.len(), 0)
+            for i in 0..p.n {
+                let r: u64 = p.at(i)
+                s.bits[(at + i) >> 6] |= ((b.words[r >> 6] >> (r & 63)) & 1) << ((at + i) & 63)
+            }
+        }
+        .I8(v) => append_map(mut s.w4, v, p, 0, 0) { x => x.to_i32().to_u32() }
+        .I16(v) => append_map(mut s.w4, v, p, 0, 0) { x => x.to_i32().to_u32() }
+        .I32(v) => {
+            if s.physical == .FixedLenByteArray {
+                // Year-month intervals: months, then no days and no milliseconds.
+                for i in 0..p.n {
+                    push_u32(mut s.bytes, v[p.at(i)].to_u32())
+                    push_u32(mut s.bytes, 0)
+                    push_u32(mut s.bytes, 0)
+                }
+            } else { append_map(mut s.w4, v, p, 0, 0) { x => x.to_u32() } }
+        }
+        .U8(v) => append_map(mut s.w4, v, p, 0, 0) { x => x.to_u32() }
+        .U16(v) => append_map(mut s.w4, v, p, 0, 0) { x => x.to_u32() }
+        .U32(v) => append_map(mut s.w4, v, p, 0, 0) { x => x }
+        .I64(v) => {
+            if narrow { append_map(mut s.w4, v, p, 0, 0) { x => x.to_i32().to_u32() } }
+            else { append_map(mut s.w8, v, p, 0, 0) { x => x.to_u64() } }
+        }
+        .U64(v) => append_map(mut s.w8, v, p, 0, 0) { x => x }
+        .F16(v) => {
+            for i in 0..p.n {
+                let x: u16 = v[p.at(i)].to_bits()
+                s.bytes.push((x & 255).to_u8())
+                s.bytes.push((x >> 8).to_u8())
+            }
+        }
+        .F32(v) => append_map(mut s.w4, v, p, 0.0, 0) { x => x.to_bits() }
+        .F64(v) => append_map(mut s.w8, v, p, 0.0, 0) { x => x.to_bits() }
+        .I128(v) => {
+            if narrow { append_map(mut s.w4, v, p, col.I128.ZERO, 0) { x => x.lo.to_i32().to_u32() } }
+            else if s.physical == .Int64 { append_map(mut s.w8, v, p, col.I128.ZERO, 0) { x => x.lo } }
+            else { for i in 0..p.n { push_big_endian(mut s.bytes, col.I256.from_i128(v[p.at(i)]), s.width) } }
+        }
+        .I256(v) => {
+            if narrow { append_map(mut s.w4, v, p, col.I256.ZERO, 0) { x => x.w0.to_i32().to_u32() } }
+            else if s.physical == .Int64 { append_map(mut s.w8, v, p, col.I256.ZERO, 0) { x => x.w0 } }
+            else { for i in 0..p.n { push_big_endian(mut s.bytes, v[p.at(i)], s.width) } }
+        }
+        .DayTime(v) => {
+            for i in 0..p.n {
+                let x: col.DayTime = v[p.at(i)]
+                push_u32(mut s.bytes, 0)
+                push_u32(mut s.bytes, x.days.to_u32())
+                push_u32(mut s.bytes, x.millis.to_u32())
+            }
+        }
+        .MonthDayNano(v) => {
+            for i in 0..p.n {
+                let x: col.MonthDayNano = v[p.at(i)]
+                let ms: i64 = x.nanos / 1_000_000
+                if x.nanos % 1_000_000 != 0 || ms < 0 || ms > 0xffff_ffff {
+                    fail .Unsupported("an interval that is not a whole, positive number of milliseconds")
+                }
+                push_u32(mut s.bytes, x.months.to_u32())
+                push_u32(mut s.bytes, x.days.to_u32())
+                push_u32(mut s.bytes, ms.to_u32())
+            }
+        }
+        .Bytes(b) => {
+            if s.physical == .ByteArray { append_text(mut s, b, p) } else { append_fixed_bytes(mut s, b, p)? }
+        }
+        .Dict(d) => {
+            let rows: Vec<u32> = Vec.new()
+            append_map(mut rows, d.keys, p, 0, 0) { x => x }
+            s.append(d.values.view(), Pick.list(rows))?
+            return
+        }
+        _ => fail .Unsupported("this column layout in Parquet files")
+    }
+    s.len += p.n
+}
+
+@overflow(wrap)
+priv fn push_big_endian(mut out: Vec<u8>, x: col.I256, width: u64) {
+    let w: [u64; 4] = [x.w0, x.w1, x.w2, x.w3.to_u64()]
+    let i: u64 = width
+    while i > 0 {
+        i -= 1
+        let b: u64 = if i < 32 { (w[i >> 3] >> ((i & 7) * 8)) & 255 } else if x.w3 < 0 { 255 } else { 0 }
+        out.push(b.to_u8())
+    }
+}
+
+@overflow(wrap)
+priv fn append_text(mut s: Stored, b: col.BytesData, p: Pick) {
+    let at: u64 = s.offsets.len()
+    let end: u64 = s.bytes.len()
+    extend(mut s.offsets, p.n, 0)
+    let to: [u64] = s.offsets.slice_mut(at, at + p.n)
+    if !p.listed {
+        let from: u64 = b.offsets[p.from]
+        let off: [u64] = b.offsets[p.from + 1..p.from + 1 + p.n]
+        for i in 0..std.num.min(off.len(), to.len()) { to[i] = off[i] - from + end }
+        s.bytes.push_bytes(b.bytes[from..off[p.n - 1]])
+        return
+    }
+    let sum: u64 = end
+    for i in 0..p.n {
+        let r: u64 = p.rows[i].to_u64()
+        sum += b.offsets[r + 1] - b.offsets[r]
+        to[i] = sum
+    }
+    s.bytes.reserve(sum - end)
+    for r in p.rows { s.bytes.push_bytes(b.row(r.to_u64())) }
+}
+
+priv fn append_fixed_bytes(mut s: Stored, b: col.BytesData, p: Pick) fails { Error } {
+    for i in 0..p.n {
+        let x: [u8] = b.row(p.at(i))
+        if x.len() != s.width { fail .Invalid("fixed-size binary value of another size") }
+        s.bytes.push_bytes(x)
+    }
+}
+
+/// The bytes of a text or fixed-length value.
+@inline
+fn Stored.row(s: Stored, i: u64) -> [u8] {
+    if s.physical == .ByteArray { s.bytes[s.offsets[i]..s.offsets[i + 1]] }
+    else { s.bytes[i * s.width..(i + 1) * s.width] }
+}
+
+/// Appends the plain encoding of value `i`, without a length for text.
+fn Stored.push_plain(s: Stored, i: u64, mut out: Vec<u8>) {
+    match s.physical {
+        .Boolean => out.push(((s.bits[i >> 6] >> (i & 63)) & 1).to_u8())
+        .Int32 | .Float => push_u32(mut out, s.w4[i])
+        .Int64 | .Double => {
+            push_u32(mut out, (s.w8[i] & 0xffff_ffff).to_u32())
+            push_u32(mut out, (s.w8[i] >> 32).to_u32())
+        }
+        _ => out.push_bytes(s.row(i))
+    }
+}
+
+/// Bytes that values `a..b` take in the plain encoding.
+fn Stored.plain_size(s: Stored, a: u64, b: u64) -> u64 {
+    match s.physical {
+        .Boolean => (b - a + 7) / 8
+        .ByteArray => s.offsets[b] - s.offsets[a] + 4 * (b - a)
+        _ => (b - a) * s.width
+    }
+}
+
+// --- Order ------------------------------------------------------------------------------------------------------------
+
+/// Total order keys, so that every numeric type compares as unsigned words.
+@inline(always)
+@overflow(wrap)
+priv fn key4(x: u32, o: Order) -> u32 {
+    match o {
+        .Signed => x ^ 0x8000_0000
+        .Float => if x >> 31 == 1 { ~x } else { x | 0x8000_0000 }
+        _ => x
+    }
+}
+
+@inline(always)
+priv fn key8(x: u64, o: Order) -> u64 {
+    match o {
+        .Signed => x ^ (1u64 << 63)
+        .Float => if x >> 63 == 1 { ~x } else { x | (1u64 << 63) }
+        _ => x
+    }
+}
+
+/// Whether value `i` sorts before value `j`.
+fn Stored.less(s: Stored, o: Order, i: u64, j: u64) -> bool {
+    match s.physical {
+        .Boolean => (s.bits[i >> 6] >> (i & 63)) & 1 < (s.bits[j >> 6] >> (j & 63)) & 1
+        .Int32 | .Float => key4(s.w4[i], o) < key4(s.w4[j], o)
+        .Int64 | .Double => key8(s.w8[i], o) < key8(s.w8[j], o)
+        _ => {
+            let a: [u8] = s.row(i)
+            let b: [u8] = s.row(j)
+            if o == .HalfFloat {
+                key4(std.bytes.load_u16_le(a, 0).to_i16().to_i32().to_u32(), .Float) < key4(std.bytes.load_u16_le(b, 0).to_i16().to_i32().to_u32(), .Float)
+            } else if o == .BigEndian && a[0] >> 7 != b[0] >> 7 {
+                a[0] >> 7 == 1
+            } else { std.bytes.cmp(a, b) == .Less }
+        }
+    }
+}
+
+@inline
+priv fn is_nan(s: Stored, i: u64) -> bool {
+    match s.physical {
+        .Float => s.w4[i] & 0x7fff_ffff > 0x7f80_0000
+        .Double => s.w8[i] & 0x7fff_ffff_ffff_ffff > 0x7ff0_0000_0000_0000
+        _ => std.bytes.load_u16_le(s.row(i), 0) & 0x7fff > 0x7c00
+    }
+}
+
+/// Positions of the least and the greatest of the values `a..b`, NaN left out. `.None` when there are none.
+fn Stored.bounds(s: Stored, o: Order, a: u64, b: u64) -> Option<(u64, u64)> {
+    if o == .None || a == b { return .None }
+    if s.physical is .Int32 { return .Some(range4(s.w4.view_of()[a..b], o, a)) }
+    if s.physical is .Int64 { return .Some(range8(s.w8.view_of()[a..b], o, a)) }
+    let from: u64 = a
+    let floats: bool = o is .Float | .HalfFloat
+    if floats { while from < b && is_nan(s, from) { from += 1 } }
+    if from == b { return .None }
+    let lo: u64 = from
+    let hi: u64 = from
+    for i in from + 1..b {
+        if floats && is_nan(s, i) { continue }
+        if s.less(o, i, lo) { lo = i }
+        if s.less(o, hi, i) { hi = i }
+    }
+    .Some((lo, hi))
+}
+
+/// Finds the values first and their positions after, because the first loop can use SIMD.
+priv fn range4(xs: [u32], o: Order, base: u64) -> (u64, u64) {
+    let flip: u32 = if o == .Signed { 0x8000_0000 } else { 0 }
+    let lo: u32 = std.u32.MAX
+    let hi: u32 = 0
+    for x in xs {
+        let k: u32 = x ^ flip
+        lo = if k < lo { k } else { lo }
+        hi = if k > hi { k } else { hi }
+    }
+    let i: u64 = 0
+    while xs[i] ^ flip != lo { i += 1 }
+    let j: u64 = 0
+    while xs[j] ^ flip != hi { j += 1 }
+    (base + i, base + j)
+}
+
+priv fn range8(xs: [u64], o: Order, base: u64) -> (u64, u64) {
+    let flip: u64 = if o == .Signed { 1u64 << 63 } else { 0 }
+    let lo: u64 = std.u64.MAX
+    let hi: u64 = 0
+    for x in xs {
+        let k: u64 = x ^ flip
+        lo = if k < lo { k } else { lo }
+        hi = if k > hi { k } else { hi }
+    }
+    let i: u64 = 0
+    while xs[i] ^ flip != lo { i += 1 }
+    let j: u64 = 0
+    while xs[j] ^ flip != hi { j += 1 }
+    (base + i, base + j)
+}

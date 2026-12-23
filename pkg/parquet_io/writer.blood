@@ -1,0 +1,376 @@
+/// Writes Parquet files. The writer produces bytes; storing them is up to the caller.
+namespace parquet_io
+
+/// An encoded row group that can be appended to any file with the same plan.
+pub struct EncodedGroup {
+    pub rows: u64
+    chunks: Vec<EncodedChunk>
+}
+
+/// Where a finished chunk went.
+priv struct PlacedChunk {
+    chunk: EncodedChunk
+    start: u64
+    size: u64
+    bloom_at: u64 = 0
+    bloom_size: u64 = 0
+    column_index: Span = Span {}
+    offset_index: Span = Span {}
+}
+
+priv struct PlacedGroup {
+    rows: u64
+    start: u64
+    chunks: Vec<PlacedChunk>
+}
+
+/// Writes batches to one file.
+///
+/// `write` collects rows until a row group is full and then encodes its columns in parallel. `take_bytes`
+/// hands over what is ready; call it now and then, and once more after `finish`.
+pub struct ParquetWriter {
+    pub plan: WritePlan
+    pub rows_written: u64
+    priv pending: Vec<col.Batch>
+    /// Rows of the first pending batch that are written already, and rows and bytes that wait.
+    priv used: u64
+    priv waiting: u64
+    priv waiting_bytes: u64
+    priv out: Vec<u8>
+    /// File position of the end of `out`.
+    priv pos: u64
+    priv groups: Vec<PlacedGroup>
+    priv done: bool
+}
+
+/// Encodes `rows` rows of `batches`, from row `from` on, as one row group. Columns are encoded in parallel.
+pub fn WritePlan.encode_group(p: WritePlan, batches: [col.Batch], from: u64, rows: u64) -> EncodedGroup
+    needs { std.tasks.Tasks } fails { Error }
+{
+    let jobs: Vec<u64> = [i for i in 0..p.leaves.len()]
+    let done: Vec<Result<EncodedChunk, Error>> = std.tasks.par_map_dynamic(jobs, 1) { i =>
+        try p.encode_leaf(i, batches, from, rows)
+    }
+    let chunks: Vec<EncodedChunk> = Vec.with_capacity(p.leaves.len())
+    for r in move done {
+        match move r {
+            .Ok(c) => chunks.push(move c)
+            .Err(e) => fail e
+        }
+    }
+    EncodedGroup { rows, chunks: move chunks }
+}
+
+priv fn WritePlan.encode_leaf(p: WritePlan, leaf: u64, batches: [col.Batch], from: u64, rows: u64) -> EncodedChunk
+    fails { Error }
+{
+    let l: view LeafPlan = p.leaves[leaf]
+    let sh: Shredded = Shredded { values: Stored.new(l.physical, l.width) }
+    let skip: u64 = from
+    let left: u64 = rows
+    for b in batches {
+        if left == 0 { break }
+        if skip >= b.len {
+            skip -= b.len
+            continue
+        }
+        let n: u64 = std.num.min(left, b.len - skip)
+        shred(l, b.columns[l.column], skip, n, mut sh)?
+        skip = 0
+        left -= n
+    }
+    if left > 0 { fail .Invalid("fewer rows than asked for") }
+    encode_chunk(l, p.options, sh)?
+}
+
+/// Starts a file.
+pub fn ParquetWriter.new(move schema: col.Schema, move options: WriteOptions) -> ParquetWriter fails { Error } {
+    let w: ParquetWriter = ParquetWriter {
+        plan: WritePlan.new(move schema, move options)?, rows_written: 0, pending: [], used: 0, waiting: 0, waiting_bytes: 0,
+        out: [], pos: 0, groups: [], done: false,
+    }
+    w.put("PAR1")
+    w
+}
+
+priv fn ParquetWriter.put(mut w: ParquetWriter, bytes: [u8]) {
+    w.out.push_bytes(bytes)
+    w.pos += bytes.len()
+}
+
+/// The bytes produced since the last call.
+pub fn ParquetWriter.take_bytes(mut w: ParquetWriter) -> Vec<u8> { std.mem.take(mut w.out) }
+
+/// Adds rows. The batch must have the schema's columns.
+pub fn ParquetWriter.write(mut w: ParquetWriter, move b: col.Batch) needs { std.tasks.Tasks } fails { Error } {
+    if w.done { fail .Invalid("the file is finished") }
+    let fields: view Vec<col.Field> = w.plan.schema.fields
+    if b.columns.len() != fields.len() { fail .Invalid("batch and schema differ in columns") }
+    for i in 0..fields.len() {
+        if b.columns[i].data_type != fields[i].data_type { fail .Invalid("batch and schema differ in types") }
+        if b.columns[i].len != b.len { fail .Invalid("batch columns differ in length") }
+        if w.plan.options.row_group_bytes.is_some() { w.waiting_bytes += memory_size(b.columns[i]) }
+    }
+    if b.len == 0 { return }
+    w.waiting += b.len
+    w.pending.push(move b)
+    while w.waiting >= w.plan.options.row_group_rows { w.write_group(w.plan.options.row_group_rows)? }
+    if w.plan.options.row_group_bytes is .Some(most) && w.waiting_bytes >= most { w.flush()? }
+}
+
+/// Writes the rows collected so far as a row group.
+pub fn ParquetWriter.flush(mut w: ParquetWriter) needs { std.tasks.Tasks } fails { Error } {
+    if w.waiting > 0 { w.write_group(w.waiting)? }
+}
+
+priv fn ParquetWriter.write_group(mut w: ParquetWriter, rows: u64) needs { std.tasks.Tasks } fails { Error } {
+    let g: EncodedGroup = w.plan.encode_group(w.pending, w.used, rows)?
+    w.append_group(move g)?
+    w.waiting -= rows
+    w.waiting_bytes = 0
+    // Drop the batches that are written.
+    let gone: u64 = w.used + rows
+    let keep: Vec<col.Batch> = []
+    for b in move std.mem.take(mut w.pending) {
+        if gone >= b.len && keep.len() == 0 { gone -= b.len } else { keep.push(move b) }
+    }
+    w.pending = move keep
+    w.used = gone
+}
+
+/// Appends a row group that was encoded with this writer's plan, or one for the same schema and options.
+pub fn ParquetWriter.append_group(mut w: ParquetWriter, move g: EncodedGroup) fails { Error } {
+    if w.done { fail .Invalid("the file is finished") }
+    if g.chunks.len() != w.plan.leaves.len() { fail .Invalid("row group and schema differ in columns") }
+    let p: PlacedGroup = PlacedGroup { rows: g.rows, start: w.pos, chunks: [] }
+    w.rows_written += g.rows
+    for c in move g.chunks {
+        let start: u64 = w.pos
+        w.put(c.bytes)
+        let size: u64 = c.bytes.len()
+        c.bytes = []
+        p.chunks.push(PlacedChunk { chunk: move c, start, size })
+    }
+    for c in mut p.chunks {
+        if c.chunk.bloom is .Some(b) {
+            let buf: Vec<u8> = []
+            b.write(mut buf)
+            c.bloom_at = w.pos
+            c.bloom_size = buf.len()
+            w.put(buf)
+        }
+        c.chunk.bloom = .None
+    }
+    w.groups.push(move p)
+}
+
+/// Writes the remaining rows, the page index and the footer.
+pub fn ParquetWriter.finish(mut w: ParquetWriter) needs { std.tasks.Tasks } fails { Error } {
+    if w.done { return }
+    w.flush()?
+    let groups: Vec<PlacedGroup> = std.mem.take(mut w.groups)
+    for g in mut groups {
+        for c in mut g.chunks {
+            if c.chunk.indexable && c.chunk.pages.len() > 0 {
+                let t: ThriftWriter = column_index(c.chunk)
+                c.column_index = Span { at: w.pos, len: t.out.len() }
+                w.put(t.out)
+            }
+        }
+    }
+    for g in mut groups {
+        for c in mut g.chunks {
+            if c.chunk.pages.len() > 0 {
+                let t: ThriftWriter = offset_index(c.chunk, c.start)
+                c.offset_index = Span { at: w.pos, len: t.out.len() }
+                w.put(t.out)
+            }
+        }
+    }
+    let t: ThriftWriter = footer(w.plan, groups, w.rows_written)
+    if t.out.len() > MAX_FOOTER { fail .TooLarge("footer") }
+    w.put(t.out)
+    let end: Vec<u8> = []
+    push_u32(mut end, t.out.len().to_u32())
+    end.push_bytes("PAR1")
+    w.put(end)
+    w.done = true
+}
+
+priv fn column_index(c: EncodedChunk) -> ThriftWriter {
+    let w: ThriftWriter = ThriftWriter.new()
+    let n: u64 = c.pages.len()
+    w.begin()
+    w.list(1, T_TRUE, n)
+    for p in c.pages { w.elem_bool(p.empty) }
+    w.list(2, T_BINARY, n)
+    for p in c.pages { w.elem_bytes(p.min) }
+    w.list(3, T_BINARY, n)
+    for p in c.pages { w.elem_bytes(p.max) }
+    w.i32(4, if c.rising { 1 } else if c.falling { 2 } else { 0 })
+    w.list(5, T_I64, n)
+    for p in c.pages { w.elem_int(p.nulls.to_i64()) }
+    w.end()
+    w
+}
+
+priv fn offset_index(c: EncodedChunk, start: u64) -> ThriftWriter {
+    let w: ThriftWriter = ThriftWriter.new()
+    w.begin()
+    w.list(1, T_STRUCT, c.pages.len())
+    for p in c.pages {
+        w.begin()
+        w.i64(1, (start + p.offset).to_i64())
+        w.i32(2, p.size.to_i32())
+        w.i64(3, p.first_row.to_i64())
+        w.end()
+    }
+    w.end()
+    w
+}
+
+priv fn footer(p: WritePlan, groups: [PlacedGroup], rows: u64) -> ThriftWriter {
+    let w: ThriftWriter = ThriftWriter.new()
+    w.begin()
+    w.i32(1, if p.options.version_2 { 2 } else { 1 })
+    write_elements(mut w, 2, p.elements)
+    w.i64(3, rows.to_i64())
+    w.list(4, T_STRUCT, groups.len())
+    for i in 0..groups.len() { write_group_meta(mut w, p, groups[i], i) }
+    let extra: u64 = if p.options.skip_arrow_schema { 0 } else { 1 }
+    if p.options.key_values.len() + extra > 0 {
+        w.list(5, T_STRUCT, p.options.key_values.len() + extra)
+        for kv in p.options.key_values {
+            w.begin()
+            w.bytes(1, kv.key)
+            if kv.value is .Some(v) { w.bytes(2, v) }
+            w.end()
+        }
+        if extra == 1 {
+            w.begin()
+            w.bytes(1, "ARROW:schema")
+            w.bytes(2, encode_arrow_schema(p.schema))
+            w.end()
+        }
+    }
+    w.bytes(6, p.options.created_by)
+    // Every column has the order that its type defines.
+    w.list(7, T_STRUCT, p.leaves.len())
+    for _ in p.leaves {
+        w.begin()
+        w.empty_struct(1)
+        w.end()
+    }
+    w.end()
+    w
+}
+
+priv fn write_group_meta(mut w: ThriftWriter, p: WritePlan, g: PlacedGroup, ordinal: u64) {
+    let plain: u64 = 0
+    let stored: u64 = 0
+    w.begin()
+    w.list(1, T_STRUCT, g.chunks.len())
+    for i in 0..g.chunks.len() {
+        write_chunk_meta(mut w, p.leaves[i], g.chunks[i])
+        plain += g.chunks[i].chunk.plain_size
+        stored += g.chunks[i].size
+    }
+    w.i64(2, plain.to_i64())
+    w.i64(3, g.rows.to_i64())
+    if p.options.sorting.len() > 0 {
+        w.list(4, T_STRUCT, p.options.sorting.len())
+        for s in p.options.sorting {
+            w.begin()
+            w.i32(1, s.column.to_i32())
+            w.bool(2, s.descending)
+            w.bool(3, s.nulls_first)
+            w.end()
+        }
+    }
+    w.i64(5, g.start.to_i64())
+    w.i64(6, stored.to_i64())
+    if ordinal < 0x7fff { w.i16(7, ordinal.to_i32()) }
+    w.end()
+}
+
+priv fn write_chunk_meta(mut w: ThriftWriter, l: LeafPlan, c: PlacedChunk) {
+    let k: view EncodedChunk = c.chunk
+    w.begin()
+    w.i64(2, 0)
+    w.struct_field(3)
+    w.i32(1, physical_code(l.physical))
+    let used: Vec<i64> = [i for i: i64 in 0..10 if (k.encodings >> i.to_u32()) & 1 == 1]
+    w.list(2, T_I32, used.len())
+    for e in used { w.elem_int(e) }
+    w.list(3, T_BINARY, l.path.len())
+    for x in l.path { w.elem_bytes(x) }
+    w.i32(4, codec_code(l.compression.codec))
+    w.i64(5, k.entries.to_i64())
+    w.i64(6, k.plain_size.to_i64())
+    w.i64(7, c.size.to_i64())
+    w.i64(9, (c.start + k.dictionary_size).to_i64())
+    if k.dictionary_pages > 0 { w.i64(11, c.start.to_i64()) }
+    if k.has_stats {
+        w.struct_field(12)
+        w.i64(3, k.nulls.to_i64())
+        if k.distinct is .Some(n) { w.i64(4, n.to_i64()) }
+        if k.has_bounds {
+            w.bytes(5, k.max)
+            w.bytes(6, k.min)
+            w.bool(7, k.max_exact)
+            w.bool(8, k.min_exact)
+        }
+        w.end()
+    }
+    let kinds: Vec<(i32, Encoding, u64)> = []
+    if k.dictionary_pages > 0 { kinds.push((2, .Plain, k.dictionary_pages)) }
+    let data: i32 = if l.version_2 { 3 } else { 0 }
+    if k.coded_pages > 0 { kinds.push((data, .RleDictionary, k.coded_pages)) }
+    if k.other_pages > 0 { kinds.push((data, k.other_encoding, k.other_pages)) }
+    if kinds.len() > 0 {
+        w.list(13, T_STRUCT, kinds.len())
+        for x in kinds {
+            w.begin()
+            w.i32(1, x.0)
+            w.i32(2, encoding_code(x.1))
+            w.i32(3, x.2.to_i32())
+            w.end()
+        }
+    }
+    if c.bloom_size > 0 {
+        w.i64(14, c.bloom_at.to_i64())
+        w.i32(15, c.bloom_size.to_i32())
+    }
+    w.end()
+    if c.offset_index.len > 0 {
+        w.i64(4, c.offset_index.at.to_i64())
+        w.i32(5, c.offset_index.len.to_i32())
+    }
+    if c.column_index.len > 0 {
+        w.i64(6, c.column_index.at.to_i64())
+        w.i32(7, c.column_index.len.to_i32())
+    }
+    w.end()
+}
+
+/// Bytes a column takes in memory, without bitmaps.
+pub fn memory_size(c: col.Column) -> u64 {
+    match c.data {
+        .Null | .Run(_) | .Union(_) => 0
+        .Bool(b) => b.words.len() * 8
+        .I8(_) | .U8(_) => c.len
+        .I16(_) | .U16(_) | .F16(_) => c.len * 2
+        .I32(_) | .U32(_) | .F32(_) => c.len * 4
+        .I64(_) | .U64(_) | .F64(_) | .DayTime(_) => c.len * 8
+        .I128(_) | .MonthDayNano(_) => c.len * 16
+        .I256(_) => c.len * 32
+        .Bytes(b) => c.len * 8 + b.bytes.len()
+        .List(l) => c.len * 8 + memory_size(l.items.view())
+        .Struct(cs) => {
+            let n: u64 = 0
+            for x in cs { n += memory_size(x) }
+            n
+        }
+        .Dict(d) => c.len * 4 + memory_size(d.values.view())
+    }
+}
