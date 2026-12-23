@@ -1,0 +1,208 @@
+/// Whether the partitions of an input are good enough for an operator, and what becomes of them in
+/// projections.
+namespace phys
+
+@derive(Copy, Eq)
+pub enum Satisfaction {
+    No
+    Exact
+    /// The input is divided by only some of the keys, so rows with equal keys are together all the same.
+    Subset
+}
+
+/// The same division. Unknown ones are never the same.
+impl std.Eq for Partitioning {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .RoundRobin(n) => b is .RoundRobin(m) && n == m
+            .Hash { exprs, n } => match b {
+                .Hash { exprs: other, n: m } => n == m && same_exprs(exprs, other)
+                _ => false
+            }
+            .Range { order, splits, .. } => match b {
+                .Range { order: o, splits: s, .. } => order == o && splits == s
+                _ => false
+            }
+            .Unknown(_) => false
+        }
+    }
+}
+
+pub fn same_exprs(a: [PhysExpr], b: [PhysExpr]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// The splits that are in use when there are to be `n` partitions, evenly picked from `samples`.
+pub fn pick_splits(samples: [Vec<expr.Literal>], n: u64) -> Vec<Vec<expr.Literal>> {
+    if n == samples.len() + 1 { return [s.clone() for s in samples] }
+    [samples[i * samples.len() / n].clone() for i in 1..n]
+}
+
+/// Range partitions that can be merged or split up to `samples`.
+pub fn range_partitioning(move order: Vec<SortKey>, move samples: Vec<Vec<expr.Literal>>, n: u64) -> Partitioning {
+    let splits = pick_splits(samples, n)
+    .Range { order, splits, samples }
+}
+
+/// The same ranges divided into `n` partitions, if there are enough samples for that.
+pub fn Partitioning.scaled(p: Partitioning, n: u64) -> Option<Partitioning> {
+    let .Range { order, samples, .. } = p else { return .None }
+    if n == 0 || n > samples.len() + 1 { return .None }
+    .Some(range_partitioning(order.clone(), samples.clone(), n))
+}
+
+/// How well partitions that `p` makes serve an operator that needs `want`.
+pub fn Partitioning.satisfaction(p: Partitioning, want: Distribution, eq: EqProperties, allow_subset: bool) -> Satisfaction {
+    match want {
+        .Unspecified => .Exact
+        .SinglePartition => if p.count() == 1 { .Exact } else { .No }
+        .KeyPartitioned(keys) => {
+            if p.count() == 1 { return .Exact }
+            match p {
+                .Hash { exprs, .. } => key_satisfaction(exprs, keys, eq, allow_subset)
+                .Range { order, .. } => {
+                    let exprs: Vec<PhysExpr> = [k.expr.clone() for k in order]
+                    key_satisfaction(exprs, keys, eq, allow_subset)
+                }
+                .RoundRobin(_) | .Unknown(_) => .No
+            }
+        }
+    }
+}
+
+priv fn key_satisfaction(have: [PhysExpr], want: [PhysExpr], eq: EqProperties, allow_subset: bool) -> Satisfaction {
+    if have.len() == 0 || want.len() == 0 { return .No }
+    if same_exprs(have, want) { return .Exact }
+    let h: Vec<PhysExpr> = [eq.group.normalize(e) for e in have]
+    let w: Vec<PhysExpr> = [eq.group.normalize(e) for e in want]
+    if same_exprs(h, w) { return .Exact }
+    if allow_subset && h.len() < w.len() && contains_all(w, h) { return .Subset }
+    .No
+}
+
+/// Whether rows with equal `keys` are in the same partition, also when that takes looking at where ranges end.
+pub fn Partitioning.keeps_together(p: Partitioning, keys: [PhysExpr], eq: EqProperties, allow_subset: bool) -> bool {
+    let want: Distribution = .KeyPartitioned([k.clone() for k in keys])
+    if p.satisfaction(want, eq, allow_subset) != .No { return true }
+    let .Range { order, splits, .. } = p else { return false }
+    if order.len() != 1 || keys.len() == 0 || (keys.len() > 1 && !allow_subset) { return false }
+    for k in keys { if splits_separate(k, order[0], splits, eq) { return true } }
+    false
+}
+
+/// Whether `e` is a function of the range key that steps up at every split, as `date_trunc('hour', ts)` does if
+/// all splits are at full hours.
+priv fn splits_separate(e: PhysExpr, key: SortKey, splits: [Vec<expr.Literal>], eq: EqProperties) -> bool {
+    let .ScalarFn { func: f, .. } = e.kind else { return false }
+    if !(f.name == "date_trunc" || f.name == "date_bin") || e.is_volatile() || !eq.follows_order_of(e, key.expr) { return false }
+    let at: Option<u64> = .None
+    for i in 0..e.args.len() {
+        if eq.group.equal(e.args[i], key.expr) {
+            if at.is_some() { return false }
+            at = .Some(i)
+        } else if !(e.args[i].kind is .Literal(_)) { return false }
+    }
+    let .Some(arg) = at else { return false }
+    if !(key.expr.data_type is .Timestamp { tz, .. } && tz.is_none()) { return false }
+    for s in splits {
+        let v: view col.Scalar = s[0].value
+        if v.data_type != key.expr.data_type { return false }
+        let .Some(before) = neighbor(v, key.options.descending) else { return false }
+        let a = value_at(e, f.name, arg, v)
+        let b = value_at(e, f.name, arg, before)
+        let .Some(x) = a else { return false }
+        let .Some(y) = b else { return false }
+        if expr.scalar_eq(x, y) { return false }
+    }
+    true
+}
+
+/// The next time after, or before, a split.
+priv fn neighbor(v: col.Scalar, after: bool) -> Option<col.Scalar> {
+    let .Int(n) = v.value else { return .None }
+    if n == std.i64.MAX && after || n == std.i64.MIN && !after { return .None }
+    .Some(col.Scalar { data_type: v.data_type.clone(), value: .Int(if after { n + 1 } else { n - 1 }) })
+}
+
+priv fn value_at(e: PhysExpr, name: str, arg: u64, v: col.Scalar) -> Option<col.Scalar> {
+    let kids: Vec<Interval> = []
+    for i in 0..e.args.len() {
+        if i == arg { kids.push(Interval.point(v)) } else if e.args[i].as_literal() is .Some(l) { kids.push(Interval.point(l)) }
+    }
+    if kids.len() != e.args.len() { return .None }
+    let r = function_range(e, name, kids)
+    match r.single() {
+        .Some(x) => .Some(x.to_owned())
+        .None => .None
+    }
+}
+
+/// The partitions in terms of a projection's output.
+pub fn Partitioning.project(p: Partitioning, m: ProjectionMapping, eq: EqProperties) -> Partitioning {
+    match p {
+        .Hash { exprs, n } => {
+            let out: Vec<PhysExpr> = []
+            for e in exprs {
+                out.push(match eq.group.project_expr(m, e) {
+                    .Some(x) => x.clone()
+                    .None => PhysExpr { kind: .UnknownColumn("$e"), data_type: e.data_type.clone(), nullable: e.nullable }
+                })
+            }
+            .Hash { exprs: out, n }
+        }
+        .Range { order, splits, samples } => {
+            let keys: Vec<SortKey> = []
+            for k in order { if eq.group.project_expr(m, k.expr) is .Some(x) { push_key(mut keys, SortKey { expr: x.clone(), options: k.options }) } }
+            if keys.len() != order.len() { return .Unknown(p.count()) }
+            .Range { order: keys, splits: splits.clone(), samples: samples.clone() }
+        }
+        _ => p.clone()
+    }
+}
+
+/// Partitions like `p` for another input, whose keys are `keys`.
+pub fn Partitioning.adapted(p: Partitioning, keys: [PhysExpr]) -> Option<Partitioning> {
+    match p {
+        .Hash { n, .. } => .Some(.Hash { exprs: [k.clone() for k in keys], n })
+        .Range { order, splits, samples } => {
+            if order.len() != keys.len() { return .None }
+            if samples.len() > 0 {
+                for i in 0..keys.len() { if samples[0][i].value.data_type != keys[i].data_type { return .None } }
+            }
+            let out: Vec<SortKey> = []
+            for i in 0..keys.len() { push_key(mut out, SortKey { expr: keys[i].clone(), options: order[i].options }) }
+            if out.len() != order.len() { return .None }
+            .Some(.Range { order: out, splits: splits.clone(), samples: samples.clone() })
+        }
+        _ => .None
+    }
+}
+
+/// Whether partition `i` of one input goes with partition `i` of the other.
+pub fn Partitioning.matches_layout(a: Partitioning, b: Partitioning) -> bool {
+    if a.count() == 1 && b.count() == 1 { return true }
+    if a.count() != b.count() { return false }
+    match a {
+        .Hash { .. } => b is .Hash { .. }
+        .Range { order, splits, .. } => match b {
+            .Range { order: o, splits: s, .. } => {
+                if splits != s || order.len() != o.len() { return false }
+                for i in 0..o.len() { if o[i].options != order[i].options { return false } }
+                true
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// `n` partitions as an operator needs them.
+pub fn Distribution.partitioning(d: Distribution, n: u64) -> Partitioning {
+    match d {
+        .Unspecified => .Unknown(n)
+        .SinglePartition => .Unknown(1)
+        .KeyPartitioned(keys) => .Hash { exprs: keys.clone(), n }
+    }
+}

@@ -1,0 +1,656 @@
+/// Plans as text, one node per line, as `EXPLAIN` prints them.
+namespace phys
+
+/// What to print besides the nodes.
+pub struct ShowPlan {
+    /// Print all files of a scan, not only the first five.
+    pub verbose: bool = false
+    pub sizes: bool = true
+    pub statistics: bool = false
+    pub schema: bool = false
+    pub equivalences: bool = false
+}
+
+/// The plan, one line per node, each ending in a newline.
+pub fn PhysicalPlan.text(p: PhysicalPlan, how: ShowPlan) -> str {
+    let s: str = ""
+    p.push_lines(how, 0, mut s)
+    s
+}
+
+priv fn PhysicalPlan.push_lines(p: PhysicalPlan, how: ShowPlan, depth: u64, mut s: str) {
+    for _ in 0..depth { s.push("  ") }
+    s.push(p.line(how))
+    if how.statistics { s.push(", statistics=[${p.statistics()}]") }
+    if how.schema { s.push(", schema=${schema_text(p.schema)}") }
+    if how.equivalences { s.push(", facts=[${p.props.eq}]") }
+    s.push("\n")
+    for i in p.inputs { i.push_lines(how, depth + 1, mut s) }
+}
+
+priv fn schema_text(schema: col.Schema) -> str {
+    let parts: Vec<str> = ["${f.name}:${f.data_type}${if f.nullable { ";N" } else { "" }}" for f in schema.fields]
+    "[${std.text.join(parts, ", ")}]"
+}
+
+/// The node's name.
+pub fn PhysicalPlan.name(p: PhysicalPlan) -> str {
+    match p.node {
+        .Scan(s) => match s {
+            .Memory(_) | .Values { .. } | .Files(_) => "DataSourceExec"
+            .Function { .. } => "LazyMemoryExec"
+            .Streaming(_) => "StreamingTableExec"
+        }
+        .Empty => "EmptyExec"
+        .PlaceholderRow { .. } => "PlaceholderRowExec"
+        .Projection { .. } => "ProjectionExec"
+        .Filter { .. } => "FilterExec"
+        .Aggregate(_) => "AggregateExec"
+        .Sort(s) => if s.fetch.is_some() { "SortExec(TopK)" } else { "SortExec" }
+        .PartialSort { .. } => "PartialSortExec"
+        .SortPreservingMerge { .. } => "SortPreservingMergeExec"
+        .PartitionedTopK(_) => "PartitionedTopKExec"
+        .CoalescePartitions { .. } => "CoalescePartitionsExec"
+        .Repartition { .. } => "RepartitionExec"
+        .GlobalLimit { .. } => "GlobalLimitExec"
+        .LocalLimit { .. } => "LocalLimitExec"
+        .HashJoin(_) => "HashJoinExec"
+        .CrossJoin => "CrossJoinExec"
+        .NestedLoopJoin { .. } => "NestedLoopJoinExec"
+        .SortMergeJoin(_) => "SortMergeJoinExec"
+        .PiecewiseMergeJoin { .. } => "PiecewiseMergeJoinExec"
+        .SymmetricHashJoin { .. } => "SymmetricHashJoinExec"
+        .AsOfJoin { .. } => "AsOfJoinExec"
+        .Union => "UnionExec"
+        .Interleave => "InterleaveExec"
+        .WindowAgg { .. } => "WindowAggExec"
+        .BoundedWindowAgg { .. } => "BoundedWindowAggExec"
+        .Unnest(_) => "UnnestExec"
+        .RecursiveQuery { .. } => "RecursiveQueryExec"
+        .WorkTable { .. } => "WorkTableExec"
+        .MaterializedCte { .. } => "MaterializedCteExec"
+        .MaterializedCteScan { .. } => "MaterializedCteScanExec"
+        .ScalarSubquery => "ScalarSubqueryExec"
+        .AsyncFunc { .. } => "async_func"
+        .Buffer { .. } => "BufferExec"
+        .Cooperative => "CooperativeExec"
+        .OutputRequirement { .. } => "OutputRequirementExec"
+        .DataSink { .. } => "DataSinkExec"
+        .MemDelete { .. } => "MemDeleteExec"
+        .MemUpdate { .. } => "MemUpdateExec"
+        .Analyze { .. } => "AnalyzeExec"
+        .Explain { .. } => "ExplainExec"
+    }
+}
+
+/// `expr as name`, or only the expression when that is its name.
+priv fn aliased(e: str, name: str) -> str { if e == name { e.clone() } else { "$e as $name" } }
+
+priv fn comma(xs: Vec<str>) -> str { std.text.join(xs, ", ") }
+
+priv fn fetch_text(f: Option<u64>) -> str {
+    match f {
+        .Some(n) => ", fetch=$n"
+        .None => ""
+    }
+}
+
+/// `, projection=[a@0, ..]` with names of `schema`.
+priv fn picked(p: Option<Vec<u64>>, schema: col.Schema) -> str {
+    let .Some(ix) = p else { return "" }
+    let parts: Vec<str> = ["${schema.fields[i].name}@$i" for i in ix]
+    ", projection=[${comma(parts)}]"
+}
+
+priv fn on_text(on: [(PhysExpr, PhysExpr)]) -> str {
+    let parts: Vec<str> = ["(${p.0}, ${p.1})" for p in on]
+    comma(parts)
+}
+
+priv fn filter_text(f: Option<JoinFilter>) -> str {
+    match f {
+        .Some(x) => ", filter=${x.expr}"
+        .None => ""
+    }
+}
+
+pub fn AggregateMode.text(m: AggregateMode) -> str {
+    match m {
+        .Partial => "Partial"
+        .Final => "Final"
+        .FinalPartitioned => "FinalPartitioned"
+        .Single => "Single"
+        .SinglePartitioned => "SinglePartitioned"
+        .PartialReduce => "PartialReduce"
+    }
+}
+
+priv fn PartitionMode.text(m: PartitionMode) -> str {
+    match m {
+        .Partitioned => "Partitioned"
+        .CollectLeft => "CollectLeft"
+        .Auto => "Auto"
+    }
+}
+
+priv fn RankKind.text(k: RankKind) -> str {
+    match k {
+        .RowNumber => "row_number"
+        .Rank => "rank"
+        .DenseRank => "dense_rank"
+    }
+}
+
+/// The columns of a join before its projection: left, then right, or what the join type keeps of them.
+pub fn join_schema(left: col.Schema, right: col.Schema, t: expr.JoinType) -> col.Schema {
+    let fields: Vec<col.Field> = []
+    let (l, r) = match t {
+        .LeftSemi | .LeftAnti | .LeftMark => (true, false)
+        .RightSemi | .RightAnti | .RightMark => (false, true)
+        _ => (true, true)
+    }
+    let null_left = t is .Right | .Full
+    let null_right = t is .Left | .Full
+    if l { for f in left.fields { fields.push(col.Field.new(f.name, f.data_type.clone(), f.nullable || null_left)) } }
+    if r { for f in right.fields { fields.push(col.Field.new(f.name, f.data_type.clone(), f.nullable || null_right)) } }
+    if t is .LeftMark | .RightMark { fields.push(col.Field.new("mark", .Boolean, false)) }
+    col.Schema { fields }
+}
+
+priv fn PhysicalPlan.joined(p: PhysicalPlan, t: expr.JoinType) -> col.Schema { join_schema(p.inputs[0].schema, p.inputs[1].schema, t) }
+
+fn NamedExpr.text(x: NamedExpr, sql: bool) -> str { if sql { aliased(x.expr.sql(), x.name) } else { aliased("${x.expr}", x.name) } }
+
+/// Group expressions, a list in parentheses for each grouping set. `sql`: as tree plans print them.
+fn GroupBy.text(g: GroupBy, sql: bool) -> str {
+    if !g.has_grouping_set {
+        let parts: Vec<str> = [e.text(sql) for e in g.exprs]
+        return comma(parts)
+    }
+    let sets: Vec<str> = []
+    for set in g.sets {
+        let parts: Vec<str> = []
+        for i in 0..set.len() { parts.push(if set[i] { g.null_exprs[i].text(sql) } else { g.exprs[i].text(sql) }) }
+        sets.push("(${comma(parts)})")
+    }
+    comma(sets)
+}
+
+/// How plans print an aggregate call. `tree`: always the short form.
+fn AggExpr.text(a: AggExpr, tree: bool) -> str {
+    match a.human_alias {
+        .Some(alias) => "${a.human_display} as $alias"
+        .None => if tree && a.human_display.len() > 0 { a.human_display.clone() } else { a.name.clone() }
+    }
+}
+
+fn InputOrderMode.text(m: InputOrderMode) -> str {
+    match m {
+        .Linear => "Linear"
+        .PartiallySorted(ix) => "PartiallySorted([${listed(ix)}])"
+        .Sorted => "Sorted"
+    }
+}
+
+/// A frame as Rust's `Debug` prints it.
+priv fn frame_debug(f: expr.WindowFrame) -> str {
+    let units = match f.units {
+        .Rows => "Rows"
+        .Range => "Range"
+        .Groups => "Groups"
+    }
+    "WindowFrame { units: $units, start_bound: ${bound_debug(f.start)}, end_bound: ${bound_debug(f.end)}, is_causal: ${f.causal} }"
+}
+
+priv fn bound_debug(b: expr.FrameBound) -> str {
+    match b {
+        .CurrentRow => "CurrentRow"
+        .Preceding(l) => "Preceding(${expr.scalar_debug(l.value)})"
+        .Following(l) => "Following(${expr.scalar_debug(l.value)})"
+    }
+}
+
+priv fn quoted(s: str) -> str {
+    let out: str = ""
+    col.push_quoted(mut out, s)
+    out
+}
+
+/// The node without its inputs.
+pub fn PhysicalPlan.line(p: PhysicalPlan, how: ShowPlan) -> str {
+    match p.node {
+        .Scan(s) => s.line(p, how)
+        .Empty => "EmptyExec"
+        .PlaceholderRow { .. } => "PlaceholderRowExec"
+        .Projection { exprs } => {
+            let parts: Vec<str> = [aliased("${e.expr}", e.name) for e in exprs]
+            "ProjectionExec: expr=[${comma(parts)}]"
+        }
+        .Filter { predicate, projection, fetch, .. } =>
+            "FilterExec: $predicate${picked(projection, p.inputs[0].schema)}${fetch_text(fetch)}"
+        .Aggregate(a) => {
+            let aggs: Vec<str> = [x.text(false) for x in a.aggs]
+            let s = "AggregateExec: mode=${a.mode.text()}, gby=[${a.group.text(false)}], aggr=[${comma(aggs)}]"
+            if a.limit is .Some(n) { s.push(", lim=[$n]") }
+            match a.order_mode {
+                .Linear => {}
+                .PartiallySorted(ix) => s.push(", group_clustering_mode=Partial([${listed(ix)}])")
+                .Sorted => s.push(", group_clustering_mode=Full")
+            }
+            s
+        }
+        .Sort(x) => {
+            let s = "SortExec: ${if x.fetch is .Some(n) { "TopK(fetch=$n), " } else { "" }}expr=[${listed(x.keys)}], preserve_partitioning=[${x.preserve_partitioning}]"
+            if x.fetch.is_some() && x.common_prefix.len() > 0 { s.push(", sort_prefix=[${listed(x.common_prefix)}]") }
+            s
+        }
+        .PartialSort { keys, prefix, fetch, .. } =>
+            "PartialSortExec: ${if fetch is .Some(n) { "TopK(fetch=$n), " } else { "" }}expr=[${listed(keys)}], common_prefix_length=[$prefix]"
+        .SortPreservingMerge { keys, fetch } => "SortPreservingMergeExec: [${listed(keys)}]${fetch_text(fetch)}"
+        .PartitionedTopK(t) => {
+            let s = "PartitionedTopKExec: fn=${t.kind.text()}, fetch=${t.fetch}, partition=[${t.partition_text()}], order=[${listed(t.keys[t.partition_len..t.keys.len()])}]"
+            if t.rank_field is .Some(f) { s.push(", emit=[${f.name}]") }
+            s
+        }
+        .CoalescePartitions { fetch } => match fetch {
+            .Some(n) => "CoalescePartitionsExec: fetch=$n"
+            .None => "CoalescePartitionsExec"
+        }
+        .Repartition { partitioning, preserve_order } => {
+            let n = p.inputs[0].partitions()
+            let s = "RepartitionExec: partitioning=$partitioning, input_partitions=$n"
+            let order = p.inputs[0].props.eq.output_order()
+            if preserve_order {
+                s.push(", preserve_order=true, sort_exprs=${listed(order)}")
+            } else if n <= 1 && order.len() > 0 { s.push(", maintains_sort_order=true") }
+            s
+        }
+        .GlobalLimit { skip, fetch } => match fetch {
+            .Some(n) => "GlobalLimitExec: skip=$skip, fetch=$n"
+            .None => "GlobalLimitExec: skip=$skip, fetch=None"
+        }
+        .LocalLimit { fetch } => "LocalLimitExec: fetch=$fetch"
+        .HashJoin(j) => {
+            let s = "HashJoinExec: mode=${j.mode.text()}, join_type=${j.join_type}, on=[${on_text(j.on)}]${filter_text(j.filter)}"
+            s.push(picked(j.projection, p.joined(j.join_type)))
+            if j.null_equals_null { s.push(", NullsEqual: true") }
+            s.push(fetch_text(j.fetch))
+            if j.null_aware { s.push(null_aware_text(j.null_aware_value_keys, ", ")) }
+            s
+        }
+        .CrossJoin => "CrossJoinExec"
+        .NestedLoopJoin { join_type, filter, projection } =>
+            "NestedLoopJoinExec: join_type=$join_type${filter_text(filter)}${picked(projection, p.joined(join_type))}"
+        .SortMergeJoin(j) => {
+            let s = "SortMergeJoinExec: join_type=${j.join_type}, on=[${on_text(j.on)}]${filter_text(j.filter)}"
+            if j.null_equals_null { s.push(", NullsEqual: true") }
+            if j.null_aware { s.push(", null_aware") }
+            s.push(picked(j.projection, p.joined(j.join_type)))
+            s
+        }
+        .PiecewiseMergeJoin { left, op, right, join_type, .. } =>
+            "PiecewiseMergeJoin: operator=${op_debug(op)}, join_type=$join_type, on=(${left.sql()} $op ${right.sql()})"
+        .SymmetricHashJoin { on, filter, join_type, partitioned, .. } =>
+            "SymmetricHashJoinExec: mode=${if partitioned { "Partitioned" } else { "SinglePartition" }}, join_type=$join_type, on=[${on_text(on)}]${filter_text(filter)}"
+        .AsOfJoin { on, match_left, match_op, match_right, projection } =>
+            "AsOfJoinExec: on=[${sql_pairs(on)}], match=[${match_left.sql()} $match_op ${match_right.sql()}]${picked(projection, p.joined(.Left))}"
+        .Union => "UnionExec"
+        .Interleave => "InterleaveExec"
+        .WindowAgg { exprs, .. } => {
+            let parts: Vec<str> = []
+            for w in exprs {
+                let f: view col.Field = w.field
+                let field = "Ok(Field { name: ${quoted(f.name)}, data_type: ${f.data_type}${if f.nullable { ", nullable: true" } else { "" }} })"
+                parts.push("${w.name}: $field, frame: ${frame_debug(w.frame)}")
+            }
+            "WindowAggExec: wdw=[${comma(parts)}]"
+        }
+        .BoundedWindowAgg { exprs, mode, .. } => {
+            let parts: Vec<str> = []
+            for w in exprs {
+                let f: view col.Field = w.field
+                parts.push("${w.name}: Field { ${quoted(f.name)}: ${if f.nullable { "nullable " } else { "" }}${f.data_type} }, frame: ${w.frame}")
+            }
+            "BoundedWindowAggExec: wdw=[${comma(parts)}], mode=[${mode.text()}]"
+        }
+        .Unnest(_) => "UnnestExec"
+        .RecursiveQuery { name, distinct } => "RecursiveQueryExec: name=$name, is_distinct=$distinct"
+        .WorkTable { name } => "WorkTableExec: name=$name"
+        .MaterializedCte { name, .. } => "MaterializedCteExec: name=$name"
+        .MaterializedCteScan { name, projection, .. } => {
+            let s = "MaterializedCteScanExec: name=$name"
+            if projection.is_some() {
+                let names: Vec<str> = [f.name.clone() for f in p.schema.fields]
+                s.push(", projection=[${comma(names)}]")
+            }
+            s
+        }
+        .ScalarSubquery => "ScalarSubqueryExec: subqueries=${p.inputs.len() - 1}"
+        .AsyncFunc { exprs } => "AsyncFuncExec: async_expr=[${async_text(exprs)}]"
+        .Buffer { capacity } => "BufferExec: capacity=$capacity"
+        .Cooperative => "CooperativeExec"
+        .OutputRequirement { order, single_partition, fetch } => {
+            let keys = if order is .Some(o) { "[${listed(o)}]" } else { "None" }
+            let limit = if fetch is .Some(n) { "Some($n)" } else { "None" }
+            "OutputRequirementExec: order_by=$keys, dist_by=${if single_partition { "SinglePartition" } else { "Unspecified" }}, fetch=$limit"
+        }
+        .DataSink { display } => "DataSinkExec: sink=$display"
+        .MemDelete { predicates, .. } => if predicates.len() == 0 { "MemDeleteExec" } else { "MemDeleteExec: predicate=[${listed(predicates)}]" }
+        .MemUpdate { assignments, predicates, .. } => {
+            let sets: Vec<str> = ["${a.0}=${a.1}" for a in assignments]
+            "MemUpdateExec: set=[${comma(sets)}]${if predicates.len() == 0 { "" } else { ", predicate=[${listed(predicates)}]" }}"
+        }
+        .Analyze { verbose, .. } => "AnalyzeExec verbose=$verbose"
+        .Explain { .. } => "ExplainExec"
+    }
+}
+
+priv fn async_text(exprs: [NamedExpr]) -> str {
+    let parts: Vec<str> = ["async_expr(name=${e.name}, expr=${e.expr})" for e in exprs]
+    comma(parts)
+}
+
+priv fn null_aware_text(keys: u64, before: str) -> str { if keys < 2 { "${before}null_aware" } else { "${before}null_aware(value_keys=$keys)" } }
+
+priv fn sql_pairs(on: [(PhysExpr, PhysExpr)]) -> str {
+    let parts: Vec<str> = ["(${p.0.sql()} = ${p.1.sql()})" for p in on]
+    comma(parts)
+}
+
+priv fn PartitionedTopK.partition_text(t: PartitionedTopK) -> str {
+    let parts: Vec<str> = ["${k.expr}" for k in t.keys[0..t.partition_len]]
+    comma(parts)
+}
+
+/// The operator's name in Rust.
+priv fn op_debug(op: expr.Operator) -> str {
+    match op {
+        .Lt => "Lt"
+        .LtEq => "LtEq"
+        .Gt => "Gt"
+        .GtEq => "GtEq"
+        _ => "$op"
+    }
+}
+
+// ---- sources
+
+/// `, output_ordering=[..]`, or the plural for several.
+priv fn orderings_text(os: [Vec<SortKey>]) -> str {
+    if os.len() == 0 { return "" }
+    let parts: Vec<str> = ["[${listed(o)}]" for o in os]
+    if os.len() == 1 { ", output_ordering=${parts[0]}" } else { ", output_orderings=[${comma(parts)}]" }
+}
+
+priv fn constraints_text(cs: [expr.Constraint]) -> str { if cs.len() == 0 { "" } else { ", constraints=[${listed(cs)}]" } }
+
+priv fn names_text(schema: col.Schema) -> str {
+    if schema.fields.len() == 0 { return "" }
+    let names: Vec<str> = [f.name.clone() for f in schema.fields]
+    ", projection=[${comma(names)}]"
+}
+
+/// The first five, then `...`; or all of them.
+priv fn shortened(move xs: Vec<str>, all: bool) -> str {
+    if xs.len() > 5 && !all {
+        xs.truncate(5)
+        xs.push("...")
+    }
+    comma(xs)
+}
+
+/// `[path, path:0..100]`
+pub fn files_text(files: [FilePart], all: bool) -> str {
+    let parts: Vec<str> = []
+    for f in files {
+        parts.push(match f.range {
+            .Some(r) => "${f.location}:${r.start}..${r.end}"
+            .None => f.location.clone()
+        })
+    }
+    "[${shortened(parts, all)}]"
+}
+
+priv fn groups_text(groups: [Vec<FilePart>], all: bool) -> str {
+    let parts: Vec<str> = [files_text(g, all) for g in groups]
+    "{${groups.len()} ${if groups.len() == 1 { "group" } else { "groups" }}: [${shortened(parts, all)}]}"
+}
+
+priv fn memory_line(sizes: [u64], fetch: Option<u64>, orderings: [Vec<SortKey>], constraints: [expr.Constraint], how: ShowPlan) -> str {
+    let s = "DataSourceExec: partitions=${sizes.len()}"
+    if how.sizes { s.push(", partition_sizes=[${listed(sizes)}]") }
+    s.push(fetch_text(fetch))
+    if orderings.len() > 0 { s.push(", output_ordering=${listed(orderings[0])}") }
+    s.push(constraints_text(constraints))
+    s
+}
+
+fn ScanSource.line(x: ScanSource, p: PhysicalPlan, how: ShowPlan) -> str {
+    match x {
+        .Memory(m) => {
+            let sizes: Vec<u64> = [q.len() for q in m.partitions]
+            memory_line(sizes, m.fetch, m.orderings, m.constraints, how)
+        }
+        .Values { .. } => memory_line([1], .None, [], [], how)
+        .Streaming(t) => {
+            let s = "StreamingTableExec: partition_sizes=${t.partitions}${names_text(p.schema)}"
+            if t.infinite { s.push(", infinite_source=true") }
+            s.push(fetch_text(t.fetch))
+            if t.partitioning is .Some(q) { if !(q is .Unknown(_)) { s.push(", output_partitioning=$q") } }
+            s.push(orderings_text(t.orderings))
+            s
+        }
+        .Function { .. } => "LazyMemoryExec: partitions=1, batch_generators=[${x.generator()}]"
+        .Files(f) => {
+            let s = "DataSourceExec: file_groups=${groups_text(f.groups, how.verbose)}"
+            if f.projection.len() > 0 {
+                let parts: Vec<str> = []
+                for e in f.projection {
+                    parts.push(if e.expr.kind is .Column { name, .. } && name == e.name { name.clone() } else { "${e.expr} as ${e.name}" })
+                }
+                s.push(", projection=[${comma(parts)}]")
+            }
+            if f.limit is .Some(n) { s.push(", limit=$n") }
+            s.push(orderings_text(f.orderings))
+            if f.output_partitioning is .Some(q) { s.push(", output_partitioning=$q") }
+            s.push(constraints_text(f.constraints))
+            s.push(", file_type=${f.format.name()}")
+            s.push(f.extra())
+            s
+        }
+    }
+}
+
+fn ScanSource.generator(x: ScanSource) -> str {
+    let .Function { func: f, args, batch_size, .. } = x else { return "" }
+    for a in args { if a.is_null() { return "${f.name}: empty" } }
+    let start = if args.len() > 1 { expr.scalar_text(args[0]) } else { "0" }
+    let end = if args.len() == 0 { "" } else if args.len() == 1 { expr.scalar_text(args[0]) } else { expr.scalar_text(args[1]) }
+    "${f.name}: start=$start, end=$end, batch_size=$batch_size"
+}
+
+pub fn FileFormat.name(f: FileFormat) -> str {
+    match f {
+        .Parquet(_) => "parquet"
+        .Csv(_) => "csv"
+        .Json(_) => "json"
+        .Arrow { stream } => if stream { "arrow_stream" } else { "arrow" }
+    }
+}
+
+/// What a format adds to the line.
+priv fn FileScan.extra(f: FileScan) -> str {
+    let s: str = ""
+    match f.format {
+        .Csv(c) => s.push(", has_header=${c.has_header}")
+        .Parquet(_) => {
+            if f.predicate is .Some(e) { s.push(", predicate=$e") }
+            if f.reorder_by is .Some(o) { s.push(", sort_order_for_reorder=[${listed(o)}]") }
+            if f.reverse_row_groups { s.push(", reverse_row_groups=true") }
+            if f.reverse_rows { s.push(", reverse_rows=true") }
+            if f.predicate is .Some(e) {
+                if e.any({ x => x.kind is .DynamicFilter { .. } }) { s.push(", dynamic_rg_pruning=eligible") }
+                s.push(pruning_text(e, f.table_schema))
+            }
+        }
+        _ => {}
+    }
+    s
+}
+
+/// Until pruning predicates are ported.
+fn pruning_text(e: PhysExpr, schema: col.Schema) -> str { "" }
+
+/// Until statistics are estimated.
+fn PhysicalPlan.statistics(p: PhysicalPlan) -> Statistics { Statistics.unknown(p.schema.fields.len()) }
+
+// ---- tree plans
+
+priv fn push_line(mut s: str, key: str, value: str) {
+    s.push(key)
+    s.push("=")
+    s.push(value)
+    s.push("\n")
+}
+
+/// What a tree plan shows in the node's box: lines `key=value` or `key`.
+pub fn PhysicalPlan.details(p: PhysicalPlan) -> str {
+    let s: str = ""
+    match p.node {
+        .Scan(x) => x.details(p, mut s)
+        .Projection { exprs } => {
+            for i in 0..exprs.len() {
+                let e: view NamedExpr = exprs[i]
+                push_line(mut s, if "${e.expr}" == e.name { "expr$i" } else { e.name.clone() }, e.expr.sql())
+            }
+        }
+        .Filter { predicate, fetch, .. } => {
+            if fetch is .Some(n) { push_line(mut s, "fetch", "$n") }
+            push_line(mut s, "predicate", predicate.sql())
+        }
+        .Aggregate(a) => {
+            push_line(mut s, "mode", a.mode.text())
+            if a.group.exprs.len() > 0 || a.group.has_grouping_set { push_line(mut s, "group_by", a.group.text(true)) }
+            let aggs: Vec<str> = [x.text(true) for x in a.aggs]
+            if aggs.len() > 0 { push_line(mut s, "aggr", comma(aggs)) }
+            if a.limit is .Some(n) { push_line(mut s, "limit", "$n") }
+        }
+        .Sort(x) => {
+            s.push("${listed(x.keys)}\n")
+            if x.fetch is .Some(n) { push_line(mut s, "limit", "$n") }
+        }
+        .PartialSort { keys, fetch, .. } => {
+            s.push("${listed(keys)}\n")
+            if fetch is .Some(n) { push_line(mut s, "limit", "$n") }
+        }
+        .SortPreservingMerge { keys, fetch } => {
+            if fetch is .Some(n) { push_line(mut s, "limit", "$n") }
+            let parts: Vec<str> = ["${k.expr.sql()}${k.options.suffix()}" for k in keys]
+            s.push(comma(parts))
+        }
+        .PartitionedTopK(t) => {
+            push_line(mut s, "fn", t.kind.text())
+            push_line(mut s, "fetch", "${t.fetch}")
+            push_line(mut s, "partition", "[${t.partition_text()}]")
+            push_line(mut s, "order", "[${listed(t.keys[t.partition_len..t.keys.len()])}]")
+            if t.rank_field is .Some(f) { push_line(mut s, "emit", "[${f.name}]") }
+        }
+        .CoalescePartitions { fetch } => if fetch is .Some(n) { s.push("limit: $n") }
+        .Repartition { partitioning, preserve_order } => {
+            push_line(mut s, "partitioning_scheme", "$partitioning")
+            push_line(mut s, "partition_count(in->out)", "${p.inputs[0].partitions()} -> ${partitioning.count()}")
+            if preserve_order { push_line(mut s, "preserve_order", "true") }
+        }
+        .GlobalLimit { skip, fetch } => {
+            if fetch is .Some(n) { push_line(mut s, "limit", "$n") }
+            push_line(mut s, "skip", "$skip")
+        }
+        .LocalLimit { fetch } => push_line(mut s, "limit", "$fetch")
+        .HashJoin(j) => {
+            if !(j.join_type is .Inner) { push_line(mut s, "join_type", "${j.join_type}") }
+            push_line(mut s, "on", sql_pairs(j.on))
+            if j.null_equals_null { s.push("NullsEqual: true\n") }
+            if j.null_aware { s.push("${null_aware_text(j.null_aware_value_keys, "")}\n") }
+            if j.filter is .Some(f) { push_line(mut s, "filter", f.expr.sql()) }
+            if j.fetch is .Some(n) { push_line(mut s, "fetch", "$n") }
+        }
+        .NestedLoopJoin { join_type, .. } => if !(join_type is .Inner) { push_line(mut s, "join_type", "$join_type") }
+        .SortMergeJoin(j) => {
+            if !(j.join_type is .Inner) { push_line(mut s, "join_type", "${j.join_type}") }
+            push_line(mut s, "on", sql_pairs(j.on))
+            if j.null_equals_null { s.push("NullsEqual: true\n") }
+            if j.null_aware { s.push("null_aware\n") }
+        }
+        .PiecewiseMergeJoin { left, op, right, join_type, .. } => {
+            push_line(mut s, "operator", op_debug(op))
+            if !(join_type is .Inner) { push_line(mut s, "join_type", "$join_type") }
+            push_line(mut s, "on", "(${left.sql()} $op ${right.sql()})")
+        }
+        .SymmetricHashJoin { on, join_type, partitioned, .. } => {
+            push_line(mut s, "mode", if partitioned { "Partitioned" } else { "SinglePartition" })
+            if !(join_type is .Inner) { push_line(mut s, "join_type", "$join_type") }
+            push_line(mut s, "on", sql_pairs(on))
+        }
+        .AsOfJoin { on, match_left, match_op, match_right, .. } => {
+            push_line(mut s, "on", sql_pairs(on))
+            push_line(mut s, "match", "${match_left.sql()} $match_op ${match_right.sql()}")
+        }
+        .WindowAgg { exprs, .. } => push_line(mut s, "select_list", window_names(exprs))
+        .BoundedWindowAgg { exprs, mode, .. } => {
+            push_line(mut s, "select_list", window_names(exprs))
+            push_line(mut s, "mode", mode.text())
+        }
+        .WorkTable { name } => push_line(mut s, "name", name)
+        .MaterializedCte { name, .. } => push_line(mut s, "name", name)
+        .MaterializedCteScan { name, projection, .. } => {
+            push_line(mut s, "name", name)
+            if projection.is_some() {
+                let names: Vec<str> = [f.name.clone() for f in p.schema.fields]
+                push_line(mut s, "projection", "[${comma(names)}]")
+            }
+        }
+        .AsyncFunc { exprs } => {
+            s.push("format=async_expr\n")
+            push_line(mut s, "async_expr", async_text(exprs))
+        }
+        .Buffer { capacity } => push_line(mut s, "target_batch_size", "$capacity")
+        .Cooperative | .MemDelete { .. } | .MemUpdate { .. } => s.push(p.line(ShowPlan {}))
+        _ => {}
+    }
+    s
+}
+
+priv fn window_names(exprs: [WindowExpr]) -> str {
+    let names: Vec<str> = [w.name.clone() for w in exprs]
+    comma(names)
+}
+
+fn ScanSource.details(x: ScanSource, p: PhysicalPlan, mut s: str) {
+    match x {
+        .Memory(m) => {
+            let rows: u64 = 0
+            let bytes: u64 = 0
+            for q in m.partitions { for b in q {
+                rows += b.size.rows
+                bytes += b.size.bytes
+            } }
+            s.push("format=memory\nrows=$rows\nbytes=$bytes\n")
+        }
+        .Values { rows } => s.push("format=memory\nrows=${rows.len()}\nbytes=${values_bytes(rows.len(), p.schema)}\n")
+        .Streaming(t) => {
+            if t.infinite { s.push("infinite=true\n") }
+            s.push(if t.fetch is .Some(n) { "limit=$n" } else { "limit=None" })
+        }
+        .Function { .. } => push_line(mut s, "batch_generators", x.generator())
+        .Files(f) => {
+            push_line(mut s, "format", f.format.name())
+            if f.format is .Parquet(_) { if f.predicate is .Some(e) { push_line(mut s, "predicate", e.sql()) } }
+            let n: u64 = 0
+            for g in f.groups { n += g.len() }
+            push_line(mut s, "files", "$n")
+        }
+    }
+}
+
+/// About how many bytes the rows of a `VALUES` take in Arrow.
+fn values_bytes(rows: u64, schema: col.Schema) -> u64 { 0 }

@@ -1,0 +1,262 @@
+/// Expressions as text: `"$e"` for plans (`a@0 + 1`) and `e.sql()` for tree plans (`a + 1`).
+namespace phys
+
+impl std.Show for PhysExpr {
+    fn show(e: Self, mut s: str) { e.push_text(false, mut s) }
+}
+
+impl std.Show for SortKey {
+    fn show(k: Self, mut s: str) {
+        k.expr.push_text(false, mut s)
+        s.push(k.options.suffix())
+    }
+}
+
+/// The expression with column names and no positions.
+pub fn PhysExpr.sql(e: PhysExpr) -> str {
+    let s: str = ""
+    e.push_text(true, mut s)
+    s
+}
+
+fn SortOptions.suffix(o: SortOptions) -> str {
+    if o.descending {
+        if o.nulls_first { " DESC" } else { " DESC NULLS LAST" }
+    } else if o.nulls_first { " ASC" } else { " ASC NULLS LAST" }
+}
+
+/// Values with `", "` in between.
+pub fn listed<T: std.Show>(xs: [T]) -> str {
+    let s: str = ""
+    for i in 0..xs.len() {
+        if i > 0 { s.push(", ") }
+        s.push("${xs[i]}")
+    }
+    s
+}
+
+priv fn push_list(es: [PhysExpr], sql: bool, mut s: str) {
+    for i in 0..es.len() {
+        if i > 0 { s.push(", ") }
+        es[i].push_text(sql, mut s)
+    }
+}
+
+/// An operand, in parentheses if it is an operation that binds less.
+priv fn push_operand(e: PhysExpr, parent: u8, sql: bool, mut s: str) {
+    if e.kind is .Binary { op, .. } {
+        let p = op.precedence()
+        if p == 0 || p < parent {
+            s.push("(")
+            e.push_text(sql, mut s)
+            s.push(")")
+            return
+        }
+    }
+    e.push_text(sql, mut s)
+}
+
+priv fn PhysExpr.push_text(e: PhysExpr, sql: bool, mut s: str) {
+    match e.kind {
+        .Column { name, index } => {
+            s.push(name)
+            if !sql { s.push("@$index") }
+        }
+        .UnknownColumn(name) => s.push(name)
+        .Literal(l) => s.push(expr.scalar_text(l.value))
+        .Binary { op, .. } => {
+            let p = op.precedence()
+            push_operand(e.args[0], p, sql, mut s)
+            s.push(" $op ")
+            push_operand(e.args[1], p, sql, mut s)
+        }
+        .Like { negated, case_insensitive } => {
+            e.args[0].push_text(sql, mut s)
+            s.push(if negated { " NOT" } else { "" })
+            s.push(if case_insensitive { " ILIKE " } else { " LIKE " })
+            e.args[1].push_text(sql, mut s)
+        }
+        .Not => {
+            s.push("NOT ")
+            e.args[0].push_text(sql, mut s)
+        }
+        .IsNull => {
+            e.args[0].push_text(sql, mut s)
+            s.push(" IS NULL")
+        }
+        .IsNotNull => {
+            e.args[0].push_text(sql, mut s)
+            s.push(" IS NOT NULL")
+        }
+        .Negative => {
+            s.push("(- ")
+            e.args[0].push_text(sql, mut s)
+            s.push(")")
+        }
+        .Case { has_base, has_else } => {
+            s.push("CASE ")
+            let i: u64 = 0
+            if has_base {
+                e.args[0].push_text(sql, mut s)
+                s.push(" ")
+                i = 1
+            }
+            let end = e.args.len() - (if has_else { 1u64 } else { 0 })
+            while i + 1 < end {
+                s.push("WHEN ")
+                e.args[i].push_text(sql, mut s)
+                s.push(" THEN ")
+                e.args[i + 1].push_text(sql, mut s)
+                s.push(" ")
+                i += 2
+            }
+            if has_else {
+                s.push("ELSE ")
+                e.args[end].push_text(sql, mut s)
+                s.push(" ")
+            }
+            s.push("END")
+        }
+        .Cast | .TryCast => {
+            s.push(if e.kind is .Cast { "CAST(" } else { "TRY_CAST(" })
+            e.args[0].push_text(sql, mut s)
+            s.push(" AS ${e.data_type})")
+        }
+        .InList { negated } => {
+            e.args[0].push_text(sql, mut s)
+            s.push(if negated { " NOT IN " } else { " IN " })
+            let items = e.args[1..e.args.len()]
+            s.push(if sql { "(" } else if constant_items(e) { "(SET) ([" } else { "([" })
+            push_list(items, sql, mut s)
+            s.push(if sql { ")" } else { "])" })
+        }
+        .ScalarFn { func: f, .. } => {
+            s.push(f.name)
+            s.push("(")
+            push_list(e.args, sql, mut s)
+            s.push(")")
+        }
+        .HigherOrderFn { func: f, .. } => {
+            s.push(f.name)
+            s.push("(")
+            push_list(e.args, sql, mut s)
+            s.push(")")
+        }
+        .Lambda { params } => {
+            s.push("(${std.text.join(params, ", ")}) -> ")
+            e.args[0].push_text(false, mut s)
+        }
+        .LambdaVar { name, index } => s.push("$name@$index")
+        .ScalarSubquery { .. } => s.push(if sql { "(scalar subquery)" } else { "scalar_subquery(<pending>)" })
+        .DynamicFilter { .. } => s.push("DynamicFilter [ empty ]")
+        .HashPartition { n } => {
+            s.push("hash_partition(")
+            push_list(e.args, sql, mut s)
+            s.push(", $n)")
+        }
+    }
+}
+
+/// Whether the items of an `IN` list are constant, so that a set can be made of them.
+pub fn constant_items(e: PhysExpr) -> bool {
+    for x in e.args[1..e.args.len()] {
+        if x.any({ y => y.is_volatile_node() || (y.args.len() == 0 && !(y.kind is .Literal(_))) }) { return false }
+    }
+    true
+}
+
+impl std.Show for Partitioning {
+    fn show(p: Self, mut s: str) {
+        match p {
+            .RoundRobin(n) => s.push("RoundRobinBatch($n)")
+            .Hash { exprs, n } => s.push("Hash([${listed(exprs)}], $n)")
+            .Unknown(n) => s.push("UnknownPartitioning($n)")
+            .Range { order, splits, samples } => {
+                s.push("Range([${listed(order)}], [")
+                for i in 0..splits.len() {
+                    if i > 0 { s.push(", ") }
+                    let vs: Vec<str> = [expr.scalar_text(l.value) for l in splits[i]]
+                    s.push("(${std.text.join(vs, ", ")})")
+                }
+                s.push("], ${splits.len() + 1}")
+                if samples.len() != splits.len() { s.push(", max ${samples.len() + 1}") }
+                s.push(")")
+            }
+        }
+    }
+}
+
+impl std.Show for EqProperties {
+    fn show(p: Self, mut s: str) {
+        let facts: Vec<str> = []
+        if p.orders.len() > 0 {
+            let os: Vec<str> = ["[${explicit_order(o)}]" for o in p.orders]
+            facts.push("order: ${std.text.join(os, " | ")}")
+        }
+        if p.groupings.len() > 0 {
+            let gs: Vec<str> = ["[${listed(g)}]" for g in p.groupings]
+            facts.push("group: [${std.text.join(gs, ", ")}]")
+        }
+        let equal: Vec<str> = []
+        for c in p.group.classes {
+            let members: Vec<PhysExpr> = [e.clone() for e in c.exprs if !(e.kind is .Literal(_))]
+            if members.len() > 1 { equal.push("{${listed(members)}}") }
+        }
+        if equal.len() > 0 { facts.push("equal: ${std.text.join(equal, ", ")}") }
+        let constants: Vec<str> = []
+        for c in p.constants() {
+            if c.0.kind is .Literal(_) { continue }
+            constants.push(match c.1 {
+                .Uniform(v) => match v {
+                    .Some(x) => "${c.0} = ${expr.scalar_text(x)}"
+                    .None => "${c.0}"
+                }
+                .PerPartition => "${c.0} (one value per partition)"
+            })
+        }
+        if constants.len() > 0 { facts.push("constant: ${std.text.join(constants, ", ")}") }
+        s.push(if facts.len() == 0 { "none" } else { std.text.join(facts, "; ") })
+    }
+}
+
+priv fn explicit_order(keys: [SortKey]) -> str {
+    let parts: Vec<str> = []
+    for k in keys {
+        let o = k.options
+        parts.push("${k.expr} ${if o.descending { "DESC" } else { "ASC" }} ${if o.nulls_first { "NULLS FIRST" } else { "NULLS LAST" }}")
+    }
+    std.text.join(parts, ", ")
+}
+
+impl<T: std.Show> std.Show for Precision<T> {
+    fn show(p: Self, mut s: str) {
+        match p {
+            .Exact(v) => s.push("Exact($v)")
+            .Inexact(v) => s.push("Inexact($v)")
+            .Absent => s.push("Absent")
+        }
+    }
+}
+
+impl std.Show for ScalarBox {
+    fn show(b: Self, mut s: str) { s.push(expr.scalar_debug(b.value)) }
+}
+
+impl std.Show for Statistics {
+    fn show(x: Self, mut s: str) {
+        s.push("Rows=${x.num_rows}, Bytes=${x.total_byte_size}, [")
+        for i in 0..x.columns.len() {
+            let c: view ColumnStatistics = x.columns[i]
+            if i > 0 { s.push(",") }
+            s.push("(Col[$i]:")
+            if !(c.min_value is .Absent) { s.push(" Min=${c.min_value}") }
+            if !(c.max_value is .Absent) { s.push(" Max=${c.max_value}") }
+            if !(c.sum_value is .Absent) { s.push(" Sum=${c.sum_value}") }
+            if !(c.null_count is .Absent) { s.push(" Null=${c.null_count}") }
+            if !(c.distinct_count is .Absent) { s.push(" Distinct=${c.distinct_count}") }
+            if !(c.byte_size is .Absent) { s.push(" ScanBytes=${c.byte_size}") }
+            s.push(")")
+        }
+        s.push("]")
+    }
+}
