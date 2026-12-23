@@ -84,7 +84,7 @@ priv fn compare_columns(op: CmpOp, a: Column, b: Column) -> Column fails { Error
         (.F64(x), .F64(y)) => cmp_slices(basic, f64_keys(x), f64_keys(y))
         (.I128(x), .I128(y)) => cmp_slices(basic, x, y)
         (.Bytes(x), .Bytes(y)) => match basic {
-            .Eq => pack(a.len) { i => std.slice.eq(x.row(i), y.row(i)) }
+            .Eq => pack(a.len) { i => eq_ranges(x.bytes, x.offsets, y.bytes, y.offsets, i) }
             .Lt => pack(a.len) { i => std.slice.cmp(x.row(i), y.row(i)) is .Less }
             .Le => pack(a.len) { i => !(std.slice.cmp(x.row(i), y.row(i)) is .Greater) }
         }
@@ -213,10 +213,29 @@ priv fn cmp_const<T: std.Ord + std.Eq + std.Copy + std.Storable>(op: Basic, a: [
 priv fn cmp_bytes_const(op: Basic, a: BytesData, k: [u8]) -> Bits {
     let n: u64 = a.offsets.len() - 1
     match op {
-        .Eq => pack(n) { i => a.offsets[i + 1] - a.offsets[i] == k.len() && std.slice.eq(a.row(i), k) }
+        .Eq => if k.len() <= 16 {
+            let want: Short = load_short(k, 0, k.len())
+            pack(n) { i => is_short(a.bytes, a.offsets, i, want, k.len()) }
+        } else {
+            pack(n) { i => a.offsets[i + 1] - a.offsets[i] == k.len() && std.slice.eq(a.row(i), k) }
+        }
         .Lt => pack(n) { i => std.slice.cmp(a.row(i), k) is .Less }
         .Le => pack(n) { i => !(std.slice.cmp(a.row(i), k) is .Greater) }
     }
+}
+
+@inline(always)
+priv fn is_short(bytes: [u8], offsets: [u64], i: u64, want: Short, n: u64) -> bool {
+    let from: u64 = offsets[i]
+    if offsets[i + 1] - from != n { return false }
+    let got: Short = load_short(bytes, from, n)
+    ((got.lo ^ want.lo) | (got.hi ^ want.hi)) == 0
+}
+
+@inline(always)
+priv fn eq_ranges(x: [u8], ox: [u64], y: [u8], oy: [u64], i: u64) -> bool {
+    let n: u64 = ox[i + 1] - ox[i]
+    oy[i + 1] - oy[i] == n && same_bytes(x, ox[i], y, oy[i], n)
 }
 
 priv fn f64_keys(xs: [f64]) -> Vec<i64> {
@@ -237,27 +256,52 @@ priv fn f32_keys(xs: [f32]) -> Vec<i32> {
 /// the check after a hash table lookup, a column at a time.
 pub fn Column.eq_pairs(a: Column, ra: [u32], b: Column, rb: [u32], mut same: [bool]) {
     assert ra.len() == same.len() && rb.len() == same.len()
-    let plain: bool = a.nulls.is_none() && b.nulls.is_none()
-    if plain {
-        match (a.data, b.data) {
-            (.I32(x), .I32(y)) => return eq_gathered(x, ra, y, rb, mut same)
-            (.I64(x), .I64(y)) => return eq_gathered(x, ra, y, rb, mut same)
-            (.U64(x), .U64(y)) => return eq_gathered(x, ra, y, rb, mut same)
-            (.I128(x), .I128(y)) => return eq_gathered(x, ra, y, rb, mut same)
-            _ => {}
-        }
-    }
     match (a.data, b.data) {
-        (.Bytes(x), .Bytes(y)) => for k in 0..same.len() {
-            if !same[k] { continue }
-            let (i, j) = (ra[k].to_u64(), rb[k].to_u64())
-            let (va, vb) = (a.is_valid(i), b.is_valid(j))
-            same[k] = va == vb && (!va || std.slice.eq(x.row(i), y.row(j)))
-        }
+        (.I8(x), .I8(y)) => eq_gathered(x, a.nulls, ra, y, b.nulls, rb, mut same)
+        (.I16(x), .I16(y)) => eq_gathered(x, a.nulls, ra, y, b.nulls, rb, mut same)
+        (.I32(x), .I32(y)) => eq_gathered(x, a.nulls, ra, y, b.nulls, rb, mut same)
+        (.I64(x), .I64(y)) => eq_gathered(x, a.nulls, ra, y, b.nulls, rb, mut same)
+        (.U8(x), .U8(y)) => eq_gathered(x, a.nulls, ra, y, b.nulls, rb, mut same)
+        (.U16(x), .U16(y)) => eq_gathered(x, a.nulls, ra, y, b.nulls, rb, mut same)
+        (.U32(x), .U32(y)) => eq_gathered(x, a.nulls, ra, y, b.nulls, rb, mut same)
+        (.U64(x), .U64(y)) => eq_gathered(x, a.nulls, ra, y, b.nulls, rb, mut same)
+        (.I128(x), .I128(y)) => eq_gathered(x, a.nulls, ra, y, b.nulls, rb, mut same)
+        (.Bytes(x), .Bytes(y)) => eq_gathered_bytes(x, a.nulls, ra, y, b.nulls, rb, mut same)
         _ => for k in 0..same.len() { if same[k] { same[k] = a.eq_rows(ra[k].to_u64(), b, rb[k].to_u64()) } }
     }
 }
 
-priv fn eq_gathered<T: std.Eq + std.Copy + std.Storable>(x: [T], ra: [u32], y: [T], rb: [u32], mut same: [bool]) {
-    for k in 0..same.len() { if x[ra[k].to_u64()] != y[rb[k].to_u64()] { same[k] = false } }
+priv fn eq_gathered<T: std.Eq + std.Copy + std.Storable>(x: [T], nx: Option<Bits>, ra: [u32], y: [T], ny: Option<Bits>, rb: [u32], mut same: [bool]) {
+    let n: u64 = same.len()
+    if nx.is_none() && ny.is_none() {
+        for k in 0..n { if x[ra[k].to_u64()] != y[rb[k].to_u64()] { same[k] = false } }
+        return
+    }
+    for k in 0..n {
+        let (i, j) = (ra[k].to_u64(), rb[k].to_u64())
+        if !same_with_nulls(x[i] == y[j], valid_at(nx, i), valid_at(ny, j)) { same[k] = false }
+    }
 }
+
+priv fn eq_gathered_bytes(x: BytesData, nx: Option<Bits>, ra: [u32], y: BytesData, ny: Option<Bits>, rb: [u32], mut same: [bool]) {
+    let (bx, by): ([u8], [u8]) = (x.bytes[..], y.bytes[..])
+    for k in 0..same.len() {
+        let (i, j) = (ra[k].to_u64(), rb[k].to_u64())
+        let (from, at) = (x.offsets[i], y.offsets[j])
+        let n: u64 = x.offsets[i + 1] - from
+        let eq: bool = y.offsets[j + 1] - at == n && same_bytes(bx, from, by, at, n)
+        if !same_with_nulls(eq, valid_at(nx, i), valid_at(ny, j)) { same[k] = false }
+    }
+}
+
+@inline(always)
+priv fn valid_at(nulls: Option<Bits>, i: u64) -> bool {
+    match nulls {
+        .None => true
+        .Some(b) => b.get(i)
+    }
+}
+
+/// Two nulls are the same; a null and a value are not.
+@inline(always)
+priv fn same_with_nulls(eq: bool, a: bool, b: bool) -> bool { a == b && (eq || !a) }

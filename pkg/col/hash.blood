@@ -29,33 +29,51 @@ pub fn hash_columns(columns: [view Column], mut hashes: [u64]) {
 /// Mix every row of a column into the hash that `hashes` holds for it. Traps when the lengths differ.
 pub fn Column.hash_into(c: Column, mut hashes: [u64]) {
     assert hashes.len() == c.len
-    if c.nulls.is_none() {
-        match c.data {
-            .I32(v) => return hash_each(v, mut hashes) { x => x.to_i64().to_u64() }
-            .I64(v) => return hash_each(v, mut hashes) { x => x.to_u64() }
-            .U64(v) => return hash_each(v, mut hashes) { x => x }
-            .F64(v) => return hash_each(v, mut hashes) { x => f64_key(x).to_u64() }
-            .I128(v) => return hash_each(v, mut hashes) { x => digest_i128(x) }
-            .Bytes(b) => return hash_bytes(b, mut hashes)
-            _ => {}
+    match c.data {
+        .I32(v) => hash_each(v, c.nulls, mut hashes) { x => x.to_i64().to_u64() }
+        .I64(v) => hash_each(v, c.nulls, mut hashes) { x => x.to_u64() }
+        .U64(v) => hash_each(v, c.nulls, mut hashes) { x => x }
+        .F64(v) => hash_each(v, c.nulls, mut hashes) { x => f64_key(x).to_u64() }
+        .I128(v) => hash_each(v, c.nulls, mut hashes) { x => digest_i128(x) }
+        .Bytes(b) => hash_bytes(b, c.nulls, mut hashes)
+        _ => {
+            let all: Vec<u64> = c.digests()
+            for i in 0..hashes.len() { hashes[i] = hash_mix(hashes[i], all[i]) }
         }
     }
-    let all: Vec<u64> = c.digests()
-    let xs: [u64] = all[0..hashes.len()]
-    for i in 0..hashes.len() { hashes[i] = hash_mix(hashes[i], xs[i]) }
 }
 
 @inline(always)
-priv fn hash_each<T: std.Copy + std.Storable>(v: [T], mut hashes: [u64], digest: T -> u64) {
+priv fn hash_each<T: std.Copy + std.Storable>(v: [T], nulls: Option<Bits>, mut hashes: [u64], digest: T -> u64) {
     let n: u64 = hashes.len()
     let xs: [T] = v[0..n]
-    for i in 0..n { hashes[i] = hash_mix(hashes[i], digest(xs[i])) }
+    // Without nulls, one word of ones serves every row.
+    let ones: [u64; 1] = [std.u64.MAX]
+    let (words, keep): ([u64], u64) = match nulls {
+        .None => (ones[..], 0)
+        .Some(b) => (b.words[..], std.u64.MAX)
+    }
+    for i in 0..n { hashes[i] = hash_mix(hashes[i], or_null(digest(xs[i]), words[(i >> 6) & keep] >> (i & 63))) }
 }
 
-priv fn hash_bytes(b: BytesData, mut hashes: [u64]) {
+/// `d`, or `HASH_NULL` when the lowest bit of `valid` is 0.
+@inline(always)
+@overflow(wrap)
+priv fn or_null(d: u64, valid: u64) -> u64 {
+    let mask: u64 = 0 - (valid & 1)
+    (d & mask) | (HASH_NULL & ~mask)
+}
+
+priv fn hash_bytes(b: BytesData, nulls: Option<Bits>, mut hashes: [u64]) {
     let bytes: [u8] = b.bytes
     let offsets: [u64] = b.offsets
-    for i in 0..hashes.len() { hashes[i] = hash_mix(hashes[i], digest_range(bytes, offsets[i], offsets[i + 1])) }
+    match nulls {
+        .None => for i in 0..hashes.len() { hashes[i] = hash_mix(hashes[i], digest_range(bytes, offsets[i], offsets[i + 1])) }
+        .Some(v) => for i in 0..hashes.len() {
+            let d: u64 = digest_range(bytes, offsets[i], offsets[i + 1])
+            hashes[i] = hash_mix(hashes[i], or_null(d, v.words[i >> 6] >> (i & 63)))
+        }
+    }
 }
 
 @inline
@@ -73,24 +91,14 @@ priv fn digest_i256(x: I256) -> u64 {
 @inline
 pub fn digest_bytes(b: [u8]) -> u64 { digest_range(b, 0, b.len()) }
 
-/// Up to 16 bytes are read as two words that may overlap. Longer text goes to wyhash.
+/// Longer text goes to wyhash.
 @inline(always)
 @overflow(wrap)
 priv fn digest_range(b: [u8], from: u64, to: u64) -> u64 {
     let n: u64 = to - from
-    let lo: u64 = 0
-    let hi: u64 = 0
-    if n >= 8 {
-        if n > 16 { return std.hash.wyhash(b[from..to], HASH_K2) }
-        lo = std.bytes.load_u64_le(b, from)
-        hi = std.bytes.load_u64_le(b, to - 8)
-    } else if n >= 4 {
-        lo = std.bytes.load_u32_le(b, from).to_u64()
-        hi = std.bytes.load_u32_le(b, to - 4).to_u64()
-    } else if n > 0 {
-        lo = (b[from].to_u64() << 16) | (b[from + (n >> 1)].to_u64() << 8) | b[to - 1].to_u64()
-    }
-    let w: std.u64.Wide = (lo ^ HASH_K2).mul_wide(hi ^ HASH_K)
+    if n > 16 { return std.hash.wyhash(b[from..to], HASH_K2) }
+    let s: Short = load_short(b, from, n)
+    let w: std.u64.Wide = (s.lo ^ HASH_K2).mul_wide(s.hi ^ HASH_K)
     w.lo ^ w.hi ^ n
 }
 

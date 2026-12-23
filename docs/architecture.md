@@ -18,7 +18,7 @@ lowering where parallelism and ordering change; they need not become operators o
 
 | Package | Namespace | Holds | Depends on |
 |---|---|---|---|
-| `col` | `col` | `DataType`, `Field`, `Schema`, `Column`, `Batch`, `Scalar`, bitmaps, `I128`/`I256`, builders, value formatting, basic kernels (take, filter, concat, slice, hash, compare) | std |
+| `col` | `col` | `DataType`, `Field`, `Schema`, `Column`, `Batch`, `Scalar`, bitmaps, `I128`/`I256`, builders, value formatting, basic kernels (take, filter, concat, slice, hash, compare) | `cal` |
 | `cal` | `cal` | calendar dates, time zones (table embedded), reading and writing of dates, times, timestamps and intervals as arrow-rs and chrono do it | std |
 | `sqlparse` | `sqlparse` | lexer, AST, parser, dialects, AST to SQL text | std |
 | `expr` | `expr` | logical `Expr`, `LogicalPlan`, `SqlError`, function signatures, coercion rules, display | `col`, `sqlparse` |
