@@ -1,0 +1,260 @@
+/// The tables of `information_schema`. They are made when a query reads them.
+namespace engine
+
+/// The tables of `information_schema`, in the order in which they are listed.
+@derive(Copy, Eq)
+pub enum InfoTable { Tables, Views, Columns, DfSettings, Schemata, Routines, Parameters }
+
+const INFO_TABLES: [(str, InfoTable); 7] = [
+    ("tables", .Tables)
+    ("views", .Views)
+    ("columns", .Columns)
+    ("df_settings", .DfSettings)
+    ("schemata", .Schemata)
+    ("routines", .Routines)
+    ("parameters", .Parameters)
+]
+
+/// The table with this name, in any case.
+pub fn InfoTable.named(name: str) -> Option<InfoTable> {
+    let lower = std.text.ascii_lower_str(name)
+    for t in INFO_TABLES { if t.0 == lower { return .Some(t.1) } }
+    .None
+}
+
+/// The columns.
+pub fn InfoTable.schema(t: InfoTable) -> col.Schema {
+    match t {
+        .Tables => tables_schema()
+        .Views => col.Schema.new([
+            text_field("table_catalog", false)
+            text_field("table_schema", false)
+            text_field("table_name", false)
+            text_field("definition", true)
+        ])
+        .Columns => col.Schema.new([
+            text_field("table_catalog", false)
+            text_field("table_schema", false)
+            text_field("table_name", false)
+            text_field("column_name", false)
+            col.Field.new("ordinal_position", .UInt64, false)
+            text_field("column_default", true)
+            text_field("is_nullable", false)
+            text_field("data_type", false)
+            col.Field.new("character_maximum_length", .UInt64, true)
+            col.Field.new("character_octet_length", .UInt64, true)
+            col.Field.new("numeric_precision", .UInt64, true)
+            col.Field.new("numeric_precision_radix", .UInt64, true)
+            col.Field.new("numeric_scale", .UInt64, true)
+            col.Field.new("datetime_precision", .UInt64, true)
+            text_field("interval_type", true)
+        ])
+        .DfSettings => settings_schema(true)
+        .Schemata => col.Schema.new([
+            text_field("catalog_name", false)
+            text_field("schema_name", false)
+            text_field("schema_owner", true)
+            text_field("default_character_set_catalog", true)
+            text_field("default_character_set_schema", true)
+            text_field("default_character_set_name", true)
+            text_field("sql_path", true)
+        ])
+        .Routines => col.Schema.new([
+            text_field("specific_catalog", false)
+            text_field("specific_schema", false)
+            text_field("specific_name", false)
+            text_field("routine_catalog", false)
+            text_field("routine_schema", false)
+            text_field("routine_name", false)
+            text_field("routine_type", false)
+            col.Field.new("is_deterministic", .Boolean, true)
+            text_field("data_type", true)
+            text_field("function_type", true)
+            text_field("description", true)
+            text_field("syntax_example", true)
+        ])
+        .Parameters => col.Schema.new([
+            text_field("specific_catalog", false)
+            text_field("specific_schema", false)
+            text_field("specific_name", false)
+            col.Field.new("ordinal_position", .UInt64, false)
+            text_field("parameter_mode", false)
+            text_field("parameter_name", true)
+            text_field("data_type", false)
+            text_field("parameter_default", true)
+            col.Field.new("is_variadic", .Boolean, false)
+            col.Field.new("rid", .UInt8, false)
+        ])
+    }
+}
+
+/// The columns of `information_schema.tables` and `SHOW TABLES`.
+pub fn tables_schema() -> col.Schema {
+    col.Schema.new([
+        text_field("table_catalog", false)
+        text_field("table_schema", false)
+        text_field("table_name", false)
+        text_field("table_type", false)
+    ])
+}
+
+/// The columns of `information_schema.df_settings` and `SHOW`; the description only if `verbose`.
+pub fn settings_schema(verbose: bool) -> col.Schema {
+    let fields: Vec<col.Field> = [text_field("name", false), text_field("value", true)]
+    if verbose { fields.push(text_field("description", true)) }
+    col.Schema.new(move fields)
+}
+
+/// What the tables are made from.
+pub struct InfoSource {
+    pub catalog: view Catalog
+    pub config: view Config
+    pub registry: view expr.Registry
+    /// List only this catalog.
+    pub only: Option<str> = .None
+}
+
+/// The rows of one table.
+pub fn InfoSource.make(s: InfoSource, t: InfoTable) -> exec.MemTable fails { expr.SqlError } {
+    if s.only is .Some(c) && !(t is .DfSettings | .Routines | .Parameters) && s.catalog.find_catalog(c).is_none() {
+        fail expr.SqlError.Plan("catalog '$c' not found")
+    }
+    match t {
+        .Tables => s.tables()?
+        .Views => s.views()?
+        .Columns => s.columns()?
+        .DfSettings => settings_rows(s.config, .None, true)?
+        .Schemata => s.schemata()?
+        .Routines => routines(s)?
+        .Parameters => parameters(s)?
+    }
+}
+
+priv fn InfoSource.lists(s: InfoSource, catalog: str) -> bool {
+    let .Some(c) = s.only else { return true }
+    c == catalog
+}
+
+/// The rows of `information_schema.tables`, which are also those of `SHOW TABLES`.
+pub fn InfoSource.tables(s: InfoSource) -> exec.MemTable fails { expr.SqlError } {
+    let b = RowBuilder.new(tables_schema())
+    for c in s.catalog.catalogs {
+        if !s.lists(c.name) { continue }
+        for schema in c.schemas {
+            for t in s.catalog.tables {
+                if t.catalog != c.name || t.schema != schema { continue }
+                b.text(c.name)?
+                b.text(schema)?
+                b.text(t.name)?
+                b.text(match t.source.kind { .Base => "BASE TABLE", .View => "VIEW", .Temporary => "LOCAL TEMPORARY" })?
+            }
+        }
+        if !s.config.flag("catalog.information_schema") { continue }
+        for t in INFO_TABLES {
+            b.text(c.name)?
+            b.text(INFORMATION_SCHEMA)?
+            b.text(t.0)?
+            b.text("VIEW")?
+        }
+    }
+    b.finish()
+}
+
+priv fn InfoSource.views(s: InfoSource) -> exec.MemTable fails { expr.SqlError } {
+    let b = RowBuilder.new(InfoTable.Views.schema())
+    for t in s.catalog.tables {
+        if !s.lists(t.catalog) { continue }
+        b.text(t.catalog)?
+        b.text(t.schema)?
+        b.text(t.name)?
+        b.maybe(t.source.definition)?
+    }
+    b.finish()
+}
+
+priv fn InfoSource.schemata(s: InfoSource) -> exec.MemTable fails { expr.SqlError } {
+    let b = RowBuilder.new(InfoTable.Schemata.schema())
+    for c in s.catalog.catalogs {
+        if !s.lists(c.name) { continue }
+        for schema in c.schemas {
+            b.text(c.name)?
+            b.text(schema)?
+            for _ in 0..5 { b.null() }
+        }
+    }
+    b.finish()
+}
+
+priv fn InfoSource.columns(s: InfoSource) -> exec.MemTable fails { expr.SqlError } {
+    let b = RowBuilder.new(InfoTable.Columns.schema())
+    for t in s.catalog.tables {
+        if !s.lists(t.catalog) { continue }
+        for i in 0..t.source.schema.fields.len() {
+            let f: view col.Field = t.source.schema.fields[i]
+            b.text(t.catalog)?
+            b.text(t.schema)?
+            b.text(t.name)?
+            b.text(f.name)?
+            b.uint(.Some(i))?
+            b.null()
+            b.text(if f.nullable { "YES" } else { "NO" })?
+            b.text(type_display(f))?
+            b.null()
+            let octets: Option<u64> = match f.data_type {
+                .Utf8 | .Binary => .Some(2147483647)
+                .LargeUtf8 | .LargeBinary => .Some(9223372036854775807)
+                _ => .None
+            }
+            b.uint(octets)?
+            let (precision, radix, scale) = numeric_shape(f.data_type)
+            b.uint(precision)?
+            b.uint(radix)?
+            b.uint(scale)?
+            b.null()
+            b.null()
+        }
+    }
+    b.finish()
+}
+
+/// Precision, radix and scale, as DataFusion reports them: 64 bit integers have none.
+priv fn numeric_shape(t: col.DataType) -> (Option<u64>, Option<u64>, Option<u64>) {
+    match t {
+        .Int8 | .UInt8 => (.Some(8), .Some(2), .None)
+        .Int16 | .UInt16 => (.Some(16), .Some(2), .None)
+        .Int32 | .UInt32 => (.Some(32), .Some(2), .None)
+        .Float16 => (.Some(15), .Some(2), .None)
+        .Float32 | .Float64 => (.Some(24), .Some(2), .None)
+        .Decimal128 { precision, scale } => (.Some(precision.to_u64()), .Some(10), .Some(sign_extended(scale)))
+        _ => (.None, .None, .None)
+    }
+}
+
+/// The bits of a scale as an unsigned number.
+priv fn sign_extended(scale: i8) -> u64 {
+    if scale >= 0 { scale.to_u64() } else { 18446744073709551615 - (-1 - scale.to_i64()).to_u64() }
+}
+
+/// How a column's type is listed: the name of its extension type, or its Arrow type.
+pub fn type_display(f: col.Field) -> str {
+    for m in f.metadata {
+        if m.key != "ARROW:extension:name" { continue }
+        if m.value == "arrow.json" && f.data_type is .Utf8 | .LargeUtf8 | .Utf8View { return "JSON" }
+        if m.value == "arrow.uuid" && f.data_type is .FixedSizeBinary(16) { return "UUID" }
+    }
+    "${f.data_type}"
+}
+
+/// The rows of `SHOW ALL` and `df_settings`, or of the setting called `name`.
+pub fn settings_rows(c: Config, name: Option<str>, verbose: bool) -> exec.MemTable fails { expr.SqlError } {
+    let b = RowBuilder.new(settings_schema(verbose))
+    let entries = c.entries()
+    if name.is_none() { entries.sort_by { x, y => x.key.cmp(y.key) } }
+    for e in entries {
+        if name is .Some(n) && n != e.key { continue }
+        b.text(e.key)?
+        b.maybe(e.value)?
+        if verbose { b.text(e.description)? }
+    }
+    b.finish()
+}

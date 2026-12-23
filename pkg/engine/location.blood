@@ -1,0 +1,191 @@
+/// Where the files of a table are: a file, a directory or a pattern, and the files found there.
+namespace engine
+
+/// DataFusion's `ListingTableUrl`, for local files.
+pub struct Location {
+    /// Absolute, without `.` and `..`. Ends in `/` for a directory.
+    pub path: str
+    pub glob: Option<Glob> = .None
+}
+
+/// A file as found on disk.
+@derive(Eq)
+pub struct FoundFile { pub path: str, pub size: u64 }
+
+/// An `std.sys.IoError` about `path`, as the local object store reports it.
+pub fn io_error(e: std.sys.IoError, path: str) -> expr.SqlError {
+    .ObjectStore("Generic LocalFileSystem error: Unable to access $path: $e")
+}
+
+/// Whether the path names a directory.
+pub fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.stat(path)?.kind) } catch { std.sys.IoError { .. } => .None }
+    kind is .Some(.Dir)
+}
+
+/// Whether anything exists there.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Read a location as written in SQL: a path or `file://` URL, relative to `base`, with or without a pattern.
+pub fn Location.parse(text: str, base: str) -> Location needs { std.sys.Fs } fails { expr.SqlError } {
+    if text.starts_with("file://") {
+        let tail: str = text[7..].clone()
+        let path = percent_decode(tail)
+        return Location { path: normal_path(path, path.ends_with("/")) }
+    }
+    if url_scheme(text) is .Some(scheme) {
+        let rest: str = text[scheme.len() + 3..].clone()
+        let host: str = split_text(rest, '/')[0].clone()
+        fail expr.SqlError.Internal("No suitable object store found for $scheme://$host/. See `RuntimeEnv::register_object_store`")
+    }
+    let split = split_glob(text)
+    let glob: Option<Glob> = .None
+    let plain: str = text.clone()
+    if split is .Some(s) {
+        glob = .Some(Glob.parse(s.1)?)
+        plain = s.0.clone()
+    }
+    let full: str = if plain.starts_with("/") { plain.clone() } else { "$base/$plain" }
+    let dir = if path_exists(full) { is_directory(full) } else { full.ends_with("/") }
+    Location { path: normal_path(full, dir), glob }
+}
+
+/// `s3` for `s3://bucket/x`.
+priv fn url_scheme(text: str) -> Option<str> {
+    let .Some(i) = (try text.find("://")).ok() else { return .None }
+    if i < 2 { return .None }
+    let b: [u8] = text
+    for k in 0..i {
+        let c = b[k]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (k > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))
+        if !ok { return .None }
+    }
+    let head: str = text[0..i].clone()
+    .Some(std.text.ascii_lower_str(head))
+}
+
+priv fn normal_path(path: str, dir: bool) -> str {
+    let p = std.path.normalize(path)
+    if dir && !p.ends_with("/") { p.push("/") }
+    p
+}
+
+/// Whether it is a directory, so that all files below it belong to the table.
+pub fn Location.is_collection(l: Location) -> bool { l.path.ends_with("/") }
+
+/// As error messages show it: `file:///dir/`.
+pub fn Location.url(l: Location) -> str { "file://${percent_encode(l.path)}" }
+
+/// The parts of a file's path below this location; `.None` if it is elsewhere.
+pub fn Location.segments(l: Location, file: str) -> Option<Vec<str>> {
+    if file == l.path { return .Some([]) }
+    if !l.is_collection() || !file.starts_with(l.path) { return .None }
+    let rest: str = file[l.path.len()..].clone()
+    .Some(split_text(rest, '/'))
+}
+
+/// Whether a file below this location belongs to the table. Directories such as `a=1` do not count as
+/// subdirectories and are left out before the pattern is applied.
+pub fn Location.contains(l: Location, file: str, ignore_subdirectories: bool) -> bool {
+    let .Some(all) = l.segments(file) else { return false }
+    let parts: Vec<str> = []
+    for s in all { if !s.contains("=") { parts.push(s.clone()) } }
+    let .Some(g) = l.glob else { return !ignore_subdirectories || parts.len() <= 1 }
+    if ignore_subdirectories { return parts.len() > 0 && g.matches(parts[0]) }
+    g.matches(join_text(parts, "/"))
+}
+
+/// All files of this location whose name ends in `extension`, sorted by path.
+pub fn Location.list(l: Location, extension: str, ignore_subdirectories: bool) -> Vec<FoundFile>
+    needs { std.sys.Fs } fails { expr.SqlError } {
+    let found: Vec<FoundFile> = []
+    if l.is_collection() {
+        if path_exists(l.path) { walk(l.path, mut found)? }
+    } else if path_exists(l.path) {
+        let size = try { std.sys.Fs.stat(l.path)?.len } catch { e => { fail io_error(e, l.path) } }
+        found.push(FoundFile { path: l.path.clone(), size })
+    }
+    let kept: Vec<FoundFile> = []
+    for f in move found {
+        if f.path.ends_with(extension) && l.contains(f.path, ignore_subdirectories) { kept.push(f) }
+    }
+    kept.sort_by { a, b => a.path.cmp(b.path) }
+    kept
+}
+
+/// Add every file below `dir`, which ends in `/`.
+priv fn walk(dir: str, mut found: Vec<FoundFile>) needs { std.sys.Fs } fails { expr.SqlError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => { fail io_error(e, dir) } }
+    for e in entries {
+        let path = "$dir${e.name}"
+        let stat = try { std.sys.Fs.stat(path)? } catch { x => { fail io_error(x, path) } }
+        if stat.kind is .Dir {
+            walk("$path/", mut found)?
+        } else if stat.kind is .File {
+            found.push(FoundFile { path, size: stat.len })
+        }
+    }
+}
+
+/// The parts between the separators, at least one.
+pub fn split_text(s: str, sep: u8) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == sep {
+            out.push(s[from..i].clone())
+            from = i + 1
+        }
+    }
+    out.push(s[from..].clone())
+    out
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+/// Escape what a URL path may not contain.
+pub fn percent_encode(s: str) -> str {
+    let hex: [u8] = HEX
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    for c in b {
+        let escaped = c <= ' ' || c >= 127 || c == '"' || c == '#' || c == '<' || c == '>' || c == '?' || c == '`' || c == '{' || c == '}' || c == '%'
+        if escaped {
+            out.push('%')
+            out.push(hex[(c >> 4).to_u64()])
+            out.push(hex[(c & 15).to_u64()])
+        } else {
+            out.push(c)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// Undo `%20`. A text that would not be UTF-8 afterwards is left as it is.
+pub fn percent_decode(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            if hex_digit(b[i + 1]) is .Some(h) && hex_digit(b[i + 2]) is .Some(l) {
+                out.push(h * 16 + l)
+                i += 3
+                continue
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
