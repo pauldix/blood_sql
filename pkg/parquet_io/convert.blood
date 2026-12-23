@@ -1,0 +1,313 @@
+/// From stored bytes to typed values: PLAIN fixed-width data, and the conversions from Parquet's few
+/// physical types to `col`'s layouts.
+namespace parquet_io
+
+/// How the values of a leaf column are stored and what they become.
+@derive(Copy)
+struct LeafType {
+    physical: PhysicalType
+    /// Bytes of one fixed-width value; 0 for booleans and byte arrays.
+    width: u64
+    kind: Kind
+    /// Multiply integers by this (days to milliseconds), when not 1.
+    times: i64 = 1
+    /// Nanoseconds in the output unit of an INT96 timestamp.
+    int96_unit: i64 = 1
+    /// The 12-byte INTERVAL type: months, days and milliseconds.
+    interval: bool = false
+    /// Values must be UTF-8.
+    text: bool = false
+}
+
+/// A fixed-width number that PLAIN stores in little-endian order.
+trait Plain {
+    fn load(b: [u8], at: u64) -> Self
+    fn width() -> u64
+}
+impl Plain for i32 {
+    @inline(always) fn load(b: [u8], at: u64) -> i32 { std.bytes.load_i32_le(b, at) }
+    @inline(always) fn width() -> u64 { 4 }
+}
+impl Plain for i64 {
+    @inline(always) fn load(b: [u8], at: u64) -> i64 { std.bytes.load_i64_le(b, at) }
+    @inline(always) fn width() -> u64 { 8 }
+}
+impl Plain for f32 {
+    @inline(always) fn load(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+    @inline(always) fn width() -> u64 { 4 }
+}
+impl Plain for f64 {
+    @inline(always) fn load(b: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(b, at)) }
+    @inline(always) fn width() -> u64 { 8 }
+}
+
+@inline(always)
+priv fn load8<T: Plain + std.Copy>(c: [u8], mut d: [T]) {
+    let w: u64 = Plain.width<T>()
+    d[0] = Plain.load<T>(c, 0)
+    d[1] = Plain.load<T>(c, w)
+    d[2] = Plain.load<T>(c, w * 2)
+    d[3] = Plain.load<T>(c, w * 3)
+    d[4] = Plain.load<T>(c, w * 4)
+    d[5] = Plain.load<T>(c, w * 5)
+    d[6] = Plain.load<T>(c, w * 6)
+    d[7] = Plain.load<T>(c, w * 7)
+}
+
+/// Loads `dst.len()` consecutive values. `d` must hold them all.
+@overflow(wrap)
+fn load_dense<T: Plain + std.Copy>(d: [u8], mut dst: [T]) {
+    let w: u64 = Plain.width<T>()
+    let n: u64 = dst.len()
+    let s: [u8] = d[0..n * w]
+    let i: u64 = 0
+    while i + 8 <= n {
+        load8(s[i * w..i * w + 8 * w], mut dst[i..i + 8])
+        i += 8
+    }
+    while i < n {
+        dst[i] = Plain.load<T>(s, i * w)
+        i += 1
+    }
+}
+
+/// Loads the values at `pos`.
+@overflow(wrap)
+fn load_picked<T: Plain + std.Copy>(d: [u8], pos: [u32], mut dst: [T]) {
+    let w: u64 = Plain.width<T>()
+    let n: u64 = dst.len()
+    let p: [u32] = pos[0..n]
+    for i in 0..n { dst[i] = Plain.load<T>(d, p[i].to_u64() * w) }
+}
+
+@inline
+priv fn load_some<T: Plain + std.Copy>(d: [u8], pos: [u32], picked: bool, mut dst: [T]) {
+    if picked { load_picked(d, pos, mut dst) } else { load_dense(d, mut dst) }
+}
+
+/// Values converted at once through a stack buffer.
+priv const BLOCK: u64 = 512
+
+/// Appends fixed-width values stored back to back in `d`: the first `n`, or with `picked` those at the
+/// `n` positions `pos`. The caller has checked that `d` holds them.
+@overflow(wrap)
+fn append_fixed(t: LeafType, d: [u8], n: u64, pos: [u32], picked: bool, mut v: Vals) {
+    let a: u64 = v.len
+    let b: u64 = a + n
+    match t.physical {
+        .Int32 => {
+            if v.kind == .I32 {
+                load_some(d, pos, picked, mut v.i32s.slice_mut(a, b))
+            } else {
+                let tmp: [i32; 512] = [0i32; 512]
+                let i: u64 = 0
+                while i < n {
+                    let k: u64 = std.num.min(n - i, BLOCK)
+                    if picked { load_picked(d, pos[i..i + k], mut tmp[0..k]) }
+                    else { load_dense(d[i * 4..], mut tmp[0..k]) }
+                    put_i32(tmp[0..k], t.times, mut v, a + i)
+                    i += k
+                }
+            }
+        }
+        .Int64 => {
+            if v.kind == .I64 {
+                load_some(d, pos, picked, mut v.i64s.slice_mut(a, b))
+            } else {
+                let tmp: [i64; 512] = [0i64; 512]
+                let i: u64 = 0
+                while i < n {
+                    let k: u64 = std.num.min(n - i, BLOCK)
+                    if picked { load_picked(d, pos[i..i + k], mut tmp[0..k]) }
+                    else { load_dense(d[i * 8..], mut tmp[0..k]) }
+                    put_i64(tmp[0..k], mut v, a + i)
+                    i += k
+                }
+            }
+        }
+        .Float => load_some(d, pos, picked, mut v.f32s.slice_mut(a, b))
+        .Double => load_some(d, pos, picked, mut v.f64s.slice_mut(a, b))
+        _ => {
+            if v.kind == .Bytes {
+                put_binary(d, t.width, n, pos, picked, mut v)
+            } else if v.kind != .Null {
+                for i in 0..n {
+                    let p: u64 = if picked { pos[i].to_u64() } else { i }
+                    put_wide(t, d[p * t.width..p * t.width + t.width], mut v, a + i)
+                }
+            }
+        }
+    }
+    v.len = b
+}
+
+@inline(always)
+priv fn sign(x: i64) -> i64 { x >> 63 }
+
+@overflow(wrap)
+priv fn put_i32(xs: [i32], times: i64, mut v: Vals, at: u64) {
+    let n: u64 = xs.len()
+    let e: u64 = at + n
+    match v.kind {
+        .I8 => put_all_i8(xs, mut v.i8s.slice_mut(at, e))
+        .I16 => put_all_i16(xs, mut v.i16s.slice_mut(at, e))
+        .U8 => put_all_u8(xs, mut v.u8s.slice_mut(at, e))
+        .U16 => put_all_u16(xs, mut v.u16s.slice_mut(at, e))
+        .U32 => put_all_u32(xs, mut v.u32s.slice_mut(at, e))
+        .I64 => put_all_i64(xs, times, mut v.i64s.slice_mut(at, e))
+        .U64 => {
+            let d: [u64] = v.u64s.slice_mut(at, e)
+            for i in 0..n { d[i] = xs[i].to_u32().to_u64() }
+        }
+        .I128 => put_all_i32_i128(xs, mut v.i128s.slice_mut(at, e))
+        .I256 => {
+            let d: [col.I256] = v.i256s.slice_mut(at, e)
+            for i in 0..n { d[i] = col.I256.from_i64(xs[i].to_i64()) }
+        }
+        _ => {}
+    }
+}
+
+@inline(never) priv fn put_all_i8(xs: [i32], mut d: [i8]) {
+    for i in 0..std.num.min(xs.len(), d.len()) { d[i] = xs[i].to_i8() }
+}
+@inline(never) priv fn put_all_i16(xs: [i32], mut d: [i16]) { for i in 0..std.num.min(xs.len(), d.len()) { d[i] = xs[i].to_i16() } }
+@inline(never) priv fn put_all_u8(xs: [i32], mut d: [u8]) { for i in 0..std.num.min(xs.len(), d.len()) { d[i] = xs[i].to_u8() } }
+@inline(never) priv fn put_all_u16(xs: [i32], mut d: [u16]) { for i in 0..std.num.min(xs.len(), d.len()) { d[i] = xs[i].to_u16() } }
+@inline(never) priv fn put_all_u32(xs: [i32], mut d: [u32]) { for i in 0..std.num.min(xs.len(), d.len()) { d[i] = xs[i].to_u32() } }
+@overflow(wrap)
+@inline(never) priv fn put_all_i64(xs: [i32], times: i64, mut d: [i64]) {
+    for i in 0..std.num.min(xs.len(), d.len()) { d[i] = xs[i].to_i64() * times }
+}
+@inline(never) priv fn put_all_i32_i128(xs: [i32], mut d: [col.I128]) {
+    for i in 0..std.num.min(xs.len(), d.len()) {
+        let x: i64 = xs[i].to_i64()
+        d[i] = col.I128 { lo: x.to_u64(), hi: sign(x) }
+    }
+}
+@inline(never) priv fn put_all_i64_i128(xs: [i64], mut d: [col.I128]) {
+    for i in 0..std.num.min(xs.len(), d.len()) { d[i] = col.I128 { lo: xs[i].to_u64(), hi: sign(xs[i]) } }
+}
+
+@overflow(wrap)
+priv fn put_i64(xs: [i64], mut v: Vals, at: u64) {
+    let n: u64 = xs.len()
+    let e: u64 = at + n
+    match v.kind {
+        .U64 => {
+            let d: [u64] = v.u64s.slice_mut(at, e)
+            for i in 0..n { d[i] = xs[i].to_u64() }
+        }
+        .I32 => {
+            let d: [i32] = v.i32s.slice_mut(at, e)
+            for i in 0..n { d[i] = xs[i].to_i32() }
+        }
+        .I128 => put_all_i64_i128(xs, mut v.i128s.slice_mut(at, e))
+        .I256 => {
+            let d: [col.I256] = v.i256s.slice_mut(at, e)
+            for i in 0..n { d[i] = col.I256.from_i64(xs[i]) }
+        }
+        _ => {}
+    }
+}
+
+/// Fixed-length binary: the bytes as they are, with regular offsets.
+@overflow(wrap)
+priv fn put_binary(d: [u8], width: u64, n: u64, pos: [u32], picked: bool, mut v: Vals) {
+    v.need_bytes(n * width)
+    let used: u64 = v.used
+    if picked {
+        for i in 0..n {
+            let p: u64 = pos[i].to_u64() * width
+            std.buf.copy_from_slice(mut v.bytes.items, used + i * width, d, p, width)
+        }
+    } else if n * width > 0 {
+        std.buf.copy_from_slice(mut v.bytes.items, used, d, 0, n * width)
+    }
+    let off: [u64] = v.offsets.slice_mut(v.len, v.len + n + 1)
+    for i in 0..n + 1 { off[i] = used + i * width }
+    v.used = used + n * width
+}
+
+/// INT96, decimals, half floats and intervals in fixed-length bytes. `x` is one value.
+@overflow(wrap)
+priv fn put_wide(t: LeafType, x: [u8], mut v: Vals, at: u64) {
+    match v.kind {
+        .I64 => {
+            if t.physical == .Int96 { v.i64s[at] = int96_to_unit(x, t.int96_unit) }
+            else { v.i64s[at] = be_i128(x).lo.to_i64() }
+        }
+        .I32 => v.i32s[at] = if t.interval { std.bytes.load_i32_le(x, 0) } else { be_i128(x).lo.to_i32() }
+        .I128 => v.i128s[at] = be_i128(x)
+        .I256 => v.i256s[at] = be_i256(x)
+        .F16 => v.f16s[at] = std.f16.from_bits(std.bytes.load_u16_le(x, 0))
+        // Months, days and milliseconds, each a little-endian u32.
+        .DayTime => v.day_times[at] = col.DayTime {
+            days: std.bytes.load_i32_le(x, 4),
+            millis: std.bytes.load_i32_le(x, 8),
+        }
+        .MonthDayNano => v.month_day_nanos[at] = col.MonthDayNano {
+            months: std.bytes.load_i32_le(x, 0),
+            days: std.bytes.load_i32_le(x, 4),
+            nanos: std.bytes.load_u32_le(x, 8).to_i64() * 1_000_000,
+        }
+        _ => {}
+    }
+}
+
+/// An INT96 timestamp: nanoseconds in the day, then the Julian day number. `unit` is the output unit in
+/// nanoseconds. Dates out of range wrap, as in arrow-rs.
+@overflow(wrap)
+fn int96_to_unit(x: [u8], unit: i64) -> i64 {
+    let nanos: i64 = std.bytes.load_i64_le(x, 0)
+    let days: i64 = std.bytes.load_u32_le(x, 8).to_i64() - 2_440_588
+    let per_day: i64 = 86_400_000_000_000 / unit
+    days * per_day + nanos / unit
+}
+
+/// A big-endian two's complement number of any length; bytes above 128 bits are dropped.
+@overflow(wrap)
+fn be_i128(x: [u8]) -> col.I128 {
+    let n: u64 = x.len()
+    if n == 0 { return col.I128 { lo: 0, hi: 0 } }
+    if n >= 16 {
+        return col.I128 { lo: std.bytes.load_u64_be(x, n - 8), hi: std.bytes.load_u64_be(x, n - 16).to_i64() }
+    }
+    if n >= 8 {
+        let lo: u64 = std.bytes.load_u64_be(x, n - 8)
+        if n == 8 { return col.I128 { lo, hi: sign(lo.to_i64()) } }
+        // The first 8 bytes overlap `lo`; what is left on top is the high part.
+        let hi: i64 = std.bytes.load_u64_be(x, 0).to_i64() >> ((16 - n) * 8).to_i64()
+        return col.I128 { lo, hi }
+    }
+    let w: i64 = if x[0] >= 0x80 { -1 } else { 0 }
+    for b in x { w = (w << 8) | b.to_i64() }
+    col.I128 { lo: w.to_u64(), hi: sign(w) }
+}
+
+@overflow(wrap)
+fn be_i256(x: [u8]) -> col.I256 {
+    let n: u64 = x.len()
+    let s: u64 = if n > 0 && x[0] >= 0x80 { std.u64.MAX } else { 0 }
+    let w: [u64; 4] = [s, s, s, s]
+    let take: u64 = std.num.min(n, 32)
+    // Byte `i` from the right goes to word `i / 8`.
+    for i in 0..take {
+        let sh: u64 = (i & 7) * 8
+        w[i >> 3] = (w[i >> 3] & ~(0xffu64 << sh)) | (x[n - 1 - i].to_u64() << sh)
+    }
+    col.I256 { w0: w[0], w1: w[1], w2: w[2], w3: w[3].to_i64() }
+}
+
+/// Appends one byte-array value of a column that does not stay binary (a decimal).
+fn append_from_bytes(x: [u8], mut v: Vals) {
+    let at: u64 = v.len
+    match v.kind {
+        .I128 => v.i128s[at] = be_i128(x)
+        .I256 => v.i256s[at] = be_i256(x)
+        .I64 => v.i64s[at] = be_i128(x).lo.to_i64()
+        .I32 => v.i32s[at] = be_i128(x).lo.to_i32()
+        _ => {}
+    }
+    v.len = at + 1
+}

@@ -1,0 +1,443 @@
+/// One data page, opened for reading: where its values are and how to take them.
+namespace parquet_io
+
+/// The shape in which the values of the open page are read. Encodings without random access are decoded
+/// into one of these shapes when the page opens.
+@derive(Copy, Eq)
+enum Form {
+    /// Fixed-width values back to back.
+    Fixed
+    /// One bit per boolean.
+    Bits
+    /// Booleans in the hybrid encoding.
+    BitRuns
+    /// Each value is a 4-byte length and its bytes.
+    LengthText
+    /// Text with separate offsets in `Buffers.offsets`.
+    OffsetText
+    /// Whole numbers in `Buffers.nums`.
+    Numbers
+    /// Dictionary indexes.
+    Indexes
+}
+
+/// Which buffer holds some bytes.
+@derive(Copy, Eq)
+enum Place { File, Page, Side }
+
+@derive(Copy)
+struct PageValues {
+    form: Form = .Fixed
+    place: Place = .File
+    /// The values' bytes.
+    at: u64 = 0
+    end: u64 = 0
+    /// Next value, and the number of values, where that is known.
+    next: u64 = 0
+    count: u64 = 0
+    runs: Rle = Rle {}
+}
+
+/// Buffers that live from page to page.
+struct Buffers {
+    /// The decompressed page.
+    page: Vec<u8> = []
+    /// Values rewritten to a readable shape.
+    side: Vec<u8> = []
+    offsets: Vec<u64> = []
+    nums: Vec<i64> = []
+    /// Legacy bit-packed levels, rewritten.
+    levels: Vec<u8> = []
+    /// Dictionary indexes of one block.
+    index: Vec<u32> = []
+}
+
+/// The bytes of `place`.
+@inline
+fn bytes_at(file: [u8], page: [u8], side: [u8], place: Place) -> [u8] {
+    match place {
+        .File => file
+        .Page => page
+        .Side => side
+    }
+}
+
+/// Opens the values in `src[at..end]`. `limit` is the most values the page can have.
+fn open_values(
+    t: LeafType, enc: Encoding, place: Place, src: [u8], at: u64, end: u64, limit: u64, has_dict: bool,
+    mut side: Vec<u8>, mut offsets: Vec<u64>, mut nums: Vec<i64>,
+) -> PageValues fails { Error } {
+    let v: PageValues = PageValues { place, at, end }
+    let body: [u8] = src[at..end]
+    match enc {
+        .Plain => {
+            if t.physical == .Boolean {
+                v.form = .Bits
+                v.count = (end - at) * 8
+            } else if t.physical == .ByteArray {
+                v.form = .LengthText
+            } else {
+                v.count = (end - at) / t.width
+            }
+        }
+        .PlainDictionary | .RleDictionary => {
+            if !has_dict { fail .Malformed("dictionary page is missing") }
+            v.form = .Indexes
+            if at < end {
+                let bw: u64 = src[at].to_u64()
+                if bw > 32 { fail .Malformed("dictionary index width") }
+                v.runs = Rle.new(at + 1, end, bw)
+            }
+        }
+        .Rle => {
+            if t.physical != .Boolean { fail .Unsupported("RLE encoding of values that are not booleans") }
+            if end - at < 4 { fail .Truncated("boolean page") }
+            let n: u64 = std.bytes.load_u32_le(src, at).to_u64()
+            if n > end - at - 4 { fail .Truncated("boolean page") }
+            v.form = .BitRuns
+            v.runs = Rle.new(at + 4, at + 4 + n, 1)
+        }
+        .DeltaBinaryPacked => {
+            if t.physical != .Int32 && t.physical != .Int64 { fail .Malformed("delta encoding of a non-integer") }
+            v.form = .Numbers
+            let from: u64 = 0
+            v.count = if at == end { 0 } else { delta_numbers(body, mut from, t.physical == .Int32, limit, mut nums)? }
+        }
+        .DeltaLengthByteArray => {
+            if t.physical != .ByteArray { fail .Malformed("delta length encoding of a fixed-width type") }
+            v.form = .OffsetText
+            if at < end {
+                let (n, base): (u64, u64) = delta_length_text(body, limit, mut nums, mut offsets)?
+                v.count = n
+                v.at = at + base
+            }
+        }
+        .DeltaByteArray => {
+            if t.physical != .ByteArray && t.physical != .FixedLenByteArray {
+                fail .Malformed("delta byte array encoding of a number")
+            }
+            v.place = .Side
+            v.at = 0
+            v.form = if t.physical == .ByteArray { .OffsetText } else { .Fixed }
+            if at < end {
+                v.count = delta_prefix_text(body, limit, mut nums, mut offsets, mut side)?
+                v.end = offsets[v.count]
+                if v.form == .Fixed {
+                    for i in 0..v.count + 1 {
+                        if offsets[i] != i * t.width { fail .Malformed("fixed-length value has another length") }
+                    }
+                }
+            }
+        }
+        .ByteStreamSplit => {
+            if t.width == 0 { fail .Malformed("byte stream split of a variable-width type") }
+            v.place = .Side
+            v.at = 0
+            v.count = join_streams(body, t.width, mut side)?
+            v.end = v.count * t.width
+        }
+        .BitPacked => fail .Unsupported("BIT_PACKED encoding of values"),
+    }
+    v
+}
+
+/// Skips `n` values. `src` is the bytes of `v.place`.
+@overflow(wrap)
+fn skip_values(mut v: PageValues, src: [u8], n: u64) fails { Error } {
+    match v.form {
+        .Indexes | .BitRuns => v.runs.skip(src, n)?
+        .LengthText => {
+            let at: u64 = v.at
+            for _ in 0..n {
+                if v.end - at < 4 { fail .Truncated("plain text") }
+                let k: u64 = std.bytes.load_u32_le(src, at).to_u64()
+                if k > v.end - at - 4 { fail .Truncated("plain text") }
+                at += 4 + k
+            }
+            v.at = at
+        }
+        _ => {
+            if n > v.count - v.next { fail .Truncated("page values") }
+            v.next += n
+        }
+    }
+}
+
+/// Most dictionary indexes decoded at once: they stay in the L1 cache.
+const INDEX_BLOCK: u64 = 1024
+
+/// Takes the next `n` values and appends them to `out`, or with `picked` only those at the rising
+/// positions `pos`, which count from the next value.
+@overflow(wrap)
+fn take_values(
+    t: LeafType, mut v: PageValues, src: [u8], offsets: [u64], nums: [i64], dict: Vals, mut index: Vec<u32>,
+    n: u64, pos: [u32], picked: bool, mut out: Vals,
+) fails { Error } {
+    if n == 0 { return }
+    let m: u64 = if picked { pos.len() } else { n }
+    if out.kind == .Null {
+        skip_values(mut v, src, n)?
+        out.len += m
+        return
+    }
+    match v.form {
+        .Fixed => {
+            if n > v.count - v.next { fail .Truncated("page values") }
+            append_fixed(t, src[v.at + v.next * t.width..v.end], m, pos, picked, mut out)
+            v.next += n
+        }
+        .Numbers => {
+            if n > v.count - v.next { fail .Truncated("page values") }
+            append_numbers(t, nums[v.next..v.next + n], m, pos, picked, mut out)
+            v.next += n
+        }
+        .Bits => {
+            if n > v.count - v.next { fail .Truncated("page values") }
+            let bits: [u8] = src[v.at..v.end]
+            {
+                if picked {
+                    for i in 0..m {
+                        let p: u64 = v.next + pos[i].to_u64()
+                        let b: u64 = ((bits[p >> 3] >> (p & 7).to_u8()) & 1).to_u64()
+                        out.bits[(out.len + i) >> 6] |= b << ((out.len + i) & 63)
+                    }
+                } else {
+                    let _ = or_bits(mut out.bits.view_of_mut(), out.len, bits, v.next, n)
+                }
+            }
+            out.len += m
+            v.next += n
+        }
+        .BitRuns => {
+            if picked {
+                let tmp: Vec<u64> = Vec.filled((n + 63) / 64, 0u64)
+                let _ = v.runs.read_bits(src, mut tmp.view_of_mut(), 0, n)?
+                for i in 0..m {
+                    let p: u64 = pos[i].to_u64()
+                    out.bits[(out.len + i) >> 6] |= ((tmp[p >> 6] >> (p & 63)) & 1) << ((out.len + i) & 63)
+                }
+            } else {
+                let _ = v.runs.read_bits(src, mut out.bits.view_of_mut(), out.len, n)?
+            }
+            out.len += m
+        }
+        .LengthText => take_length_text(mut v, src, n, pos, picked, mut out)?
+        .OffsetText => {
+            if n > v.count - v.next { fail .Truncated("page values") }
+            append_offset_text(src[v.at..], offsets[v.next..v.next + n + 1], m, pos, picked, mut out)
+            v.next += n
+        }
+        .Indexes => take_indexed(mut v, src, dict, mut index, n, pos, picked, mut out)?
+    }
+}
+
+@overflow(wrap)
+priv fn append_numbers(t: LeafType, xs: [i64], m: u64, pos: [u32], picked: bool, mut out: Vals) {
+    let tmp: [i64; 512] = [0i64; 512]
+    let small: [i32; 512] = [0i32; 512]
+    let i: u64 = 0
+    while i < m {
+        let k: u64 = std.num.min(m - i, 512)
+        for j in 0..k { tmp[j] = if picked { xs[pos[i + j].to_u64()] } else { xs[i + j] } }
+        if out.kind == .I64 && t.times == 1 {
+            let _ = std.slice.copy_from(mut out.i64s.slice_mut(out.len + i, out.len + i + k), tmp[0..k])
+        } else if t.physical == .Int64 {
+            put_i64(tmp[0..k], mut out, out.len + i)
+        } else {
+            for j in 0..k { small[j] = tmp[j].to_i32() }
+            if out.kind == .I32 {
+                let _ = std.slice.copy_from(mut out.i32s.slice_mut(out.len + i, out.len + i + k), small[0..k])
+            } else {
+                put_i32(small[0..k], t.times, mut out, out.len + i)
+            }
+        }
+        i += k
+    }
+    out.len += m
+}
+
+@overflow(wrap)
+priv fn append_offset_text(src: [u8], off: [u64], m: u64, pos: [u32], picked: bool, mut out: Vals) {
+    if out.kind != .Bytes {
+        for i in 0..m {
+            let p: u64 = if picked { pos[i].to_u64() } else { i }
+            append_from_bytes(src[off[p]..off[p + 1]], mut out)
+        }
+        return
+    }
+    if !picked {
+        let base: u64 = off[0]
+        let total: u64 = off[m] - base
+        out.need_bytes(total)
+        let used: u64 = out.used
+        if total > 0 { std.buf.copy_from_slice(mut out.bytes.items, used, src, base, total) }
+        let to: [u64] = out.offsets.slice_mut(out.len, out.len + m + 1)
+        for i in 0..m + 1 { to[i] = off[i] - base + used }
+        out.used = used + total
+        out.len += m
+        return
+    }
+    for i in 0..m {
+        let p: u64 = pos[i].to_u64()
+        let k: u64 = off[p + 1] - off[p]
+        out.need_bytes(k)
+        copy_value(src, off[p], mut out.bytes.view_of_mut(), out.used, k)
+        out.used += k
+        out.len += 1
+        out.offsets[out.len] = out.used
+    }
+}
+
+/// PLAIN text: the lengths are between the values, so they have to be walked.
+@overflow(wrap)
+priv fn take_length_text(mut v: PageValues, src_all: [u8], n: u64, pos: [u32], picked: bool, mut out: Vals) fails { Error } {
+    let src: [u8] = src_all[0..v.end]
+    let at: u64 = v.at
+    if out.kind == .Bytes && !picked {
+        let left: u64 = n
+        while left > 0 {
+            out.need_bytes(64)
+            let done: u64 = copy_length_text(src, mut at, left, out.len, mut out.used, mut out.offsets, mut out.bytes)
+            out.len += done
+            left -= done
+            if done == 0 {
+                // The next value does not fit, or is broken.
+                if src.len() - at < 4 { fail .Truncated("plain text") }
+                let k: u64 = std.bytes.load_u32_le(src, at).to_u64()
+                if k > src.len() - at - 4 { fail .Truncated("plain text") }
+                out.need_bytes(k)
+            }
+        }
+        v.at = at
+        return
+    }
+    let next: u64 = 0
+    let m: u64 = if picked { pos.len() } else { n }
+    for i in 0..n {
+        if src.len() - at < 4 { fail .Truncated("plain text") }
+        let k: u64 = std.bytes.load_u32_le(src, at).to_u64()
+        at += 4
+        if k > src.len() - at { fail .Truncated("plain text") }
+        if next < m && (!picked || pos[next].to_u64() == i) {
+            next += 1
+            if out.kind == .Bytes {
+                out.need_bytes(k)
+                copy_value(src, at, mut out.bytes.view_of_mut(), out.used, k)
+                out.used += k
+                out.len += 1
+                out.offsets[out.len] = out.used
+            } else {
+                append_from_bytes(src[at..at + k], mut out)
+            }
+        }
+        at += k
+    }
+    v.at = at
+}
+
+/// Copies values until `n` are done or one does not fit. Returns how many were copied.
+@overflow(wrap)
+priv fn copy_length_text(
+    src: [u8], mut at: u64, n: u64, row: u64, mut used: u64, mut offsets: Vec<u64>, mut bytes: Vec<u8>,
+) -> u64 {
+    let off: [u64] = offsets.slice_mut(row + 1, row + 1 + n)
+    let dst: [u8] = bytes.view_of_mut()
+    let cap: u64 = dst.len() - SLACK
+    let from: u64 = at
+    let to: u64 = used
+    let i: u64 = 0
+    while i < n {
+        if src.len() - from < 4 { break }
+        let k: u64 = std.bytes.load_u32_le(src, from).to_u64()
+        if k > src.len() - from - 4 || to + k > cap { break }
+        copy_value(src, from + 4, mut dst, to, k)
+        from += 4 + k
+        to += k
+        off[i] = to
+        i += 1
+    }
+    at = from
+    used = to
+    i
+}
+
+@overflow(wrap)
+priv fn take_indexed(
+    mut v: PageValues, src: [u8], dict: Vals, mut index: Vec<u32>, n: u64, pos: [u32], picked: bool, mut out: Vals,
+) fails { Error } {
+    size_to(mut index, INDEX_BLOCK, 0)
+    let done: u64 = 0
+    let next: u64 = 0
+    while done < n {
+        v.runs.need_run(src)?
+        // A long run of one value needs no indexes.
+        if !v.runs.packed && v.runs.left >= 64 {
+            let k: u64 = std.num.min(n - done, v.runs.left)
+            let take: u64 = k
+            if picked {
+                let to: u64 = next
+                while to < pos.len() && pos[to].to_u64() < done + k { to += 1 }
+                take = to - next
+                next = to
+            }
+            out.append_repeat(dict, v.runs.value.to_u64(), take)?
+            v.runs.left -= k
+            done += k
+            continue
+        }
+        let k: u64 = std.num.min(n - done, INDEX_BLOCK)
+        v.runs.read(src, mut index.slice_mut(0, k))?
+        let take: u64 = k
+        if picked {
+            // Positions rise, so the kept indexes can move down in place.
+            take = 0
+            while next < pos.len() && pos[next].to_u64() < done + k {
+                index[take] = index[pos[next].to_u64() - done]
+                take += 1
+                next += 1
+            }
+        }
+        out.append_gather(dict, index.view_of()[0..take])?
+        done += k
+    }
+}
+
+/// Like `take_values` for a dictionary-encoded page, but appends the indexes themselves to `out`.
+@overflow(wrap)
+fn take_codes(
+    mut v: PageValues, file: [u8], page: [u8], dict_len: u64, mut index: Vec<u32>, n: u64, pos: [u32], picked: bool,
+    mut out: Vals,
+) fails { Error } {
+    let src: [u8] = if v.place == .File { file } else { page }
+    let at: u64 = out.len
+    if !picked {
+        v.runs.read(src, mut out.u32s.slice_mut(at, at + n))?
+        out.len += n
+    } else {
+        size_to(mut index, n, 0)
+        v.runs.read(src, mut index.slice_mut(0, n))?
+        for i in 0..pos.len() { out.u32s[at + i] = index[pos[i].to_u64()] }
+        out.len += pos.len()
+    }
+    let top: u32 = 0
+    for c in out.u32s.view_of()[at..out.len] { top = if c > top { c } else { top } }
+    if out.len > at && top.to_u64() >= dict_len { fail .Malformed("dictionary index is out of range") }
+}
+
+/// Decodes a dictionary page of `n` PLAIN values.
+fn read_dictionary(t: LeafType, src: [u8], n: u64, mut dict: Vals) fails { Error } {
+    if t.physical == .Boolean { fail .Malformed("dictionary of booleans") }
+    let least: u64 = if t.width > 0 { t.width } else { 4 }
+    if n > src.len() / least { fail .Truncated("dictionary page") }
+    dict.kind = t.kind
+    dict.start(n)
+    if t.physical == .ByteArray {
+        // The text is at most the page less the lengths.
+        if dict.kind == .Bytes { dict.need_bytes(src.len() - n * 4) }
+        let v: PageValues = PageValues { form: .LengthText, at: 0, end: src.len() }
+        take_length_text(mut v, src, n, [], false, mut dict)?
+        if t.text { dict.check_utf8(0)? }
+    } else {
+        append_fixed(t, src, n, [], false, mut dict)
+    }
+}

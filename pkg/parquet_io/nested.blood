@@ -1,0 +1,141 @@
+/// Builds nested columns from the levels and values of their leaves.
+namespace parquet_io
+
+/// Finds the slots of a node among a leaf's level entries. Returns the number of slots, and a bit for each
+/// slot whose value is present, with their count.
+@overflow(wrap)
+priv fn slots_of(defs: [u8], reps: [u8], rep: u64, slot_def: u64, def: u64) -> (u64, Vec<u64>, u64) {
+    let words: Vec<u64> = Vec.filled((defs.len() + 63) / 64, 0u64)
+    let n: u64 = 0
+    let ones: u64 = 0
+    let r: u8 = rep.to_u8()
+    let s: u8 = slot_def.to_u8()
+    let d: u8 = def.to_u8()
+    let reps_of: [u8] = reps[0..defs.len()]
+    for i in 0..defs.len() {
+        if reps_of[i] <= r && defs[i] >= s {
+            let bit: u64 = if defs[i] >= d { 1 } else { 0 }
+            words[n >> 6] |= bit << (n & 63)
+            ones += bit
+            n += 1
+        }
+    }
+    words.truncate((n + 63) / 64)
+    (n, move words, ones)
+}
+
+priv fn nulls_of(move words: Vec<u64>, n: u64, ones: u64) -> Option<col.Bits> {
+    if ones == n { .None } else { .Some(col.Bits { words: move words, len: n }) }
+}
+
+/// Offsets of a list node: `item_def` is the level from which an entry has an item.
+@overflow(wrap)
+priv fn list_offsets(defs: [u8], reps: [u8], node: Node, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n + 1)
+    let items: u64 = 0
+    let r: u8 = node.rep.to_u8()
+    let s: u8 = node.slot_def.to_u8()
+    let d: u8 = node.item_def.to_u8()
+    for i in 0..defs.len() {
+        if reps[i] <= r && defs[i] >= s { out.push(items) }
+        if reps[i] <= r + 1 && defs[i] >= d { items += 1 }
+    }
+    out.push(items)
+    out
+}
+
+/// Builds the column of `node`. `leaves[0]` is the file's leaf column `base`.
+fn assemble(node: Node, mut leaves: Vec<Leaf>, base: u64) -> col.Column fails { Error } {
+    let at: u64 = node.first_leaf - base
+    let (n, words, ones): (u64, Vec<u64>, u64) =
+        slots_of(leaves[at].defs, leaves[at].reps, node.rep, node.slot_def, node.def)
+    let data: col.ColumnData = match node.kind {
+        .Leaf => {
+            if ones != leaves[at].taken() { fail .Malformed("levels and values differ in number") }
+            if ones != n { spread_leaf(mut leaves[at], words, n) }
+            finish_leaf(mut leaves[at], node.field.data_type)
+        }
+        .Struct => {
+            let children: Vec<col.Column> = Vec.with_capacity(node.children.len())
+            for c in node.children {
+                let x: col.Column = assemble(c, mut leaves, base)?
+                if x.len != n { fail .Malformed("struct fields differ in length") }
+                children.push(move x)
+            }
+            .Struct(move children)
+        }
+        .List | .Map => {
+            let offsets: Vec<u64> = list_offsets(leaves[at].defs, leaves[at].reps, node, n)
+            if node.field.data_type is .FixedSizeList { size, .. } {
+                for i in 0..n {
+                    let k: u64 = offsets[i + 1] - offsets[i]
+                    if k != size && (words[i >> 6] >> (i & 63)) & 1 == 1 { fail .Malformed("fixed-size list has another size") }
+                }
+            }
+            let items: col.Column = if node.kind == .List {
+                assemble(node.children[0], mut leaves, base)?
+            } else {
+                assemble_entries(node, mut leaves, base, offsets[n])?
+            }
+            if items.len != offsets[n] { fail .Malformed("list items and offsets differ") }
+            .List(col.ListData { offsets: move offsets, items: Box.new(move items) })
+        }
+    }
+    col.Column { data_type: node.field.data_type.clone(), len: n, nulls: nulls_of(move words, n, ones), data: move data }
+}
+
+/// The entries struct of a map.
+priv fn assemble_entries(node: Node, mut leaves: Vec<Leaf>, base: u64, n: u64) -> col.Column fails { Error } {
+    let fields: Vec<col.Column> = Vec.new()
+    for c in node.children {
+        let x: col.Column = assemble(c, mut leaves, base)?
+        if x.len != n { fail .Malformed("map keys and values differ in length") }
+        fields.push(move x)
+    }
+    if fields[0].nulls.is_some() { fail .Malformed("map key is null") }
+    let t: col.DataType = .Null
+    if node.field.data_type is .Map { entries, .. } { t = entries.view().data_type.clone() }
+    col.Column { data_type: move t, len: n, nulls: .None, data: .Struct(move fields) }
+}
+
+fn spread_leaf(mut l: Leaf, valid: [u64], n: u64) {
+    if l.in_codes {
+        l.codes.more(n - l.codes.len)
+        l.codes.spread(valid, n)
+    } else {
+        l.out.more(n - l.out.len)
+        l.out.spread(valid, n)
+    }
+}
+
+/// Takes the batch's values out of a leaf whose column has type `t`, which may be a dictionary type.
+fn finish_leaf(mut l: Leaf, t: col.DataType) -> col.ColumnData {
+    if l.in_codes {
+        let keys: Vec<u32> = finish_vec(mut l.codes.u32s, l.codes.len)
+        let values: col.Column = l.dictionary(value_type(t))
+        return .Dict(col.DictData { keys: move keys, values: Box.new(move values) })
+    }
+    let n: u64 = l.out.len
+    let data: col.ColumnData = l.out.take_data()
+    if t is .Dictionary { .. } {
+        // Some page was not dictionary encoded: a dictionary of all the values, in order.
+        let keys: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n { keys.push(i.to_u32()) }
+        let values: col.Column = col.Column { data_type: value_type(t), len: n, nulls: .None, data: move data }
+        return .Dict(col.DictData { keys: move keys, values: Box.new(move values) })
+    }
+    data
+}
+
+/// The value type of a dictionary type; any other type is its own.
+fn value_type(t: col.DataType) -> col.DataType {
+    if t is .Dictionary { value, .. } { return value.view().to_owned() }
+    t.clone()
+}
+
+/// A copy of the current dictionary as a column of type `t`.
+fn Leaf.dictionary(l: Leaf, move t: col.DataType) -> col.Column {
+    let d: Vals = l.dict.clone()
+    let n: u64 = d.len
+    col.Column { data_type: move t, len: n, nulls: .None, data: d.take_data() }
+}

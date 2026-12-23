@@ -1,0 +1,226 @@
+/// The delta encodings and BYTE_STREAM_SPLIT. A page in one of these is decoded whole, once, into plain
+/// numbers or plain text, and then read like a PLAIN page.
+namespace parquet_io
+
+/// Longest delta block accepted. Writers use 128 to 1024 values.
+priv const MAX_DELTA_BLOCK: u64 = 1_048_576
+
+/// Decodes one DELTA_BINARY_PACKED sequence that starts at `at`, and moves `at` past it. `out` gets
+/// exactly the sequence's values. With `narrow`, arithmetic wraps at 32 bits.
+@overflow(wrap)
+fn delta_numbers(src: [u8], mut at: u64, narrow: bool, limit: u64, mut out: Vec<i64>) -> u64 fails { Error } {
+    let c: Cur = Cur.new(src, at)
+    let block: u64 = c.uvarint()?
+    let minis: u64 = c.uvarint()?
+    let total: u64 = c.uvarint()?
+    let first: i64 = unzigzag(c.uvarint()?)
+    if block == 0 || block > MAX_DELTA_BLOCK || block % 128 != 0 { fail .Malformed("delta block size") }
+    if minis == 0 || minis > block || block % minis != 0 { fail .Malformed("delta miniblock count") }
+    let per_mini: u64 = block / minis
+    if per_mini % 32 != 0 { fail .Malformed("delta miniblock size") }
+    if total > limit { fail .Malformed("delta sequence is longer than its page says") }
+    if total == 0 {
+        at = c.pos
+        return 0
+    }
+    // Zero-width miniblocks let a few bytes claim many values, so large outputs grow as they fill.
+    size_to(mut out, std.num.min(total, 1_048_576), 0)
+    let acc: i64 = if narrow { first.to_i32().to_i64() } else { first }
+    out[0] = acc
+    let done: u64 = 1
+    while done < total {
+        let min_delta: i64 = unzigzag(c.uvarint()?)
+        let widths: u64 = c.pos
+        if minis > src.len() - widths { fail .Truncated("delta block") }
+        c.pos += minis
+        if out.len() < std.num.min(done + block, total) { grow_numbers(mut out, std.num.min(done + block, total)) }
+        for m in 0..minis {
+            if done >= total { break }
+            let bw: u64 = src[widths + m].to_u64()
+            if bw > 64 { fail .Malformed("delta bit width") }
+            let bytes: u64 = per_mini / 8 * bw
+            let take: u64 = std.num.min(per_mini, total - done)
+            // The last miniblock may be cut short, as long as the values are there.
+            if (take * bw + 7) / 8 > src.len() - c.pos { fail .Truncated("delta miniblock") }
+            let end: u64 = std.num.min(c.pos + bytes, src.len())
+            acc = sum_deltas(src[c.pos..end], bw, min_delta, acc, narrow, mut out.slice_mut(done, done + take))
+            c.pos = end
+            done += take
+        }
+    }
+    at = c.pos
+    total
+}
+
+@cold
+priv fn grow_numbers(mut out: Vec<i64>, need: u64) {
+    let next: Vec<i64> = Vec.filled(std.num.max(need, out.len() * 2), 0i64)
+    std.buf.copy_from_slice(mut next.items, 0, out, 0, out.len())
+    out = move next
+}
+
+@overflow(wrap)
+priv fn sum_deltas(src: [u8], bw: u64, min_delta: i64, start: i64, narrow: bool, mut dst: [i64]) -> i64 {
+    let acc: i64 = start
+    let n: u64 = dst.len()
+    let tmp: [u64; 64] = [0u64; 64]
+    let i: u64 = 0
+    while i < n {
+        let k: u64 = std.num.min(n - i, 64)
+        if bw > 0 { unpack_u64(src, bw, i, mut tmp[0..k]) }
+        if narrow {
+            let a: i32 = acc.to_i32()
+            for j in 0..k {
+                a += min_delta.to_i32() + tmp[j].to_i32()
+                dst[i + j] = a.to_i64()
+            }
+            acc = a.to_i64()
+        } else {
+            for j in 0..k {
+                acc += min_delta + tmp[j].to_i64()
+                dst[i + j] = acc
+            }
+        }
+        i += k
+    }
+    acc
+}
+
+/// Turns `n` lengths into `n + 1` offsets from 0. Returns the sum.
+@overflow(wrap)
+priv fn lengths_to_offsets(lens: [i64], n: u64, mut offsets: Vec<u64>) -> u64 fails { Error } {
+    size_to(mut offsets, n + 1, 0)
+    offsets[0] = 0
+    let sum: u64 = 0
+    for i in 0..n {
+        let k: i64 = lens[i]
+        if k < 0 || k > MAX_PAGE.to_i64() { fail .Malformed("negative string length") }
+        sum += k.to_u64()
+        offsets[i + 1] = sum
+    }
+    if sum > MAX_PAGE * 4 { fail .TooLarge("page text") }
+    sum
+}
+
+/// DELTA_LENGTH_BYTE_ARRAY: lengths, then all the text. Returns the value count and where the text
+/// starts; `offsets` are relative to that.
+fn delta_length_text(src: [u8], limit: u64, mut nums: Vec<i64>, mut offsets: Vec<u64>) -> (u64, u64) fails { Error } {
+    let at: u64 = 0
+    let n: u64 = delta_numbers(src, mut at, true, limit, mut nums)?
+    let sum: u64 = lengths_to_offsets(nums, n, mut offsets)?
+    if sum > src.len() - at { fail .Truncated("delta length text") }
+    (n, at)
+}
+
+/// DELTA_BYTE_ARRAY: each value shares a prefix with the one before it. Returns the value count.
+@overflow(wrap)
+fn delta_prefix_text(
+    src: [u8], limit: u64, mut nums: Vec<i64>, mut offsets: Vec<u64>, mut text: Vec<u8>,
+) -> u64 fails { Error } {
+    let at: u64 = 0
+    let n: u64 = delta_numbers(src, mut at, true, limit, mut nums)?
+    let suffixes: Vec<i64> = Vec.new()
+    let m: u64 = delta_numbers(src, mut at, true, limit, mut suffixes)?
+    if n != m { fail .Malformed("prefix and suffix counts differ") }
+    size_to(mut offsets, n + 1, 0)
+    offsets[0] = 0
+    let sum: u64 = 0
+    let last: u64 = 0
+    let from: u64 = at
+    for i in 0..n {
+        let p: i64 = nums[i]
+        let s: i64 = suffixes[i]
+        if p < 0 || s < 0 || p.to_u64() > last { fail .Malformed("prefix length") }
+        if s.to_u64() > src.len() - from { fail .Truncated("suffix text") }
+        from += s.to_u64()
+        last = p.to_u64() + s.to_u64()
+        sum += last
+        if sum > MAX_PAGE * 4 { fail .TooLarge("page text") }
+        offsets[i + 1] = sum
+    }
+    size_to(mut text, sum + SLACK, 0)
+    let dst: [u8] = text.slice_mut(0, sum + SLACK)
+    let prev: u64 = 0
+    from = at
+    for i in 0..n {
+        let to: u64 = offsets[i]
+        let p: u64 = nums[i].to_u64()
+        let s: u64 = suffixes[i].to_u64()
+        // The previous value ends where this one starts, so the copy never overlaps.
+        if p > 0 { std.slice.copy_within(mut dst, to, prev, p) }
+        copy_value(src, from, mut dst, to + p, s)
+        from += s
+        prev = to
+    }
+    n
+}
+
+/// BYTE_STREAM_SPLIT: byte `k` of every value is in stream `k`. Puts the bytes back together in `out`.
+@overflow(wrap)
+fn join_streams(src: [u8], width: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    if width == 0 || src.len() % width != 0 { fail .Malformed("byte stream split length") }
+    let n: u64 = src.len() / width
+    size_to(mut out, src.len(), 0)
+    if width == 4 {
+        join4(src, n, mut out.slice_mut(0, n * 4))
+    } else if width == 8 {
+        join8(src, n, mut out.slice_mut(0, n * 8))
+    } else {
+        for k in 0..width {
+            let s: [u8] = src[k * n..k * n + n]
+            for i in 0..n { out[i * width + k] = s[i] }
+        }
+    }
+    n
+}
+
+@inline(always)
+priv fn join4_block(a: [u8], b: [u8], c: [u8], d: [u8], mut o: [u8]) {
+    for i: u64 in 0..16 {
+        o[i * 4] = a[i]
+        o[i * 4 + 1] = b[i]
+        o[i * 4 + 2] = c[i]
+        o[i * 4 + 3] = d[i]
+    }
+}
+
+@overflow(wrap)
+priv fn join4(src: [u8], n: u64, mut out: [u8]) {
+    let a: [u8] = src[0..n]
+    let b: [u8] = src[n..n * 2]
+    let c: [u8] = src[n * 2..n * 3]
+    let d: [u8] = src[n * 3..n * 4]
+    let i: u64 = 0
+    while i + 16 <= n {
+        join4_block(a[i..i + 16], b[i..i + 16], c[i..i + 16], d[i..i + 16], mut out[i * 4..i * 4 + 64])
+        i += 16
+    }
+    while i < n {
+        out[i * 4] = a[i]
+        out[i * 4 + 1] = b[i]
+        out[i * 4 + 2] = c[i]
+        out[i * 4 + 3] = d[i]
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn join8_block(a: [u8], n: u64, mut o: [u8]) {
+    for i: u64 in 0..8 {
+        for k: u64 in 0..8 { o[i * 8 + k] = a[k * n + i] }
+    }
+}
+
+@overflow(wrap)
+priv fn join8(src: [u8], n: u64, mut out: [u8]) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        // From the first byte used to the last: seven strides and eight bytes.
+        join8_block(src[i..i + n * 7 + 8], n, mut out[i * 8..i * 8 + 64])
+        i += 8
+    }
+    while i < n {
+        for k: u64 in 0..8 { out[i * 8 + k] = src[k * n + i] }
+        i += 1
+    }
+}

@@ -1,0 +1,214 @@
+/// The `ARROW:schema` footer entry: an Arrow IPC schema message in base64. Arrow writers put it there so
+/// that types Parquet cannot express survive a round trip.
+namespace parquet_io
+
+/// Reads the footer value.
+pub fn decode_arrow_schema(text: str) -> col.Schema fails { Error } {
+    let raw: Vec<u8> = std.enc.base64_decode_vec(text, .Standard) catch { _ => fail .Malformed("Arrow schema base64") }
+    let d: [u8] = raw
+    let at: u64 = 0
+    // An optional continuation marker, then the message length.
+    if d.len() >= 8 && std.bytes.load_u32_le(d, 0) == 0xffff_ffff { at = 8 } else if d.len() >= 4 { at = 4 }
+    let f: Fb = Fb { d: d[at..] }
+    let msg: u64 = f.u32(0)?
+    if f.scalar(msg, 1, 1, 0)? != 1 { fail .Malformed("Arrow message is not a schema") }
+    let schema: u64 = f.child(msg, 2)? ?? 0
+    if schema == 0 { fail .Malformed("Arrow message without a schema") }
+    let fields: Vec<col.Field> = Vec.new()
+    let (list, n): (u64, u64) = f.vector(schema, 1, 4)?
+    for i in 0..n { fields.push(read_field(f, f.target(list + i * 4)?, 0)?) }
+    col.Schema { fields: move fields, metadata: read_meta(f, schema, 2)? }
+}
+
+/// Bounds-checked flatbuffer access. Positions are bytes from the start of the buffer.
+@derive(Copy)
+priv struct Fb { d: [u8] }
+
+priv fn Fb.u32(f: Fb, at: u64) -> u64 fails { Error } {
+    if at > f.d.len() || f.d.len() - at < 4 { fail .Truncated("Arrow schema") }
+    std.bytes.load_u32_le(f.d, at).to_u64()
+}
+
+/// Follows the relative offset stored at `at`.
+priv fn Fb.target(f: Fb, at: u64) -> u64 fails { Error } { at + f.u32(at)? }
+
+/// The position of field `i` of the table at `t`, if it is present.
+priv fn Fb.slot(f: Fb, t: u64, i: u64) -> Option<u64> fails { Error } {
+    let back: i64 = f.u32(t)?.to_u32().to_i32().to_i64()
+    let vt: i64 = t.to_i64() - back
+    if vt < 0 || vt.to_u64() + 4 > f.d.len() { fail .Malformed("Arrow schema table") }
+    let v: u64 = vt.to_u64()
+    let size: u64 = std.bytes.load_u16_le(f.d, v).to_u64()
+    let e: u64 = 4 + i * 2
+    if e + 2 > size { return .None }
+    if v + e + 2 > f.d.len() { fail .Truncated("Arrow schema") }
+    let off: u64 = std.bytes.load_u16_le(f.d, v + e).to_u64()
+    if off == 0 { .None } else { .Some(t + off) }
+}
+
+/// A little-endian signed number of `width` bytes, or `other` when absent.
+priv fn Fb.scalar(f: Fb, t: u64, i: u64, width: u64, other: i64) -> i64 fails { Error } {
+    let .Some(at) = f.slot(t, i)? else { return other }
+    if at > f.d.len() || f.d.len() - at < width { fail .Truncated("Arrow schema") }
+    if width == 1 { f.d[at].to_i8().to_i64() }
+    else if width == 2 { std.bytes.load_i16_le(f.d, at).to_i64() }
+    else if width == 4 { std.bytes.load_i32_le(f.d, at).to_i64() }
+    else { std.bytes.load_i64_le(f.d, at) }
+}
+
+priv fn Fb.child(f: Fb, t: u64, i: u64) -> Option<u64> fails { Error } {
+    match f.slot(t, i)? {
+        .Some(at) => .Some(f.target(at)?)
+        .None => .None
+    }
+}
+
+/// Start and count of a vector whose items take `width` bytes.
+priv fn Fb.vector(f: Fb, t: u64, i: u64, width: u64) -> (u64, u64) fails { Error } {
+    let .Some(at) = f.child(t, i)? else { return (0, 0) }
+    let n: u64 = f.u32(at)?
+    if n > (f.d.len() - at - 4) / width { fail .Truncated("Arrow schema") }
+    (at + 4, n)
+}
+
+priv fn Fb.text(f: Fb, t: u64, i: u64) -> Option<str> fails { Error } {
+    if f.child(t, i)?.is_none() { return .None }
+    let (at, n): (u64, u64) = f.vector(t, i, 1)?
+    .Some(std.text.from_utf8_lossy(f.d[at..at + n]))
+}
+
+priv fn read_meta(f: Fb, t: u64, i: u64) -> Vec<col.Meta> fails { Error } {
+    let out: Vec<col.Meta> = Vec.new()
+    let (at, n): (u64, u64) = f.vector(t, i, 4)?
+    for k in 0..n {
+        let kv: u64 = f.target(at + k * 4)?
+        out.push(col.Meta { key: f.text(kv, 0)? ?? "", value: f.text(kv, 1)? ?? "" })
+    }
+    out.sort()
+    out
+}
+
+priv fn time_unit(v: i64) -> col.TimeUnit fails { Error } {
+    match v {
+        0 => .Second
+        1 => .Millisecond
+        2 => .Microsecond
+        3 => .Nanosecond
+        _ => fail .Malformed("Arrow time unit")
+    }
+}
+
+priv fn int_type(f: Fb, t: u64) -> col.DataType fails { Error } {
+    let bits: i64 = f.scalar(t, 0, 4, 0)?
+    if f.scalar(t, 1, 1, 0)? != 0 {
+        match bits {
+            8 => .Int8
+            16 => .Int16
+            32 => .Int32
+            64 => .Int64
+            _ => fail .Malformed("Arrow integer width")
+        }
+    } else {
+        match bits {
+            8 => .UInt8
+            16 => .UInt16
+            32 => .UInt32
+            64 => .UInt64
+            _ => fail .Malformed("Arrow integer width")
+        }
+    }
+}
+
+priv fn read_field(f: Fb, t: u64, depth: u64) -> col.Field fails { Error } {
+    if depth > MAX_DEPTH { fail .Malformed("Arrow schema nesting is too deep") }
+    let children: Vec<col.Field> = Vec.new()
+    let (list, n): (u64, u64) = f.vector(t, 5, 4)?
+    for i in 0..n { children.push(read_field(f, f.target(list + i * 4)?, depth + 1)?) }
+    let ty: col.DataType = read_type(f, t, move children)?
+    if f.child(t, 4)? is .Some(dict) {
+        let key: col.DataType = match f.child(dict, 1)? {
+            .Some(k) => int_type(f, k)?
+            .None => .Int32
+        }
+        ty = col.DataType.dict_of(move key, move ty)
+    }
+    col.Field {
+        name: f.text(t, 0)? ?? "",
+        data_type: move ty,
+        nullable: f.scalar(t, 1, 1, 0)? != 0,
+        metadata: read_meta(f, t, 6)?,
+    }
+}
+
+priv fn only(move children: Vec<col.Field>) -> Box<col.Field> fails { Error } {
+    if children.len() != 1 { fail .Malformed("Arrow list without an item field") }
+    let x: col.Field = children.pop() catch { _ => fail .Malformed("Arrow list without an item field") }
+    Box.new(move x)
+}
+
+priv fn read_type(f: Fb, field: u64, move children: Vec<col.Field>) -> col.DataType fails { Error } {
+    let tag: i64 = f.scalar(field, 2, 1, 0)?
+    let t: u64 = f.child(field, 3)? ?? 0
+    if t == 0 { fail .Malformed("Arrow field without a type") }
+    match tag {
+        1 => .Null
+        2 => int_type(f, t)?
+        3 => match f.scalar(t, 0, 2, 0)? {
+            0 => .Float16
+            1 => .Float32
+            2 => .Float64
+            _ => fail .Malformed("Arrow float precision")
+        }
+        4 => .Binary
+        5 => .Utf8
+        6 => .Boolean
+        7 => {
+            let p: i64 = f.scalar(t, 0, 4, 0)?
+            let s: i64 = f.scalar(t, 1, 4, 0)?
+            if p < 1 || p > 76 || s < -76 || s > 76 { fail .Malformed("Arrow decimal") }
+            let precision: u8 = p.to_u8()
+            let scale: i8 = s.to_i8()
+            match f.scalar(t, 2, 4, 128)? {
+                32 => .Decimal32 { precision, scale }
+                64 => .Decimal64 { precision, scale }
+                128 => .Decimal128 { precision, scale }
+                256 => .Decimal256 { precision, scale }
+                _ => fail .Malformed("Arrow decimal width")
+            }
+        }
+        8 => if f.scalar(t, 0, 2, 1)? == 0 { .Date32 } else { .Date64 }
+        9 => {
+            let unit: col.TimeUnit = time_unit(f.scalar(t, 0, 2, 1)?)?
+            if f.scalar(t, 1, 4, 32)? == 32 { .Time32(unit) } else { .Time64(unit) }
+        }
+        10 => .Timestamp { unit: time_unit(f.scalar(t, 0, 2, 0)?)?, tz: f.text(t, 1)? }
+        11 => match f.scalar(t, 0, 2, 0)? {
+            0 => .Interval(.YearMonth)
+            1 => .Interval(.DayTime)
+            2 => .Interval(.MonthDayNano)
+            _ => fail .Malformed("Arrow interval unit")
+        }
+        12 => .List(only(move children)?)
+        13 => .Struct(move children)
+        15 => .FixedSizeBinary(std.num.max(f.scalar(t, 0, 4, 0)?, 0).to_u64())
+        16 => {
+            let size: u64 = std.num.max(f.scalar(t, 0, 4, 0)?, 0).to_u64()
+            .FixedSizeList { item: only(move children)?, size }
+        }
+        17 => .Map { entries: only(move children)?, sorted: f.scalar(t, 0, 1, 0)? != 0 }
+        18 => .Duration(time_unit(f.scalar(t, 0, 2, 1)?)?)
+        19 => .LargeBinary
+        20 => .LargeUtf8
+        21 => .LargeList(only(move children)?)
+        23 => .BinaryView
+        24 => .Utf8View
+        25 => .ListView(only(move children)?)
+        26 => .LargeListView(only(move children)?)
+        22 => {
+            // Run-end encoding is an in-memory layout; Parquet stores the plain values.
+            if children.len() != 2 { fail .Malformed("Arrow run-end encoded type") }
+            children[1].data_type.clone()
+        }
+        _ => fail .Unsupported("Arrow type")
+    }
+}

@@ -1,0 +1,431 @@
+/// `Vals`: the output buffer that decoders write into, one vector for each physical layout of `col`.
+///
+/// Buffers are sized once for a batch and written through slices. A finished column takes its vector
+/// out of the `Vals`; dictionaries keep theirs.
+namespace parquet_io
+
+/// The physical layout that a leaf column decodes to. Each matches one `col.ColumnData` variant.
+@derive(Copy, Eq, Show)
+enum Kind { Null, Bool, I8, I16, I32, I64, U8, U16, U32, U64, F16, F32, F64, I128, I256, DayTime, MonthDayNano, Bytes }
+
+/// Spare bytes kept after the text in `Vals.bytes`, so short values can be copied 16 bytes at a time.
+const SLACK: u64 = 32
+
+struct Vals {
+    kind: Kind
+    /// Values written. The vectors are at least this long.
+    len: u64 = 0
+    bits: Vec<u64> = []
+    i8s: Vec<i8> = []
+    i16s: Vec<i16> = []
+    i32s: Vec<i32> = []
+    i64s: Vec<i64> = []
+    u8s: Vec<u8> = []
+    u16s: Vec<u16> = []
+    u32s: Vec<u32> = []
+    u64s: Vec<u64> = []
+    f16s: Vec<f16> = []
+    f32s: Vec<f32> = []
+    f64s: Vec<f64> = []
+    i128s: Vec<col.I128> = []
+    i256s: Vec<col.I256> = []
+    day_times: Vec<col.DayTime> = []
+    month_day_nanos: Vec<col.MonthDayNano> = []
+    /// For `Bytes`: `len + 1` offsets, and `used` bytes of text followed by at least `SLACK` spare bytes.
+    offsets: Vec<u64> = []
+    bytes: Vec<u8> = []
+    used: u64 = 0
+}
+
+fn Vals.new(kind: Kind) -> Vals { Vals { kind } }
+
+priv fn size_to<T: std.Copy>(mut v: Vec<T>, n: u64, move zero: T) {
+    if v.len() < n { v = Vec.filled(n, move zero) }
+}
+
+/// Empties the buffer and makes room for `n` values.
+fn Vals.start(mut v: Vals, n: u64) {
+    v.len = 0
+    v.used = 0
+    match v.kind {
+        .Null => {}
+        .Bool => {
+            let w: u64 = (n + 63) / 64
+            size_to(mut v.bits, w, 0)
+            std.slice.fill(mut v.bits.slice_mut(0, w), 0)
+        }
+        .I8 => size_to(mut v.i8s, n, 0)
+        .I16 => size_to(mut v.i16s, n, 0)
+        .I32 => size_to(mut v.i32s, n, 0)
+        .I64 => size_to(mut v.i64s, n, 0)
+        .U8 => size_to(mut v.u8s, n, 0)
+        .U16 => size_to(mut v.u16s, n, 0)
+        .U32 => size_to(mut v.u32s, n, 0)
+        .U64 => size_to(mut v.u64s, n, 0)
+        .F16 => size_to(mut v.f16s, n, std.f16.from_bits(0))
+        .F32 => size_to(mut v.f32s, n, 0.0)
+        .F64 => size_to(mut v.f64s, n, 0.0)
+        .I128 => size_to(mut v.i128s, n, col.I128 { lo: 0, hi: 0 })
+        .I256 => size_to(mut v.i256s, n, col.I256 { w0: 0, w1: 0, w2: 0, w3: 0 })
+        .DayTime => size_to(mut v.day_times, n, col.DayTime { days: 0, millis: 0 })
+        .MonthDayNano => size_to(mut v.month_day_nanos, n, col.MonthDayNano { months: 0, days: 0, nanos: 0 })
+        .Bytes => {
+            size_to(mut v.offsets, n + 1, 0)
+            v.offsets[0] = 0
+            v.need_bytes(0)
+        }
+    }
+}
+
+priv fn extend_to<T: std.Copy>(mut v: Vec<T>, len: u64, n: u64, move zero: T) {
+    if len + n > v.len() {
+        let next: Vec<T> = Vec.filled(std.num.max(len + n, v.len() * 2), move zero)
+        if len > 0 { std.buf.copy_from_slice(mut next.items, 0, v, 0, len) }
+        v = move next
+    }
+}
+
+/// Makes room for `n` more values after those already written.
+fn Vals.more(mut v: Vals, n: u64) {
+    let len: u64 = v.len
+    match v.kind {
+        .Null => {}
+        .Bool => {
+            let had: u64 = (len + 63) / 64
+            let want: u64 = (len + n + 63) / 64
+            extend_to(mut v.bits, had, want - had, 0)
+            std.slice.fill(mut v.bits.slice_mut(had, want), 0)
+        }
+        .I8 => extend_to(mut v.i8s, len, n, 0)
+        .I16 => extend_to(mut v.i16s, len, n, 0)
+        .I32 => extend_to(mut v.i32s, len, n, 0)
+        .I64 => extend_to(mut v.i64s, len, n, 0)
+        .U8 => extend_to(mut v.u8s, len, n, 0)
+        .U16 => extend_to(mut v.u16s, len, n, 0)
+        .U32 => extend_to(mut v.u32s, len, n, 0)
+        .U64 => extend_to(mut v.u64s, len, n, 0)
+        .F16 => extend_to(mut v.f16s, len, n, std.f16.from_bits(0))
+        .F32 => extend_to(mut v.f32s, len, n, 0.0)
+        .F64 => extend_to(mut v.f64s, len, n, 0.0)
+        .I128 => extend_to(mut v.i128s, len, n, col.I128 { lo: 0, hi: 0 })
+        .I256 => extend_to(mut v.i256s, len, n, col.I256 { w0: 0, w1: 0, w2: 0, w3: 0 })
+        .DayTime => extend_to(mut v.day_times, len, n, col.DayTime { days: 0, millis: 0 })
+        .MonthDayNano => extend_to(mut v.month_day_nanos, len, n, col.MonthDayNano { months: 0, days: 0, nanos: 0 })
+        .Bytes => extend_to(mut v.offsets, len + 1, n, 0)
+    }
+}
+
+/// Makes room for `more` bytes of text and the slack after them.
+@inline
+fn Vals.need_bytes(mut v: Vals, more: u64) {
+    if v.used + more + SLACK > v.bytes.len() { grow_bytes(mut v, more) }
+}
+
+@cold
+priv fn grow_bytes(mut v: Vals, more: u64) {
+    let want: u64 = std.num.max(v.used + more + SLACK, v.bytes.len() * 2)
+    let next: Vec<u8> = Vec.filled(want, 0u8)
+    let used: u64 = v.used
+    if used > 0 { std.buf.copy_from_slice(mut next.items, 0, v.bytes, 0, used) }
+    v.bytes = move next
+}
+
+/// Copies `n` bytes from `src[from..]` to `dst[at..]`, which has `SLACK` bytes after the text.
+@inline(always)
+@overflow(wrap)
+fn copy_value(src: [u8], from: u64, mut dst: [u8], at: u64, n: u64) {
+    if n <= 16 && from + 16 <= src.len() {
+        std.simd.u8x16.store(std.simd.u8x16.load(src, from), mut dst, at)
+    } else if n <= 32 && from + 32 <= src.len() {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, from), mut dst, at)
+    } else {
+        let _ = std.slice.copy_bytes(mut dst[at..at + n], src[from..from + n])
+    }
+}
+
+/// `dst[i] = src[pos[i]]`. Returns false when a position is out of range.
+@overflow(wrap)
+fn gather<T: std.Copy>(src: [T], pos: [u32], mut dst: [T]) -> bool {
+    let n: u64 = dst.len()
+    if pos.len() < n { return false }
+    let i: u64 = 0
+    while i + 8 <= n {
+        if !gather8(src, pos[i..i + 8], mut dst[i..i + 8]) { return false }
+        i += 8
+    }
+    while i < n {
+        let k: u64 = pos[i].to_u64()
+        if k >= src.len() { return false }
+        dst[i] = src[k]
+        i += 1
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gather8<T: std.Copy>(src: [T], p: [u32], mut d: [T]) -> bool {
+    let k0: u64 = p[0].to_u64()
+    let k1: u64 = p[1].to_u64()
+    let k2: u64 = p[2].to_u64()
+    let k3: u64 = p[3].to_u64()
+    let k4: u64 = p[4].to_u64()
+    let k5: u64 = p[5].to_u64()
+    let k6: u64 = p[6].to_u64()
+    let k7: u64 = p[7].to_u64()
+    let a: u64 = std.num.max(std.num.max(k0, k1), std.num.max(k2, k3))
+    let b: u64 = std.num.max(std.num.max(k4, k5), std.num.max(k6, k7))
+    if std.num.max(a, b) >= src.len() { return false }
+    d[0] = src[k0]
+    d[1] = src[k1]
+    d[2] = src[k2]
+    d[3] = src[k3]
+    d[4] = src[k4]
+    d[5] = src[k5]
+    d[6] = src[k6]
+    d[7] = src[k7]
+    true
+}
+
+/// Appends `src[pos[i]]` for each position, where `src` has the same kind.
+fn Vals.append_gather(mut v: Vals, src: Vals, pos: [u32]) fails { Error } {
+    let a: u64 = v.len
+    let b: u64 = a + pos.len()
+    let n: u64 = src.len
+    let ok: bool = match v.kind {
+        .Null => true
+        .Bool => gather_bits(src.bits, n, pos, mut v.bits.view_of_mut(), a)
+        .I8 => gather(src.i8s[0..n], pos, mut v.i8s.slice_mut(a, b))
+        .I16 => gather(src.i16s[0..n], pos, mut v.i16s.slice_mut(a, b))
+        .I32 => gather(src.i32s[0..n], pos, mut v.i32s.slice_mut(a, b))
+        .I64 => gather(src.i64s[0..n], pos, mut v.i64s.slice_mut(a, b))
+        .U8 => gather(src.u8s[0..n], pos, mut v.u8s.slice_mut(a, b))
+        .U16 => gather(src.u16s[0..n], pos, mut v.u16s.slice_mut(a, b))
+        .U32 => gather(src.u32s[0..n], pos, mut v.u32s.slice_mut(a, b))
+        .U64 => gather(src.u64s[0..n], pos, mut v.u64s.slice_mut(a, b))
+        .F16 => gather(src.f16s[0..n], pos, mut v.f16s.slice_mut(a, b))
+        .F32 => gather(src.f32s[0..n], pos, mut v.f32s.slice_mut(a, b))
+        .F64 => gather(src.f64s[0..n], pos, mut v.f64s.slice_mut(a, b))
+        .I128 => gather(src.i128s[0..n], pos, mut v.i128s.slice_mut(a, b))
+        .I256 => gather(src.i256s[0..n], pos, mut v.i256s.slice_mut(a, b))
+        .DayTime => gather(src.day_times[0..n], pos, mut v.day_times.slice_mut(a, b))
+        .MonthDayNano => gather(src.month_day_nanos[0..n], pos, mut v.month_day_nanos.slice_mut(a, b))
+        .Bytes => gather_bytes(src, pos, mut v)
+    }
+    if !ok { fail .Malformed("dictionary index is out of range") }
+    v.len = b
+}
+
+/// Appends `src[index]` `n` times.
+fn Vals.append_repeat(mut v: Vals, src: Vals, index: u64, n: u64) fails { Error } {
+    if index >= src.len { fail .Malformed("dictionary index is out of range") }
+    let a: u64 = v.len
+    let b: u64 = a + n
+    match v.kind {
+        .Null => {}
+        .Bool => { if (src.bits[index >> 6] >> (index & 63)) & 1 == 1 { set_bits(mut v.bits.view_of_mut(), a, n) } }
+        .I8 => fill_all(mut v.i8s.slice_mut(a, b), src.i8s[index])
+        .I16 => fill_all(mut v.i16s.slice_mut(a, b), src.i16s[index])
+        .I32 => fill_all(mut v.i32s.slice_mut(a, b), src.i32s[index])
+        .I64 => fill_all(mut v.i64s.slice_mut(a, b), src.i64s[index])
+        .U8 => fill_all(mut v.u8s.slice_mut(a, b), src.u8s[index])
+        .U16 => fill_all(mut v.u16s.slice_mut(a, b), src.u16s[index])
+        .U32 => fill_all(mut v.u32s.slice_mut(a, b), src.u32s[index])
+        .U64 => fill_all(mut v.u64s.slice_mut(a, b), src.u64s[index])
+        .F16 => fill_all(mut v.f16s.slice_mut(a, b), src.f16s[index])
+        .F32 => fill_all(mut v.f32s.slice_mut(a, b), src.f32s[index])
+        .F64 => fill_all(mut v.f64s.slice_mut(a, b), src.f64s[index])
+        .I128 => fill_all(mut v.i128s.slice_mut(a, b), src.i128s[index])
+        .I256 => fill_all(mut v.i256s.slice_mut(a, b), src.i256s[index])
+        .DayTime => fill_all(mut v.day_times.slice_mut(a, b), src.day_times[index])
+        .MonthDayNano => fill_all(mut v.month_day_nanos.slice_mut(a, b), src.month_day_nanos[index])
+        .Bytes => repeat_bytes(src, index, n, mut v)
+    }
+    v.len = b
+}
+
+@inline
+priv fn fill_all<T: std.Copy>(mut xs: [T], x: T) { for i in 0..xs.len() { xs[i] = x } }
+
+@overflow(wrap)
+priv fn repeat_bytes(src: Vals, index: u64, n: u64, mut v: Vals) {
+    let from: u64 = src.offsets[index]
+    let k: u64 = src.offsets[index + 1] - from
+    v.need_bytes(n * k)
+    let used: u64 = v.used
+    let off: [u64] = v.offsets.slice_mut(v.len + 1, v.len + 1 + n)
+    let dst: [u8] = v.bytes.view_of_mut()
+    for i in 0..n {
+        copy_value(src.bytes, from, mut dst, used + i * k, k)
+        off[i] = used + i * k + k
+    }
+    v.used = used + n * k
+}
+
+@overflow(wrap)
+priv fn gather_bits(src: [u64], n: u64, pos: [u32], mut dst: [u64], at: u64) -> bool {
+    for i in 0..pos.len() {
+        let p: u64 = pos[i].to_u64()
+        if p >= n { return false }
+        dst[(at + i) >> 6] |= ((src[p >> 6] >> (p & 63)) & 1) << ((at + i) & 63)
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn gather_bytes(src: Vals, pos: [u32], mut v: Vals) -> bool {
+    let n: u64 = pos.len()
+    if n == 0 { return true }
+    let from: [u64] = src.offsets[0..src.len + 1]
+    let used: u64 = v.used
+    let total: u64 = 0
+    {
+        let off: [u64] = v.offsets.slice_mut(v.len, v.len + n + 1)
+        for i in 0..n {
+            let p: u64 = pos[i].to_u64()
+            if p + 1 >= from.len() { return false }
+            total += from[p + 1] - from[p]
+            off[i + 1] = used + total
+        }
+    }
+    v.need_bytes(total)
+    let end: u64 = used + total + SLACK
+    let dst: [u8] = v.bytes.slice_mut(0, end)
+    let text: [u8] = src.bytes
+    let at: u64 = used
+    for i in 0..n {
+        let p: u64 = pos[i].to_u64()
+        let s: u64 = from[p]
+        let k: u64 = from[p + 1] - s
+        copy_value(text, s, mut dst, at, k)
+        at += k
+    }
+    v.used = at
+    true
+}
+
+/// Spreads `dense` values at the front of `xs` over the rows whose bit is set in `valid`, in place.
+/// `xs.len()` is the number of rows. Values under null rows are left as they were.
+@overflow(wrap)
+fn expand<T: std.Copy>(mut xs: [T], valid: [u64], dense: u64) {
+    let from: u64 = dense
+    let w: u64 = (xs.len() + 63) / 64
+    while w > 0 && from > 0 {
+        w -= 1
+        let bits: u64 = valid[w]
+        // Everything in front of a fully valid prefix is already in place.
+        while bits != 0 {
+            let top: u64 = 63 - bits.leading_zeros()
+            from -= 1
+            let to: u64 = w * 64 + top
+            if to == from { return }
+            xs[to] = xs[from]
+            bits &= ~(1u64 << top)
+        }
+    }
+}
+
+/// Moves `v.len` dense values to the rows set in `valid`, so that `v` has `rows` values.
+fn Vals.spread(mut v: Vals, valid: [u64], rows: u64) {
+    let d: u64 = v.len
+    v.len = rows
+    match v.kind {
+        .Null => {}
+        .Bool => spread_bits(mut v.bits, valid, d, rows)
+        .I8 => expand(mut v.i8s.slice_mut(0, rows), valid, d)
+        .I16 => expand(mut v.i16s.slice_mut(0, rows), valid, d)
+        .I32 => expand(mut v.i32s.slice_mut(0, rows), valid, d)
+        .I64 => expand(mut v.i64s.slice_mut(0, rows), valid, d)
+        .U8 => expand(mut v.u8s.slice_mut(0, rows), valid, d)
+        .U16 => expand(mut v.u16s.slice_mut(0, rows), valid, d)
+        .U32 => expand(mut v.u32s.slice_mut(0, rows), valid, d)
+        .U64 => expand(mut v.u64s.slice_mut(0, rows), valid, d)
+        .F16 => expand(mut v.f16s.slice_mut(0, rows), valid, d)
+        .F32 => expand(mut v.f32s.slice_mut(0, rows), valid, d)
+        .F64 => expand(mut v.f64s.slice_mut(0, rows), valid, d)
+        .I128 => expand(mut v.i128s.slice_mut(0, rows), valid, d)
+        .I256 => expand(mut v.i256s.slice_mut(0, rows), valid, d)
+        .DayTime => expand(mut v.day_times.slice_mut(0, rows), valid, d)
+        .MonthDayNano => expand(mut v.month_day_nanos.slice_mut(0, rows), valid, d)
+        .Bytes => spread_offsets(mut v.offsets.slice_mut(0, rows + 1), valid, d)
+    }
+}
+
+/// Turns the offsets of `dense` values into offsets of all rows; a null row is empty.
+@overflow(wrap)
+fn spread_offsets(mut off: [u64], valid: [u64], dense: u64) {
+    let rows: u64 = off.len() - 1
+    let k: u64 = dense
+    let i: u64 = rows
+    // `off[k]` is the end of the value that row `i` or an earlier row will get.
+    while i > k {
+        off[i] = off[k]
+        i -= 1
+        if (valid[i >> 6] >> (i & 63)) & 1 == 1 { k -= 1 }
+    }
+}
+
+@overflow(wrap)
+priv fn spread_bits(mut bits: Vec<u64>, valid: [u64], dense: u64, rows: u64) {
+    let out: Vec<u64> = Vec.filled((rows + 63) / 64, 0u64)
+    let from: u64 = 0
+    for i in 0..rows {
+        if (valid[i >> 6] >> (i & 63)) & 1 == 1 && from < dense {
+            out[i >> 6] |= ((bits[from >> 6] >> (from & 63)) & 1) << (i & 63)
+            from += 1
+        }
+    }
+    bits = move out
+}
+
+priv fn finish_vec<T: std.Copy + std.Storable>(mut v: Vec<T>, n: u64) -> Vec<T> {
+    let out: Vec<T> = std.mem.take(mut v)
+    out.truncate(n)
+    out
+}
+
+/// Takes the values out as column data. The buffer is empty afterwards.
+fn Vals.take_data(mut v: Vals) -> col.ColumnData {
+    let n: u64 = v.len
+    v.len = 0
+    match v.kind {
+        .Null => .Null
+        .Bool => .Bool(col.Bits { words: finish_vec(mut v.bits, (n + 63) / 64), len: n })
+        .I8 => .I8(finish_vec(mut v.i8s, n))
+        .I16 => .I16(finish_vec(mut v.i16s, n))
+        .I32 => .I32(finish_vec(mut v.i32s, n))
+        .I64 => .I64(finish_vec(mut v.i64s, n))
+        .U8 => .U8(finish_vec(mut v.u8s, n))
+        .U16 => .U16(finish_vec(mut v.u16s, n))
+        .U32 => .U32(finish_vec(mut v.u32s, n))
+        .U64 => .U64(finish_vec(mut v.u64s, n))
+        .F16 => .F16(finish_vec(mut v.f16s, n))
+        .F32 => .F32(finish_vec(mut v.f32s, n))
+        .F64 => .F64(finish_vec(mut v.f64s, n))
+        .I128 => .I128(finish_vec(mut v.i128s, n))
+        .I256 => .I256(finish_vec(mut v.i256s, n))
+        .DayTime => .DayTime(finish_vec(mut v.day_times, n))
+        .MonthDayNano => .MonthDayNano(finish_vec(mut v.month_day_nanos, n))
+        .Bytes => {
+            let used: u64 = v.used
+            v.used = 0
+            .Bytes(col.BytesData { offsets: finish_vec(mut v.offsets, n + 1), bytes: finish_vec(mut v.bytes, used) })
+        }
+    }
+}
+
+/// Checks that every value of a `Bytes` buffer from value `from` on is UTF-8.
+@overflow(wrap)
+fn Vals.check_utf8(v: Vals, from: u64) fails { Error } {
+    let a: u64 = v.offsets[from]
+    let text: [u8] = v.bytes[a..v.used]
+    if std.bytes.is_ascii(text) { return }
+    std.bytes.validate_utf8(text) catch { _ => fail .Malformed("text is not UTF-8") }
+    // The whole is valid, so each value is, unless a boundary splits a character.
+    let split: bool = false
+    for i in from..v.len {
+        let at: u64 = v.offsets[i]
+        if at < v.used && (v.bytes[at] & 0xc0) == 0x80 { split = true }
+    }
+    if split { fail .Malformed("text is not UTF-8") }
+}

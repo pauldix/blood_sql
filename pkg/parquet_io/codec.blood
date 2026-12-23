@@ -1,0 +1,119 @@
+/// Page compression and decompression.
+namespace parquet_io
+
+/// Working memory for the codecs, kept from page to page.
+struct CodecScratch {
+    zstd: std.compress.zstd.DecompressScratch
+    inflate: std.compress.deflate.InflateScratch
+}
+
+fn CodecScratch.new() -> CodecScratch {
+    CodecScratch {
+        zstd: std.compress.zstd.DecompressScratch.new(),
+        inflate: std.compress.deflate.InflateScratch.new(),
+    }
+}
+
+/// Decompresses `src` to exactly `size` bytes at `out[at..at + size]`. `out` keeps its first `at` bytes,
+/// and may be longer than the result.
+fn decompress(
+    codec: Codec, src: [u8], size: u64, at: u64, mut scratch: CodecScratch, mut out: Vec<u8>,
+) fails { Error } {
+    if size == 0 {
+        out.truncate(at)
+        return
+    }
+    match codec {
+        .Uncompressed => {
+            if src.len() != size { fail .Malformed("uncompressed page size") }
+            out.truncate(at)
+            out.push_bytes(src)
+        }
+        .Snappy => {
+            // Snappy writes through a slice, so the old contents of `out` can stay where they are.
+            let n: u64 = snappy.uncompressed_length(src) catch { _ => fail .Malformed("snappy data") }
+            if n != size { fail .Malformed("snappy length differs from the page header") }
+            fit(mut out, at, size)
+            let got: u64 = snappy.decompress_slice(src, mut out.slice_mut(at, at + size)) catch {
+                _ => fail .Malformed("snappy data")
+            }
+            if got != size { fail .Malformed("snappy data") }
+        }
+        .Lz4Raw => lz4_block(src, size, at, mut out)?
+        .Lz4 => lz4_hadoop(src, size, at, mut out)?
+        .Zstd => {
+            out.truncate(at)
+            let got: u64 = std.compress.zstd.decompress_with_scratch_into(src, size, mut scratch.zstd, mut out) catch {
+                _ => fail .Malformed("zstd data")
+            }
+            if got != size { fail .Malformed("zstd length differs from the page header") }
+        }
+        .Gzip => {
+            out.truncate(at)
+            let got: u64 = std.compress.gzip.decompress_into(src, size, mut out) catch {
+                _ => fail .Malformed("gzip data")
+            }
+            if got != size { fail .Malformed("gzip length differs from the page header") }
+        }
+        .Brotli => {
+            out.truncate(at)
+            let got: u64 = brotli.decompress_into(src, size, mut out) catch { _ => fail .Malformed("brotli data") }
+            if got != size { fail .Malformed("brotli length differs from the page header") }
+        }
+        .Lzo => fail .Unsupported("LZO compression"),
+    }
+}
+
+/// Makes `out` at least `at + size` long, keeping the first `at` bytes. A buffer that is long enough
+/// stays as it is, so its bytes are not cleared again for each page.
+priv fn fit(mut out: Vec<u8>, at: u64, size: u64) {
+    let want: u64 = at + size
+    if out.len() >= want { return }
+    let kept: Vec<u8> = Vec.filled(want, 0u8)
+    if at > 0 { std.buf.copy_from_slice(mut kept.items, 0, out, 0, at) }
+    out = move kept
+}
+
+priv fn lz4_block(src: [u8], size: u64, at: u64, mut out: Vec<u8>) fails { Error } {
+    fit(mut out, at, size)
+    let got: u64 = lz4.decompress_block_slice(src, mut out.slice_mut(at, at + size)) catch {
+        _ => fail .Malformed("lz4 data")
+    }
+    if got != size { fail .Malformed("lz4 length differs from the page header") }
+}
+
+/// The deprecated LZ4 codec. Hadoop wrote blocks with a big-endian header; other writers used LZ4
+/// frames or plain blocks under the same name. Tries them in that order, as arrow-rs does.
+priv fn lz4_hadoop(src: [u8], size: u64, at: u64, mut out: Vec<u8>) fails { Error } {
+    let ok: bool = true
+    hadoop_blocks(src, size, at, mut out) catch { _ => { ok = false } }
+    if ok { return }
+    if src.len() >= 4 && std.bytes.load_u32_le(src, 0) == 0x184D_2204 {
+        out.truncate(at)
+        let got: u64 = lz4.decompress_frame_into(src, size, mut out) catch { _ => fail .Malformed("lz4 frame") }
+        if got != size { fail .Malformed("lz4 length differs from the page header") }
+        return
+    }
+    lz4_block(src, size, at, mut out)?
+}
+
+/// Repeated: uncompressed size, compressed size (both big-endian u32), one LZ4 block.
+priv fn hadoop_blocks(src: [u8], size: u64, at: u64, mut out: Vec<u8>) fails { Error } {
+    fit(mut out, at, size)
+    let from: u64 = 0
+    let to: u64 = 0
+    while from < src.len() {
+        if src.len() - from < 8 { fail .Malformed("lz4 block header") }
+        let raw: u64 = std.bytes.load_u32_be(src, from).to_u64()
+        let packed: u64 = std.bytes.load_u32_be(src, from + 4).to_u64()
+        from += 8
+        if packed > src.len() - from || raw > size - to { fail .Malformed("lz4 block header") }
+        let got: u64 = lz4.decompress_block_slice(src[from..from + packed], mut out.slice_mut(at + to, at + to + raw)) catch {
+            _ => fail .Malformed("lz4 data")
+        }
+        if got != raw { fail .Malformed("lz4 data") }
+        from += packed
+        to += raw
+    }
+    if to != size { fail .Malformed("lz4 length differs from the page header") }
+}

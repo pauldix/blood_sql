@@ -1,0 +1,523 @@
+/// From the Parquet schema to `col` types: the tree that readers walk to build columns.
+/// Follows arrow-rs `parquet/src/arrow/schema`.
+namespace parquet_io
+
+/// How types are chosen. The defaults are DataFusion's.
+@derive(Copy)
+pub struct SchemaOptions {
+    /// Read top-level text and binary columns as `Utf8View` and `BinaryView`.
+    pub view_types: bool = true
+    /// Read binary columns without a logical type as text.
+    pub binary_as_string: bool = false
+    /// Ignore the Arrow schema that Arrow writers embed.
+    pub skip_arrow_schema: bool = false
+    /// Read decimals of at most 18 digits that are stored as INT32 or INT64 as `Decimal64`, which needs
+    /// no widening.
+    pub narrow_decimals: bool = false
+    /// The unit of INT96 timestamps.
+    pub int96_unit: col.TimeUnit = .Nanosecond
+}
+
+@derive(Copy, Eq)
+pub enum NodeKind { Leaf, Struct, List, Map }
+
+/// A field of the resolved schema.
+///
+/// Levels are Parquet's: a definition level counts the optional and repeated ancestors that are present,
+/// a repetition level the repeated ones that continue.
+pub struct Node {
+    pub field: col.Field
+    pub kind: NodeKind
+    /// Definition level from which a value of this node is not null.
+    def: u64
+    /// Definition level from which the slot exists: the nearest repeated ancestor has an item here.
+    slot_def: u64
+    /// Repeated ancestors.
+    rep: u64
+    /// Lists and maps: the definition level from which there is an item.
+    item_def: u64 = 0
+    /// The leaves under this node: `first_leaf..first_leaf + leaf_count`.
+    pub first_leaf: u64
+    pub leaf_count: u64
+    /// Struct fields, the list item, or the map's key and value.
+    pub children: Vec<Node> = []
+}
+
+/// A leaf column, in file order.
+pub struct LeafColumn {
+    /// Names from the root, joined with dots.
+    pub path: str
+    /// Index in `FileMeta.schema`.
+    pub element: u64
+    pub max_def: u64
+    pub max_rep: u64
+    /// The type its values become. For a dictionary-typed column this is the value type.
+    pub data_type: col.DataType
+    /// The column's own type is a dictionary with these values.
+    pub as_dictionary: bool = false
+    storage: LeafType
+}
+
+/// The schema of a file as `col` types, with what is needed to read it.
+pub struct FileSchema {
+    pub schema: col.Schema
+    pub nodes: Vec<Node>
+    pub leaves: Vec<LeafColumn>
+}
+
+/// Levels around the node being visited.
+@derive(Copy)
+struct Around {
+    def: u64
+    rep: u64
+    /// `def` at the nearest repeated ancestor.
+    slot: u64
+}
+
+struct SchemaWalk {
+    opts: SchemaOptions
+    /// Next element of the depth-first list.
+    next: u64 = 0
+    leaves: Vec<LeafColumn> = []
+}
+
+/// Resolves the schema of `meta`.
+pub fn resolve_schema(meta: FileMeta, opts: SchemaOptions) -> FileSchema fails { Error } {
+    let hint: Option<col.Schema> = .None
+    if !opts.skip_arrow_schema {
+        if meta.key_value("ARROW:schema") is .Some(text) {
+            // A schema that cannot be read is only a lost hint.
+            hint = try { .Some(decode_arrow_schema(text)?) } catch { _ => .None }
+        }
+    }
+    let root: SchemaElement = meta.schema[0].clone()
+    let w: SchemaWalk = SchemaWalk { opts, next: 1 }
+    let nodes: Vec<Node> = Vec.new()
+    let fields: Vec<col.Field> = Vec.new()
+    if hint is .Some(h) && h.fields.len() != root.num_children { hint = .None }
+    for i in 0..root.num_children {
+        let f: Option<view col.Field> = match hint {
+            .Some(h) => .Some(h.fields[i])
+            .None => .None
+        }
+        let n: Node = visit(meta.schema, mut w, Around { def: 0, rep: 0, slot: 0 }, "", f, 0)?
+        view_type(mut n.field.data_type, opts)
+        fields.push(n.field.clone())
+        nodes.push(move n)
+    }
+    if w.next != meta.schema.len() { fail .Malformed("schema has nodes outside the root") }
+    let metadata: Vec<col.Meta> = match hint {
+        .Some(h) => h.metadata.clone()
+        .None => []
+    }
+    for l in mut w.leaves { l.storage = storage_of(meta.schema[l.element], l.data_type, opts)? }
+    FileSchema { schema: col.Schema { fields: move fields, metadata: move metadata }, nodes: move nodes, leaves: move w.leaves }
+}
+
+priv fn view_type(mut t: col.DataType, opts: SchemaOptions) {
+    if opts.binary_as_string {
+        let text: Option<col.DataType> = match t {
+            .Binary => .Some(.Utf8)
+            .LargeBinary => .Some(.LargeUtf8)
+            .BinaryView => .Some(.Utf8View)
+            _ => .None
+        }
+        if text is .Some(x) { t = x.clone() }
+    }
+    if opts.view_types {
+        let v: Option<col.DataType> = match t {
+            .Utf8 | .LargeUtf8 => .Some(.Utf8View)
+            .Binary | .LargeBinary => .Some(.BinaryView)
+            _ => .None
+        }
+        if v is .Some(x) { t = x.clone() }
+    }
+}
+
+/// The type inside the hint's list, when the hint is a list.
+priv fn list_item(hint: Option<view col.Field>) -> Option<col.Field> fails { Error } {
+    match hint {
+        .None => .None
+        .Some(f) => match f.data_type {
+            .List(item) => .Some(item.view().to_owned())
+            .LargeList(item) => .Some(item.view().to_owned())
+            .ListView(item) => .Some(item.view().to_owned())
+            .LargeListView(item) => .Some(item.view().to_owned())
+            .FixedSizeList { item, .. } => .Some(item.view().to_owned())
+            _ => fail .Malformed("Arrow schema has another type where the file has a list")
+        }
+    }
+}
+
+priv fn view_field(f: Option<col.Field>) -> Option<view col.Field> {
+    match f {
+        .Some(x) => .Some(x)
+        .None => .None
+    }
+}
+
+/// The list type the hint asks for, around `item`.
+priv fn list_type(hint: Option<view col.Field>, move item: col.Field) -> col.DataType {
+    let b: Box<col.Field> = Box.new(move item)
+    match hint {
+        .None => .List(move b)
+        .Some(f) => match f.data_type {
+            .LargeList(_) => .LargeList(move b)
+            .ListView(_) => .ListView(move b)
+            .LargeListView(_) => .LargeListView(move b)
+            .FixedSizeList { size, .. } => .FixedSizeList { item: move b, size }
+            _ => .List(move b)
+        }
+    }
+}
+
+/// The field of a node: the file's name and nullability, and the hint's metadata or the field id.
+priv fn make_field(e: SchemaElement, move t: col.DataType, nullable: bool, hint: Option<view col.Field>) -> col.Field {
+    let f: col.Field = col.Field.new(e.name, move t, nullable)
+    match hint {
+        .Some(h) => { f.metadata = h.metadata.clone() }
+        .None => {
+            if e.field_id is .Some(id) { f.metadata.push(col.Meta { key: "PARQUET:field_id", value: "$id" }) }
+        }
+    }
+    f
+}
+
+/// Reads one element and what is below it.
+priv fn visit(
+    schema: Vec<SchemaElement>, mut w: SchemaWalk, a: Around, path: str, hint: Option<view col.Field>, depth: u64,
+) -> Node fails { Error } {
+    if depth > MAX_DEPTH { fail .Malformed("schema nesting is too deep") }
+    if w.next >= schema.len() { fail .Malformed("schema ends early") }
+    let e: view SchemaElement = schema[w.next]
+    if e.repetition != .Repeated { return visit_single(schema, mut w, a, path, hint, depth)? }
+    // A repeated field that is not inside a LIST or MAP group: a required list of required items.
+    let inner: Around = Around { def: a.def + 1, rep: a.rep + 1, slot: a.def + 1 }
+    let item_hint: Option<col.Field> = list_item(hint)?
+    let item: Node = visit_single(schema, mut w, inner, path, view_field(item_hint), depth)?
+    let item_field: col.Field = item.field.clone()
+    // The field id goes on the list, not on the item.
+    if hint.is_none() { item_field.metadata = [] }
+    let field: col.Field = make_field(e, list_type(hint, move item_field), false, hint)
+    list_node(move field, a, a.def, a.def + 1, move item)
+}
+
+priv fn list_node(move field: col.Field, a: Around, def: u64, item_def: u64, move item: Node) -> Node {
+    let n: Node = Node {
+        field: move field, kind: .List, def, slot_def: a.slot, rep: a.rep, item_def,
+        first_leaf: item.first_leaf, leaf_count: item.leaf_count,
+    }
+    n.children.push(move item)
+    n
+}
+
+/// Visits the element at `w.next` as one value, ignoring that it may be repeated: the caller has done that.
+priv fn visit_single(
+    schema: Vec<SchemaElement>, mut w: SchemaWalk, a: Around, path: str, hint: Option<view col.Field>, depth: u64,
+) -> Node fails { Error } {
+    let at: u64 = w.next
+    let e: view SchemaElement = schema[at]
+    let nullable: bool = e.repetition == .Optional
+    let def: u64 = if nullable { a.def + 1 } else { a.def }
+    let full: str = if path.is_empty() { e.name.clone() } else { "$path.${e.name}" }
+    if e.physical is .Some(_) {
+        w.next += 1
+        let t: col.DataType = leaf_type(e, hint, w.opts)?
+        let leaf: u64 = w.leaves.len()
+        let as_dictionary: bool = t is .Dictionary { .. }
+        let value_type: col.DataType = t.clone()
+        if t is .Dictionary { value, .. } { value_type = value.view().to_owned() }
+        if depth == 0 { view_type(mut value_type, w.opts) }
+        w.leaves.push(LeafColumn {
+            path: full, element: at, max_def: def, max_rep: a.rep, data_type: move value_type, as_dictionary,
+            storage: LeafType { physical: .Boolean, width: 0, kind: .Null },
+        })
+        return Node {
+            field: make_field(e, move t, nullable, hint), kind: .Leaf, def, slot_def: a.slot, rep: a.rep,
+            first_leaf: leaf, leaf_count: 1,
+        }
+    }
+    match e.logical {
+        .List => visit_list(schema, mut w, a, def, full, hint, depth)?
+        .Map | .MapKeyValue => visit_map(schema, mut w, a, def, full, hint, depth)?
+        _ => visit_struct(schema, mut w, a, def, full, hint, depth)?
+    }
+}
+
+priv fn visit_struct(
+    schema: Vec<SchemaElement>, mut w: SchemaWalk, a: Around, def: u64, path: str, hint: Option<view col.Field>,
+    depth: u64,
+) -> Node fails { Error } {
+    let e: view SchemaElement = schema[w.next]
+    w.next += 1
+    let first: u64 = w.leaves.len()
+    if e.num_children == 0 { fail .Unsupported("group without children") }
+    let children: Vec<Node> = Vec.new()
+    let fields: Vec<col.Field> = Vec.new()
+    let inner: Around = Around { def, rep: a.rep, slot: a.slot }
+    for i in 0..e.num_children {
+        let h: Option<view col.Field> = .None
+        if hint is .Some(f) {
+            if f.data_type is .Struct(hs) && hs.len() == e.num_children { h = .Some(hs[i]) }
+        }
+        let c: Node = visit(schema, mut w, inner, path, h, depth + 1)?
+        fields.push(c.field.clone())
+        children.push(move c)
+    }
+    Node {
+        field: make_field(e, .Struct(move fields), e.repetition == .Optional, hint), kind: .Struct, def, slot_def: a.slot,
+        rep: a.rep, first_leaf: first, leaf_count: w.leaves.len() - first, children: move children,
+    }
+}
+
+/// A LIST group, with the backward compatibility rules of the format's LogicalTypes.md.
+priv fn visit_list(
+    schema: Vec<SchemaElement>, mut w: SchemaWalk, a: Around, def: u64, path: str, hint: Option<view col.Field>,
+    depth: u64,
+) -> Node fails { Error } {
+    let e: view SchemaElement = schema[w.next]
+    if e.num_children != 1 { fail .Malformed("LIST group must have one child") }
+    if w.next + 1 >= schema.len() { fail .Malformed("schema ends early") }
+    let mid: view SchemaElement = schema[w.next + 1]
+    if mid.repetition != .Repeated { fail .Malformed("child of a LIST group must be repeated") }
+    let nullable: bool = e.repetition == .Optional
+    let inner: Around = Around { def: def + 1, rep: a.rep + 1, slot: def + 1 }
+    let owned_hint: Option<col.Field> = list_item(hint)?
+    let item_hint: Option<view col.Field> = view_field(owned_hint)
+    w.next += 1
+    // Two-level lists: the repeated node is itself the item.
+    let grandchild_repeated: bool = w.next + 1 < schema.len() && schema[w.next + 1].repetition == .Repeated
+    let plain_group: bool = mid.logical != .List && !grandchild_repeated
+    let two_level: bool = mid.physical.is_some() || mid.num_children != 1
+        || (plain_group && (mid.name == "array" || mid.name == "${e.name}_tuple"))
+    let item: Node = if two_level {
+        visit_single(schema, mut w, inner, path, item_hint, depth + 1)?
+    } else {
+        w.next += 1
+        visit(schema, mut w, inner, "$path.${mid.name}", item_hint, depth + 1)?
+    }
+    let field: col.Field = make_field(e, list_type(hint, item.field.clone()), nullable, hint)
+    list_node(move field, a, def, def + 1, move item)
+}
+
+priv fn visit_map(
+    schema: Vec<SchemaElement>, mut w: SchemaWalk, a: Around, def: u64, path: str, hint: Option<view col.Field>,
+    depth: u64,
+) -> Node fails { Error } {
+    let e: view SchemaElement = schema[w.next]
+    if e.num_children != 1 || w.next + 1 >= schema.len() { fail .Malformed("MAP group must have one child") }
+    let kv: view SchemaElement = schema[w.next + 1]
+    if kv.repetition != .Repeated || kv.physical.is_some() { fail .Malformed("child of a MAP group must be a repeated group") }
+    // Without values, a map is a list of its keys.
+    if kv.num_children == 1 { return visit_list(schema, mut w, a, def, path, hint, depth)? }
+    if kv.num_children != 2 { fail .Malformed("map entries must have a key and a value") }
+    w.next += 2
+    let inner: Around = Around { def: def + 1, rep: a.rep + 1, slot: def + 1 }
+    let entries_meta: Vec<col.Meta> = []
+    let key_hint: Option<col.Field> = .None
+    let value_hint: Option<col.Field> = .None
+    let sorted: bool = false
+    if hint is .Some(f) {
+        if f.data_type is .Map { entries, sorted: s } {
+            sorted = s
+            entries_meta = entries.view().metadata.clone()
+            if entries.view().data_type is .Struct(fs) && fs.len() == 2 {
+                key_hint = .Some(fs[0].clone())
+                value_hint = .Some(fs[1].clone())
+            }
+        }
+    }
+    let sub: str = "$path.${kv.name}"
+    let first: u64 = w.leaves.len()
+    let key: Node = visit(schema, mut w, inner, sub, view_field(key_hint), depth + 1)?
+    let value: Node = visit(schema, mut w, inner, sub, view_field(value_hint), depth + 1)?
+    let fields: Vec<col.Field> = Vec.new()
+    let key_field: col.Field = key.field.clone()
+    key_field.nullable = false
+    fields.push(move key_field)
+    fields.push(value.field.clone())
+    let entries: col.Field = col.Field.new(kv.name, .Struct(move fields), false)
+    entries.metadata = move entries_meta
+    let n: Node = Node {
+        field: make_field(e, .Map { entries: Box.new(move entries), sorted }, e.repetition == .Optional, hint),
+        kind: .Map, def, slot_def: a.slot, rep: a.rep, item_def: def + 1,
+        first_leaf: first, leaf_count: w.leaves.len() - first,
+    }
+    n.children.push(move key)
+    n.children.push(move value)
+    n
+}
+
+priv fn unit_of(u: Unit) -> col.TimeUnit {
+    match u {
+        .Millis => .Millisecond
+        .Micros => .Microsecond
+        .Nanos => .Nanosecond
+    }
+}
+
+priv fn decimal_of(precision: u32, scale: i32, width: u64) -> col.DataType {
+    let p: u8 = precision.to_u8()
+    let s: i8 = scale.to_i8()
+    if precision > 38 || width > 16 { .Decimal256 { precision: p, scale: s } } else { .Decimal128 { precision: p, scale: s } }
+}
+
+/// The type that the file alone gives a leaf.
+priv fn stored_type(e: SchemaElement, p: PhysicalType) -> col.DataType fails { Error } {
+    if e.logical == .Null { return .Null }
+    match p {
+        .Boolean => .Boolean
+        .Int32 => match e.logical {
+            .None => .Int32
+            .Integer { bits: 8, signed: true } => .Int8
+            .Integer { bits: 16, signed: true } => .Int16
+            .Integer { bits: 32, signed: true } => .Int32
+            .Integer { bits: 8, signed: false } => .UInt8
+            .Integer { bits: 16, signed: false } => .UInt16
+            .Integer { bits: 32, signed: false } => .UInt32
+            .Decimal { precision, scale } => decimal_of(precision, scale, 4)
+            .Date => .Date32
+            .Time { unit: .Millis, .. } => .Time32(.Millisecond)
+            _ => fail .Malformed("logical type does not fit INT32")
+        }
+        .Int64 => match e.logical {
+            .None => .Int64
+            .Integer { bits: 64, signed: true } => .Int64
+            .Integer { bits: 64, signed: false } => .UInt64
+            .Decimal { precision, scale } => decimal_of(precision, scale, 8)
+            .Time { unit: .Micros, .. } => .Time64(.Microsecond)
+            .Time { unit: .Nanos, .. } => .Time64(.Nanosecond)
+            .Timestamp { unit, utc } => .Timestamp { unit: unit_of(unit), tz: if utc { .Some("UTC") } else { .None } }
+            _ => fail .Malformed("logical type does not fit INT64")
+        }
+        .Int96 => .Timestamp { unit: .Nanosecond, tz: .None }
+        .Float => .Float32
+        .Double => .Float64
+        .ByteArray => match e.logical {
+            .String | .Json => .Utf8
+            .Decimal { precision, scale } => decimal_of(precision, scale, 0)
+            .None | .Enum | .Bson | .Variant | .Geometry | .Geography => .Binary
+            _ => fail .Malformed("logical type does not fit BYTE_ARRAY")
+        }
+        .FixedLenByteArray => match e.logical {
+            .Decimal { precision, scale } => {
+                if e.type_length < 1 || e.type_length > 32 { fail .Malformed("decimal length") }
+                decimal_of(precision, scale, e.type_length)
+            }
+            .Interval => {
+                if e.type_length != 12 { fail .Malformed("interval length") }
+                .Interval(.DayTime)
+            }
+            .Float16 => {
+                if e.type_length != 2 { fail .Malformed("half float length") }
+                .Float16
+            }
+            _ => .FixedSizeBinary(e.type_length)
+        }
+    }
+}
+
+/// The leaf's type with the hint applied.
+priv fn leaf_type(e: SchemaElement, hint: Option<view col.Field>, opts: SchemaOptions) -> col.DataType fails { Error } {
+    let .Some(p) = e.physical else { fail .Malformed("leaf without a type") }
+    if p == .FixedLenByteArray && (e.type_length == 0 || e.type_length > MAX_PAGE) { fail .Malformed("fixed length") }
+    let t: col.DataType = stored_type(e, p)?
+    if p == .Int96 { t = .Timestamp { unit: opts.int96_unit, tz: .None } }
+    if opts.narrow_decimals && (p == .Int32 || p == .Int64) {
+        if t is .Decimal128 { precision, scale } && precision <= 18 { return .Decimal64 { precision, scale } }
+    }
+    match hint {
+        .Some(h) => with_hint(move t, h.data_type, p)
+        .None => t
+    }
+}
+
+/// Uses the embedded Arrow type where it says more than the file and fits the stored values.
+priv fn with_hint(move t: col.DataType, h: col.DataType, p: PhysicalType) -> col.DataType {
+    if h is .Dictionary { value, .. } {
+        let inner: col.DataType = with_hint(move t, value.view(), p)
+        return if inner == value.view() { h.clone() } else { inner }
+    }
+    let fits: bool = match t {
+        .Int32 => h is .Timestamp { .. } | .Time32(_)
+        .Int64 => h is .Timestamp { .. } | .Time64(_) | .Duration(_) | .Date64
+        .Date32 => h is .Date64
+        .Timestamp { unit, .. } => match h {
+            .Timestamp { unit: u, tz } => (u == unit && tz.is_some()) || p == .Int96
+            _ => false
+        }
+        .Utf8 => h is .LargeUtf8 | .Utf8View
+        .Binary => h is .LargeBinary | .BinaryView | .Utf8 | .LargeUtf8 | .Utf8View
+        .Interval(_) => h is .Interval(_)
+        .Decimal128 { .. } => h is .Decimal32 { .. } | .Decimal64 { .. } | .Decimal256 { .. }
+        _ => false
+    }
+    if fits { h.clone() } else { t }
+}
+
+/// How a column of type `t` is laid out in memory.
+fn kind_of(t: col.DataType) -> Option<Kind> {
+    match t {
+        .Null => .Some(.Null)
+        .Boolean => .Some(.Bool)
+        .Int8 => .Some(.I8)
+        .Int16 => .Some(.I16)
+        .Int32 | .Date32 | .Time32(_) | .Interval(.YearMonth) | .Decimal32 { .. } => .Some(.I32)
+        .Int64 | .Date64 | .Time64(_) | .Timestamp { .. } | .Duration(_) | .Decimal64 { .. } => .Some(.I64)
+        .UInt8 => .Some(.U8)
+        .UInt16 => .Some(.U16)
+        .UInt32 => .Some(.U32)
+        .UInt64 => .Some(.U64)
+        .Float16 => .Some(.F16)
+        .Float32 => .Some(.F32)
+        .Float64 => .Some(.F64)
+        .Decimal128 { .. } => .Some(.I128)
+        .Decimal256 { .. } => .Some(.I256)
+        .Interval(.DayTime) => .Some(.DayTime)
+        .Interval(.MonthDayNano) => .Some(.MonthDayNano)
+        .Utf8 | .LargeUtf8 | .Utf8View | .Binary | .LargeBinary | .BinaryView | .FixedSizeBinary(_) => .Some(.Bytes)
+        _ => .None
+    }
+}
+
+/// How to turn the stored values of a leaf into type `t`. Fails when that makes no sense.
+priv fn storage_of(e: SchemaElement, t: col.DataType, opts: SchemaOptions) -> LeafType fails { Error } {
+    let .Some(p) = e.physical else { fail .Malformed("leaf without a type") }
+    let .Some(kind) = kind_of(t) else { fail .Unsupported("leaf type") }
+    let width: u64 = match p {
+        .Boolean | .ByteArray => 0
+        .Int32 | .Float => 4
+        .Int64 | .Double => 8
+        .Int96 => 12
+        .FixedLenByteArray => e.type_length
+    }
+    let ok: bool = kind == .Null || match p {
+        .Boolean => kind == .Bool
+        .Int32 => kind is .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 | .I128 | .I256
+        .Int64 => kind is .I32 | .I64 | .U64 | .I128 | .I256
+        .Int96 => kind == .I64
+        .Float => kind == .F32
+        .Double => kind == .F64
+        .ByteArray => kind is .Bytes | .I32 | .I64 | .I128 | .I256
+        .FixedLenByteArray => kind is .Bytes | .I32 | .I64 | .I128 | .I256 | .F16 | .DayTime | .MonthDayNano
+    }
+    if !ok { fail .Unsupported("conversion of a stored type") }
+    let unit: col.TimeUnit = match t {
+        .Timestamp { unit, .. } => unit
+        _ => .Nanosecond
+    }
+    LeafType {
+        physical: p,
+        width,
+        kind,
+        times: if p == .Int32 && t is .Date64 { 86_400_000 } else { 1 },
+        int96_unit: match unit {
+            .Second => 1_000_000_000
+            .Millisecond => 1_000_000
+            .Microsecond => 1_000
+            .Nanosecond => 1
+        },
+        interval: t is .Interval(_),
+        text: t is .Utf8 | .LargeUtf8 | .Utf8View,
+    }
+}

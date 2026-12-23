@@ -1,0 +1,189 @@
+/// The reading API: open a file, then read columns of its row groups.
+///
+/// Nothing here holds the file's bytes. A caller maps the file, opens it once, and shares both by
+/// reference: any number of threads can each have readers of their own over the same `Source`.
+namespace parquet_io
+
+/// The parsed footer and the resolved schema. It owns its data and can be cached.
+pub struct ParquetFile {
+    pub meta: FileMeta
+    pub schema: FileSchema
+}
+
+/// A file's bytes with its parsed metadata.
+@derive(Copy)
+pub struct Source {
+    pub bytes: [u8]
+    pub info: view ParquetFile
+}
+
+@derive(Copy)
+pub struct ReadOptions {
+    /// Return columns whose pages are dictionary encoded as `Dictionary(UInt32, _)` columns when the
+    /// dictionary is not larger than the batch, instead of looking the values up.
+    pub keep_dictionaries: bool = false
+    /// Check page checksums, where the file has them.
+    pub check_crc: bool = false
+}
+
+/// Parses the footer of a whole file and resolves its schema.
+pub fn open(bytes: [u8], opts: SchemaOptions) -> ParquetFile fails { Error } {
+    let meta: FileMeta = read_metadata(bytes)?
+    let schema: FileSchema = resolve_schema(meta, opts)?
+    for g in meta.row_groups {
+        if g.columns.len() != schema.leaves.len() { fail .Malformed("row group and schema differ in columns") }
+    }
+    ParquetFile { meta: move meta, schema: move schema }
+}
+
+/// Pairs an open file with its bytes.
+pub fn ParquetFile.source(f: view ParquetFile, bytes: [u8]) -> Source from { f, bytes } { Source { bytes, info: f } }
+
+/// Reads one top-level column of one row group, front to back.
+pub struct ColumnReader {
+    /// Index of the column in `FileSchema.nodes`.
+    pub column: u64
+    /// Rows not read yet.
+    pub rows_left: u64
+    priv leaves: Vec<Leaf>
+    priv flat: bool
+    priv opts: ReadOptions
+}
+
+/// Starts reading column `column` of row group `group`.
+pub fn ColumnReader.new(s: Source, group: u64, column: u64, opts: ReadOptions) -> ColumnReader fails { Error } {
+    if group >= s.info.meta.row_groups.len() { fail .Invalid("row group index is out of range") }
+    if column >= s.info.schema.nodes.len() { fail .Invalid("column index is out of range") }
+    let g: view RowGroupMeta = s.info.meta.row_groups[group]
+    let node: view Node = s.info.schema.nodes[column]
+    let leaves: Vec<Leaf> = Vec.new()
+    for i in node.first_leaf..node.first_leaf + node.leaf_count {
+        let info: view LeafColumn = s.info.schema.leaves[i]
+        let l: Leaf = Leaf.new(s.bytes, g.columns[i], info, g.num_rows, opts.check_crc)?
+        l.want_codes = info.as_dictionary
+        leaves.push(move l)
+    }
+    let flat: bool = node.kind == .Leaf && leaves[0].max_def <= 1 && leaves[0].max_rep == 0
+    ColumnReader { column, rows_left: g.num_rows, leaves: move leaves, flat, opts }
+}
+
+/// Reads the next `n` rows.
+pub fn ColumnReader.read(mut r: ColumnReader, s: Source, n: u64) -> col.Column fails { Error } {
+    read_rows(mut r, s, n, [], false)?
+}
+
+/// Passes over the next `n` rows and returns those at `rows`, which rise and count from the first of the
+/// `n`. Rows that are not wanted cost little: pages without any are not decompressed.
+pub fn ColumnReader.read_selected(mut r: ColumnReader, s: Source, n: u64, rows: [u32]) -> col.Column fails { Error } {
+    for i in 0..rows.len() {
+        if rows[i].to_u64() >= n || (i > 0 && rows[i] <= rows[i - 1]) { fail .Invalid("selected rows must rise and be in range") }
+    }
+    read_rows(mut r, s, n, rows, true)?
+}
+
+/// Passes over the next `n` rows.
+pub fn ColumnReader.skip(mut r: ColumnReader, s: Source, n: u64) fails { Error } {
+    if n > r.rows_left { fail .Invalid("skip past the end of the row group") }
+    if n == 0 { return }
+    r.rows_left -= n
+    for l in mut r.leaves {
+        if l.max_rep == 0 { l.skip_flat(s.bytes, n)? } else { l.read_nested(s.bytes, n, [], true)? }
+    }
+}
+
+priv fn read_rows(mut r: ColumnReader, s: Source, n: u64, rows: [u32], picked: bool) -> col.Column fails { Error } {
+    if n > r.rows_left { fail .Invalid("read past the end of the row group") }
+    r.rows_left -= n
+    let node: view Node = s.info.schema.nodes[r.column]
+    let m: u64 = if picked { rows.len() } else { n }
+    if r.flat {
+        let t: view col.DataType = node.field.data_type
+        let hinted: bool = t is .Dictionary { .. }
+        if !hinted { r.leaves[0].want_codes = r.opts.keep_dictionaries && r.leaves[0].worth_codes(s.bytes, m)? }
+        let nulls: Option<col.Bits> = r.leaves[0].read_flat(s.bytes, n, rows, picked)?
+        let in_codes: bool = r.leaves[0].in_codes
+        let data: col.ColumnData = finish_leaf(mut r.leaves[0], t)
+        let out: col.DataType = if in_codes && !hinted { col.DataType.dict_of(.UInt32, t.to_owned()) } else { t.to_owned() }
+        return col.Column { data_type: move out, len: m, nulls: move nulls, data: move data }
+    }
+    for l in mut r.leaves { l.read_nested(s.bytes, n, rows, picked)? }
+    let c: col.Column = assemble(node, mut r.leaves, node.first_leaf)?
+    if c.len != m { fail .Malformed("nested column has another number of rows") }
+    c
+}
+
+/// Whether the rows ahead are dictionary encoded with a dictionary of at most `n` values.
+fn Leaf.worth_codes(mut l: Leaf, file: [u8], n: u64) -> bool fails { Error } {
+    if l.left == 0 && !l.next_page(file)? { return false }
+    let e: Encoding = l.head.encoding
+    (e == .PlainDictionary || e == .RleDictionary) && l.has_dict && l.dict.len <= n
+}
+
+/// Dictionary codes of a batch of rows, for operators that work on codes. The dictionary is
+/// `ColumnReader.dictionary`, for as long as `dictionary_id` stays the same.
+pub struct Codes {
+    pub keys: Vec<u32>
+    pub nulls: Option<col.Bits>
+    pub dictionary_id: u64
+}
+
+/// Reads the next `n` rows of a flat column as codes, or returns `.None` without reading anything when they
+/// may not all be dictionary encoded. Check `ColumnReader.dictionary_only` first to know in advance.
+pub fn ColumnReader.read_codes(mut r: ColumnReader, s: Source, n: u64) -> Option<Codes> fails { Error } {
+    if !r.flat || n > r.rows_left || n == 0 { return .None }
+    let g: bool = r.leaves[0].codes_ahead(s.bytes, n)?
+    if !g { return .None }
+    r.leaves[0].want_codes = true
+    let nulls: Option<col.Bits> = r.leaves[0].read_flat(s.bytes, n, [], false)?
+    r.rows_left -= n
+    let len: u64 = r.leaves[0].codes.len
+    let id: u64 = r.leaves[0].dict_pages
+    .Some(Codes { keys: finish_vec(mut r.leaves[0].codes.u32s, len), nulls: move nulls, dictionary_id: id })
+}
+
+/// Whether the next `n` rows are in the current page and dictionary encoded, or in dictionary pages after it.
+fn Leaf.codes_ahead(mut l: Leaf, file: [u8], n: u64) -> bool fails { Error } {
+    if l.left == 0 && !l.next_page(file)? { return false }
+    if (l.head.encoding != .PlainDictionary && l.head.encoding != .RleDictionary) || !l.has_dict { return false }
+    let have: u64 = l.left
+    let pos: u64 = l.pos
+    while have < n {
+        if pos >= l.end { return false }
+        let h: PageHeader = read_page_header(file[0..l.end], mut pos)?
+        if h.compressed > l.end - pos { fail .Truncated("page") }
+        pos += h.compressed
+        if h.kind == .Index { continue }
+        if h.kind == .Dictionary || (h.encoding != .PlainDictionary && h.encoding != .RleDictionary) { return false }
+        have += h.num_values
+    }
+    true
+}
+
+/// The values that codes refer to. A copy: keep it while `dictionary_id` stays the same.
+pub fn ColumnReader.dictionary(r: ColumnReader, s: Source) -> col.Column {
+    r.leaves[0].dictionary(value_type(s.info.schema.nodes[r.column].field.data_type))
+}
+
+/// Reads several columns of a row group in batches.
+pub struct RowGroupReader {
+    pub columns: Vec<ColumnReader>
+    pub rows_left: u64
+}
+
+/// Starts reading `columns` (indexes in `FileSchema.nodes`) of row group `group`.
+pub fn RowGroupReader.new(s: Source, group: u64, columns: [u64], opts: ReadOptions) -> RowGroupReader fails { Error } {
+    if group >= s.info.meta.row_groups.len() { fail .Invalid("row group index is out of range") }
+    let out: Vec<ColumnReader> = Vec.with_capacity(columns.len())
+    for c in columns { out.push(ColumnReader.new(s, group, c, opts)?) }
+    RowGroupReader { columns: move out, rows_left: s.info.meta.row_groups[group].num_rows }
+}
+
+/// The next batch of at most `n` rows, or `.None` at the end.
+pub fn RowGroupReader.next(mut r: RowGroupReader, s: Source, n: u64) -> Option<col.Batch> fails { Error } {
+    let k: u64 = std.num.min(n, r.rows_left)
+    if k == 0 { return .None }
+    r.rows_left -= k
+    let out: Vec<col.Column> = Vec.with_capacity(r.columns.len())
+    for c in mut r.columns { out.push(c.read(s, k)?) }
+    .Some(col.Batch { columns: move out, len: k })
+}
