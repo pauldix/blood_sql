@@ -1,0 +1,99 @@
+/// Split-block bloom filters, for both reading and writing.
+namespace parquet_io
+
+priv const SALT: [u32; 8] =
+    [0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31]
+
+/// A bloom filter: blocks of 32 bytes, 8 words each.
+pub struct Bloom { words: Vec<u32> }
+
+/// The most bytes a filter may have (128 MiB).
+priv const MAX_BLOOM: u64 = 0x800_0000
+
+/// A filter for `ndv` distinct values with false positive rate `fpp`.
+pub fn Bloom.new(ndv: u64, fpp: f64) -> Bloom {
+    let p: f64 = if fpp > 0.0 && fpp < 1.0 { fpp } else { 0.05 }
+    let bits: f64 = -8.0 * ndv.to_f64() / (1.0 - p.pow(1.0 / 8.0)).ln()
+    let want: u64 = if bits < 256.0 { 32 } else if bits >= MAX_BLOOM.to_f64() * 8.0 { MAX_BLOOM } else { (bits / 8.0).to_u64() }
+    let size: u64 = 32
+    while size < want { size *= 2 }
+    Bloom { words: Vec.filled(size / 4, 0u32) }
+}
+
+@inline
+@overflow(wrap)
+priv fn block_of(hash: u64, blocks: u64) -> u64 { ((hash >> 32) * blocks) >> 32 }
+
+/// Adds the hash of a value.
+@overflow(wrap)
+pub fn Bloom.insert(mut b: Bloom, hash: u64) {
+    let at: u64 = block_of(hash, b.words.len() / 8) * 8
+    let x: u32 = (hash & 0xffff_ffff).to_u32()
+    for i: u64 in 0..8 { b.words[at + i] |= 1u32 << ((x * SALT[i]) >> 27) }
+}
+
+/// False when no value with this hash was added.
+@overflow(wrap)
+pub fn Bloom.may_contain(b: Bloom, hash: u64) -> bool {
+    let at: u64 = block_of(hash, b.words.len() / 8) * 8
+    let x: u32 = (hash & 0xffff_ffff).to_u32()
+    for i: u64 in 0..8 {
+        if (b.words[at + i] >> ((x * SALT[i]) >> 27)) & 1 == 0 { return false }
+    }
+    true
+}
+
+/// The hash of a value from its plain encoding, without a length.
+pub fn bloom_hash(plain: [u8]) -> u64 { std.hash.xxh64(plain, 0) }
+
+/// The bloom filter of a column chunk, if the file has one.
+pub fn Source.bloom_filter(s: Source, group: u64, leaf: u64) -> Option<Bloom> fails { Error } {
+    let .Some(span) = s.info.meta.row_groups[group].columns[leaf].bloom_filter else { return .None }
+    let n: u64 = s.bytes.len()
+    if span.at >= n { fail .Truncated("bloom filter") }
+    let c: Cur = Cur.new(s.bytes, span.at)
+    let size: u64 = 0
+    let last: i32 = 0
+    loop {
+        let h: FieldHead = c.field(mut last)?
+        if h.kind == T_STOP { break }
+        if h.id == 1 && h.kind == T_I32 {
+            size = c.count()?
+        } else if h.id >= 2 && h.id <= 4 && h.kind == T_STRUCT {
+            // Unions: only the first choice of each is defined (split block, xxHash, uncompressed).
+            let at: i32 = 0
+            let u: FieldHead = c.field(mut at)?
+            if u.kind != T_STOP {
+                if u.id != 1 { fail .Unsupported("bloom filter kind") }
+                c.skip(u.kind)?
+                if c.field(mut at)?.kind != T_STOP { fail .Malformed("bloom filter header") }
+            }
+        } else { c.skip(h.kind)? }
+    }
+    if size == 0 || size % 32 != 0 || size > MAX_BLOOM { fail .Malformed("bloom filter size") }
+    if size > n - c.pos { fail .Truncated("bloom filter") }
+    let words: Vec<u32> = Vec.with_capacity(size / 4)
+    for i in 0..size / 4 { words.push(std.bytes.load_u32_le(s.bytes, c.pos + i * 4)) }
+    .Some(Bloom { words: move words })
+}
+
+/// Appends the header and the filter.
+fn Bloom.write(b: Bloom, mut out: Vec<u8>) {
+    let w: ThriftWriter = ThriftWriter.new()
+    w.begin()
+    w.i32(1, (b.words.len() * 4).to_i32())
+    for id: i32 in 2..5 {
+        w.struct_field(id)
+        w.empty_struct(1)
+        w.end()
+    }
+    w.end()
+    out.push_bytes(w.out)
+    for x in b.words {
+        let y: u32 = x
+        for _ in 0..4 {
+            out.push((y & 255).to_u8())
+            y >>= 8
+        }
+    }
+}

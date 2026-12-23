@@ -1,0 +1,285 @@
+/// Statistics of row groups and pages as columns, for pruning.
+namespace parquet_io
+
+/// Bounds of a set of containers: one row for each row group, or for each page.
+///
+/// A null means unknown. `min` is at most every value and `max` at least; they may be shortened text, so they
+/// are values of the column only where `exact` is set.
+pub struct Bounds {
+    pub min: col.Column
+    pub max: col.Column
+    /// `UInt64`.
+    pub null_count: col.Column
+    pub rows: Vec<u64>
+    pub exact: Vec<bool>
+}
+
+/// A place where bounds are collected.
+struct BoundsBuilder {
+    leaf: LeafType
+    data_type: col.DataType
+    min: Vals
+    max: Vals
+    has_min: Vec<bool> = []
+    has_max: Vec<bool> = []
+    nulls: Vec<u64> = []
+    has_nulls: Vec<bool> = []
+    rows: Vec<u64> = []
+    exact: Vec<bool> = []
+}
+
+fn BoundsBuilder.new(l: LeafColumn) -> BoundsBuilder {
+    let b: BoundsBuilder = BoundsBuilder {
+        leaf: l.storage, data_type: l.data_type.clone(), min: Vals.new(l.storage.kind), max: Vals.new(l.storage.kind),
+    }
+    b.min.start(0)
+    b.max.start(0)
+    b
+}
+
+fn BoundsBuilder.add(
+    mut b: BoundsBuilder, min: Option<[u8]>, max: Option<[u8]>, nulls: Option<u64>, rows: u64, exact: bool,
+) {
+    let lo: bool = false
+    let hi: bool = false
+    if min is .Some(x) { lo = add_bound(b.leaf, x, false, mut b.min) }
+    if max is .Some(x) { hi = add_bound(b.leaf, x, true, mut b.max) }
+    if !lo { b.min.add_zero() }
+    if !hi { b.max.add_zero() }
+    b.has_min.push(lo)
+    b.has_max.push(hi)
+    b.nulls.push(nulls ?? 0)
+    b.has_nulls.push(nulls.is_some())
+    b.rows.push(rows)
+    b.exact.push(exact && lo && hi)
+}
+
+fn BoundsBuilder.finish(mut b: BoundsBuilder) -> Bounds {
+    let n: u64 = b.rows.len()
+    Bounds {
+        min: col.Column {
+            data_type: b.data_type.clone(), len: n, nulls: col.Bits.from_bools(b.has_min).into_nulls(), data: b.min.take_data(),
+        },
+        max: col.Column {
+            data_type: b.data_type.clone(), len: n, nulls: col.Bits.from_bools(b.has_max).into_nulls(), data: b.max.take_data(),
+        },
+        null_count: col.Column {
+            data_type: .UInt64, len: n, nulls: col.Bits.from_bools(b.has_nulls).into_nulls(), data: .U64(std.mem.take(mut b.nulls)),
+        },
+        rows: std.mem.take(mut b.rows),
+        exact: std.mem.take(mut b.exact),
+    }
+}
+
+/// Appends a placeholder for an unknown bound.
+fn Vals.add_zero(mut v: Vals) {
+    v.more(1)
+    let zero: [u8; 32] = [0u8; 32]
+    let at: u64 = v.len
+    match v.kind {
+        .Bytes => v.offsets[at + 1] = v.used
+        .I8 => v.i8s[at] = 0
+        .I16 => v.i16s[at] = 0
+        .I32 => v.i32s[at] = 0
+        .I64 => v.i64s[at] = 0
+        .U8 => v.u8s[at] = 0
+        .U16 => v.u16s[at] = 0
+        .U32 => v.u32s[at] = 0
+        .U64 => v.u64s[at] = 0
+        .F16 => v.f16s[at] = std.f16.from_bits(0)
+        .F32 => v.f32s[at] = 0.0
+        .F64 => v.f64s[at] = 0.0
+        .I128 => v.i128s[at] = be_i128(zero[0..16])
+        .I256 => v.i256s[at] = be_i256(zero[0..32])
+        .DayTime => v.day_times[at] = col.DayTime { days: 0, millis: 0 }
+        .MonthDayNano => v.month_day_nanos[at] = col.MonthDayNano { months: 0, days: 0, nanos: 0 }
+        .Null | .Bool => {}
+    }
+    v.len = at + 1
+}
+
+/// Appends the bound stored as `x`. False when it cannot be used.
+priv fn add_bound(t: LeafType, x: [u8], upper: bool, mut v: Vals) -> bool {
+    // These have no defined order.
+    if t.physical == .Int96 || t.interval || v.kind == .Null { return false }
+    let at: u64 = v.len
+    if t.physical == .Boolean {
+        if x.len() != 1 { return false }
+        v.more(1)
+        if x[0] & 1 == 1 { v.bits[at >> 6] |= 1u64 << (at & 63) }
+        v.len = at + 1
+        return true
+    }
+    if t.physical == .ByteArray {
+        if v.kind != .Bytes {
+            if x.len() > 32 { return false }
+            v.more(1)
+            append_from_bytes(x, mut v)
+            return true
+        }
+        if t.text && (try std.bytes.validate_utf8(x)) is .Err(_) { return false }
+        v.more(1)
+        v.need_bytes(x.len())
+        std.slice.copy_bytes(mut v.bytes.slice_mut(v.used, v.used + x.len()), x)
+        v.used += x.len()
+        v.len = at + 1
+        v.offsets[at + 1] = v.used
+        return true
+    }
+    if x.len() != t.width { return false }
+    // A NaN says nothing. Zeros may have lost their sign: widen the bound.
+    if t.physical == .Float {
+        let f: f32 = std.f32.from_bits(std.bytes.load_u32_le(x, 0))
+        if f != f { return false }
+        v.more(1)
+        v.f32s[at] = if f == 0.0 { if upper { 0.0 } else { -0.0 } } else { f }
+        v.len = at + 1
+        return true
+    }
+    if t.physical == .Double {
+        let f: f64 = std.f64.from_bits(std.bytes.load_u64_le(x, 0))
+        if f != f { return false }
+        v.more(1)
+        v.f64s[at] = if f == 0.0 { if upper { 0.0 } else { -0.0 } } else { f }
+        v.len = at + 1
+        return true
+    }
+    if v.kind == .F16 {
+        let bits: u16 = std.bytes.load_u16_le(x, 0)
+        if bits & 0x7fff > 0x7c00 { return false }
+        if bits & 0x7fff == 0 { bits = if upper { 0 } else { 0x8000 } }
+        v.more(1)
+        v.f16s[at] = std.f16.from_bits(bits)
+        v.len = at + 1
+        return true
+    }
+    v.more(1)
+    append_fixed(t, x, 1, [], false, mut v)
+    true
+}
+
+/// Whether the deprecated `min` and `max`, which writers computed as signed numbers, are right for `t`.
+priv fn signed_order(t: LeafType) -> bool {
+    match t.physical {
+        .Boolean | .Float | .Double => true
+        .Int32 | .Int64 => !(t.kind is .U8 | .U16 | .U32 | .U64)
+        _ => false
+    }
+}
+
+/// Bounds of leaf column `leaf` (an index in `FileSchema.leaves`) in every row group.
+pub fn ParquetFile.group_bounds(f: ParquetFile, leaf: u64) -> Bounds fails { Error } {
+    if leaf >= f.schema.leaves.len() { fail .Invalid("leaf column index is out of range") }
+    let l: view LeafColumn = f.schema.leaves[leaf]
+    let b: BoundsBuilder = BoundsBuilder.new(l)
+    for g in f.meta.row_groups {
+        let s: Statistics = g.columns[leaf].stats
+        let usable: bool = !s.deprecated || signed_order(l.storage)
+        let min: Option<[u8]> = .None
+        let max: Option<[u8]> = .None
+        if usable && s.min is .Some(x) { min = .Some(f.meta.bytes(x)) }
+        if usable && s.max is .Some(x) { max = .Some(f.meta.bytes(x)) }
+        b.add(min, max, s.null_count, g.num_rows, s.min_exact && s.max_exact)
+    }
+    b.finish()
+}
+
+/// Where the data pages of a column chunk start, and which rows they hold.
+pub struct PageRows {
+    /// First row of each page, counted from the start of the row group.
+    pub first_row: Vec<u64>
+    /// File offset and stored size, header included.
+    pub offset: Vec<u64>
+    pub size: Vec<u64>
+}
+
+priv fn index_bytes(s: Source, span: Span) -> [u8] fails { Error } {
+    if span.at > s.bytes.len() || span.len > s.bytes.len() - span.at { fail .Truncated("page index") }
+    s.bytes[span.at..span.at + span.len]
+}
+
+/// The offset index of a column chunk, if the file has one.
+pub fn Source.page_rows(s: Source, group: u64, leaf: u64) -> Option<PageRows> fails { Error } {
+    let g: view RowGroupMeta = s.info.meta.row_groups[group]
+    let .Some(span) = g.columns[leaf].offset_index else { return .None }
+    let c: Cur = Cur.new(index_bytes(s, span)?, 0)
+    let out: PageRows = PageRows { first_row: [], offset: [], size: [] }
+    let last: i32 = 0
+    loop {
+        let h: FieldHead = c.field(mut last)?
+        if h.kind == T_STOP { break }
+        if h.id == 1 && h.kind == T_LIST {
+            let n: u64 = c.list_of(T_STRUCT)?
+            for _ in 0..n {
+                let offset: u64 = 0
+                let size: u64 = 0
+                let row: u64 = 0
+                let at: i32 = 0
+                loop {
+                    let e: FieldHead = c.field(mut at)?
+                    if e.kind == T_STOP { break }
+                    if e.id == 1 && e.kind == T_I64 { offset = c.count()? }
+                    else if e.id == 2 && e.kind == T_I32 { size = c.count()? }
+                    else if e.id == 3 && e.kind == T_I64 { row = c.count()? }
+                    else { c.skip(e.kind)? }
+                }
+                if row > g.num_rows || (out.first_row.len() > 0 && row < out.first_row[out.first_row.len() - 1]) {
+                    fail .Malformed("rows in the offset index")
+                }
+                out.first_row.push(row)
+                out.offset.push(offset)
+                out.size.push(size)
+            }
+        } else { c.skip(h.kind)? }
+    }
+    if out.first_row.len() > 0 && out.first_row[0] != 0 { fail .Malformed("rows in the offset index") }
+    .Some(move out)
+}
+
+/// Bounds of every data page of a column chunk, if the file has a page index for it.
+pub fn Source.page_bounds(s: Source, group: u64, leaf: u64) -> Option<Bounds> fails { Error } {
+    let g: view RowGroupMeta = s.info.meta.row_groups[group]
+    let .Some(span) = g.columns[leaf].column_index else { return .None }
+    let .Some(pages) = s.page_rows(group, leaf)? else { return .None }
+    let d: [u8] = index_bytes(s, span)?
+    let c: Cur = Cur.new(d, 0)
+    let empty: Vec<bool> = []
+    let mins: Vec<Span> = []
+    let maxs: Vec<Span> = []
+    let nulls: Vec<u64> = []
+    let last: i32 = 0
+    loop {
+        let h: FieldHead = c.field(mut last)?
+        if h.kind == T_STOP { break }
+        if h.id == 1 && h.kind == T_LIST {
+            let (_, n): (u8, u64) = c.list()?
+            for _ in 0..n { empty.push(c.list_bool()?) }
+        } else if (h.id == 2 || h.id == 3) && h.kind == T_LIST {
+            let n: u64 = c.list_of(T_BINARY)?
+            for _ in 0..n {
+                let x: Span = c.span()?
+                if h.id == 2 { mins.push(x) } else { maxs.push(x) }
+            }
+        } else if h.id == 5 && h.kind == T_LIST {
+            let n: u64 = c.list_of(T_I64)?
+            for _ in 0..n { nulls.push(c.count()?) }
+        } else { c.skip(h.kind)? }
+    }
+    let n: u64 = pages.first_row.len()
+    if empty.len() != n || mins.len() != n || maxs.len() != n || (nulls.len() != 0 && nulls.len() != n) {
+        fail .Malformed("column index and offset index differ in pages")
+    }
+    let b: BoundsBuilder = BoundsBuilder.new(s.info.schema.leaves[leaf])
+    for i in 0..n {
+        let end: u64 = if i + 1 < n { pages.first_row[i + 1] } else { g.num_rows }
+        let k: Option<u64> = if nulls.len() == n { .Some(nulls[i]) } else { .None }
+        let min: Option<[u8]> = .None
+        let max: Option<[u8]> = .None
+        if !empty[i] {
+            min = .Some(d[mins[i].at..mins[i].at + mins[i].len])
+            max = .Some(d[maxs[i].at..maxs[i].at + maxs[i].len])
+        }
+        b.add(min, max, k, end - pages.first_row[i], false)
+    }
+    .Some(b.finish())
+}
