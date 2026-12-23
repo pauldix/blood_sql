@@ -1,10 +1,142 @@
 /// Hashes and binary encodings: definitions, and evaluation by code.
 namespace func
 
+const CRYPTO_MD5: u32 = 1
+const CRYPTO_SHA224: u32 = 2
+const CRYPTO_SHA256: u32 = 3
+const CRYPTO_SHA384: u32 = 4
+const CRYPTO_SHA512: u32 = 5
+const CRYPTO_DIGEST: u32 = 6
+const CRYPTO_ENCODE: u32 = 7
+const CRYPTO_DECODE: u32 = 8
+
 /// Add this family's functions.
-pub fn register_crypto(mut r: expr.Registry) {}
+pub fn register_crypto(mut r: expr.Registry) {
+    r.add_scalar(crypto_def("md5", CRYPTO_MD5, crypto_hash_rule([]), { _ => .Ok(.Utf8View) }))
+    r.add_scalar(crypto_def("sha224", CRYPTO_SHA224, crypto_hash_rule([]), { _ => .Ok(.Binary) }))
+    r.add_scalar(crypto_def("sha256", CRYPTO_SHA256, crypto_hash_rule([]), { _ => .Ok(.Binary) }))
+    r.add_scalar(crypto_def("sha384", CRYPTO_SHA384, crypto_hash_rule([]), { _ => .Ok(.Binary) }))
+    r.add_scalar(crypto_def("sha512", CRYPTO_SHA512, crypto_hash_rule([]), { _ => .Ok(.Binary) }))
+    r.add_scalar(crypto_def("digest", CRYPTO_DIGEST, crypto_hash_rule([expr.Coercion.exact(.Native(.String))]), { _ => .Ok(.Binary) }))
+    r.add_scalar(crypto_def("encode", CRYPTO_ENCODE, encoding_rule(), encode_type))
+    r.add_scalar(crypto_def("decode", CRYPTO_DECODE, encoding_rule(), decode_type))
+}
+
+fn crypto_def(name: str, code: u32, move types: expr.TypeSignature, result: fn([col.DataType]) -> Result<col.DataType, expr.SqlError>) -> expr.ScalarDef {
+    expr.ScalarDef {
+        name: name.clone(), signature: expr.Signature.new(move types, .Immutable), family: expr.FAMILY_CRYPTO, code
+        return_type: .Some(result), doc: crypto_doc(name)
+    }
+}
+
+/// A text or binary argument, then `more`.
+fn crypto_hash_rule(more: Vec<expr.Coercion>) -> expr.TypeSignature {
+    let text: Vec<expr.Coercion> = [expr.Coercion.exact(.Native(.String))]
+    let bytes: Vec<expr.Coercion> = [expr.Coercion.exact(.Native(.Binary))]
+    for m in more {
+        text.push(m.clone())
+        bytes.push(m.clone())
+    }
+    .OneOf([.Coercible(text), .Coercible(bytes)])
+}
+
+fn encoding_rule() -> expr.TypeSignature {
+    .Coercible([expr.Coercion.implicit(.Binary, [.Native(.String)], .Binary), expr.Coercion.exact(.Native(.String))])
+}
 
 /// Evaluate function `code` of this family.
 pub fn eval_crypto(code: u32, a: EvalArgs) -> col.Datum fails { expr.SqlError } {
-    fail expr.SqlError.Internal("no function $code in family crypto")
+    let hash: DigestAlgorithm = match code {
+        CRYPTO_MD5 => .Md5
+        CRYPTO_SHA224 => .Sha224
+        CRYPTO_SHA256 => .Sha256
+        CRYPTO_SHA384 => .Sha384
+        CRYPTO_SHA512 => .Sha512
+        CRYPTO_DIGEST => digest_algorithm(a.args[1])?
+        CRYPTO_ENCODE | CRYPTO_DECODE => {
+            let e = encoding_named(a.args[1])?
+            if a.args[0].data_type() is .Null { return .Scalar(col.Scalar.null(a.return_field.data_type.clone())) }
+            return match a.args[0] {
+                .Column(c) => .Column(if code == CRYPTO_ENCODE { encode_column(c, e)? } else { decode_column(c, e, "Failed to decode from")? })
+                .Scalar(s) => {
+                    let c = scalar_column(s)?
+                    let r = if code == CRYPTO_ENCODE { encode_column(c, e)? } else { decode_column(c, e, "Failed to decode value using")? }
+                    .Scalar(r.scalar(0))
+                }
+            }
+        }
+        _ => fail expr.SqlError.Internal("no function $code in family crypto")
+    }
+    match a.args[0] {
+        .Column(c) => .Column(digest_column(c, hash, code == CRYPTO_MD5)?)
+        .Scalar(s) => {
+            if s.data_type is .Null { fail .Execution("Unsupported data type NULL for function ${hash.name()}") }
+            .Scalar(digest_column(scalar_column(s)?, hash, code == CRYPTO_MD5)?.scalar(0))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum DigestAlgorithm { Md5, Sha224, Sha256, Sha384, Sha512, Blake2s, Blake2b, Blake3 }
+
+const DIGEST_ALGORITHMS: [DigestAlgorithm; 8] = [.Md5, .Sha224, .Sha256, .Sha384, .Sha512, .Blake2s, .Blake2b, .Blake3]
+
+fn DigestAlgorithm.name(d: DigestAlgorithm) -> str {
+    match d {
+        .Md5 => "md5"
+        .Sha224 => "sha224"
+        .Sha256 => "sha256"
+        .Sha384 => "sha384"
+        .Sha512 => "sha512"
+        .Blake2s => "blake2s"
+        .Blake2b => "blake2b"
+        .Blake3 => "blake3"
+    }
+}
+
+/// The number of bytes.
+fn DigestAlgorithm.size(d: DigestAlgorithm) -> u64 {
+    match d { .Md5 => 16, .Sha224 => 28, .Sha256 | .Blake2s | .Blake3 => 32, .Sha384 => 48, .Sha512 | .Blake2b => 64 }
+}
+
+fn digest_algorithm(a: col.Arg) -> DigestAlgorithm fails { expr.SqlError } {
+    let .Scalar(s) = a else { fail .NotImplemented("Digest using dynamically decided method is not yet supported") }
+    let .Str(name) = s.value else { fail .Execution("Unsupported data type ${expr.scalar_debug(s)} for function digest") }
+    for i in 0..DIGEST_ALGORITHMS.len() { if DIGEST_ALGORITHMS[i].name() == name { return DIGEST_ALGORITHMS[i] } }
+    fail .Plan("There is no built-in digest algorithm named '$name', currently supported algorithms are: md5, sha224, sha256, sha384, sha512, blake2s, blake2b, blake3")
+}
+
+fn DigestAlgorithm.write(d: DigestAlgorithm, data: [u8], mut out: [u8]) {
+    match d {
+        .Md5 => std.crypto.md5_into(data, mut out)
+        .Sha224 => sha224_into(data, mut out)
+        .Sha256 => std.crypto.sha256_into(data, mut out)
+        .Sha384 => std.crypto.sha384_into(data, mut out)
+        .Sha512 => std.crypto.sha512_into(data, mut out)
+        .Blake2s => { let _ = std.slice.copy_from(mut out, std.crypto.blake2s_256(data)) }
+        .Blake2b => { let _ = std.slice.copy_from(mut out, std.crypto.blake2b_512(data)) }
+        .Blake3 => blake3_into(data, mut out)
+    }
+}
+
+/// The hash of each row, as bytes or as hexadecimal text.
+fn digest_column(x: col.Column, d: DigestAlgorithm, hex: bool) -> col.Column fails { expr.SqlError } {
+    let .Bytes(b) = x.data else { fail .Execution("Unsupported data type ${x.data_type} for function ${d.name()}") }
+    let size: u64 = d.size()
+    let step: u64 = if hex { size * 2 } else { size }
+    let bytes: Vec<u8> = Vec.filled(x.len * step, 0)
+    let offsets: Vec<u64> = Vec.with_capacity(x.len + 1)
+    let at: u64 = 0
+    offsets.push(0)
+    for i in 0..x.len {
+        if x.is_valid(i) {
+            // The hash goes to the front half, and the digits then overwrite it from the back.
+            d.write(b.row(i), mut bytes.slice_mut(at, at + size))
+            if hex { hex_in_place(mut bytes.slice_mut(at, at + step), size) }
+            at += step
+        }
+        offsets.push(at)
+    }
+    bytes.truncate(at)
+    col.Column.new(if hex { .Utf8View } else { .Binary }, x.nulls.clone(), .Bytes(col.BytesData { offsets: move offsets, bytes: move bytes }))
 }
