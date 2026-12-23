@@ -1,0 +1,445 @@
+/// Reading dates and times with a compiled format, with chrono's rules.
+namespace cal
+
+/// Why a text does not fit a format.
+@derive(Copy, Eq, Show)
+pub enum FormatError { OutOfRange, Impossible, NotEnough, Invalid, TooShort, TooLong, BadFormat }
+
+/// chrono's text for the error.
+pub fn FormatError.message(e: FormatError) -> str {
+    match e {
+        .OutOfRange => "input is out of range"
+        .Impossible => "no possible date and time matching input"
+        .NotEnough => "input is not enough for unique date and time"
+        .Invalid => "input contains invalid characters"
+        .TooShort => "premature end of input"
+        .TooLong => "trailing input"
+        .BadFormat => "bad or unsupported format string"
+    }
+}
+
+/// Marks a part that was not in the text.
+const UNSET: i64 = std.i64.MIN
+
+/// The parts of a date and time that a text gave.
+@derive(Copy)
+pub struct Parsed {
+    year: i64 = UNSET
+    year_div_100: i64 = UNSET
+    year_mod_100: i64 = UNSET
+    iso_year: i64 = UNSET
+    iso_year_mod_100: i64 = UNSET
+    quarter: i64 = UNSET
+    month: i64 = UNSET
+    week_from_sun: i64 = UNSET
+    week_from_mon: i64 = UNSET
+    iso_week: i64 = UNSET
+    /// From Monday, which is 0.
+    weekday: i64 = UNSET
+    ordinal: i64 = UNSET
+    day: i64 = UNSET
+    hour_div_12: i64 = UNSET
+    hour_mod_12: i64 = UNSET
+    minute: i64 = UNSET
+    second: i64 = UNSET
+    nanosecond: i64 = UNSET
+    epoch: i64 = UNSET
+    offset: i64 = UNSET
+}
+
+/// Set a part. The same part may come twice only with the same value.
+@inline
+priv fn put(mut slot: i64, v: i64, min: i64, max: i64) fails { FormatError } {
+    if v < min || v > max { fail .OutOfRange }
+    if slot != UNSET && slot != v { fail .Impossible }
+    slot = v
+}
+
+/// A number of `min` to `max` digits at `i`, and where it ends.
+@inline
+@overflow(wrap)
+priv fn number(b: [u8], i: u64, min: u64, max: u64) -> (i64, u64) fails { FormatError } {
+    if i + min > b.len() { fail .TooShort }
+    let end: u64 = if max < b.len() - i { i + max } else { b.len() }
+    let v: i64 = 0
+    let j: u64 = i
+    while j < end && is_digit(b[j]) {
+        if v > 922_337_203_685_477_579 {
+            // Only here can the number leave 64 bits.
+            if v > 922_337_203_685_477_580 || b[j] > '7' { fail .OutOfRange }
+        }
+        v = v * 10 + (b[j] - '0').to_i64()
+        j += 1
+    }
+    if j < i + min { fail .Invalid }
+    (v, j)
+}
+
+/// Whether `word`, in lower case, is at `i` in any case.
+priv fn has_word(b: [u8], i: u64, word: str) -> bool {
+    let w: [u8] = word
+    if i + w.len() > b.len() { return false }
+    for k in 0..w.len() { if (b[i + k] | 32) != w[k] { return false } }
+    true
+}
+
+const MONTHS_LOWER: [str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+const WEEKDAYS_LOWER: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+/// The index of the name at `i`, by its first three letters, and where it ends. The rest of a long name is
+/// taken only if all of it is there.
+priv fn name_at(b: [u8], i: u64, names: [str], long: bool) -> (i64, u64) fails { FormatError } {
+    if i + 3 > b.len() { fail .TooShort }
+    for k in 0..names.len() {
+        if has_word(b, i, names[k][0..3]) {
+            let whole = long && has_word(b, i, names[k])
+            return (k.to_i64(), if whole { i + names[k].len() } else { i + 3 })
+        }
+    }
+    fail .Invalid
+}
+
+/// Skip colons and white space.
+priv fn skip_colons(s: str, i: u64) -> u64 {
+    let b: [u8] = s
+    let j: u64 = i
+    while true {
+        let k: u64 = space_end(s, j)
+        while k < b.len() && b[k] == ':' { k += 1 }
+        if k == j { return j }
+        j = k
+    }
+    j
+}
+
+/// An offset such as `+09:30`, `-0800` or `Z`, in seconds, and where it ends.
+priv fn offset_text(s: str, i: u64, zulu: bool, permissive: bool) -> (i64, u64) fails { FormatError } {
+    let b: [u8] = s
+    if i >= b.len() { fail .TooShort }
+    if zulu && (b[i] | 32) == 'z' { return (0, i + 1) }
+    let negative = b[i] == '-'
+    let j: u64 = i + 1
+    if !negative && b[i] != '+' {
+        if !s[i..b.len()].starts_with("\u{2212}") { fail .Invalid }
+        negative = true
+        j = i + 3
+    }
+    if j + 2 > b.len() { fail .TooShort }
+    if !is_digit(b[j]) || !is_digit(b[j + 1]) { fail .Invalid }
+    let secs: i64 = two(b, j) * 3600
+    j = skip_colons(s, j + 2)
+    if j + 2 <= b.len() {
+        if !is_digit(b[j]) || !is_digit(b[j + 1]) { fail .Invalid }
+        if b[j] > '5' { fail .OutOfRange }
+        secs += two(b, j) * 60
+        j += 2
+    } else {
+        if !permissive || j != b.len() { fail .TooShort }
+    }
+    (if negative { -secs } else { secs }, j)
+}
+
+/// Read all of `s` with this format.
+pub fn Format.parse(f: Format, s: str) -> Parsed fails { FormatError } {
+    let p = Parsed {}
+    if f.read(mut p, s, 0)? != s.len() { fail .TooLong }
+    p
+}
+
+/// Read `s` from `start` on, and return where the format ends.
+priv fn Format.read(f: Format, mut p: Parsed, s: str, start: u64) -> u64 fails { FormatError } {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let text: [u8] = f.text
+    let i: u64 = start
+    for item in f.items {
+        if is_number(item.op) {
+            i = p.read_number(s, space_end(s, i), item.op)?
+            continue
+        }
+        match item.op {
+            .Literal => {
+                let len: u64 = item.to - item.from
+                if i + len > n { fail .TooShort }
+                if b[i..i + len] != text[item.from..item.to] { fail .Invalid }
+                i += len
+            }
+            .Space => i = space_end(s, i)
+            .ShortMonth | .LongMonth => {
+                let (v, end) = name_at(b, i, MONTHS_LOWER, item.op == .LongMonth)?
+                put(mut p.month, v + 1, 1, 12)?
+                i = end
+            }
+            .ShortWeekday | .LongWeekday => {
+                let (v, end) = name_at(b, i, WEEKDAYS_LOWER, item.op == .LongWeekday)?
+                put(mut p.weekday, v, 0, 6)?
+                i = end
+            }
+            .LowerAmPm | .UpperAmPm => {
+                if i + 2 > n { fail .TooShort }
+                let v: i64 = if has_word(b, i, "am") { 0 } else if has_word(b, i, "pm") { 1 } else { fail .Invalid }
+                put(mut p.hour_div_12, v, 0, 1)?
+                i += 2
+            }
+            .Fraction => if at(b, i) == '.' {
+                if i + 2 > n { fail .TooShort }
+                if !is_digit(b[i + 1]) { fail .Invalid }
+                let (v, end) = fraction(b, i + 1)
+                put(mut p.nanosecond, v, 0, 999_999_999)?
+                i = end
+            }
+            .Fraction3 | .Fraction6 | .Fraction9 | .Digits3 | .Digits6 | .Digits9 => {
+                let dot = item.op <= .Fraction9
+                if dot && at(b, i) != '.' { continue }
+                let digits: u64 = match item.op { .Fraction3 | .Digits3 => 3, .Fraction6 | .Digits6 => 6, _ => 9 }
+                let (v, end) = number(b, if dot { i + 1 } else { i }, digits, digits)?
+                put(mut p.nanosecond, v * POW10[9 - digits], 0, 999_999_999)?
+                i = end
+            }
+            .ZoneName => while i < n && space_end(s, i) == i { i += std.text.decode_char(s, i).len }
+            .Offset | .OffsetColon | .OffsetSeconds | .OffsetHours | .OffsetPermissive => {
+                let open = item.op == .OffsetPermissive
+                let (v, end) = offset_text(s, space_end(s, i), open, open)?
+                put(mut p.offset, v, -std.i32.MAX.to_i64(), std.i32.MAX.to_i64())?
+                i = end
+            }
+            .Rfc3339 => i = p.read_rfc3339(s, i)?
+            _ => fail .BadFormat
+        }
+    }
+    i
+}
+
+/// Read the number of a numeric step at `i`.
+priv fn Parsed.read_number(mut p: Parsed, s: str, i: u64, op: FormatOp) -> u64 fails { FormatError } {
+    let b: [u8] = s
+    if op == .Year || op == .IsoYear {
+        let sign: u8 = at(b, i)
+        let signed = sign == '-' || sign == '+'
+        let (v, end) = if signed { number(b, i + 1, 1, std.u32.MAX.to_u64())? } else { number(b, i, 1, 4)? }
+        if sign == '-' { v = -v }
+        if op == .Year { put(mut p.year, v, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())? }
+        else { put(mut p.iso_year, v, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())? }
+        return end
+    }
+    let width: u64 = match op {
+        .Quarter | .WeekdayFromSunday | .WeekdayFromMonday => 1
+        .Ordinal => 3
+        .Nanos => 9
+        .Epoch => std.u32.MAX.to_u64()
+        _ => 2
+    }
+    let (v, end) = number(b, i, 1, width)?
+    match op {
+        .Month => put(mut p.month, v, 1, 12)?
+        .Day => put(mut p.day, v, 1, 31)?
+        .Hour => {
+            if v > 23 { fail .OutOfRange }
+            put(mut p.hour_div_12, v / 12, 0, 1)?
+            put(mut p.hour_mod_12, v % 12, 0, 11)?
+        }
+        .Minute => put(mut p.minute, v, 0, 59)?
+        .Second => put(mut p.second, v, 0, 60)?
+        .Century => put(mut p.year_div_100, v, 0, 99)?
+        .YearOfCentury => put(mut p.year_mod_100, v, 0, 99)?
+        .IsoYearOfCentury => put(mut p.iso_year_mod_100, v, 0, 99)?
+        .Quarter => put(mut p.quarter, v, 1, 4)?
+        .WeekFromSunday => put(mut p.week_from_sun, v, 0, 53)?
+        .WeekFromMonday => put(mut p.week_from_mon, v, 0, 53)?
+        .IsoWeek => put(mut p.iso_week, v, 1, 53)?
+        .WeekdayFromSunday => {
+            if v > 6 { fail .OutOfRange }
+            put(mut p.weekday, (v + 6) % 7, 0, 6)?
+        }
+        .WeekdayFromMonday => put(mut p.weekday, v - 1, 0, 6)?
+        .Ordinal => put(mut p.ordinal, v, 1, 366)?
+        .Hour12 => {
+            if v < 1 || v > 12 { fail .OutOfRange }
+            put(mut p.hour_mod_12, v % 12, 0, 11)?
+        }
+        .Nanos => put(mut p.nanosecond, v, 0, 999_999_999)?
+        _ => put(mut p.epoch, v, 0, std.i64.MAX)?
+    }
+    end
+}
+
+/// Read `2021-01-05T09:26:56.123+05:30` with some freedom in spaces, for `%+`.
+priv fn Parsed.read_rfc3339(mut p: Parsed, s: str, start: u64) -> u64 fails { FormatError } {
+    let b: [u8] = s
+    let i: u64 = p.read_number(s, space_end(s, start), .Year)?
+    for op in [FormatOp.Month, .Day, .Hour, .Minute, .Second] {
+        if op == .Hour {
+            if i >= b.len() { fail .TooShort }
+            if (b[i] | 32) != 't' && b[i] != ' ' { fail .Invalid }
+            i += 1
+        } else {
+            i = space_end(s, i)
+            if i >= b.len() { fail .TooShort }
+            if b[i] != (if op == .Month || op == .Day { '-' } else { ':' }) { fail .Invalid }
+            i += 1
+        }
+        i = p.read_number(s, space_end(s, i), op)?
+    }
+    if at(b, i) == '.' {
+        if i + 2 > b.len() { fail .TooShort }
+        if !is_digit(b[i + 1]) { fail .Invalid }
+        let (v, end) = fraction(b, i + 1)
+        put(mut p.nanosecond, v, 0, 999_999_999)?
+        i = end
+    }
+    i = space_end(s, i)
+    let (v, end) = if has_word(b, i, "utc") { (0i64, i + 3) } else { offset_text(s, i, true, false)? }
+    put(mut p.offset, v, -std.i32.MAX.to_i64(), std.i32.MAX.to_i64())?
+    end
+}
+
+/// The year from a whole year, its century and its last two digits. `UNSET` if there is none.
+priv fn resolve_year(y: i64, century: i64, rest: i64) -> i64 fails { FormatError } {
+    if century == UNSET && rest == UNSET { return y }
+    if y != UNSET {
+        if y < 0 || (century != UNSET && century != y / 100) || (rest != UNSET && rest != y % 100) { fail .Impossible }
+        return y
+    }
+    if rest == UNSET { fail .NotEnough }
+    if century != UNSET { return century * 100 + rest }
+    rest + (if rest < 70 { 2000 } else { 1900 })
+}
+
+@inline
+priv fn agrees(part: i64, v: i64) -> bool { part == UNSET || part == v }
+
+/// The date, in days since 1970-01-01.
+pub fn Parsed.date(p: Parsed) -> i64 fails { FormatError } {
+    let year: i64 = resolve_year(p.year, p.year_div_100, p.year_mod_100)?
+    let iso_year: i64 = resolve_year(p.iso_year, UNSET, p.iso_year_mod_100)?
+    let day: i64 = 0
+    if year != UNSET && p.month != UNSET && p.day != UNSET {
+        let .Some(d) = days_from_ymd(year, p.month, p.day) else { fail .OutOfRange }
+        day = d.to_i64()
+        // The usual case: nothing else to check.
+        if iso_year == UNSET && p.weekday == UNSET && p.iso_week == UNSET && p.ordinal == UNSET && p.quarter == UNSET
+            && p.week_from_sun == UNSET && p.week_from_mon == UNSET { return day }
+    } else if year != UNSET && p.ordinal != UNSET {
+        day = first_of_year(year)? + p.ordinal - 1
+        if p.ordinal == 366 && !is_leap(year.to_i32()) { fail .OutOfRange }
+    } else if year != UNSET && p.weekday != UNSET && (p.week_from_sun != UNSET || p.week_from_mon != UNSET) {
+        let from_sunday = p.week_from_sun != UNSET
+        let start: i64 = if from_sunday { 6 } else { 0 }
+        let week: i64 = if from_sunday { p.week_from_sun } else { p.week_from_mon }
+        let first: i64 = first_of_year(year)?
+        let ordinal: i64 = 1 + (start - weekday_from_monday(first) + 7) % 7 + (week - 1) * 7 + (p.weekday - start + 7) % 7
+        if ordinal <= 0 || ordinal > (if is_leap(year.to_i32()) { 366 } else { 365 }) { fail .Impossible }
+        day = first + ordinal - 1
+    } else if iso_year != UNSET && p.iso_week != UNSET && p.weekday != UNSET {
+        if iso_year < -262_144 || iso_year > 262_143 { fail .OutOfRange }
+        // 4 January is always in the first week.
+        let fourth: i64 = days_from_civil(iso_year.to_i32(), 1, 4).to_i64()
+        day = fourth - weekday_from_monday(fourth) + (p.iso_week - 1) * 7 + p.weekday
+        if !is_valid_day(day) || iso_week(day).0.to_i64() != iso_year { fail .OutOfRange }
+    } else {
+        fail .NotEnough
+    }
+    let c = civil_from_days(day.to_i32())
+    let y: i64 = c.year.to_i64()
+    let ordinal: i64 = day_of_year(day.to_i32(), c.year).to_i64()
+    let sunday: i64 = weekday_from_sunday(day)
+    let (iy, iw) = iso_week(day)
+    let same = agrees(p.year, y) && (p.year_div_100 == UNSET || (y >= 0 && p.year_div_100 == y / 100))
+        && (p.year_mod_100 == UNSET || (y >= 0 && p.year_mod_100 == y % 100)) && agrees(p.month, c.month.to_i64()) && agrees(p.day, c.day.to_i64())
+        && agrees(p.iso_year, iy.to_i64()) && agrees(p.iso_week, iw.to_i64()) && agrees(p.weekday, weekday_from_monday(day))
+        && agrees(p.ordinal, ordinal) && agrees(p.week_from_sun, week_of_year(ordinal, sunday, 0))
+        && agrees(p.week_from_mon, week_of_year(ordinal, sunday, 1))
+        && (p.iso_year_mod_100 == UNSET || (iy >= 0 && p.iso_year_mod_100 == iy.to_i64() % 100))
+        && agrees(p.quarter, (c.month.to_i64() + 2) / 3)
+    if !same { fail .Impossible }
+    day
+}
+
+priv fn first_of_year(year: i64) -> i64 fails { FormatError } {
+    match days_from_ymd(year, 1, 1) { .Some(d) => d.to_i64(), .None => fail .OutOfRange }
+}
+
+/// The time of day.
+pub fn Parsed.time(p: Parsed) -> DateTime fails { FormatError } {
+    if p.hour_div_12 == UNSET || p.hour_mod_12 == UNSET || p.minute == UNSET { fail .NotEnough }
+    if p.nanosecond != UNSET && p.second == UNSET { fail .NotEnough }
+    let second: i64 = if p.second == UNSET { 0 } else { p.second }
+    let nanos: i64 = if p.nanosecond == UNSET { 0 } else { p.nanosecond }
+    let .Some(t) = time_of_day(p.hour_div_12 * 12 + p.hour_mod_12, p.minute, second, nanos) else { fail .OutOfRange }
+    t
+}
+
+/// The local date and time, taking `offset` as the offset of a Unix time in the text.
+pub fn Parsed.local(p: Parsed, offset: i64) -> DateTime fails { FormatError } {
+    let date = try p.date()
+    let time = try p.time()
+    if date is .Ok(d) && time is .Ok(t) {
+        let r = DateTime { secs: d * SECS_PER_DAY + t.secs, nanos: t.nanos }
+        let epoch: i64 = r.secs - offset
+        if p.epoch != UNSET && p.epoch != epoch && !(r.nanos >= NANOS_PER_SEC && p.epoch == epoch + 1) { fail .Impossible }
+        return r
+    }
+    if p.epoch != UNSET {
+        let de: FormatError = if date is .Err(e) { e } else { .NotEnough }
+        let te: FormatError = if time is .Err(e) { e } else { .NotEnough }
+        if de == .OutOfRange || te == .OutOfRange { fail .OutOfRange }
+        if de == .Impossible || te == .Impossible { fail .Impossible }
+        if p.epoch > MAX_DAY * SECS_PER_DAY * 2 { fail .OutOfRange }
+        let secs: i64 = p.epoch + offset
+        let day: i64 = floor_div(secs, SECS_PER_DAY)
+        if !is_valid_day(day) { fail .OutOfRange }
+        let q: Parsed = p
+        let second: i64 = floor_mod(secs, 60)
+        if p.second == 60 {
+            if second == 0 { secs -= 1 } else if second != 59 { fail .Impossible }
+        } else {
+            put(mut q.second, second, 0, 59)?
+        }
+        day = floor_div(secs, SECS_PER_DAY)
+        let c = civil_from_days(day.to_i32())
+        let of_day: i64 = secs - day * SECS_PER_DAY
+        put(mut q.year, c.year.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?
+        put(mut q.ordinal, day_of_year(day.to_i32(), c.year).to_i64(), 1, 366)?
+        put(mut q.hour_div_12, of_day / 43_200, 0, 1)?
+        put(mut q.hour_mod_12, of_day / 3600 % 12, 0, 11)?
+        put(mut q.minute, of_day / 60 % 60, 0, 59)?
+        let t = q.time()?
+        return DateTime { secs: q.date()? * SECS_PER_DAY + t.secs, nanos: t.nanos }
+    }
+    if date is .Err(e) { fail e }
+    if time is .Err(e) { fail e }
+    fail .NotEnough
+}
+
+/// The date and time in UTC, from the offset in the text. A Unix time needs no offset.
+pub fn Parsed.utc(p: Parsed) -> DateTime fails { FormatError } {
+    if p.offset == UNSET && p.epoch == UNSET { fail .NotEnough }
+    let offset: i64 = if p.offset == UNSET { 0 } else { p.offset }
+    let t = p.local(offset)?
+    if offset <= -SECS_PER_DAY || offset >= SECS_PER_DAY { fail .OutOfRange }
+    let secs: i64 = t.secs - offset
+    if !is_valid_day(floor_div(secs, SECS_PER_DAY)) { fail .Impossible }
+    DateTime { secs, nanos: t.nanos }
+}
+
+/// The date and time in UTC, from a local time in `zone`. An offset in the text must be one the zone has then.
+pub fn Parsed.utc_in(p: Parsed, zone: Zone) -> DateTime fails { FormatError } {
+    let guess: i64 = 0
+    if p.epoch != UNSET {
+        if p.epoch > MAX_DAY * SECS_PER_DAY { fail .OutOfRange }
+        guess = zone.offset_at(p.epoch).to_i64()
+    }
+    let t = p.local(guess)?
+    let off: i64 = match zone.local_offset(t.secs) {
+        .Gap(_, _) => fail .Impossible
+        .Single(o) => if agrees(p.offset, o.to_i64()) { o.to_i64() } else { fail .Impossible }
+        .Ambiguous(a, b) => {
+            let first = agrees(p.offset, a.to_i64())
+            let second = agrees(p.offset, b.to_i64())
+            if first && second { fail .NotEnough }
+            if !first && !second { fail .Impossible }
+            if first { a.to_i64() } else { b.to_i64() }
+        }
+    }
+    DateTime { secs: t.secs - off, nanos: t.nanos }
+}
