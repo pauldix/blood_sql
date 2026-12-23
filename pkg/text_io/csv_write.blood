@@ -1,0 +1,191 @@
+namespace text_io
+
+/// When the writer puts a value in quotes.
+@derive(Copy, Eq)
+pub enum QuoteStyle {
+    /// When it would not read back otherwise.
+    Necessary
+    Always
+    /// When it is not a number.
+    NonNumeric
+    Never
+}
+
+/// How to write CSV. The defaults are DataFusion's.
+pub struct CsvOutput {
+    pub header: bool = true,
+    pub delimiter: u8 = ',',
+    pub quote: u8 = '"',
+    /// Written before a quote inside quotes when `double_quote` is off.
+    pub escape: u8 = 92,
+    /// Write a quote inside quotes twice.
+    pub double_quote: bool = true,
+    pub quote_style: QuoteStyle = .Necessary,
+    /// The text for a null.
+    pub null: str = "",
+    /// Leave out blanks at the start and end of text values.
+    pub trim_start: bool = false,
+    pub trim_end: bool = false,
+    /// chrono formats for dates, `Date64`, timestamps without and with a time zone, and times.
+    pub date_format: Option<str> = .None,
+    pub datetime_format: Option<str> = .None,
+    pub timestamp_format: Option<str> = .None,
+    pub timestamp_tz_format: Option<str> = .None,
+    pub time_format: Option<str> = .None,
+}
+
+/// Writes batches as CSV.
+pub struct CsvWriter {
+    options: CsvOutput
+    /// 1 for each byte that needs quotes.
+    special: Vec<u8>
+    values: col.Formatter
+}
+
+/// A writer with these options.
+pub fn CsvWriter.new(move options: CsvOutput) -> CsvWriter {
+    let special: Vec<u8> = Vec.filled(256, 0)
+    for b in [options.delimiter, options.quote, '\n', '\r'] { special[b.to_u64()] = 1 }
+    if !options.double_quote { special[options.escape.to_u64()] = 1 }
+    let null = options.null.clone()
+    CsvWriter {
+        options: move options, special: move special,
+        // arrow-csv keeps arrow's own default for durations.
+        values: col.Formatter.new(col.FormatOptions { null: move null, iso_durations: true }),
+    }
+}
+
+/// Appends the line with the column names, if the options ask for one.
+pub fn CsvWriter.write_header(mut w: CsvWriter, schema: col.Schema, mut out: std.bytes.Bytes) {
+    if !w.options.header { return }
+    for i in 0..schema.fields.len() {
+        if i > 0 { out.push_byte(w.options.delimiter) }
+        w.push_value(mut out, schema.fields[i].name, schema.fields.len() == 1)
+    }
+    out.push_byte('\n')
+}
+
+/// Appends the rows of `batch`.
+pub fn CsvWriter.write(mut w: CsvWriter, batch: col.Batch, mut out: std.bytes.Bytes) fails { Error } {
+    let formats: Vec<Option<cal.Format>> = []
+    for c in batch.columns {
+        if is_nested(c.data_type) { fail .Csv("Nested type ${c.data_type} is not supported in CSV") }
+        formats.push(w.format_of(c.data_type))
+    }
+    let alone = batch.columns.len() == 1
+    let value = std.bytes.Bytes.new()
+    for r in 0..batch.len {
+        for i in 0..batch.columns.len() {
+            let c: view col.Column = batch.columns[i]
+            if i > 0 { out.push_byte(w.options.delimiter) }
+            // Text goes to the output without a copy in between.
+            if c.data is .Bytes(b) && c.data_type.is_text() && !c.is_null(r) {
+                w.push_value(mut out, w.trimmed(b.row(r)), alone)
+                continue
+            }
+            value.clear()
+            w.format_value(mut value, c, r, formats[i]) catch {
+                e => fail .Csv("Error processing row ${r + 1}, col ${i + 1}: ${col.arrow_message(e)}")
+            }
+            w.push_value(mut out, value, alone)
+        }
+        out.push_byte('\n')
+    }
+}
+
+/// The user's format for values of type `t`.
+fn CsvWriter.format_of(w: CsvWriter, t: col.DataType) -> Option<cal.Format> {
+    let o: view CsvOutput = w.options
+    let text: Option<str> = match t {
+        .Date32 => o.date_format.clone(),
+        .Date64 => o.datetime_format.clone(),
+        .Timestamp { tz: .None, .. } => o.timestamp_format.clone(),
+        .Timestamp { .. } => o.timestamp_tz_format.clone(),
+        .Time32 { .. } | .Time64 { .. } => o.time_format.clone(),
+        _ => .None,
+    }
+    match text { .Some(s) => .Some(cal.Format.new(s)), .None => .None }
+}
+
+fn CsvWriter.format_value(mut w: CsvWriter, mut out: std.bytes.Bytes, c: col.Column, r: u64, format: Option<cal.Format>) fails { cal.Error } {
+    if format is .Some(f) && !c.is_null(r) {
+        if !f.write(mut out, moment_of(c, r)?) { fail .Cast("Format error") }
+        return
+    }
+    w.values.push(mut out, c, r)?
+}
+
+fn is_nested(t: col.DataType) -> bool {
+    match t {
+        .List { .. } | .LargeList { .. } | .ListView { .. } | .LargeListView { .. } | .FixedSizeList { .. } | .Struct { .. } | .Union { .. } | .Map { .. } => true
+        .Dictionary { value, .. } => is_nested(value.view())
+        .RunEndEncoded { values, .. } => is_nested(values.view().data_type)
+        _ => false
+    }
+}
+
+/// The date, time or both that row `r` of `c` stands for.
+fn moment_of(c: col.Column, r: u64) -> cal.Moment fails { cal.Error } {
+    let v: i64 = match c.data { .I32(x) => x[r].to_i64(), .I64(x) => x[r], _ => 0 }
+    match c.data_type {
+        .Date32 => cal.Moment { day: .Some(v) }
+        .Date64 => cal.Moment.local(in_range(v, 1000, c.data_type)?, .None)
+        .Time32 { unit } => cal.Moment { time: .Some(in_range(v, per_second(unit), c.data_type)?) }
+        .Time64 { unit } => cal.Moment { time: .Some(in_range(v, per_second(unit), c.data_type)?) }
+        .Timestamp { unit, tz } => {
+            let utc = in_range(v, per_second(unit), c.data_type)?
+            let .Some(name) = tz else { return cal.Moment.local(utc, .None) }
+            let offset = cal.Zone.parse(name)?.offset_at(utc.secs).to_i64()
+            cal.Moment.local(cal.DateTime { secs: utc.secs + offset, nanos: utc.nanos }, .Some(offset))
+        }
+        _ => cal.Moment {}
+    }
+}
+
+fn in_range(v: i64, per_sec: i64, t: col.DataType) -> cal.DateTime fails { cal.Error } {
+    cal.DateTime.from_ticks(v, per_sec) ?? fail .Cast("Failed to convert $v to datetime for $t")
+}
+
+fn CsvWriter.trimmed(w: CsvWriter, t: [u8]) -> [u8] from { t } {
+    let from: u64 = 0
+    let to = t.len()
+    if w.options.trim_start || w.options.trim_end {
+        let s = col.text_of(t)
+        if w.options.trim_start { from = t.len() - std.text.trim_start(s).len() }
+        if w.options.trim_end { to = std.num.max(from, std.text.trim_end(s).len()) }
+    }
+    t[from..to]
+}
+
+/// Whether `t` needs quotes. `alone`: it is the only value of its line, which must not be empty.
+@inline
+fn CsvWriter.needs_quotes(w: CsvWriter, t: [u8], alone: bool) -> bool {
+    match w.options.quote_style {
+        .Always => true
+        .Never => t.is_empty() && alone
+        .NonNumeric => !is_number(t)
+        .Necessary => {
+            if t.is_empty() { return alone }
+            for b in t { if w.special[b.to_u64()] != 0 { return true } }
+            false
+        }
+    }
+}
+
+/// What Rust reads as an `f64` or an `i128`.
+fn is_number(t: [u8]) -> bool { (try std.num.parse_f64_bytes(t)).is_ok() }
+
+fn CsvWriter.push_value(w: CsvWriter, mut out: std.bytes.Bytes, t: [u8], alone: bool) {
+    if !w.needs_quotes(t, alone) { out.push_bytes(t); return }
+    let quote = w.options.quote
+    out.push_byte(quote)
+    let from: u64 = 0
+    for i in 0..t.len() {
+        if t[i] != quote { continue }
+        out.push_bytes(t[from..i])
+        out.push_byte(if w.options.double_quote { quote } else { w.options.escape })
+        from = i
+    }
+    out.push_bytes(t[from..])
+    out.push_byte(quote)
+}
