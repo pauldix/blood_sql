@@ -1,0 +1,267 @@
+/// Aggregates over window frames.
+namespace func
+
+/// Evaluate an aggregate for the frame of every row.
+priv fn window_aggregate(s: WindowSpec, a: AggSpec, w: WindowLayout, b: WindowInput) -> col.Column fails { expr.SqlError } {
+    let grows: bool = window_unbounded(s.frame.start)
+    if grows && (window_unbounded(s.frame.end) || w.order.len() == 0 && s.frame.units is .Range && s.frame.end is .CurrentRow) {
+        return window_whole(a, w, b)?
+    }
+    let f: WindowFrames = window_frames(s.frame, w)?
+    if !a.distinct {
+        if window_rolling(a, f, w, b)? is .Some(c) { return c }
+    }
+    window_replay(s, a, grows, f, w, b)?
+}
+
+/// Whether the bound is an end of the partition.
+priv fn window_unbounded(b: expr.FrameBound) -> bool {
+    match b {
+        .CurrentRow => false
+        .Preceding(l) => l.value.value is .Null
+        .Following(l) => l.value.value is .Null
+    }
+}
+
+/// The frame is the partition: an aggregate with one group per partition.
+priv fn window_whole(a: AggSpec, w: WindowLayout, b: WindowInput) -> col.Column fails { expr.SqlError } {
+    let groups: u64 = w.partitions.len() - 1
+    let acc: Accumulator = Accumulator.new(a.clone())?
+    let ids: Vec<u32> = Vec.filled(w.rows, 0)
+    for p in 0..groups { for i in w.partitions[p]..w.partitions[p + 1] { ids[i] = p.to_u32() } }
+    let ids_: GroupIds = if groups == 1 { .One } else { .Ids(ids) }
+    acc.update(AggInput { args: b.args, to: w.rows, groups: ids_, filter: b.filter }, groups)?
+    acc.seal()?
+    acc.evaluate(0, groups)?.take(ids)
+}
+
+/// Any aggregate, by adding and removing rows as the frame moves.
+priv fn window_replay(s: WindowSpec, a: AggSpec, grows: bool, f: WindowFrames, w: WindowLayout, b: WindowInput) -> col.Column fails { expr.SqlError } {
+    let out = col.Builder.new(a.return_field.data_type.clone(), w.rows)
+    let acc: Accumulator = Accumulator.new(a.clone())?
+    if !grows && !acc.can_retract() {
+        fail expr.SqlError.NotImplemented("Aggregate can not be used as a sliding accumulator because `retract_batch` is not implemented: ${s.name}")
+    }
+    // What an empty frame gives.
+    acc.resize(1)
+    acc.seal()?
+    let empty: col.Column = acc.evaluate(0, 1)?
+    for p in 0..w.partitions.len() - 1 {
+        acc.clear()
+        acc.resize(1)
+        let lo: u32 = w.partitions[p].to_u32()
+        let hi: u32 = lo
+        let last: col.Column = empty.clone()
+        for i in w.partitions[p]..w.partitions[p + 1] {
+            let start: u32 = f.starts[i]
+            let end: u32 = f.ends[i]
+            let moved: bool = false
+            if end > hi {
+                acc.update(AggInput { args: b.args, from: hi.to_u64(), to: end.to_u64(), groups: .One, filter: b.filter }, 1)?
+                hi = end
+                moved = true
+            }
+            if start > lo {
+                acc.retract(AggInput { args: b.args, from: lo.to_u64(), to: start.to_u64(), groups: .One, filter: b.filter })?
+                lo = start
+                moved = true
+            }
+            if start == end {
+                out.push_from(empty, 0) catch { e => { fail expr.SqlError.from_col(e) } }
+                continue
+            }
+            if moved {
+                acc.seal()?
+                last = acc.evaluate(0, 1)?
+            }
+            out.push_from(last, 0) catch { e => { fail expr.SqlError.from_col(e) } }
+        }
+    }
+    out.finish()
+}
+
+/// `count`, `sum`, `avg`, `min` and `max`, with a loop for each type; `.None` for other functions.
+priv fn window_rolling(a: AggSpec, f: WindowFrames, w: WindowLayout, b: WindowInput) -> Option<col.Column> fails { expr.SqlError } {
+    let n: u64 = w.rows
+    let t: view col.DataType = a.return_field.data_type
+    if a.code == AGG_COUNT {
+        let made: Vec<col.Column> = window_columns(b.args, n)?
+        let cols: Vec<view col.Column> = agg_all_columns(b.args, made)
+        return .Some(window_count(agg_mask(cols, b.filter, 0, n), f, n))
+    }
+    if a.code > AGG_AVG { return .None }
+    let made: Vec<col.Column> = window_columns(b.args[0..1], n)?
+    let cols: Vec<view col.Column> = agg_all_columns(b.args[0..1], made)
+    let c: view col.Column = cols[0]
+    let m: AggMask = agg_mask(cols, b.filter, 0, n)
+    let mask: Option<[u64]> = agg_mask_words(m)
+    match a.code {
+        AGG_SUM => window_sum(c, t, mask, f, w)
+        AGG_AVG => {
+            let st: AggState = match (c.data, agg_new_avg(a)?) {
+                (.F64(v), .AvgF64(_)) => .AvgF64(window_roll(v, mask, f, w))
+                (.I64(v), .AvgF64(_)) => .AvgF64(window_roll(agg_map(v, 0.0f64, { x => x.to_f64() }), mask, f, w))
+                (.U64(v), .AvgF64(_)) => .AvgF64(window_roll(agg_map(v, 0.0f64, { x => x.to_f64() }), mask, f, w))
+                (.I32(v), .AvgF64(_)) => .AvgF64(window_roll(agg_map(v, 0.0f64, { x => x.to_f64() }), mask, f, w))
+                (.I64(v), .AvgI64(_)) => .AvgI64(window_roll(v, mask, f, w))
+                (.I32(v), .AvgI64(_)) => .AvgI64(window_roll(agg_map(v, 0i64, { x => x.to_i64() }), mask, f, w))
+                (.I32(v), .AvgI128(_)) => .AvgI128(window_roll(agg_map(v, col.I128.ZERO, { x => col.I128.from_i64(x.to_i64()) }), mask, f, w))
+                (.I64(v), .AvgI128(_)) => .AvgI128(window_roll(agg_map(v, col.I128.ZERO, { x => col.I128.from_i64(x) }), mask, f, w))
+                (.I128(v), .AvgI128(_)) => .AvgI128(window_roll(v, mask, f, w))
+                (.I128(v), .AvgI256(_)) => .AvgI256(window_roll(agg_map(v, col.I256.ZERO, { x => col.I256.from_i128(x) }), mask, f, w))
+                (.I256(v), .AvgI256(_)) => .AvgI256(window_roll(v, mask, f, w))
+                _ => { return .None }
+            }
+            let acc: Accumulator = Accumulator { spec: a.clone(), state: st, groups: n }
+            .Some(acc.evaluate(0, n)?)
+        }
+        _ => {
+            let rows: Vec<u32> = window_extreme(c, a.code == AGG_MAX, mask, f, n)
+            .Some(c.take_or_null(rows))
+        }
+    }
+}
+
+/// Columns for the scalars among the arguments.
+priv fn window_columns(args: [col.Arg], n: u64) -> Vec<col.Column> fails { expr.SqlError } { agg_expand(args, n)? }
+
+/// Whether row `i` counts.
+@inline(always)
+priv fn window_counts(mask: Option<[u64]>, i: u64) -> bool {
+    match mask {
+        .None => true
+        .Some(ws) => (ws[i >> 6] >> (i & 63)) & 1 == 1
+    }
+}
+
+priv fn window_count(m: AggMask, f: WindowFrames, n: u64) -> col.Column {
+    let out: Vec<i64> = Vec.filled(n, 0)
+    match agg_mask_words(m) {
+        .None => { for i in 0..n { out[i] = f.ends[i].to_i64() - f.starts[i].to_i64() } }
+        .Some(ws) => {
+            let before: Vec<i64> = Vec.filled(n + 1, 0)
+            let k: i64 = 0
+            for i in 0..n {
+                k += ((ws[i >> 6] >> (i & 63)) & 1).to_i64()
+                before[i + 1] = k
+            }
+            for i in 0..n { out[i] = before[f.ends[i].to_u64()] - before[f.starts[i].to_u64()] }
+        }
+    }
+    col.Column.new(.Int64, .None, .I64(move out))
+}
+
+/// The sum and the number of the values in every frame. New rows are added before old ones are taken out,
+/// each time as one sum, which decides how sums of floats are rounded.
+@overflow(wrap)
+priv fn window_roll<S: AggNum + std.Copy + std.Storable>(xs: [S], mask: Option<[u64]>, f: WindowFrames, w: WindowLayout) -> Vec<AggSumCount<S>> {
+    let zero: AggSumCount<S> = AggSumCount { sum: AggNum.fold_zero(), count: 0 }
+    let out: Vec<AggSumCount<S>> = Vec.filled(w.rows, zero)
+    for p in 0..w.partitions.len() - 1 {
+        let from: u64 = w.partitions[p]
+        let to: u64 = w.partitions[p + 1]
+        let lo: u64 = from
+        let hi: u64 = from
+        let sum: S = AggNum.fold_zero()
+        let count: u64 = 0
+        for i in from..to {
+            let start: u64 = f.starts[i].to_u64()
+            let end: u64 = f.ends[i].to_u64()
+            if end > hi {
+                let part: S = AggNum.fold_zero()
+                for k in hi..end { if window_counts(mask, k) {
+                    part = AggNum.fold_add(part, xs[k])
+                    count += 1
+                } }
+                sum = AggNum.fold_add(sum, part)
+                hi = end
+            }
+            if start > lo {
+                let part: S = AggNum.fold_zero()
+                for k in lo..start { if window_counts(mask, k) {
+                    part = AggNum.fold_add(part, xs[k])
+                    count -= 1
+                } }
+                sum = AggNum.fold_sub(sum, part)
+                lo = start
+            }
+            out[i] = AggSumCount { sum: sum.clone(), count: if start < end { count } else { 0 } }
+        }
+    }
+    out
+}
+
+priv fn window_sum(c: col.Column, t: col.DataType, mask: Option<[u64]>, f: WindowFrames, w: WindowLayout) -> Option<col.Column> {
+    let nulls: Option<col.Bits> = .None
+    let data: col.ColumnData = match c.data {
+        .I32(v) => .I32(window_sums(window_roll(v, mask, f, w), mut nulls))
+        .I64(v) => .I64(window_sums(window_roll(v, mask, f, w), mut nulls))
+        .U64(v) => .U64(window_sums(window_roll(v, mask, f, w), mut nulls))
+        .F64(v) => .F64(window_sums(window_roll(v, mask, f, w), mut nulls))
+        .I128(v) => .I128(window_sums(window_roll(v, mask, f, w), mut nulls))
+        .I256(v) => .I256(window_sums(window_roll(v, mask, f, w), mut nulls))
+        .DayTime(v) => .DayTime(window_sums(window_roll(v, mask, f, w), mut nulls))
+        .MonthDayNano(v) => .MonthDayNano(window_sums(window_roll(v, mask, f, w), mut nulls))
+        _ => { return .None }
+    }
+    .Some(col.Column.new(t.clone(), move nulls, move data))
+}
+
+/// The sums alone. A sum of no values is null.
+priv fn window_sums<S: AggNum + std.Copy + std.Storable>(v: [AggSumCount<S>], mut nulls: Option<col.Bits>) -> Vec<S> {
+    let b: col.Bits = col.pack(v.len()) { i => v[i].count > 0 }
+    nulls = b.into_nulls()
+    agg_map(v, AggNum.fold_zero(), { x => x.sum })
+}
+
+/// The row with the smallest or largest value of every frame.
+priv fn window_extreme(c: col.Column, max: bool, mask: Option<[u64]>, f: WindowFrames, n: u64) -> Vec<u32> {
+    match c.data {
+        .I32(v) => window_extreme_of(v, max, mask, f, n)
+        .I64(v) => window_extreme_of(v, max, mask, f, n)
+        .U64(v) => window_extreme_of(v, max, mask, f, n)
+        .F64(v) => window_extreme_of(agg_map(v, 0i64, { x => agg_key_64(x.to_bits().to_i64()) }), max, mask, f, n)
+        .F32(v) => window_extreme_of(agg_map(v, 0i32, { x => agg_key_32(x.to_bits().to_i32()) }), max, mask, f, n)
+        .I128(v) => window_extreme_of(v, max, mask, f, n)
+        _ => {
+            let o: col.SortOptions = col.SortOptions { descending: max, nulls_first: false }
+            window_candidates(mask, f, n) { a, b => !(c.cmp_rows(a.to_u64(), c, b.to_u64(), o) is .Greater) }
+        }
+    }
+}
+
+priv fn window_extreme_of<S: AggNum + std.Copy + std.Storable>(v: [S], max: bool, mask: Option<[u64]>, f: WindowFrames, n: u64) -> Vec<u32> {
+    if max {
+        window_candidates(mask, f, n) { a, b => !AggNum.fold_less(v[a.to_u64()], v[b.to_u64()]) }
+    } else {
+        window_candidates(mask, f, n) { a, b => !AggNum.fold_less(v[b.to_u64()], v[a.to_u64()]) }
+    }
+}
+
+/// A queue of the rows that are the answer for some frame yet to come: each beats all after it.
+/// `beats(a, b)` says whether row `a` is as good as row `b` or better.
+@inline(always)
+priv fn window_candidates(mask: Option<[u64]>, f: WindowFrames, n: u64, beats: (u32, u32) -> bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(n, col.NULL_ROW)
+    let queue: Vec<u32> = Vec.filled(n, 0)
+    let head: u64 = 0
+    let tail: u64 = 0
+    let next: u64 = 0
+    for i in 0..n {
+        let start: u32 = f.starts[i]
+        let end: u64 = f.ends[i].to_u64()
+        if next < start.to_u64() { next = start.to_u64() }
+        while next < end {
+            if window_counts(mask, next) {
+                let row: u32 = next.to_u32()
+                while tail > head && (queue[tail - 1] < start || beats(row, queue[tail - 1])) { tail -= 1 }
+                queue[tail] = row
+                tail += 1
+            }
+            next += 1
+        }
+        while head < tail && queue[head] < start { head += 1 }
+        if head < tail && start.to_u64() < end { out[i] = queue[head] }
+    }
+    out
+}

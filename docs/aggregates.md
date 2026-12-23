@@ -85,7 +85,7 @@ partitions, so that many small partitions cost no more than one large one.
 
 ```blood
 // Once per distinct (PARTITION BY, ORDER BY): where partitions and peer groups begin.
-let layout = func.WindowLayout.new(partition_columns, order_columns, order_options, rows)?
+let layout = func.WindowLayout.new(partition_columns, order_columns, order_options, rows)
 // Per call: one column with `rows` rows, in input order.
 let c = func.eval_window(func.WindowSpec {
     call: .Function { code: d.code }        // or .Aggregate(AggSpec), as for accumulators
@@ -105,5 +105,5 @@ let c = func.eval_window(func.WindowSpec {
 ## Status
 
 Done: `count`, `sum`, `min`, `max`, `avg`, without `DISTINCT`, for all types except `min` and `max` of nested
-types. Next, in this order: window evaluation, `DISTINCT`, `ORDER BY` in calls, the other aggregates.
-The interface above is meant to stay.
+types; all window functions, and those aggregates over any frame. Next, in this order: `DISTINCT`, `ORDER BY`
+in calls, the other aggregates. The interface above is meant to stay.

@@ -73,5 +73,235 @@ priv fn window_starts(breaks: [bool]) -> Vec<u64> {
 
 /// Evaluate a call for every row of the input. The result has the type of `return_field`.
 pub fn eval_window(s: WindowSpec, w: WindowLayout, b: WindowInput) -> col.Column fails { expr.SqlError } {
-    fail expr.SqlError.NotImplemented("window function ${s.name}")
+    match s.call {
+        .Aggregate(a) => window_aggregate(s, a, w, b)?
+        .Function { code } => match code {
+            WIN_ROW_NUMBER | WIN_RANK | WIN_DENSE_RANK => col.Column.new(.UInt64, .None, .U64(window_rank(code, w)))
+            WIN_PERCENT_RANK | WIN_CUME_DIST => col.Column.new(.Float64, .None, .F64(window_relative_rank(code, w)))
+            WIN_NTILE => col.Column.new(.UInt64, .None, .U64(window_ntile(window_ntile_arg(b.args)?, w)))
+            WIN_LAG | WIN_LEAD => window_lag(s, code == WIN_LEAD, w, b)?
+            WIN_FIRST_VALUE | WIN_LAST_VALUE | WIN_NTH_VALUE => window_nth(s, code, w, b)?
+            _ => { fail expr.SqlError.NotImplemented("window function ${s.name}") }
+        }
+    }
+}
+
+priv fn window_rank(code: u32, w: WindowLayout) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(w.rows, 0)
+    let g: u64 = 0
+    for p in 0..w.partitions.len() - 1 {
+        let lo: u64 = w.partitions[p]
+        let hi: u64 = w.partitions[p + 1]
+        if code == WIN_ROW_NUMBER {
+            for i in lo..hi { out[i] = i - lo + 1 }
+            continue
+        }
+        let dense: u64 = 0
+        while w.peers[g] < hi {
+            dense += 1
+            let x: u64 = if code == WIN_RANK { w.peers[g] - lo + 1 } else { dense }
+            for i in w.peers[g]..w.peers[g + 1] { out[i] = x }
+            g += 1
+        }
+    }
+    out
+}
+
+priv fn window_relative_rank(code: u32, w: WindowLayout) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(w.rows, 0.0)
+    let g: u64 = 0
+    for p in 0..w.partitions.len() - 1 {
+        let lo: u64 = w.partitions[p]
+        let hi: u64 = w.partitions[p + 1]
+        let n: f64 = (hi - lo).to_f64()
+        while w.peers[g] < hi {
+            let x: f64 = if code == WIN_CUME_DIST {
+                (w.peers[g + 1] - lo).to_f64() / n
+            } else {
+                (w.peers[g] - lo).to_f64() / std.num.max(n - 1.0, 1.0)
+            }
+            for i in w.peers[g]..w.peers[g + 1] { out[i] = x }
+            g += 1
+        }
+    }
+    out
+}
+
+/// An argument that must be a constant.
+priv fn window_constant(args: [col.Arg], i: u64) -> Option<col.Scalar> fails { expr.SqlError } {
+    if i >= args.len() { return .None }
+    match args[i] {
+        .Scalar(s) => .Some(s.to_owned())
+        .Column(_) => { fail expr.SqlError.NotImplemented("There is only support Literal types for field at idx: $i in Window Function") }
+    }
+}
+
+priv fn window_ntile_arg(args: [col.Arg]) -> u64 fails { expr.SqlError } {
+    let wrong: str = "NTILE requires a positive integer"
+    let .Some(x) = window_constant(args, 0)? else { fail expr.SqlError.Execution(wrong) }
+    let n: u64 = match x.value {
+        .Null => { fail expr.SqlError.Execution("NTILE requires a positive integer, but finds NULL") }
+        .Int(n) => if n > 0 { n.to_u64() } else { 0 }
+        .UInt(n) => n
+        _ => 0
+    }
+    if n == 0 { fail expr.SqlError.Execution(wrong) }
+    n
+}
+
+/// The first `rows % n` of the `n` buckets get one row more than the others.
+priv fn window_ntile(n: u64, w: WindowLayout) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(w.rows, 0)
+    for p in 0..w.partitions.len() - 1 {
+        let lo: u64 = w.partitions[p]
+        let rows: u64 = w.partitions[p + 1] - lo
+        let base: u64 = rows / n
+        let extra: u64 = rows % n
+        let large: u64 = extra * (base + 1)
+        for i in 0..rows {
+            out[lo + i] = if i < large { i / (base + 1) + 1 } else { extra + (i - large) / base + 1 }
+        }
+    }
+    out
+}
+
+/// A constant integer; a null counts as 0.
+priv fn window_integer(x: col.Scalar) -> i64 fails { expr.SqlError } {
+    match x.value {
+        .Null => 0
+        .Int(n) => if is_integer(x.data_type) { n } else { fail expr.SqlError.Execution("Expected an integer value") }
+        .UInt(n) => {
+            if n > std.i64.MAX.to_u64() { fail cast_error("Can't cast value $n to type Int64") }
+            n.to_i64()
+        }
+        _ => { fail expr.SqlError.Execution("Expected an integer value") }
+    }
+}
+
+/// The first argument, as a column.
+priv fn window_first_arg(b: WindowInput, t: col.DataType, rows: u64) -> col.Column fails { expr.SqlError } {
+    match b.args[0] {
+        .Column(c) => c.to_owned()
+        .Scalar(s) => {
+            let typed: col.Scalar = if s.value is .Null { col.Scalar.null(t.clone()) } else { s.to_owned() }
+            typed.to_column(rows) catch { e => { fail expr.SqlError.from_col(e) } }
+        }
+    }
+}
+
+/// `lag` and `lead`.
+priv fn window_lag(s: WindowSpec, lead: bool, w: WindowLayout, b: WindowInput) -> col.Column fails { expr.SqlError } {
+    let t: view col.DataType = s.return_field.data_type
+    let by: i64 = match window_constant(b.args, 1)? {
+        .Some(x) => window_integer(x)?
+        .None => 1
+    }
+    let c: col.Column = window_first_arg(b, t, w.rows)?
+    if by == 0 { return c }
+    // Every offset beyond the input is as good as another.
+    let far: i64 = std.num.min(w.rows, 1u64 << 40).to_i64() + 1
+    let back: i64 = std.num.max(std.num.min(by, far), -far)
+    if lead { back = -back }
+    let rows: Vec<u32> = if s.ignore_nulls && c.nulls.is_some() {
+        window_lag_valid(back, c, w)
+    } else {
+        window_lag_rows(back, w)
+    }
+    let out: col.Column = c.take_or_null(rows)
+    let .Some(default) = window_constant(b.args, 2)? else { return out }
+    if default.value is .Null { return out }
+    let found: col.Bits = col.pack(w.rows) { i => rows[i] != col.NULL_ROW }
+    if found.all() { return out }
+    let typed: col.Scalar = window_default(default, t)?
+    col.select(t, found, .Column(out), .Scalar(typed)) catch { e => { fail expr.SqlError.from_col(e) } }
+}
+
+priv fn window_lag_rows(back: i64, w: WindowLayout) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(w.rows, col.NULL_ROW)
+    for p in 0..w.partitions.len() - 1 {
+        let lo: i64 = w.partitions[p].to_i64()
+        let hi: i64 = w.partitions[p + 1].to_i64()
+        let from: i64 = std.num.min(std.num.max(lo, lo + back), hi)
+        let to: i64 = std.num.max(std.num.min(hi, hi + back), lo)
+        for i in from..to { out[i.to_u64()] = (i - back).to_u32() }
+    }
+    out
+}
+
+/// As `window_lag_rows`, but nulls are not counted.
+priv fn window_lag_valid(back: i64, c: col.Column, w: WindowLayout) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(w.rows, col.NULL_ROW)
+    let v: WindowValid = window_valid(c)
+    for p in 0..w.partitions.len() - 1 {
+        let lo: u64 = w.partitions[p]
+        let hi: u64 = w.partitions[p + 1]
+        let first: i64 = v.before[lo].to_i64()
+        let end: i64 = v.before[hi].to_i64()
+        for i in lo..hi {
+            // Which of the values: `back` before those that precede row `i`, or after row `i` itself.
+            let k: i64 = if back > 0 { v.before[i].to_i64() - back } else { v.before[i + 1].to_i64() - back - 1 }
+            if k >= first && k < end { out[i] = v.rows[k.to_u64()] }
+        }
+    }
+    out
+}
+
+/// The rows of a column that are not null.
+priv struct WindowValid {
+    rows: Vec<u32>
+    /// How many of them come before each row, and at the end how many there are.
+    before: Vec<u32>
+}
+
+priv fn window_valid(c: col.Column) -> WindowValid {
+    let rows: Vec<u32> = c.validity().indices()
+    let before: Vec<u32> = Vec.filled(c.len + 1, rows.len().to_u32())
+    let k: u32 = 0
+    let from: u64 = 0
+    for r in rows {
+        for i in from..r.to_u64() + 1 { before[i] = k }
+        from = r.to_u64() + 1
+        k += 1
+    }
+    WindowValid { rows, before }
+}
+
+/// The default of `lag` and `lead` as the type of the values.
+priv fn window_default(x: col.Scalar, t: col.DataType) -> col.Scalar fails { expr.SqlError } {
+    if x.data_type == t { return x.clone() }
+    fail expr.SqlError.NotImplemented("a default of type ${x.data_type} for values of type $t")
+}
+
+/// `first_value`, `last_value` and `nth_value`.
+priv fn window_nth(s: WindowSpec, code: u32, w: WindowLayout, b: WindowInput) -> col.Column fails { expr.SqlError } {
+    let n: i64 = if code == WIN_FIRST_VALUE { 1 } else if code == WIN_LAST_VALUE { -1 } else {
+        let wrong: str = "Expected a signed integer literal for the second argument of nth_value"
+        let x: Option<col.Scalar> = try { window_constant(b.args, 1)? } catch { _ => .None }
+        let .Some(k) = x else { fail expr.SqlError.Execution(wrong) }
+        let v: Option<i64> = try { .Some(window_integer(k)?) } catch { _ => .None }
+        let .Some(m) = v else { fail expr.SqlError.Execution(wrong) }
+        if m == std.i64.MIN { fail expr.SqlError.Execution("The second argument of nth_value must not be i64::MIN") }
+        m
+    }
+    let c: col.Column = window_first_arg(b, s.return_field.data_type, w.rows)?
+    let f: WindowFrames = window_frames(s.frame, w)?
+    let rows: Vec<u32> = Vec.filled(w.rows, col.NULL_ROW)
+    if n == 0 { return c.take_or_null(rows) }
+    if s.ignore_nulls && c.nulls.is_some() {
+        let v: WindowValid = window_valid(c)
+        for i in 0..w.rows {
+            let lo: i64 = v.before[f.starts[i].to_u64()].to_i64()
+            let hi: i64 = v.before[f.ends[i].to_u64()].to_i64()
+            if n > 0 && n <= hi - lo { rows[i] = v.rows[(lo + n - 1).to_u64()] }
+            if n < 0 && n >= lo - hi { rows[i] = v.rows[(hi + n).to_u64()] }
+        }
+        return c.take_or_null(rows)
+    }
+    for i in 0..w.rows {
+        let lo: i64 = f.starts[i].to_i64()
+        let hi: i64 = f.ends[i].to_i64()
+        if n > 0 && n <= hi - lo { rows[i] = (lo + n - 1).to_u32() }
+        if n < 0 && n >= lo - hi { rows[i] = (hi + n).to_u32() }
+    }
+    c.take_or_null(rows)
 }

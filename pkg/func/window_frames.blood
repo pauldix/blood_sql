@@ -1,0 +1,180 @@
+/// Window frames: which rows each row's frame has.
+namespace func
+
+/// The frame of row `i` is rows `starts[i]..ends[i]` of the input. Within a partition neither ever goes down.
+struct WindowFrames {
+    starts: Vec<u32>
+    ends: Vec<u32>
+}
+
+/// The offset of a bound: `.None` for `UNBOUNDED`.
+priv fn window_offset(l: expr.Literal, message: str) -> Option<u64> fails { expr.SqlError } {
+    match l.value.value {
+        .Null => .None
+        .UInt(n) => if l.value.data_type is .UInt64 { .Some(n) } else { fail expr.SqlError.Internal(message.clone()) }
+        _ => { fail expr.SqlError.Internal(message.clone()) }
+    }
+}
+
+/// The frames of all rows.
+fn window_frames(f: expr.WindowFrame, w: WindowLayout) -> WindowFrames fails { expr.SqlError } {
+    if f.start is .Following(l) { if l.value.value is .Null {
+        fail expr.SqlError.Internal("Frame start cannot be UNBOUNDED FOLLOWING '$f'")
+    } }
+    if f.end is .Preceding(l) { if l.value.value is .Null {
+        fail expr.SqlError.Internal("Frame end cannot be UNBOUNDED PRECEDING '$f'")
+    } }
+    let out: WindowFrames = match f.units {
+        .Rows => window_frames_rows(f, w)?
+        .Groups => window_frames_groups(f, w)?
+        .Range => WindowFrames {
+            starts: window_range_bound(f.start, true, w)?
+            ends: window_range_bound(f.end, false, w)?
+        }
+    }
+    for i in 0..w.rows { if out.ends[i] < out.starts[i] { out.ends[i] = out.starts[i] } }
+    out
+}
+
+/// A bound as a number of rows or groups relative to the current one; `.None` for unbounded.
+priv fn window_shift(b: expr.FrameBound, message: str) -> Option<i64> fails { expr.SqlError } {
+    let limit: u64 = 1u64 << 40
+    match b {
+        .CurrentRow => .Some(0)
+        .Preceding(l) => match window_offset(l, message)? {
+            .None => .None
+            .Some(n) => .Some(-(std.num.min(n, limit).to_i64()))
+        }
+        .Following(l) => match window_offset(l, message)? {
+            .None => .None
+            .Some(n) => .Some(std.num.min(n, limit).to_i64())
+        }
+    }
+}
+
+priv fn window_frames_rows(f: expr.WindowFrame, w: WindowLayout) -> WindowFrames fails { expr.SqlError } {
+    let from: Option<i64> = window_shift(f.start, "Rows should be UInt64")?
+    let to: Option<i64> = window_shift(f.end, "Rows should be UInt64")?
+    let starts: Vec<u32> = Vec.filled(w.rows, 0)
+    let ends: Vec<u32> = Vec.filled(w.rows, 0)
+    for p in 0..w.partitions.len() - 1 {
+        let lo: i64 = w.partitions[p].to_i64()
+        let hi: i64 = w.partitions[p + 1].to_i64()
+        for i in lo..hi {
+            starts[i.to_u64()] = (if from is .Some(d) { std.num.min(std.num.max(i + d, lo), hi) } else { lo }).to_u32()
+            ends[i.to_u64()] = (if to is .Some(d) { std.num.min(std.num.max(i + d + 1, lo), hi) } else { hi }).to_u32()
+        }
+    }
+    WindowFrames { starts, ends }
+}
+
+/// For each partition, the first of its groups of peers in `w.peers`, and at the end the number of groups.
+priv fn window_first_peers(w: WindowLayout) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let g: u64 = 0
+    for p in 0..w.partitions.len() {
+        while w.peers[g] < w.partitions[p] { g += 1 }
+        out.push(g)
+    }
+    out
+}
+
+priv fn window_frames_groups(f: expr.WindowFrame, w: WindowLayout) -> WindowFrames fails { expr.SqlError } {
+    let wrong: str = "Unexpectedly got a non-UInt64 value in a GROUPS mode window frame"
+    let from: Option<i64> = window_shift(f.start, wrong)?
+    let to: Option<i64> = window_shift(f.end, wrong)?
+    let starts: Vec<u32> = Vec.filled(w.rows, 0)
+    let ends: Vec<u32> = Vec.filled(w.rows, 0)
+    let first: Vec<u64> = window_first_peers(w)
+    for p in 0..w.partitions.len() - 1 {
+        let lo: i64 = first[p].to_i64()
+        let hi: i64 = first[p + 1].to_i64()
+        for g in lo..hi {
+            let a: i64 = if from is .Some(d) { std.num.min(std.num.max(g + d, lo), hi) } else { lo }
+            let b: i64 = if to is .Some(d) { std.num.min(std.num.max(g + d + 1, lo), hi) } else { hi }
+            let start: u32 = w.peers[a.to_u64()].to_u32()
+            let end: u32 = w.peers[b.to_u64()].to_u32()
+            for i in w.peers[g.to_u64()]..w.peers[g.to_u64() + 1] {
+                starts[i] = start
+                ends[i] = end
+            }
+        }
+    }
+    WindowFrames { starts, ends }
+}
+
+/// One side of a `RANGE` frame.
+priv fn window_range_bound(b: expr.FrameBound, start: bool, w: WindowLayout) -> Vec<u32> fails { expr.SqlError } {
+    let preceding: bool = b is .Preceding(_)
+    let l: expr.Literal = match b {
+        .CurrentRow => { return window_edges(w.peers, start, w.rows) }
+        .Preceding(l) => l.clone()
+        .Following(l) => l.clone()
+    }
+    if l.value.value is .Null { return window_edges(w.partitions, start, w.rows) }
+    if w.order.len() == 0 {
+        fail expr.SqlError.Internal("Sort options unexpectedly absent in a window frame")
+    }
+    let c: view col.Column = w.order_columns[0]
+    let o: col.SortOptions = w.order[0]
+    let plus: bool = preceding == o.descending
+    let (target, edge): (col.Column, Vec<bool>) = window_targets(c, l.value, plus)?
+    let out: Vec<u32> = Vec.filled(w.rows, 0)
+    for p in 0..w.partitions.len() - 1 {
+        let lo: u64 = w.partitions[p]
+        let hi: u64 = w.partitions[p + 1]
+        let at: u64 = lo
+        for i in lo..hi {
+            if edge.len() > 0 && edge[i] {
+                // The bound is beyond what the type can hold.
+                if !preceding { at = hi }
+            } else {
+                while at < hi {
+                    let x: Ordering = c.cmp_rows(at, target, i, o)
+                    if x is .Less || (!start && x is .Equal) { at += 1 } else { break }
+                }
+            }
+            out[i] = at.to_u32()
+        }
+    }
+    out
+}
+
+/// For every row, where its range of `bounds` starts or ends.
+priv fn window_edges(bounds: [u64], start: bool, rows: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(rows, 0)
+    for k in 0..bounds.len() - 1 {
+        let x: u32 = (if start { bounds[k] } else { bounds[k + 1] }).to_u32()
+        for i in bounds[k]..bounds[k + 1] { out[i] = x }
+    }
+    out
+}
+
+/// Each value of `c` plus or minus the offset, and which rows overflow (empty when none does).
+priv fn window_targets(c: col.Column, by: col.Scalar, plus: bool) -> (col.Column, Vec<bool>) fails { expr.SqlError } {
+    let delta: col.Column = by.to_column(1) catch { e => { fail expr.SqlError.from_col(e) } }
+    let op: expr.Operator = if plus { .Plus } else { .Minus }
+    let d: Side = Side { c: delta, constant: true }
+    let all: Option<col.Column> = try { .Some(arith(op, Side { c, constant: false }, d, c.len, true)?) } catch { _ => .None }
+    if move all is .Some(x) { return (x, []) }
+    // Find the rows to blame, one by one.
+    let unsigned: bool = c.data is .U8(_) | .U16(_) | .U32(_) | .U64(_)
+    let edge: Vec<bool> = Vec.filled(c.len, false)
+    let b = col.Builder.new(c.data_type.clone(), c.len)
+    for i in 0..c.len {
+        let one: col.Column = c.slice(i, 1)
+        let sum: Option<col.Column> = try { .Some(arith(op, Side { c: one, constant: false }, d, 1, true)?) } catch { _ => .None }
+        match sum {
+            .Some(x) => b.push_from(x, 0) catch { e => { fail expr.SqlError.from_col(e) } }
+            .None => {
+                if unsigned && !plus {
+                    b.push_uint(0) catch { e => { fail expr.SqlError.from_col(e) } }
+                } else {
+                    edge[i] = true
+                    b.push_null()
+                }
+            }
+        }
+    }
+    (b.finish(), edge)
+}
