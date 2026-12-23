@@ -1,0 +1,163 @@
+/// Random columns of every type for the kernel tests.
+namespace col
+
+priv fn text_type(k: u64) -> DataType { if k == 0 { .Utf8 } else if k == 1 { .LargeUtf8 } else { .Utf8View } }
+
+/// One or more of every logical type, nested ones included.
+priv fn sample_types() -> Vec<DataType> {
+    let t: Vec<DataType> = [
+        .Null, .Boolean, .Int8, .Int16, .Int32, .Int64, .UInt8, .UInt16, .UInt32, .UInt64, .Float16, .Float32,
+        .Float64, .Binary, .LargeBinary, .BinaryView, .FixedSizeBinary { size: 3 }, .Date32, .Date64,
+        .Time32 { unit: .Second }, .Time32 { unit: .Millisecond }, .Time64 { unit: .Microsecond },
+        .Time64 { unit: .Nanosecond }, .Timestamp { unit: .Second, tz: .None },
+        .Timestamp { unit: .Nanosecond, tz: .Some("+01:00") }, .Duration { unit: .Millisecond },
+        .Interval { unit: .YearMonth }, .Interval { unit: .DayTime }, .Interval { unit: .MonthDayNano },
+        .Decimal32 { precision: 9, scale: 2 }, .Decimal64 { precision: 18, scale: 3 },
+        .Decimal128 { precision: 38, scale: 4 }, .Decimal256 { precision: 76, scale: 5 },
+    ]
+    for k in 0u64..3 { t.push(text_type(k)) }
+    t.push(DataType.list_of(.Int32))
+    t.push(DataType.list_of(DataType.list_of(.Utf8)))
+    t.push(.LargeList { item: Box.new(Field.item(.Boolean)) })
+    t.push(.ListView { item: Box.new(Field.item(.Float64)) })
+    t.push(.LargeListView { item: Box.new(Field.item(.Utf8View)) })
+    t.push(.FixedSizeList { item: Box.new(Field.item(.Int16)), size: 2 })
+    t.push(DataType.map_of(.Utf8, .Int64))
+    let fields: Vec<Field> = []
+    fields.push(Field.new("a", .Int64, true))
+    fields.push(Field.new("b", DataType.list_of(.Utf8), true))
+    t.push(.Struct { fields: move fields })
+    for mode in [UnionMode.Sparse, UnionMode.Dense] {
+        let alternatives: Vec<UnionField> = []
+        alternatives.push(UnionField { type_id: 3, field: Field.new("i", .Int32, true) })
+        alternatives.push(UnionField { type_id: 5, field: Field.new("s", .Utf8, true) })
+        t.push(.Union { fields: move alternatives, mode })
+    }
+    t.push(DataType.dict_of(.Int32, .Utf8))
+    t.push(DataType.dict_of(.UInt8, .Decimal128 { precision: 10, scale: 1 }))
+    let ends: Box<Field> = Box.new(Field.new("run_ends", .Int32, false))
+    t.push(.RunEndEncoded { run_ends: move ends, values: Box.new(Field.new("values", .Utf8, true)) })
+    t
+}
+
+priv fn random_text(mut r: Rng) -> str {
+    let s: str = ""
+    for _i in 0..rng_next(mut r) % 5 {
+        s.push(["a", "bc", "é", "a longer piece of text ", "", "日本"][rng_next(mut r) % 6])
+    }
+    s
+}
+
+/// A value of the type, never null at the top. Small domains, so that equal values turn up.
+priv fn random_value(dt: DataType, mut r: Rng) -> Value {
+    let x: u64 = rng_next(mut r)
+    let small: i64 = (x % 7).to_i64() - 3
+    match dt.layout() {
+        .Null => .Null
+        .Bool => .Bool(x & 1 == 1)
+        .I8 | .I16 | .I32 | .I64 => .Int(small)
+        .U8 | .U16 | .U32 | .U64 => .UInt(x % 5)
+        .F16 | .F32 | .F64 => .Float([0.0f64, -0.0, 1.5, -2.25, std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY][x % 7])
+        .I128 => .I128(if x & 8 == 0 { I128.from_i64(small) } else { I128.pow10(30).wrapping_mul(I128.from_i64(small)) })
+        .I256 => .I256(if x & 8 == 0 { I256.from_i64(small) } else { I256.pow10(60).wrapping_neg() })
+        .DayTime => .DayTime(DayTime { days: small.to_i32(), millis: (x >> 60).to_i32() })
+        .MonthDayNano => .MonthDayNano(MonthDayNano { months: small.to_i32(), days: (x >> 62).to_i32(), nanos: -small })
+        .Bytes => {
+            if dt is .FixedSizeBinary { .. } { return .Bytes([(x & 1).to_u8(), 200, 7]) }
+            let s: str = random_text(mut r)
+            if dt.is_text() { .Str(move s) } else { .Bytes(std.bytes.of_str(s)) }
+        }
+        .List => {
+            let n: u64 = if dt is .FixedSizeList { size, .. } { size } else { x % 4 }
+            let .Some(item) = dt.item() else { return .Null }
+            .List(Box.new(random_column(item.view().data_type, n, x, if item.view().nullable { 4 } else { 0 })))
+        }
+        .Struct => {
+            let out: Vec<Scalar> = []
+            if dt is .Struct { fields } {
+                for f in fields {
+                    let v: Value = if f.nullable && rng_next(mut r) % 4 == 0 { .Null } else { random_value(f.data_type, mut r) }
+                    out.push(Scalar { data_type: f.data_type.clone(), value: move v })
+                }
+            }
+            .Struct(move out)
+        }
+        .Union => {
+            let .Union { fields, .. } = dt else { return .Null }
+            let f: UnionField = fields[x % fields.len()].clone()
+            let v: Value = random_value(f.field.data_type, mut r)
+            .Union { type_id: f.type_id, value: Box.new(Scalar { data_type: f.field.data_type.clone(), value: move v }) }
+        }
+        .Dict => {
+            let .Dictionary { value, .. } = dt else { return .Null }
+            random_value(value.view(), mut r)
+        }
+        .Run => {
+            let .RunEndEncoded { values, .. } = dt else { return .Null }
+            random_value(values.view().data_type, mut r)
+        }
+    }
+}
+
+/// `n` random rows. One row in `null_one_in` is null, or none when that is 0.
+priv fn random_column(dt: DataType, n: u64, seed: u64, null_one_in: u64) -> Column {
+    let r: Rng = Rng { s: seed }
+    let b: Builder = Builder.new(dt.clone(), n)
+    for _i in 0..n {
+        if null_one_in != 0 && rng_next(mut r) % null_one_in == 0 { b.push_null() } else {
+            let v: Value = random_value(dt, mut r)
+            let ok: Result<(), Error> = try b.push_value(v)
+            assert ok.is_ok()
+        }
+    }
+    b.finish()
+}
+
+/// The invariants written at the top of `column.blood`.
+priv fn check_column(c: Column) {
+    assert c.data.layout() == c.data_type.layout()
+    if c.data.rows() is .Some(n) { assert n == c.len }
+    if c.nulls is .Some(b) {
+        assert b.len == c.len && b.words.len() == Bits.words_for(b.len)
+        assert b.slice(0, b.len) == b
+    }
+    match c.data {
+        .Null => assert c.null_count() == c.len
+        .Bytes(b) => {
+            assert b.offsets[c.len] <= b.bytes.len()
+            for i in 0..c.len {
+                assert b.offsets[i] <= b.offsets[i + 1]
+                if c.data_type.is_text() { assert std.bytes.is_valid_utf8(b.row(i)) }
+            }
+        }
+        .List(l) => {
+            assert l.offsets[c.len] <= l.items.view().len
+            for i in 0..c.len { assert l.offsets[i] <= l.offsets[i + 1] }
+            check_column(l.items.view())
+        }
+        .Struct(kids) => for k in kids {
+            assert k.len == c.len
+            check_column(k)
+        }
+        .Union(u) => {
+            assert u.offsets.len() == c.len
+            let pos: [u8; 128] = c.data_type.union_positions()
+            for i in 0..c.len {
+                let k: Column = u.children[pos[u.type_ids[i].to_u64()].to_u64()].clone()
+                assert u.offsets[i].to_u64() < k.len
+                assert k.is_null(u.offsets[i].to_u64()) == c.is_null(i)
+            }
+            for k in u.children { check_column(k) }
+        }
+        .Dict(d) => {
+            for k in d.keys { assert k.to_u64() < d.values.view().len }
+            check_column(d.values.view())
+        }
+        .Run(r) => {
+            assert r.ends.len() == r.values.view().len
+            for i in 1..r.ends.len() { assert r.ends[i - 1] < r.ends[i] }
+            check_column(r.values.view())
+        }
+        _ => {}
+    }
+}

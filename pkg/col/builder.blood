@@ -1,0 +1,589 @@
+/// `Builder` grows a column of any type one value, one row or one range of another column at a time.
+///
+/// Every push looks up the layout, so this is not for hot loops over primitives: fill a pre-sized
+/// `Vec<T>` there and call `Column.new`.
+namespace col
+
+/// A column under construction. Only the buffers of its layout are in use; the empty ones cost nothing.
+/// (A `ColumnData` would do, but Blood cannot change an enum's payload in place.)
+pub struct Builder {
+    priv data_type: DataType
+    priv layout: Layout
+    priv len: u64
+    /// All ones up to `len` until the first null, and then real. Kept empty while `any_null` is false.
+    priv nulls: Bits
+    priv any_null: bool
+    priv bools: Bits
+    priv i8s: Vec<i8> = []
+    priv i16s: Vec<i16> = []
+    priv i32s: Vec<i32> = []
+    priv i64s: Vec<i64> = []
+    priv u8s: Vec<u8> = []
+    priv u16s: Vec<u16> = []
+    /// `U32` values, dictionary keys or union offsets.
+    priv u32s: Vec<u32> = []
+    /// `U64` values, or the offsets of the `Bytes` and `List` layouts, or run ends.
+    priv u64s: Vec<u64> = []
+    priv f16s: Vec<f16> = []
+    priv f32s: Vec<f32> = []
+    priv f64s: Vec<f64> = []
+    priv i128s: Vec<I128> = []
+    priv i256s: Vec<I256> = []
+    priv day_times: Vec<DayTime> = []
+    priv month_day_nanos: Vec<MonthDayNano> = []
+    priv bytes: Vec<u8> = []
+    /// The items of a list, the fields of a struct or union, or the values of a dictionary or of runs.
+    priv children: Vec<Builder> = []
+    /// For a union, the child of each type id.
+    priv positions: Vec<u8> = []
+}
+
+/// An empty builder with room for about `capacity` rows.
+pub fn Builder.new(move data_type: DataType, capacity: u64) -> Builder {
+    let layout: Layout = data_type.layout()
+    let children: Vec<Builder> = []
+    let positions: Vec<u8> = []
+    match data_type {
+        .Dictionary { value, .. } => children.push(Builder.new(value.get(), 0))
+        .RunEndEncoded { values, .. } => children.push(Builder.new(values.view().data_type.clone(), 0))
+        .Union { fields, .. } => {
+            for f in fields { children.push(Builder.new(f.field.data_type.clone(), 0)) }
+            positions = copy_vec(data_type.union_positions())
+        }
+        .Struct { fields } => for f in fields { children.push(Builder.new(f.data_type.clone(), capacity)) }
+        _ => if data_type.item() is .Some(f) { children.push(Builder.new(f.view().data_type.clone(), capacity)) }
+    }
+    let b: Builder = Builder {
+        data_type: move data_type,
+        layout,
+        len: 0,
+        nulls: Bits.filled(0, false),
+        any_null: false,
+        bools: Bits.filled(0, false),
+        children: move children,
+        positions: move positions,
+    }
+    match layout {
+        .I32 => b.i32s.reserve(capacity)
+        .I64 => b.i64s.reserve(capacity)
+        .F64 => b.f64s.reserve(capacity)
+        .I128 => b.i128s.reserve(capacity)
+        .Bytes | .List => {
+            b.u64s.reserve(capacity + 1)
+            b.u64s.push(0)
+        }
+        _ => {}
+    }
+    b
+}
+
+/// The number of rows so far.
+pub fn Builder.len(b: Builder) -> u64 { b.len }
+
+/// Record that one valid row was added.
+@inline
+priv fn note_valid(mut b: Builder) {
+    if b.any_null { b.nulls.push(true) }
+    b.len += 1
+}
+
+/// Turn the bitmap on.
+priv fn start_nulls(mut b: Builder) {
+    if !b.any_null {
+        b.nulls = Bits.filled(b.len, true)
+        b.any_null = true
+    }
+}
+
+priv fn wrong_push(b: Builder, what: str) -> Error {
+    .Invalid { message: "cannot append $what to a column of type ${b.data_type}" }
+}
+
+/// Append a null.
+pub fn Builder.push_null(mut b: Builder) { b.push_nulls(1) }
+
+/// Append `n` nulls.
+pub fn Builder.push_nulls(mut b: Builder, n: u64) {
+    if n == 0 { return }
+    start_nulls(mut b)
+    b.nulls.append_filled(false, n)
+    b.len += n
+    push_blanks(mut b, n)
+}
+
+/// Append the bytes that stand behind `n` null rows.
+priv fn push_blanks(mut b: Builder, n: u64) {
+    match b.layout {
+        .Null => {}
+        .Bool => b.bools.append_filled(false, n)
+        .I8 => push_n(mut b.i8s, 0, n)
+        .I16 => push_n(mut b.i16s, 0, n)
+        .I32 => push_n(mut b.i32s, 0, n)
+        .I64 => push_n(mut b.i64s, 0, n)
+        .U8 => push_n(mut b.u8s, 0, n)
+        .U16 => push_n(mut b.u16s, 0, n)
+        .U32 => push_n(mut b.u32s, 0, n)
+        .U64 => push_n(mut b.u64s, 0, n)
+        .F16 => push_n(mut b.f16s, std.f16.from_bits(0), n)
+        .F32 => push_n(mut b.f32s, 0.0, n)
+        .F64 => push_n(mut b.f64s, 0.0, n)
+        .I128 => push_n(mut b.i128s, I128.ZERO, n)
+        .I256 => push_n(mut b.i256s, I256.ZERO, n)
+        .DayTime => push_n(mut b.day_times, DayTime { days: 0, millis: 0 }, n)
+        .MonthDayNano => push_n(mut b.month_day_nanos, MonthDayNano { months: 0, days: 0, nanos: 0 }, n)
+        .Bytes | .List => {
+            let last: u64 = b.u64s[b.u64s.len() - 1]
+            push_n(mut b.u64s, last, n)
+        }
+        .Struct => for c in mut b.children { c.push_nulls(n) }
+        .Union => {
+            // A null of the first child; a union without children has only the type ids.
+            let at: u32 = if b.children.len() > 0 { b.children[0].len.to_u32() } else { 0 }
+            let id: i8 = if b.data_type is .Union { fields, .. } && fields.len() > 0 { fields[0].type_id } else { 0 }
+            for i in 0..n {
+                b.i8s.push(id)
+                b.u32s.push(at + i.to_u32())
+            }
+            if b.children.len() > 0 { b.children[0].push_nulls(n) }
+        }
+        .Dict => {
+            // The key must be in range even for a null row.
+            if b.children[0].len == 0 { b.children[0].push_null() }
+            push_n(mut b.u32s, 0, n)
+        }
+        .Run => {
+            b.children[0].push_null()
+            b.u64s.push(b.len)
+        }
+    }
+}
+
+priv fn push_n<T: std.Copy + std.Storable>(mut v: Vec<T>, x: T, n: u64) {
+    v.reserve(n)
+    for _i in 0..n { v.push(x.clone()) }
+}
+
+/// Append a boolean.
+pub fn Builder.push_bool(mut b: Builder, x: bool) fails { Error } {
+    match b.layout {
+        .Bool => b.bools.push(x)
+        .Dict | .Run => return push_encoded(mut b, .Bool(x))?
+        _ => fail wrong_push(b, "a boolean")
+    }
+    note_valid(mut b)
+}
+
+/// Append to any column stored as signed integers: also dates, times, `Decimal32` and `Decimal64`.
+/// The value must fit; only its low bits are kept.
+pub fn Builder.push_int(mut b: Builder, x: i64) fails { Error } {
+    match b.layout {
+        .I8 => b.i8s.push(x.to_i8())
+        .I16 => b.i16s.push(x.to_i16())
+        .I32 => b.i32s.push(x.to_i32())
+        .I64 => b.i64s.push(x)
+        .Dict | .Run => return push_encoded(mut b, .Int(x))?
+        _ => fail wrong_push(b, "a signed integer")
+    }
+    note_valid(mut b)
+}
+
+/// Append to a column of unsigned integers. The value must fit; only its low bits are kept.
+pub fn Builder.push_uint(mut b: Builder, x: u64) fails { Error } {
+    match b.layout {
+        .U8 => b.u8s.push(x.to_u8())
+        .U16 => b.u16s.push(x.to_u16())
+        .U32 => b.u32s.push(x.to_u32())
+        .U64 => b.u64s.push(x)
+        .Dict | .Run => return push_encoded(mut b, .UInt(x))?
+        _ => fail wrong_push(b, "an unsigned integer")
+    }
+    note_valid(mut b)
+}
+
+/// Append to a column of floats, rounding to its width.
+pub fn Builder.push_float(mut b: Builder, x: f64) fails { Error } {
+    match b.layout {
+        .F16 => b.f16s.push(x.to_f16())
+        .F32 => b.f32s.push(x.to_f32())
+        .F64 => b.f64s.push(x)
+        .Dict | .Run => return push_encoded(mut b, .Float(x))?
+        _ => fail wrong_push(b, "a float")
+    }
+    note_valid(mut b)
+}
+
+/// Append the unscaled value of a `Decimal128`.
+pub fn Builder.push_i128(mut b: Builder, x: I128) fails { Error } {
+    match b.layout {
+        .I128 => b.i128s.push(x)
+        .Dict | .Run => return push_encoded(mut b, .I128(x))?
+        _ => fail wrong_push(b, "a 128-bit integer")
+    }
+    note_valid(mut b)
+}
+
+/// Append the unscaled value of a `Decimal256`.
+pub fn Builder.push_i256(mut b: Builder, x: I256) fails { Error } {
+    match b.layout {
+        .I256 => b.i256s.push(x)
+        .Dict | .Run => return push_encoded(mut b, .I256(x))?
+        _ => fail wrong_push(b, "a 256-bit integer")
+    }
+    note_valid(mut b)
+}
+
+/// Append text. A `str` is also fine for a binary column.
+pub fn Builder.push_str(mut b: Builder, x: str) fails { Error } {
+    if b.layout is .Dict | .Run { return push_encoded(mut b, .Str(x.clone()))? }
+    b.push_bytes(x)?
+}
+
+/// Append bytes to a text or binary column. For text, they must be valid UTF-8, which is not checked.
+pub fn Builder.push_bytes(mut b: Builder, x: [u8]) fails { Error } {
+    match b.layout {
+        .Bytes => {
+            append_slice(mut b.bytes, x)
+            b.u64s.push(b.bytes.len())
+        }
+        .Dict | .Run => return push_encoded(mut b, .Bytes(copy_vec(x)))?
+        _ => fail wrong_push(b, "bytes")
+    }
+    note_valid(mut b)
+}
+
+/// Append one list whose items are rows `from..from + len` of `items`.
+pub fn Builder.push_list(mut b: Builder, items: Column, from: u64, len: u64) fails { Error } {
+    if !(b.layout is .List) { fail wrong_push(b, "a list") }
+    b.children[0].append(items, from, len)?
+    b.u64s.push(b.children[0].len)
+    note_valid(mut b)
+}
+
+/// Append to a dictionary or run-end encoded column. Only a value equal to the one before is shared.
+priv fn push_encoded(mut b: Builder, move x: Value) fails { Error } {
+    let kid: DataType = b.children[0].data_type.clone()
+    let one: Builder = Builder.new(move kid, 1)
+    one.push_value(x)?
+    push_encoded_row(mut b, one.finish(), 0)?
+}
+
+priv fn push_encoded_row(mut b: Builder, src: Column, i: u64) fails { Error } {
+    let n: u64 = b.children[0].len
+    let same: bool = b.len > 0 && n > 0 && b.children[0].last_equals(src, i) && b.last_is_valid()
+    if !same { b.children[0].push_from(src, i)? }
+    note_valid(mut b)
+    if b.layout is .Dict {
+        b.u32s.push(b.children[0].len.to_u32() - 1)
+    } else if same {
+        b.u64s[b.u64s.len() - 1] = b.len
+    } else {
+        b.u64s.push(b.len)
+    }
+}
+
+priv fn Builder.last_is_valid(b: Builder) -> bool { b.len > 0 && (!b.any_null || b.nulls.get(b.len - 1)) }
+
+/// Whether the last row is valid and equal to a row of a text or integer column. False means "do not
+/// know" for every other layout.
+priv fn Builder.last_equals(b: Builder, src: Column, i: u64) -> bool {
+    if !b.last_is_valid() || src.is_null(i) { return false }
+    match src.data {
+        .I32(v) => b.i32s.len() > 0 && b.i32s[b.i32s.len() - 1] == v[i]
+        .I64(v) => b.i64s.len() > 0 && b.i64s[b.i64s.len() - 1] == v[i]
+        .Bytes(v) => {
+            let k: u64 = b.u64s.len()
+            k > 1 && std.slice.eq(b.bytes[b.u64s[k - 2]..b.u64s[k - 1]], v.row(i))
+        }
+        _ => false
+    }
+}
+
+/// Append a value that belongs to this column's type.
+pub fn Builder.push_value(mut b: Builder, x: Value) fails { Error } {
+    match x {
+        .Null => b.push_null()
+        .Bool(v) => b.push_bool(v)?
+        .Int(v) => b.push_int(v)?
+        .UInt(v) => b.push_uint(v)?
+        .Float(v) => b.push_float(v)?
+        .I128(v) => b.push_i128(v)?
+        .I256(v) => b.push_i256(v)?
+        .Str(v) => b.push_str(v)?
+        .Bytes(v) => b.push_bytes(v)?
+        .DayTime(v) => {
+            if b.layout is .Dict | .Run { return push_encoded(mut b, x.clone())? }
+            if !(b.layout is .DayTime) { fail wrong_push(b, "an interval") }
+            b.day_times.push(v)
+            note_valid(mut b)
+        }
+        .MonthDayNano(v) => {
+            if b.layout is .Dict | .Run { return push_encoded(mut b, x.clone())? }
+            if !(b.layout is .MonthDayNano) { fail wrong_push(b, "an interval") }
+            b.month_day_nanos.push(v)
+            note_valid(mut b)
+        }
+        .List(items) => {
+            if b.layout is .Dict | .Run { return push_encoded(mut b, x.clone())? }
+            b.push_list(items.view(), 0, items.view().len)?
+        }
+        .Struct(fields) => {
+            if b.layout is .Dict | .Run { return push_encoded(mut b, x.clone())? }
+            if !(b.layout is .Struct) || fields.len() != b.children.len() { fail wrong_push(b, "a struct") }
+            for k in 0..fields.len() { b.children[k].push_value(fields[k].value)? }
+            note_valid(mut b)
+        }
+        .Union { type_id, value } => {
+            if !(b.layout is .Union) { fail wrong_push(b, "a union value") }
+            let k: u64 = b.union_child(type_id)?
+            b.i8s.push(type_id)
+            b.u32s.push(b.children[k].len.to_u32())
+            b.children[k].push_value(value.view().value)?
+            if value.view().value is .Null {
+                start_nulls(mut b)
+                b.nulls.push(false)
+                b.len += 1
+            } else {
+                note_valid(mut b)
+            }
+        }
+    }
+}
+
+priv fn Builder.union_child(b: Builder, type_id: i8) -> u64 fails { Error } {
+    let k: u64 = if type_id < 0 { 255 } else { b.positions[type_id.to_u64()].to_u64() }
+    if k == 255 { fail .Invalid { message: "union type ${b.data_type} has no type id $type_id" } }
+    k
+}
+
+/// Append a scalar. Its type must have the same layout as this column's.
+pub fn Builder.push_scalar(mut b: Builder, x: Scalar) fails { Error } { b.push_value(x.value)? }
+
+/// Append row `i` of a column of the same type.
+pub fn Builder.push_from(mut b: Builder, src: Column, i: u64) fails { Error } { b.append(src, i, 1)? }
+
+/// Append rows `from..from + len` of a column of the same type. Also takes plain values for a dictionary
+/// or run-end encoded column, and those for a plain one.
+pub fn Builder.append(mut b: Builder, src: Column, from: u64, len: u64) fails { Error } {
+    assert from <= src.len && len <= src.len - from
+    if len == 0 { return }
+    let theirs: Layout = src.data.layout()
+    if theirs != b.layout {
+        match src.data {
+            .Null => return b.push_nulls(len)
+            .Dict(_) | .Run(_) => return b.append(src.slice(from, len).flatten(), 0, len)?
+            _ => {}
+        }
+        if !(b.layout is .Dict | .Run) { fail wrong_push(b, "a value of type ${src.data_type}") }
+        for i in from..from + len {
+            if src.is_null(i) { b.push_null() } else { push_encoded_row(mut b, src, i)? }
+        }
+        return
+    }
+    let to: u64 = from + len
+    match src.data {
+        .Null => {}
+        .Bool(v) => b.bools.append(v, from, len)
+        .I8(v) => append_slice(mut b.i8s, v[from..to])
+        .I16(v) => append_slice(mut b.i16s, v[from..to])
+        .I32(v) => append_slice(mut b.i32s, v[from..to])
+        .I64(v) => append_slice(mut b.i64s, v[from..to])
+        .U8(v) => append_slice(mut b.u8s, v[from..to])
+        .U16(v) => append_slice(mut b.u16s, v[from..to])
+        .U32(v) => append_slice(mut b.u32s, v[from..to])
+        .U64(v) => append_slice(mut b.u64s, v[from..to])
+        .F16(v) => append_slice(mut b.f16s, v[from..to])
+        .F32(v) => append_slice(mut b.f32s, v[from..to])
+        .F64(v) => append_slice(mut b.f64s, v[from..to])
+        .I128(v) => append_slice(mut b.i128s, v[from..to])
+        .I256(v) => append_slice(mut b.i256s, v[from..to])
+        .DayTime(v) => append_slice(mut b.day_times, v[from..to])
+        .MonthDayNano(v) => append_slice(mut b.month_day_nanos, v[from..to])
+        .Bytes(v) => {
+            append_slice(mut b.bytes, v.bytes[v.offsets[from]..v.offsets[to]])
+            append_offsets(mut b.u64s, v.offsets[from..to + 1])
+        }
+        .List(v) => {
+            b.children[0].append(v.items.view(), v.offsets[from], v.offsets[to] - v.offsets[from])?
+            append_offsets(mut b.u64s, v.offsets[from..to + 1])
+        }
+        .Struct(kids) => {
+            if kids.len() != b.children.len() { fail wrong_push(b, "a value of type ${src.data_type}") }
+            for k in 0..kids.len() { b.children[k].append(kids[k], from, len)? }
+        }
+        .Union(u) => {
+            let pos: [u8; 128] = src.data_type.union_positions()
+            for i in from..to {
+                let k: u64 = b.union_child(u.type_ids[i])?
+                b.i8s.push(u.type_ids[i])
+                b.u32s.push(b.children[k].len.to_u32())
+                b.children[k].push_from(u.children[pos[u.type_ids[i].to_u64()].to_u64()], u.offsets[i].to_u64())?
+            }
+        }
+        .Dict(d) => {
+            let base: u64 = b.children[0].len
+            if len < d.values.view().len {
+                // Bring only the values in use.
+                b.children[0].append(d.values.view().take(d.keys[from..to]), 0, len)?
+                for i in 0..len { b.u32s.push((base + i).to_u32()) }
+            } else {
+                b.children[0].append(d.values.view(), 0, d.values.view().len)?
+                for i in from..to { b.u32s.push((base + d.keys[i].to_u64()).to_u32()) }
+            }
+            assert b.children[0].len < NULL_ROW.to_u64()
+        }
+        .Run(r) => {
+            let at: u64 = from
+            let run: u64 = r.find(from)
+            while at < to {
+                let end: u64 = std.num.min(r.ends[run], to)
+                b.children[0].push_from(r.values.view(), run)?
+                b.u64s.push(b.len + end - from)
+                at = end
+                run += 1
+            }
+        }
+    }
+    match src.nulls {
+        .None => if b.any_null { b.nulls.append_filled(true, len) }
+        .Some(v) => {
+            start_nulls(mut b)
+            b.nulls.append(v, from, len)
+        }
+    }
+    b.len += len
+}
+
+/// Append the ends of the ranges in `offsets`, moved so that they follow the last one here.
+@overflow(wrap)
+priv fn append_offsets(mut to: Vec<u64>, offsets: [u64]) {
+    let used: u64 = to.len()
+    let base: u64 = to[used - 1] - offsets[0]
+    append_slice(mut to, offsets[1..])
+    shift(mut to.slice_mut(used, to.len()), base)
+}
+
+@overflow(wrap)
+priv fn shift(mut xs: [u64], by: u64) { for x in mut xs { x += by } }
+
+/// The finished column.
+pub fn Builder.finish(move b: Builder) -> Column {
+    let kids: Vec<Column> = []
+    let layout: Layout = b.layout
+    let len: u64 = b.len
+    let Builder {
+        data_type, nulls, any_null, bools, i8s, i16s, i32s, i64s, u8s, u16s, u32s, u64s, f16s, f32s, f64s,
+        i128s, i256s, day_times, month_day_nanos, bytes, children, ..
+    } = move b
+    for c in move children { kids.push(c.finish()) }
+    let data: ColumnData = match layout {
+        .Null => .Null
+        .Bool => .Bool(move bools)
+        .I8 => .I8(move i8s)
+        .I16 => .I16(move i16s)
+        .I32 => .I32(move i32s)
+        .I64 => .I64(move i64s)
+        .U8 => .U8(move u8s)
+        .U16 => .U16(move u16s)
+        .U32 => .U32(move u32s)
+        .U64 => .U64(move u64s)
+        .F16 => .F16(move f16s)
+        .F32 => .F32(move f32s)
+        .F64 => .F64(move f64s)
+        .I128 => .I128(move i128s)
+        .I256 => .I256(move i256s)
+        .DayTime => .DayTime(move day_times)
+        .MonthDayNano => .MonthDayNano(move month_day_nanos)
+        .Bytes => .Bytes(BytesData { offsets: move u64s, bytes: move bytes })
+        .List => .List(ListData { offsets: move u64s, items: Box.new(kids.swap_remove(0) ?? Column.new_null(.Null, 0)) })
+        .Struct => .Struct(move kids)
+        .Union => .Union(UnionData { type_ids: move i8s, offsets: move u32s, children: move kids })
+        .Dict => .Dict(DictData { keys: move u32s, values: Box.new(kids.swap_remove(0) ?? Column.new_null(.Null, 0)) })
+        .Run => .Run(RunData { ends: move u64s, values: Box.new(kids.swap_remove(0) ?? Column.new_null(.Null, 0)) })
+    }
+    Column { data_type: move data_type, len, nulls: if any_null { .Some(move nulls) } else { .None }, data: move data }
+}
+
+/// `len` nulls of any type.
+pub fn Column.new_null(move data_type: DataType, len: u64) -> Column {
+    let b: Builder = Builder.new(move data_type, len)
+    b.push_nulls(len)
+    b.finish()
+}
+
+/// Append `parts` one after the other. All must have the type `data_type`; the result has it even when
+/// there are no parts.
+pub fn concat(data_type: DataType, parts: [view Column]) -> Column fails { Error } {
+    if parts.len() == 1 { return parts[0].to_owned() }
+    let total: u64 = 0
+    for p in parts { total += p.len }
+    if one_dictionary(parts) { return concat_keys(data_type, parts, total) }
+    let b: Builder = Builder.new(data_type.clone(), total)
+    for p in parts { b.append(p, 0, p.len)? }
+    b.finish()
+}
+
+/// Whether all the parts are dictionary columns with equal values, as batches of one file often are.
+priv fn one_dictionary(parts: [view Column]) -> bool {
+    if parts.len() == 0 { return false }
+    let .Dict(first) = parts[0].data else { return false }
+    for p in parts {
+        let .Dict(d) = p.data else { return false }
+        if !d.values.view().same_rows(first.values.view()) { return false }
+    }
+    true
+}
+
+priv fn concat_keys(data_type: DataType, parts: [view Column], total: u64) -> Column {
+    let keys: Vec<u32> = Vec.with_capacity(total)
+    let valid: Bits = Bits.filled(0, false)
+    let values: Option<Box<Column>> = .None
+    for p in parts {
+        if p.data is .Dict(d) {
+            append_slice(mut keys, d.keys)
+            if values.is_none() { values = .Some(d.values.clone()) }
+        }
+        match p.nulls {
+            .None => valid.append_filled(true, p.len)
+            .Some(b) => valid.append(b, 0, p.len)
+        }
+    }
+    let one: Box<Column> = values ?? Box.new(Column.new_null(.Null, 0))
+    Column.with_len(data_type.clone(), total, .Some(move valid), .Dict(DictData { keys: move keys, values: move one }))
+}
+
+/// `Column.take` by several columns at once: `concat` for batches that share a schema.
+pub fn concat_batches(schema: Schema, parts: [Batch]) -> Batch fails { Error } {
+    let columns: Vec<Column> = []
+    let len: u64 = 0
+    for p in parts { len += p.len }
+    for k in 0..schema.fields.len() {
+        let col: Vec<view Column> = []
+        for i in 0..parts.len() {
+            let c: view Column = parts[i].columns[k]
+            col.push(c)
+        }
+        columns.push(concat(schema.fields[k].data_type, col)?)
+    }
+    Batch { columns: move columns, len }
+}
+
+/// The same values without dictionary or run-end encoding at the top level. Other columns are copied.
+pub fn Column.flatten(c: Column) -> Column {
+    let flat: Column = match c.data {
+        .Dict(d) => d.values.view().take(d.keys)
+        .Run(r) => {
+            let rows: Vec<u32> = Vec.with_capacity(c.len)
+            let at: u64 = 0
+            for k in 0..r.ends.len() {
+                while at < r.ends[k] {
+                    rows.push(k.to_u32())
+                    at += 1
+                }
+            }
+            r.values.view().take(rows)
+        }
+        _ => return c.clone()
+    }
+    flat.nulls = c.nulls.clone()
+    if flat.data is .Dict(_) | .Run(_) { flat.flatten() } else { flat }
+}

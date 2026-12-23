@@ -1,0 +1,131 @@
+/// Equality and order of rows, one pair at a time and whole columns at a time.
+///
+/// One order serves everything, so that joins, grouping and sorting agree: NaN equals NaN and is greater
+/// than every number, and -0.0 equals 0.0 (SQL's rule; arrow-rs tells the zeros apart). `false < true`,
+/// text and binary compare by bytes, lists and structs item by item, unions by type id and then value.
+namespace col
+
+/// How a sort key is ordered. The default is SQL's `ASC NULLS LAST`.
+@derive(Copy, Eq, Hash)
+pub struct SortOptions {
+    pub descending: bool = false
+    pub nulls_first: bool = false
+}
+
+/// Compare row `i` of `a` with row `j` of `b`, which must have the same type apart from dictionary and
+/// run-end encoding.
+pub fn Column.cmp_rows(a: Column, i: u64, b: Column, j: u64, options: SortOptions) -> Ordering {
+    let (x, y) = (a.is_null(i), b.is_null(j))
+    if x || y {
+        if x && y { return .Equal }
+        return if x == options.nulls_first { .Less } else { .Greater }
+    }
+    // Inside a nested value nothing is reversed, and nulls must end up where the caller wants them after
+    // the reversal below.
+    let r: Ordering = cmp_valid(a, i, b, j, options.nulls_first != options.descending)
+    if options.descending { r.reverse() } else { r }
+}
+
+/// Whether row `i` of `a` equals row `j` of `b`. Two nulls are equal here.
+pub fn Column.eq_rows(a: Column, i: u64, b: Column, j: u64) -> bool {
+    a.cmp_rows(i, b, j, SortOptions {}) is .Equal
+}
+
+/// Whether two columns have equal rows, nulls included. The types are not compared.
+pub fn Column.same_rows(a: Column, b: Column) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if !a.eq_rows(i, b, i) { return false } }
+    true
+}
+
+/// Whether the types and all rows are equal. Encodings of the same type may differ in their buffers.
+impl std.Eq for Column {
+    fn eq(a: Self, b: Self) -> bool { a.data_type == b.data_type && a.same_rows(b) }
+}
+
+@inline
+priv fn order<T: std.Ord + std.Copy>(a: T, b: T) -> Ordering {
+    if a < b { .Less } else if b < a { .Greater } else { .Equal }
+}
+
+/// Compare two rows that are not null.
+priv fn cmp_valid(a: Column, i: u64, b: Column, j: u64, nulls_first: bool) -> Ordering {
+    match a.data {
+        .Dict(d) => return cmp_valid(d.values.view(), d.keys[i].to_u64(), b, j, nulls_first)
+        .Run(r) => return cmp_valid(r.values.view(), r.find(i), b, j, nulls_first)
+        _ => {}
+    }
+    match b.data {
+        .Dict(d) => return cmp_valid(a, i, d.values.view(), d.keys[j].to_u64(), nulls_first)
+        .Run(r) => return cmp_valid(a, i, r.values.view(), r.find(j), nulls_first)
+        _ => {}
+    }
+    match (a.data, b.data) {
+        (.Null, .Null) => .Equal
+        (.Bool(x), .Bool(y)) => order(if x.get(i) { 1u8 } else { 0 }, if y.get(j) { 1u8 } else { 0 })
+        (.I8(x), .I8(y)) => order(x[i], y[j])
+        (.I16(x), .I16(y)) => order(x[i], y[j])
+        (.I32(x), .I32(y)) => order(x[i], y[j])
+        (.I64(x), .I64(y)) => order(x[i], y[j])
+        (.U8(x), .U8(y)) => order(x[i], y[j])
+        (.U16(x), .U16(y)) => order(x[i], y[j])
+        (.U32(x), .U32(y)) => order(x[i], y[j])
+        (.U64(x), .U64(y)) => order(x[i], y[j])
+        (.F16(x), .F16(y)) => order(f32_key(x[i].to_f32()), f32_key(y[j].to_f32()))
+        (.F32(x), .F32(y)) => order(f32_key(x[i]), f32_key(y[j]))
+        (.F64(x), .F64(y)) => order(f64_key(x[i]), f64_key(y[j]))
+        (.I128(x), .I128(y)) => x[i].cmp(y[j])
+        (.I256(x), .I256(y)) => x[i].cmp(y[j])
+        (.DayTime(x), .DayTime(y)) => x[i].cmp(y[j])
+        (.MonthDayNano(x), .MonthDayNano(y)) => x[i].cmp(y[j])
+        (.Bytes(x), .Bytes(y)) => std.slice.cmp(x.row(i), y.row(j))
+        (.List(x), .List(y)) => {
+            let opts: SortOptions = SortOptions { descending: false, nulls_first }
+            let (n, m) = (x.offsets[i + 1] - x.offsets[i], y.offsets[j + 1] - y.offsets[j])
+            for k in 0..std.num.min(n, m) {
+                let r: Ordering = x.items.view().cmp_rows(x.offsets[i] + k, y.items.view(), y.offsets[j] + k, opts)
+                if !(r is .Equal) { return r }
+            }
+            order(n, m)
+        }
+        (.Struct(x), .Struct(y)) => {
+            let opts: SortOptions = SortOptions { descending: false, nulls_first }
+            for k in 0..std.num.min(x.len(), y.len()) {
+                let r: Ordering = x[k].cmp_rows(i, y[k], j, opts)
+                if !(r is .Equal) { return r }
+            }
+            order(x.len(), y.len())
+        }
+        (.Union(x), .Union(y)) => {
+            if x.type_ids[i] != y.type_ids[j] { return order(x.type_ids[i], y.type_ids[j]) }
+            let opts: SortOptions = SortOptions { descending: false, nulls_first }
+            let id: u64 = x.type_ids[i].to_u64()
+            let (k, l) = (a.data_type.union_positions()[id], b.data_type.union_positions()[id])
+            x.children[k.to_u64()].cmp_rows(x.offsets[i].to_u64(), y.children[l.to_u64()], y.offsets[j].to_u64(), opts)
+        }
+        _ => {
+            // The caller promised equal types.
+            assert a.data.layout() == b.data.layout()
+            .Equal
+        }
+    }
+}
+
+/// An integer that orders as the float does: equal zeros, and every NaN equal and on top. Useful as a
+/// sort key and to compare floats with integer instructions.
+@inline
+@overflow(wrap)
+pub fn f64_key(x: f64) -> i64 {
+    let b: i64 = (x + 0.0).to_bits().to_i64()
+    let k: i64 = b ^ ((b >> 63) & 0x7fff_ffff_ffff_ffff)
+    if x != x { 0x7fff_ffff_ffff_ffff } else { k }
+}
+
+/// See `f64_key`.
+@inline
+@overflow(wrap)
+pub fn f32_key(x: f32) -> i32 {
+    let b: i32 = (x + 0.0).to_bits().to_i32()
+    let k: i32 = b ^ ((b >> 31) & 0x7fff_ffff)
+    if x != x { 0x7fff_ffff } else { k }
+}
