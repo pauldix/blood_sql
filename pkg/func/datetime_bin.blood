@@ -126,13 +126,8 @@ fn datetime_bin_time(t: i64, stride: i64, origin: i64, per_sec: i64) -> i64 {
 fn datetime_bin_even(xs: [i64], nulls: Option<col.Bits>, mut v: Vec<i64>, stride: i64, origin: i64) fails { expr.SqlError } {
     let first: i64 = cal.floor_mod(origin, stride)
     let out: [i64] = v.slice_mut(0, xs.len())
-    let low = match stride {
-        1_000_000_000 => datetime_bin_loop(xs, mut out, 1_000_000_000, first)
-        60_000_000_000 => datetime_bin_loop(xs, mut out, 60_000_000_000, first)
-        3_600_000_000_000 => datetime_bin_loop(xs, mut out, 3_600_000_000_000, first)
-        86_400_000_000_000 => datetime_bin_loop(xs, mut out, 86_400_000_000_000, first)
-        _ => datetime_bin_loop(xs, mut out, stride, first)
-    }
+    let low = if stride <= DATETIME_MAX_RECIPROCAL { datetime_bin_loop(xs, mut out, stride, first) }
+        else { datetime_bin_divide(xs, mut out, stride, first) }
     if !low { return }
     for i in 0..xs.len() {
         // Near the smallest value: do it again with more bits.
@@ -143,10 +138,31 @@ fn datetime_bin_even(xs: [i64], nulls: Option<col.Bits>, mut v: Vec<i64>, stride
     }
 }
 
-/// Returns whether a value may have left 64 bits.
-@inline(always)
+/// Up to this length `datetime_bin_loop` stays within 64 bits.
+const DATETIME_MAX_RECIPROCAL: i64 = 1 << 60
+
+/// Round down to the start of a bin. Returns whether a value may have left 64 bits.
+///
+/// Multiplying by the reciprocal of the length gives the quotient, or one less, without a division.
 @overflow(wrap)
 fn datetime_bin_loop(xs: [i64], mut out: [i64], stride: i64, first: i64) -> bool {
+    let d: u64 = stride.to_u64()
+    let reciprocal: u64 = std.u64.MAX / d
+    // Whole bins that make every value from the smallest one allowed positive.
+    let bias: u64 = ((1u64 << 62) / d + 2) * d - first.to_u64()
+    let low: i64 = 0
+    for i in 0..xs.len() {
+        let u: u64 = xs[i].to_u64() + bias
+        let r: u64 = u - std.u64.mul_hi(u, reciprocal) * d
+        out[i] = xs[i] - (if r >= d { r - d } else { r }).to_i64()
+        low = low | (if xs[i] < std.i64.MIN / 2 { 1 } else { 0 })
+    }
+    low != 0
+}
+
+/// The same for very long bins.
+@overflow(wrap)
+fn datetime_bin_divide(xs: [i64], mut out: [i64], stride: i64, first: i64) -> bool {
     let low: i64 = 0
     for i in 0..xs.len() {
         out[i] = xs[i] - cal.floor_mod(xs[i] - first, stride)
@@ -162,12 +178,55 @@ fn datetime_bin_uneven(xs: [i64], nulls: Option<col.Bits>, mut v: Vec<i64>, stri
     }
 }
 
+/// Bins of whole months from an origin that is a whole unit on one of the first 28 days of a month, which
+/// exists in every month. Returns false, having done nothing, if a value is near the end of the range.
+fn datetime_bin_even_months(xs: [i64], mut v: Vec<i64>, stride: i64, origin_day: i32, of_day: i64, per_day: i64) -> bool {
+    let margin: i64 = (stride + 2) * 31
+    let low: i64 = std.num.max(std.i64.MIN / per_day, cal.MIN_DAY)
+    let high: i64 = std.num.min(std.i64.MAX / per_day, cal.MAX_DAY)
+    if margin > high { return false }
+    let from: i64 = (low + margin) * per_day
+    let to: i64 = (high - margin) * per_day
+    if std.slice.any(xs, { x => x < from || x > to }) { return false }
+    let o = cal.civil_from_days(origin_day)
+    let days: Vec<i32> = Vec.filled(DATETIME_BLOCK, 0)
+    let at: u64 = 0
+    while at < xs.len() {
+        let end: u64 = std.num.min(at + DATETIME_BLOCK, xs.len())
+        let block: [i64] = xs[at..end]
+        for i in 0..block.len() { days[i] = cal.floor_div(block[i] - of_day, per_day).to_i32() }
+        datetime_first_of_months(mut days.slice_mut(0, block.len()), stride.to_i32(), o.year * 12 + o.month - 1, o.day)
+        let out: [i64] = v.slice_mut(at, end)
+        for i in 0..block.len() { out[i] = days[i].to_i64() * per_day + of_day }
+        at = end
+    }
+    true
+}
+
+/// Replace each day by the day that starts its bin of months: day `on` of a month `origin + k * stride`.
+@overflow(wrap)
+fn datetime_first_of_months(mut days: [i32], stride: i32, origin: i32, on: i32) {
+    // Whole bins that make every distance positive.
+    let bias: i32 = (12_000_000 / stride + 1) * stride
+    let d: u32 = stride.to_u32()
+    for i in 0..days.len() {
+        let c = cal.civil_from_days(days[i])
+        let months: i32 = c.year * 12 + c.month - 1 - (if c.day < on { 1 } else { 0 })
+        let u: u32 = (months - origin + bias).to_u32()
+        let start: u32 = (months - (u % d).to_i32() + 4_800_000).to_u32()
+        days[i] = cal.days_from_civil((start / 12).to_i32() - 400_000, (start % 12).to_i32() + 1, on)
+    }
+}
+
 /// Bins of whole months from the origin. A run of rows in one bin is found by its bounds.
 fn datetime_bin_months(xs: [i64], nulls: Option<col.Bits>, mut v: Vec<i64>, stride: i64, origin: i64, scale: i64) fails { expr.SqlError } {
     let day_ns: i64 = cal.SECS_PER_DAY * cal.NANOS_PER_SEC
     let origin_day: i32 = cal.floor_div(origin, day_ns).to_i32()
     let per_day: i64 = day_ns / scale
     let of_day: i64 = cal.floor_mod(origin, day_ns)
+    if of_day % scale == 0 && cal.civil_from_days(origin_day).day <= 28 {
+        if datetime_bin_even_months(xs, mut v, stride, origin_day, of_day / scale, per_day) { return }
+    }
     let o = cal.civil_from_days(origin_day)
     let origin_month: i64 = o.year.to_i64() * 12 + o.month.to_i64()
     let from: i64 = 0

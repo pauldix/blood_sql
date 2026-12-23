@@ -57,20 +57,30 @@ fn datetime_nulls(nulls: Option<col.Bits>, n: u64, ok: u64 -> bool) -> Option<co
     }
 }
 
+/// How many spans of constant offset a table may have. Real columns have a few dozen.
+const DATETIME_MAX_SPANS: u64 = 1024
+
 /// A timestamp column's zone and unit, and the offsets of the current block.
 struct DatetimeZoned {
     per_sec: i64
     zone: Option<cal.Zone>
-    cursor: cal.ZoneCursor
     /// Per row of the block, in units of the column: what to add for local time, and where the span starts.
     shift: Vec<i64>
     start: Vec<i64>
+    /// The spans between the smallest and the largest value so far, in units of the column: where each one
+    /// starts and what to add. The last one ends at `to`.
+    starts: Vec<i64>
+    shifts: Vec<i64>
+    to: i64
+    /// The span that fills `shift` and `start`, if it is one.
+    filled: Option<u64>
 }
 
 fn DatetimeZoned.new(per_sec: i64, move zone: Option<cal.Zone>) -> DatetimeZoned {
     DatetimeZoned {
-        per_sec, zone: move zone, cursor: cal.ZoneCursor.new()
+        per_sec, zone: move zone
         shift: Vec.filled(DATETIME_BLOCK, 0), start: Vec.filled(DATETIME_BLOCK, std.i64.MIN)
+        starts: [], shifts: [], to: 0, filled: .None
     }
 }
 
@@ -82,35 +92,97 @@ fn datetime_ticks_or_end(secs: i64, per_sec: i64) -> i64 {
     secs * per_sec
 }
 
+/// Find the spans from `low` to `high`. False if there are too many.
+fn DatetimeZoned.find_spans(mut z: DatetimeZoned, zone: cal.Zone, low: i64, high: i64) -> bool {
+    z.starts.clear()
+    z.shifts.clear()
+    z.filled = .None
+    let c = cal.ZoneCursor.new()
+    c.seek(zone, cal.floor_div(low, z.per_sec))
+    let last: i64 = cal.floor_div(high, z.per_sec)
+    while true {
+        if z.starts.len() == DATETIME_MAX_SPANS {
+            z.starts.clear()
+            z.shifts.clear()
+            return false
+        }
+        z.starts.push(datetime_ticks_or_end(c.from, z.per_sec))
+        z.shifts.push(c.offset * z.per_sec)
+        z.to = datetime_ticks_or_end(c.to, z.per_sec)
+        if last < c.to { return true }
+        c.seek(zone, c.to)
+    }
+    true
+}
+
+/// The last span that starts at or before `x`. There must be one.
+@inline(always)
+@overflow(wrap)
+fn datetime_find_span(starts: [i64], x: i64) -> u64 {
+    let base: u64 = 0
+    let len: u64 = starts.len()
+    while len > 1 {
+        let half: u64 = len / 2
+        base += if starts[base + half] <= x { half } else { 0 }
+        len -= half
+    }
+    base
+}
+
 /// Fill `shift` and `start` for the rows of a block.
 fn DatetimeZoned.block(mut z: DatetimeZoned, xs: [i64]) {
-    let .Some(zone) = z.zone else { return }
+    if xs.len() == 0 { return }
+    let .Some(zone) = z.zone.clone() else { return }
     let low: i64 = std.i64.MAX
     let high: i64 = std.i64.MIN
     for x in xs {
         low = std.num.min(low, x)
         high = std.num.max(high, x)
     }
-    if xs.len() == 0 { return }
-    let c: cal.ZoneCursor = z.cursor
-    let offset: i64 = c.at(zone, cal.floor_div(low, z.per_sec))
-    if cal.floor_div(high, z.per_sec) < c.to {
-        // Usually the same as in the block before.
-        if z.cursor.from != c.from || z.cursor.to != c.to {
-            std.slice.fill(mut z.shift.slice_mut(0, DATETIME_BLOCK), offset * z.per_sec)
-            std.slice.fill(mut z.start.slice_mut(0, DATETIME_BLOCK), datetime_ticks_or_end(c.from, z.per_sec))
-            z.cursor = c
+    let known = z.starts.len() > 0 && low >= z.starts[0] && (high < z.to || z.to == std.i64.MAX)
+    if !known {
+        // Keep the spans of earlier blocks, unless that makes too many.
+        let wide = z.starts.len() > 0 && z.find_spans(zone, std.num.min(low, z.starts[0]), std.num.max(high, z.to - 1))
+        if !wide && !z.find_spans(zone, low, high) {
+            z.block_by_row(zone, xs)
+            return
         }
+    }
+    let first: u64 = datetime_find_span(z.starts, low)
+    let last: u64 = datetime_find_span(z.starts, high)
+    if first == last {
+        // Usually the same as in the block before.
+        let same = match z.filled { .Some(k) => k == first, .None => false }
+        if same { return }
+        let shift: i64 = z.shifts[first]
+        let start: i64 = z.starts[first]
+        std.slice.fill(mut z.shift.slice_mut(0, DATETIME_BLOCK), shift)
+        std.slice.fill(mut z.start.slice_mut(0, DATETIME_BLOCK), start)
+        z.filled = .Some(first)
         return
     }
-    let shift: [i64] = z.shift.slice_mut(0, xs.len())
-    let start: [i64] = z.start.slice_mut(0, xs.len())
+    datetime_look_up(xs, z.starts[first..last + 1], z.shifts[first..last + 1], mut z.shift, mut z.start)
+    z.filled = .None
+}
+
+fn datetime_look_up(xs: [i64], starts: [i64], shifts: [i64], mut shift: Vec<i64>, mut start: Vec<i64>) {
+    let to: [i64] = shift.slice_mut(0, xs.len())
+    let from: [i64] = start.slice_mut(0, xs.len())
     for i in 0..xs.len() {
-        shift[i] = c.at(zone, cal.floor_div(xs[i], z.per_sec)) * z.per_sec
-        start[i] = datetime_ticks_or_end(c.from, z.per_sec)
+        let k: u64 = datetime_find_span(starts, xs[i])
+        to[i] = shifts[k]
+        from[i] = starts[k]
     }
-    // The buffers no longer belong to one span.
-    z.cursor = cal.ZoneCursor.new()
+}
+
+/// `block` for values over thousands of years.
+fn DatetimeZoned.block_by_row(mut z: DatetimeZoned, zone: cal.Zone, xs: [i64]) {
+    let c = cal.ZoneCursor.new()
+    for i in 0..xs.len() {
+        z.shift[i] = c.at(zone, cal.floor_div(xs[i], z.per_sec)) * z.per_sec
+        z.start[i] = datetime_ticks_or_end(c.from, z.per_sec)
+    }
+    z.filled = .None
 }
 
 /// The local day of each row. Days outside chrono's range become a day just outside of it.
