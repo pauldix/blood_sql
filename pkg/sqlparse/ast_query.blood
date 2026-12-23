@@ -1,0 +1,425 @@
+// The syntax tree: queries, tables and joins.
+namespace sqlparse
+
+/// A whole query: `WITH`, a body, and the clauses that apply to the body's result.
+pub struct Query {
+    pub with: Option<With> = .None
+    pub body: SetExpr
+    pub order_by: Option<OrderBy> = .None
+    pub limit_clause: Option<LimitClause> = .None
+    pub fetch: Option<Fetch> = .None
+    /// `FOR UPDATE`, `FOR SHARE`
+    pub locks: Vec<LockClause> = []
+    /// ClickHouse `SETTINGS a = 1`.
+    pub settings: Vec<Setting> = []
+    /// ClickHouse `FORMAT name`; `NULL` is kept as an identifier.
+    pub format_clause: Option<Ident> = .None
+    /// `|> WHERE ..` steps, applied in order.
+    pub pipe_operators: Vec<PipeOperator> = []
+}
+
+/// `WITH [RECURSIVE] ctes`
+pub struct With { pub recursive: bool, pub cte_tables: Vec<Cte> }
+
+/// `alias [(columns)] AS [[NOT] MATERIALIZED] (query)`
+pub struct Cte {
+    pub alias: TableAlias
+    pub query: Query
+    pub from: Option<Ident> = .None
+    /// `.Some(true)` for `MATERIALIZED`, `.Some(false)` for `NOT MATERIALIZED`.
+    pub materialized: Option<bool> = .None
+}
+
+/// The body of a query.
+pub enum SetExpr {
+    Select(Select)
+    /// A query in parentheses.
+    Query(Query)
+    SetOperation { left: SetExpr, op: SetOperator, quantifier: SetQuantifier, right: SetExpr }
+    Values(Values)
+    /// A data-changing statement inside a query, as in `WITH x AS (..) INSERT ..`.
+    Statement(Statement)
+    /// `TABLE name` or `TABLE schema.name`
+    Table { schema: Option<str>, name: str }
+}
+
+@derive(Copy, Eq)
+pub enum SetOperator { Union, Except, Intersect, Minus }
+
+/// What follows a set operator.
+@derive(Copy, Eq)
+pub enum SetQuantifier { None, All, Distinct, ByName, AllByName, DistinctByName }
+
+/// `VALUES (1, 2), (3, 4)`
+pub struct Values {
+    /// MySQL `VALUES ROW(1, 2)`.
+    pub explicit_row: bool = false
+    /// Written `VALUE` instead of `VALUES`.
+    pub value_keyword: bool = false
+    pub rows: Vec<Vec<Expr>>
+}
+
+/// One `SELECT`.
+pub struct Select {
+    pub distinct: Option<Distinct> = .None
+    /// `TOP 10`; `top_before_distinct` keeps the written order.
+    pub top: Option<Top> = .None
+    pub top_before_distinct: bool = false
+    pub projection: Vec<SelectItem> = []
+    /// Redshift `SELECT * EXCLUDE a FROM ..`, after the whole list.
+    pub exclude: Option<Vec<ObjectName>> = .None
+    pub into: Option<SelectInto> = .None
+    pub from: Vec<TableWithJoins> = []
+    /// Hive `LATERAL VIEW explode(x) t AS y`.
+    pub lateral_views: Vec<LateralView> = []
+    /// ClickHouse `PREWHERE`.
+    pub prewhere: Option<Expr> = .None
+    /// `WHERE`
+    pub selection: Option<Expr> = .None
+    pub connect_by: Vec<ConnectBy> = []
+    pub group_by: GroupByExpr
+    /// Hive `CLUSTER BY`, `DISTRIBUTE BY` and `SORT BY`.
+    pub cluster_by: Vec<Expr> = []
+    pub distribute_by: Vec<Expr> = []
+    pub sort_by: Vec<OrderByExpr> = []
+    pub having: Option<Expr> = .None
+    pub named_window: Vec<NamedWindowDefinition> = []
+    pub qualify: Option<Expr> = .None
+    /// Whether `WINDOW` was written before `QUALIFY`.
+    pub window_before_qualify: bool = false
+    pub value_table_mode: Option<ValueTableMode> = .None
+    pub flavor: SelectFlavor = .Standard
+    /// The `SELECT` (or leading `FROM`) keyword.
+    pub span: Span = Span {}
+}
+
+/// A `SELECT` with nothing in it, to fill in field by field.
+pub fn Select.empty() -> Select { Select { group_by: GroupByExpr.none() } }
+
+/// A query that is only a body.
+pub fn Query.of_body(move body: SetExpr) -> Query { Query { body } }
+
+/// Whether `FROM` came first.
+@derive(Copy, Eq)
+pub enum SelectFlavor {
+    Standard
+    /// `FROM t SELECT a`
+    FromFirst
+    /// `FROM t`
+    FromFirstNoSelect
+}
+
+/// BigQuery `SELECT AS STRUCT` and friends.
+@derive(Copy, Eq)
+pub enum ValueTableMode { AsStruct, AsValue, DistinctAsStruct, DistinctAsValue }
+
+pub enum Distinct { All, Distinct, On(Vec<Expr>) }
+
+/// `TOP (n) PERCENT WITH TIES`
+pub struct Top { pub quantity: Option<TopQuantity>, pub percent: bool = false, pub with_ties: bool = false }
+
+/// `TOP (expr)` or `TOP 10`.
+pub enum TopQuantity { Expr(Expr), Constant(u64) }
+
+/// `INTO [TEMPORARY] [UNLOGGED] [TABLE] targets`
+pub struct SelectInto { pub temporary: bool, pub unlogged: bool, pub table: bool, pub targets: Vec<Expr> }
+
+/// `LATERAL VIEW [OUTER] view name AS aliases`
+pub struct LateralView { pub view_expr: Expr, pub name: ObjectName, pub col_alias: Vec<Ident>, pub outer: bool }
+
+/// The parts of a hierarchical query.
+pub enum ConnectBy {
+    ConnectBy { nocycle: bool, relationships: Vec<Expr> }
+    StartWith(Expr)
+}
+
+/// `GROUP BY`. It is absent when `all` is false and both lists are empty.
+pub struct GroupByExpr {
+    /// `GROUP BY ALL`
+    pub all: bool = false
+    pub exprs: Vec<Expr> = []
+    pub modifiers: Vec<GroupByModifier> = []
+}
+
+/// No `GROUP BY` clause.
+pub fn GroupByExpr.none() -> GroupByExpr { GroupByExpr { all: false, exprs: [], modifiers: [] } }
+
+/// `GROUP BY a WITH ROLLUP` and `GROUP BY a GROUPING SETS (..)`.
+pub enum GroupByModifier { Rollup, Cube, Totals, GroupingSets(Expr) }
+
+/// `WINDOW name AS (spec)` or `WINDOW name AS other`.
+pub struct NamedWindowDefinition { pub name: Ident, pub window: WindowType }
+
+/// One item of a select list.
+pub enum SelectItem {
+    UnnamedExpr(Expr)
+    ExprWithAlias { expr: Expr, alias: Ident }
+    /// Spark `f(x) AS (a, b)`.
+    ExprWithAliases { expr: Expr, aliases: Vec<Ident> }
+    /// `t.*`
+    QualifiedWildcard { name: ObjectName, options: WildcardOptions }
+    /// `(expr).*`
+    ExprWildcard { expr: Expr, options: WildcardOptions }
+    /// `*`
+    Wildcard(WildcardOptions)
+}
+
+/// What can follow `*` in a select list.
+pub struct WildcardOptions {
+    /// The `*` itself.
+    pub span: Span = Span {}
+    /// `ILIKE 'pattern'`
+    pub ilike: Option<str> = .None
+    pub exclude: Option<ExcludeSelectItem> = .None
+    /// `EXCEPT (a, b)`
+    pub except: Option<Vec<Ident>> = .None
+    /// `REPLACE (a + 1 AS a)`
+    pub replace: Option<Vec<ReplaceSelectElement>> = .None
+    pub rename: Option<RenameSelectItem> = .None
+    pub alias: Option<Ident> = .None
+}
+
+/// `EXCLUDE a`, or `EXCLUDE (a, b)` when `parens` is set.
+pub struct ExcludeSelectItem { pub columns: Vec<ObjectName>, pub parens: bool }
+
+/// `RENAME a AS b`, or `RENAME (a AS b, ..)` when `parens` is set.
+pub struct RenameSelectItem { pub items: Vec<IdentWithAlias>, pub parens: bool }
+
+pub struct IdentWithAlias { pub ident: Ident, pub alias: Ident }
+
+/// `expr [AS] column_name`
+pub struct ReplaceSelectElement { pub expr: Expr, pub column_name: Ident, pub as_keyword: bool }
+
+/// `expr [AS alias]`
+pub struct ExprWithAlias { pub expr: Expr, pub alias: Option<Ident> }
+
+/// `expr [AS alias] [ASC | DESC]`, in a pipe aggregation.
+pub struct ExprWithAliasAndOrderBy { pub expr: ExprWithAlias, pub order_by: OrderByOptions }
+
+/// One comma-separated item of `FROM`.
+pub struct TableWithJoins { pub relation: TableFactor, pub joins: Vec<Join> = [] }
+
+/// A table, subquery or other relation in `FROM`.
+pub enum TableFactor {
+    Table(TableRef)
+    /// `[LATERAL] (query) [AS alias]`
+    Derived { lateral: bool, subquery: Query, alias: Option<TableAlias>, sample: Option<TableSample> }
+    /// `TABLE(expr) [AS alias]`
+    TableFunction { expr: Expr, alias: Option<TableAlias> }
+    /// `LATERAL f(args)`
+    Function { lateral: bool, name: ObjectName, args: Vec<FunctionArg>, with_ordinality: bool, alias: Option<TableAlias> }
+    /// `UNNEST(a, b) [WITH ORDINALITY] [AS alias] [WITH OFFSET [AS offset_alias]]`
+    Unnest {
+        alias: Option<TableAlias>
+        array_exprs: Vec<Expr>
+        with_offset: bool
+        with_offset_alias: Option<Ident>
+        with_ordinality: bool
+    }
+    /// `(a JOIN b) [AS alias]`
+    NestedJoin { table_with_joins: TableWithJoins, alias: Option<TableAlias> }
+    /// `t PIVOT (SUM(a) FOR b IN (1, 2))`
+    Pivot {
+        table: TableFactor
+        aggregate_functions: Vec<ExprWithAlias>
+        value_column: Vec<Expr>
+        value_source: PivotValueSource
+        default_on_null: Option<Expr>
+        alias: Option<TableAlias>
+    }
+    /// `t UNPIVOT (value FOR name IN (a, b))`
+    Unpivot {
+        table: TableFactor
+        value: Expr
+        name: Ident
+        columns: Vec<ExprWithAlias>
+        /// `.Some(true)` for `INCLUDE NULLS`, `.Some(false)` for `EXCLUDE NULLS`.
+        include_nulls: Option<bool>
+        alias: Option<TableAlias>
+    }
+}
+
+/// A named table, or a table function when `args` is present.
+pub struct TableRef {
+    pub name: ObjectName
+    pub alias: Option<TableAlias> = .None
+    /// `t(1, 2)`
+    pub args: Option<Vec<FunctionArg>> = .None
+    /// ClickHouse `t(1, SETTINGS a = 1)`.
+    pub settings: Vec<Setting> = []
+    /// SQL Server `WITH (NOLOCK)`.
+    pub with_hints: Vec<Expr> = []
+    pub version: Option<TableVersion> = .None
+    pub with_ordinality: bool = false
+    /// MySQL `t PARTITION (p0)`.
+    pub partitions: Vec<Ident> = []
+    pub sample: Option<TableSample> = .None
+}
+
+/// Time travel on a table.
+pub enum TableVersion {
+    ForSystemTimeAsOf(Expr)
+    TimestampAsOf(Expr)
+    VersionAsOf(Expr)
+    /// Snowflake `AT(TIMESTAMP => ..)` and `BEFORE(..)`.
+    Function(Expr)
+}
+
+/// `[AS] name [(columns)] [AT position]`
+pub struct TableAlias {
+    /// Whether `AS` was written.
+    pub explicit: bool
+    pub name: Ident
+    pub columns: Vec<TableAliasColumnDef> = []
+    pub at: Option<Ident> = .None
+}
+
+/// A column name, with a type for functions such as `json_to_record`.
+pub struct TableAliasColumnDef { pub name: Ident, pub data_type: Option<DataType> = .None }
+
+/// `TABLESAMPLE method (quantity) REPEATABLE (seed)`
+pub struct TableSample {
+    /// Whether it was written after the alias.
+    pub after_alias: bool
+    /// Written `SAMPLE`, not `TABLESAMPLE`.
+    pub short: bool
+    pub method: Option<TableSampleMethod> = .None
+    pub quantity: Option<TableSampleQuantity> = .None
+    pub seed: Option<TableSampleSeed> = .None
+    pub bucket: Option<TableSampleBucket> = .None
+    pub offset: Option<Expr> = .None
+}
+
+@derive(Copy, Eq)
+pub enum TableSampleMethod { Row, Bernoulli, System, Block }
+
+pub struct TableSampleQuantity { pub parenthesized: bool, pub value: Expr, pub unit: Option<TableSampleUnit> }
+
+@derive(Copy, Eq)
+pub enum TableSampleUnit { Rows, Percent }
+
+/// `REPEATABLE (n)`, or `SEED (n)` when `seed_keyword` is set.
+pub struct TableSampleSeed { pub seed_keyword: bool, pub value: ValueWithSpan }
+
+/// Hive `BUCKET 1 OUT OF 4 ON a`.
+pub struct TableSampleBucket { pub bucket: ValueWithSpan, pub total: ValueWithSpan, pub on: Option<Expr> }
+
+/// The values a pivot turns into columns.
+pub enum PivotValueSource { List(Vec<ExprWithAlias>), Any(Vec<OrderByExpr>), Subquery(Query) }
+
+/// One join and the relation on its right.
+pub struct Join {
+    pub relation: TableFactor
+    /// ClickHouse `GLOBAL JOIN`.
+    pub global: bool = false
+    pub join_operator: JoinOperator
+}
+
+/// The join kind as written: `Left` is `LEFT JOIN`, `LeftOuter` is `LEFT OUTER JOIN`.
+pub enum JoinOperator {
+    /// `JOIN`
+    Join(JoinConstraint)
+    /// `INNER JOIN`
+    Inner(JoinConstraint)
+    Left(JoinConstraint)
+    LeftOuter(JoinConstraint)
+    Right(JoinConstraint)
+    RightOuter(JoinConstraint)
+    FullOuter(JoinConstraint)
+    CrossJoin(JoinConstraint)
+    /// `SEMI JOIN`
+    Semi(JoinConstraint)
+    LeftSemi(JoinConstraint)
+    RightSemi(JoinConstraint)
+    /// `ANTI JOIN`
+    Anti(JoinConstraint)
+    LeftAnti(JoinConstraint)
+    RightAnti(JoinConstraint)
+    CrossApply
+    OuterApply
+    /// Snowflake `ASOF JOIN t MATCH_CONDITION (e) ON ..`.
+    AsOf { match_condition: Expr, constraint: JoinConstraint }
+    /// MySQL `STRAIGHT_JOIN`.
+    StraightJoin(JoinConstraint)
+    /// ClickHouse `ARRAY JOIN`.
+    ArrayJoin
+    LeftArrayJoin
+    InnerArrayJoin
+}
+
+pub enum JoinConstraint { None, On(Expr), Using(Vec<ObjectName>), Natural }
+
+/// `ORDER BY`
+pub struct OrderBy {
+    pub kind: OrderByKind
+    /// ClickHouse `INTERPOLATE (a AS a + 1)`; an empty list means every column.
+    pub interpolate: Option<Vec<InterpolateExpr>> = .None
+}
+
+pub enum OrderByKind { All(OrderByOptions), Expressions(Vec<OrderByExpr>) }
+
+/// `expr [ASC | DESC] [NULLS FIRST | NULLS LAST]`
+pub struct OrderByExpr { pub expr: Expr, pub options: OrderByOptions = OrderByOptions {}, pub with_fill: Option<WithFill> = .None }
+
+/// Each part is `.None` when it was not written.
+pub struct OrderByOptions { pub sort: Option<OrderBySort> = .None, pub nulls_first: Option<bool> = .None }
+
+/// The direction; `Using` is Postgres `ORDER BY a USING <`.
+pub enum OrderBySort { Asc, Desc, Using(ObjectName) }
+
+/// ClickHouse `WITH FILL FROM a TO b STEP c`.
+pub struct WithFill { pub from: Option<Expr>, pub to: Option<Expr>, pub step: Option<Expr> }
+
+pub struct InterpolateExpr { pub column: Ident, pub expr: Option<Expr> }
+
+pub enum LimitClause {
+    /// `LIMIT a OFFSET b BY c`; `LIMIT ALL` leaves `limit` empty.
+    LimitOffset { limit: Option<Expr>, offset: Option<Offset>, limit_by: Vec<Expr> }
+    /// MySQL `LIMIT offset, limit`.
+    OffsetCommaLimit { offset: Expr, limit: Expr }
+}
+
+/// `OFFSET value [ROW | ROWS]`
+pub struct Offset { pub value: Expr, pub rows: OffsetRows }
+
+@derive(Copy, Eq)
+pub enum OffsetRows { None, Row, Rows }
+
+/// `FETCH FIRST quantity [PERCENT] ROWS ONLY | WITH TIES`
+pub struct Fetch { pub with_ties: bool, pub percent: bool, pub quantity: Option<Expr> }
+
+/// `FOR UPDATE | SHARE [OF t] [NOWAIT | SKIP LOCKED]`
+pub struct LockClause { pub share: bool, pub of: Option<ObjectName>, pub nonblock: Option<NonBlock> }
+
+@derive(Copy, Eq)
+pub enum NonBlock { Nowait, SkipLocked }
+
+/// `key = value`
+pub struct Setting { pub key: Ident, pub value: Expr }
+
+/// One `|>` step.
+pub enum PipeOperator {
+    Limit { expr: Expr, offset: Option<Expr> }
+    Where(Expr)
+    OrderBy(Vec<OrderByExpr>)
+    Select(Vec<SelectItem>)
+    Extend(Vec<SelectItem>)
+    Set(Vec<Assignment>)
+    Drop(Vec<Ident>)
+    As(Ident)
+    Aggregate { full_table_exprs: Vec<ExprWithAliasAndOrderBy>, group_by_expr: Vec<ExprWithAliasAndOrderBy> }
+    TableSample(TableSample)
+    Rename(Vec<IdentWithAlias>)
+    Union { quantifier: SetQuantifier, queries: Vec<Query> }
+    Intersect { quantifier: SetQuantifier, queries: Vec<Query> }
+    Except { quantifier: SetQuantifier, queries: Vec<Query> }
+    Call { function: Function, alias: Option<Ident> }
+    Pivot {
+        aggregate_functions: Vec<ExprWithAlias>
+        value_column: Vec<Ident>
+        value_source: PivotValueSource
+        alias: Option<Ident>
+    }
+    Unpivot { value_column: Ident, name_column: Ident, unpivot_columns: Vec<Ident>, alias: Option<Ident> }
+    Join(Join)
+}

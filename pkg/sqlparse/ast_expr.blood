@@ -1,0 +1,536 @@
+// The syntax tree: expressions.
+namespace sqlparse
+
+/// An expression, exactly as written: parentheses stay as `Nested`, and nothing is normalized.
+pub enum Expr {
+    /// `a`
+    Identifier(Ident)
+    /// `t.a`, `s.t.a`
+    CompoundIdentifier(Vec<Ident>)
+    /// `a[1].b['c']`: field and subscript accesses, applied from left to right.
+    CompoundFieldAccess { root: Expr, access_chain: Vec<AccessExpr> }
+    /// Snowflake and Databricks `a:b.c[0]`.
+    JsonAccess { value: Expr, path: Vec<JsonPathElem> }
+    IsFalse(Expr)
+    IsNotFalse(Expr)
+    IsTrue(Expr)
+    IsNotTrue(Expr)
+    IsNull(Expr)
+    IsNotNull(Expr)
+    IsUnknown(Expr)
+    IsNotUnknown(Expr)
+    IsDistinctFrom { left: Expr, right: Expr }
+    IsNotDistinctFrom { left: Expr, right: Expr }
+    /// `e IS [NOT] JSON [VALUE | SCALAR | ARRAY | OBJECT] [WITH | WITHOUT UNIQUE KEYS]`
+    IsJson { expr: Expr, kind: Option<JsonPredicateType>, unique_keys: Option<bool>, negated: bool }
+    /// `e IS [NOT] [NFC | NFD | NFKC | NFKD] NORMALIZED`
+    IsNormalized { expr: Expr, form: Option<NormalizationForm>, negated: bool }
+    InList { expr: Expr, list: Vec<Expr>, negated: bool }
+    InSubquery { expr: Expr, subquery: Query, negated: bool }
+    InUnnest { expr: Expr, array_expr: Expr, negated: bool }
+    Between { expr: Expr, negated: bool, low: Expr, high: Expr }
+    BinaryOp { left: Expr, op: BinaryOperator, right: Expr }
+    /// `any` is Snowflake's `LIKE ANY`.
+    Like { negated: bool, any: bool, expr: Expr, pattern: Expr, escape_char: Option<Expr> }
+    ILike { negated: bool, any: bool, expr: Expr, pattern: Expr, escape_char: Option<Expr> }
+    SimilarTo { negated: bool, expr: Expr, pattern: Expr, escape_char: Option<Expr> }
+    /// `RLIKE`, or `REGEXP` when `regexp` is set.
+    RLike { negated: bool, expr: Expr, pattern: Expr, regexp: bool }
+    /// `left op ANY (right)`; `SOME` when `is_some` is set.
+    AnyOp { left: Expr, compare_op: BinaryOperator, right: Expr, is_some: bool }
+    AllOp { left: Expr, compare_op: BinaryOperator, right: Expr }
+    UnaryOp { op: UnaryOperator, expr: Expr }
+    /// `CONVERT(e, type)`, `CONVERT(e USING charset)` and SQL Server's `CONVERT(type, e, style)`.
+    Convert {
+        is_try: bool
+        expr: Expr
+        data_type: Option<DataType>
+        charset: Option<ObjectName>
+        target_before_value: bool
+        styles: Vec<Expr>
+    }
+    Cast { kind: CastKind, expr: Expr, data_type: DataType, format: Option<CastFormat> }
+    AtTimeZone { timestamp: Expr, time_zone: Expr }
+    Extract { field: DateTimeField, syntax: ExtractSyntax, expr: Expr }
+    /// `CEIL(e)`, `CEIL(e TO field)` or `CEIL(e, scale)`.
+    Ceil { expr: Expr, field: CeilFloorKind }
+    Floor { expr: Expr, field: CeilFloorKind }
+    /// `POSITION(expr IN within)`
+    Position { expr: Expr, within: Expr }
+    /// `SUBSTRING(e FROM a FOR b)`; `special` means it was written with commas,
+    /// `shorthand` that it was written `SUBSTR`.
+    Substring { expr: Expr, from: Option<Expr>, length: Option<Expr>, special: bool, shorthand: bool }
+    /// `TRIM(BOTH what FROM e)` or `TRIM(e, characters)`.
+    Trim { trim_where: Option<TrimWhereField>, trim_what: Option<Expr>, expr: Expr, trim_characters: Option<Vec<Expr>> }
+    /// `OVERLAY(e PLACING what FROM a FOR b)`
+    Overlay { expr: Expr, what: Expr, from: Expr, length: Option<Expr> }
+    Collate { expr: Expr, collation: ObjectName }
+    /// `(e)`
+    Nested(Expr)
+    /// A literal or placeholder.
+    Value(ValueWithSpan)
+    /// `_utf8mb4 'text'` (MySQL).
+    Prefixed { prefix: Ident, value: Expr }
+    /// `DATE '2020-01-01'`; `odbc` is the `{d '2020-01-01'}` form.
+    TypedString { data_type: DataType, value: ValueWithSpan, odbc: bool }
+    Function(Function)
+    /// `span` covers `CASE` to `END`.
+    Case { operand: Option<Expr>, conditions: Vec<CaseWhen>, else_result: Option<Expr>, span: Span }
+    Exists { subquery: Query, negated: bool }
+    /// `(SELECT ..)` used as a value.
+    Subquery(Query)
+    GroupingSets(Vec<Vec<Expr>>)
+    Cube(Vec<Vec<Expr>>)
+    Rollup(Vec<Vec<Expr>>)
+    /// `(a, b)` or `ROW(a, b)` in dialects that make it a tuple.
+    Tuple(Vec<Expr>)
+    /// BigQuery `STRUCT<a INT64>(1)`.
+    Struct { values: Vec<Expr>, fields: Vec<StructField> }
+    /// BigQuery `STRUCT(1 AS a)` member.
+    Named { expr: Expr, name: Ident }
+    /// DuckDB `{'a': 1}`.
+    Dictionary(Vec<DictionaryField>)
+    /// DuckDB `MAP {'a': 1}`.
+    Map(Vec<MapEntry>)
+    /// `[1, 2]`, or `ARRAY[1, 2]` when `named` is set.
+    Array { elem: Vec<Expr>, named: bool }
+    Interval(Interval)
+    /// MySQL `MATCH (a) AGAINST ('text' IN BOOLEAN MODE)`.
+    MatchAgainst { columns: Vec<ObjectName>, match_value: ValueWithSpan, modifier: Option<SearchModifier> }
+    /// `*`, where a wildcard is allowed as an expression.
+    Wildcard(Span)
+    /// `t.*`
+    QualifiedWildcard { name: ObjectName, span: Span }
+    /// Oracle `a(+)`.
+    OuterJoin(Expr)
+    /// `PRIOR a` in `CONNECT BY`.
+    Prior(Expr)
+    /// `x -> x + 1`, `(a, b) -> a + b`, `LAMBDA x : x + 1`.
+    Lambda(LambdaFunction)
+    /// MySQL `a MEMBER OF (b)`.
+    MemberOf { value: Expr, array: Expr }
+}
+
+/// A unary operator.
+@derive(Copy, Eq)
+pub enum UnaryOperator {
+    /// `@-@`
+    AtDashAt
+    /// `!e`
+    BangNot
+    /// `~e`
+    BitwiseNot
+    /// `@@e`
+    DoubleAt
+    /// `#e`
+    Hash
+    Plus
+    Minus
+    Not
+    /// `@e`
+    PGAbs
+    /// `||/e`
+    PGCubeRoot
+    /// `e!`
+    PGPostfixFactorial
+    /// `!!e`
+    PGPrefixFactorial
+    /// `|/e`
+    PGSquareRoot
+    /// `?-e`
+    QuestionDash
+    /// `?|e`
+    QuestionPipe
+}
+
+/// A binary operator. `op.sql()` is its spelling.
+@derive(Eq)
+pub enum BinaryOperator {
+    Plus
+    Minus
+    Multiply
+    Divide
+    Modulo
+    StringConcat
+    Gt
+    Lt
+    GtEq
+    LtEq
+    /// `<=>`
+    Spaceship
+    Eq
+    NotEq
+    And
+    Or
+    Xor
+    BitwiseOr
+    BitwiseAnd
+    BitwiseXor
+    /// `//`
+    DuckIntegerDivide
+    /// `DIV`
+    MyIntegerDivide
+    /// `MATCH`
+    Match
+    /// `REGEXP`
+    Regexp
+    /// `GLOB`
+    Glob
+    Custom(str)
+    /// `#`
+    PGBitwiseXor
+    PGBitwiseShiftLeft
+    PGBitwiseShiftRight
+    /// `^`
+    PGExp
+    /// `&&`
+    PGOverlap
+    /// `~`
+    PGRegexMatch
+    /// `~*`
+    PGRegexIMatch
+    /// `!~`
+    PGRegexNotMatch
+    /// `!~*`
+    PGRegexNotIMatch
+    /// `~~`
+    PGLikeMatch
+    /// `~~*`
+    PGILikeMatch
+    /// `!~~`
+    PGNotLikeMatch
+    /// `!~~*`
+    PGNotILikeMatch
+    /// `^@`
+    PGStartsWith
+    /// `->`
+    Arrow
+    /// `->>`
+    LongArrow
+    /// `#>`
+    HashArrow
+    /// `#>>`
+    HashLongArrow
+    /// `@@`
+    AtAt
+    /// `@>`
+    AtArrow
+    /// `<@`
+    ArrowAt
+    /// `#-`
+    HashMinus
+    /// `@?`
+    AtQuestion
+    /// `?`
+    Question
+    /// `?&`
+    QuestionAnd
+    /// `?|`
+    QuestionPipe
+    /// `OPERATOR(schema.+)`
+    PGCustomBinaryOperator(Vec<str>)
+    Overlaps
+    /// `##`
+    DoubleHash
+    /// `<->`
+    LtDashGt
+    /// `&<`
+    AndLt
+    /// `&>`
+    AndGt
+    /// `<<|`
+    LtLtPipe
+    /// `|>>`
+    PipeGtGt
+    /// `&<|`
+    AndLtPipe
+    /// `|&>`
+    PipeAndGt
+    /// `<^`
+    LtCaret
+    /// `>^`
+    GtCaret
+    /// `?#`
+    QuestionHash
+    /// `?-`
+    QuestionDash
+    /// `?-|`
+    QuestionDashPipe
+    /// `?||`
+    QuestionDoublePipe
+    /// `@`
+    At
+    /// `~=`
+    TildeEq
+    /// `:=`
+    Assignment
+}
+
+/// One `WHEN condition THEN result`.
+pub struct CaseWhen { pub condition: Expr, pub result: Expr }
+
+/// One step of a `CompoundFieldAccess`.
+pub enum AccessExpr {
+    /// `.name`; also `.name(args)` for a method call.
+    Dot(Expr)
+    Subscript(Subscript)
+}
+
+/// What stands between `[` and `]`.
+pub enum Subscript {
+    /// `[i]`
+    Index(Expr)
+    /// `[lower:upper:stride]`, each part optional.
+    Slice { lower_bound: Option<Expr>, upper_bound: Option<Expr>, stride: Option<Expr> }
+}
+
+/// One step of a `JsonAccess`.
+pub enum JsonPathElem {
+    /// `.key`, or `:key` for the first step.
+    Dot { key: str, quoted: bool }
+    /// `[key]`
+    Bracket(Expr)
+    /// `:[key]`
+    ColonBracket(Expr)
+}
+
+/// Which spelling of a cast was used.
+@derive(Copy, Eq)
+pub enum CastKind { Cast, TryCast, SafeCast, DoubleColon }
+
+/// BigQuery `CAST(e AS t FORMAT 'f' AT TIME ZONE 'z')`.
+pub struct CastFormat { pub value: ValueWithSpan, pub time_zone: Option<ValueWithSpan> }
+
+/// `EXTRACT(f FROM e)` or `EXTRACT(f, e)`.
+@derive(Copy, Eq)
+pub enum ExtractSyntax { From, Comma }
+
+/// The second argument of `CEIL` and `FLOOR`.
+pub enum CeilFloorKind {
+    /// `NoDateTime` when there is no second argument.
+    DateTimeField(DateTimeField)
+    Scale(ValueWithSpan)
+}
+
+/// A date or time unit, as written: `DAY` and `DAYS` are different variants.
+@derive(Eq)
+pub enum DateTimeField {
+    Year
+    Years
+    Month
+    Months
+    /// BigQuery `WEEK(MONDAY)`.
+    Week(Option<Ident>)
+    Weeks
+    Day
+    DayOfWeek
+    DayOfYear
+    Days
+    Date
+    Datetime
+    Hour
+    Hours
+    Minute
+    Minutes
+    Second
+    Seconds
+    Century
+    Decade
+    Dow
+    Doy
+    Epoch
+    Isodow
+    Isoyear
+    IsoWeek
+    Julian
+    Microsecond
+    Microseconds
+    Millenium
+    Millennium
+    Millisecond
+    Milliseconds
+    Nanosecond
+    Nanoseconds
+    Quarter
+    Time
+    Timezone
+    TimezoneAbbr
+    TimezoneHour
+    TimezoneMinute
+    TimezoneRegion
+    NoDateTime
+    Custom(Ident)
+}
+
+/// `e IS JSON kind`
+@derive(Copy, Eq)
+pub enum JsonPredicateType { Value, Scalar, Array, Object }
+
+/// A Unicode normalization form.
+@derive(Copy, Eq)
+pub enum NormalizationForm { NFC, NFD, NFKC, NFKD }
+
+/// Which end `TRIM` works on.
+@derive(Copy, Eq)
+pub enum TrimWhereField { Both, Leading, Trailing }
+
+/// How MySQL `MATCH .. AGAINST` searches.
+@derive(Copy, Eq)
+pub enum SearchModifier {
+    InNaturalLanguageMode
+    InNaturalLanguageModeWithQueryExpansion
+    InBooleanMode
+    WithQueryExpansion
+}
+
+/// `INTERVAL value [leading_field [(leading_precision [, fractional])]] [TO last_field]`
+pub struct Interval {
+    pub value: Expr
+    pub leading_field: Option<DateTimeField> = .None
+    pub leading_precision: Option<u64> = .None
+    pub last_field: Option<DateTimeField> = .None
+    pub fractional_seconds_precision: Option<u64> = .None
+}
+
+/// One `key: value` of a struct literal.
+pub struct DictionaryField { pub key: Ident, pub value: Expr }
+
+/// One `key: value` of a map literal.
+pub struct MapEntry { pub key: Expr, pub value: Expr }
+
+/// A lambda argument.
+pub struct LambdaFunction {
+    pub params: Vec<LambdaParameter>
+    /// Whether the parameters were in parentheses.
+    pub parens: bool
+    pub body: Expr
+    pub syntax: LambdaSyntax
+}
+
+/// One lambda parameter.
+pub struct LambdaParameter { pub name: Ident, pub data_type: Option<DataType> = .None }
+
+/// `x -> e` or `LAMBDA x : e`.
+@derive(Copy, Eq)
+pub enum LambdaSyntax { Arrow, LambdaKeyword }
+
+/// A function call with every clause that can follow it.
+pub struct Function {
+    pub name: ObjectName
+    /// Written `{fn name(..)}`.
+    pub odbc: bool = false
+    /// ClickHouse's first list in `quantile(0.5)(x)`.
+    pub parameters: FunctionArguments
+    pub args: FunctionArguments
+    pub within_group: Vec<OrderByExpr> = []
+    pub filter: Option<Expr> = .None
+    /// `IGNORE NULLS` after the parentheses; inside them it is a `FunctionArgumentClause`.
+    pub null_treatment: Option<NullTreatment> = .None
+    pub over: Option<WindowType> = .None
+}
+
+/// A call `name(args)` with no other clause.
+pub fn Function.simple(move name: ObjectName, move args: Vec<FunctionArg>) -> Function {
+    Function { name, parameters: .None, args: .List(FunctionArgumentList { args }) }
+}
+
+/// The arguments of a call.
+pub enum FunctionArguments {
+    /// No parentheses, as in `CURRENT_TIMESTAMP`.
+    None
+    /// `f(SELECT ..)`
+    Subquery(Query)
+    List(FunctionArgumentList)
+}
+
+/// `([DISTINCT | ALL] args clauses)`
+pub struct FunctionArgumentList {
+    pub duplicate_treatment: Option<DuplicateTreatment> = .None
+    pub args: Vec<FunctionArg> = []
+    pub clauses: Vec<FunctionArgumentClause> = []
+}
+
+/// `DISTINCT` or `ALL` before the arguments.
+@derive(Copy, Eq)
+pub enum DuplicateTreatment { Distinct, All }
+
+/// One argument of a call.
+pub enum FunctionArg {
+    /// `name => arg`
+    Named { name: Ident, arg: FunctionArgExpr, operator: FunctionArgOperator }
+    /// `expr => arg`, where the name can be any expression.
+    ExprNamed { name: Expr, arg: FunctionArgExpr, operator: FunctionArgOperator }
+    Unnamed(FunctionArgExpr)
+}
+
+/// The value of an argument.
+pub enum FunctionArgExpr {
+    Expr(Expr)
+    /// `t.*`
+    QualifiedWildcard(ObjectName)
+    /// `*`
+    Wildcard
+    /// `* EXCLUDE (a)`
+    WildcardWithOptions(WildcardOptions)
+}
+
+/// What joins an argument's name to its value.
+@derive(Copy, Eq)
+pub enum FunctionArgOperator {
+    /// `=`
+    Equals
+    /// `=>`
+    RightArrow
+    /// `:=`
+    Assignment
+    /// `:`
+    Colon
+    /// `VALUE`
+    Value
+}
+
+/// A clause inside a call's parentheses, after the arguments.
+pub enum FunctionArgumentClause {
+    IgnoreOrRespectNulls(NullTreatment)
+    OrderBy(Vec<OrderByExpr>)
+    Limit(Expr)
+    /// `LISTAGG(.. ON OVERFLOW ERROR)`
+    OnOverflowError
+    /// `LISTAGG(.. ON OVERFLOW TRUNCATE filler WITH | WITHOUT COUNT)`
+    OnOverflowTruncate { filler: Option<Expr>, with_count: bool }
+    /// `ANY_VALUE(x HAVING MAX y)`; `is_max` tells `MAX` from `MIN`.
+    Having { is_max: bool, expr: Expr }
+    Separator(ValueWithSpan)
+    /// `ABSENT ON NULL` or `NULL ON NULL`
+    JsonNullClause { absent: bool }
+    JsonReturning(DataType)
+}
+
+/// `IGNORE NULLS` or `RESPECT NULLS`.
+@derive(Copy, Eq)
+pub enum NullTreatment { IgnoreNulls, RespectNulls }
+
+/// What follows `OVER`.
+pub enum WindowType { WindowSpec(WindowSpec), NamedWindow(Ident) }
+
+/// `([name] [PARTITION BY ..] [ORDER BY ..] [frame])`
+pub struct WindowSpec {
+    pub window_name: Option<Ident> = .None
+    pub partition_by: Vec<Expr> = []
+    pub order_by: Vec<OrderByExpr> = []
+    pub window_frame: Option<WindowFrame> = .None
+}
+
+/// `ROWS BETWEEN start AND end`; without `end_bound` it was written `ROWS start`.
+pub struct WindowFrame {
+    pub units: WindowFrameUnits
+    pub start_bound: WindowFrameBound
+    pub end_bound: Option<WindowFrameBound>
+}
+
+/// What a frame counts.
+@derive(Copy, Eq)
+pub enum WindowFrameUnits { Rows, Range, Groups }
+
+/// One end of a frame; `.None` is `UNBOUNDED`.
+pub enum WindowFrameBound { CurrentRow, Preceding(Option<Expr>), Following(Option<Expr>) }
