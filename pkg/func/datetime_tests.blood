@@ -1,0 +1,168 @@
+/// Tests of the date and time functions over long columns: the loops over blocks against the rules for single
+/// values, and the hooks for planning. `datetime_cases_tests.blood` has the queries of the reference.
+namespace func
+
+struct DatetimeZoneCase { zone: str, numbers: Vec<i64> }
+
+fn datetime_zone_cases(text: str) -> Vec<DatetimeZoneCase> {
+    let out: Vec<DatetimeZoneCase> = []
+    for line in std.text.lines_views(text) {
+        let words: Vec<view str> = std.text.words_views(line)
+        if words.len() < 3 { continue }
+        let c = DatetimeZoneCase { zone: words[0].to_owned(), numbers: [] }
+        for i in 1..words.len() { c.numbers.push(std.text.parse_i64(words[i]) ?? 0) }
+        out.push(move c)
+    }
+    out
+}
+
+const DATETIME_ZONE_PARTS: [str; 9] = ["year", "month", "day", "hour", "minute", "isoyear", "week", "doy", "isodow"]
+const DATETIME_TRUNC_PARTS: [str; 6] = ["hour", "day", "week", "month", "quarter", "year"]
+
+fn datetime_run(name: str, move args: Vec<col.Arg>, n: u64, result: col.DataType) -> col.Column fails { expr.SqlError } {
+    let r = registry()
+    let .Some(f) = r.scalar(name) else { fail expr.SqlError.Internal("no function $name") }
+    let config = expr.PlanConfig {}
+    let field = col.Field.new(name, result.clone(), true)
+    match eval_scalar(r.scalar_def(f), EvalArgs { args, rows: n, arg_fields: [], return_field: field, config })? {
+        .Column(c) => c
+        _ => fail expr.SqlError.Internal("not a column")
+    }
+}
+
+/// How many results differ from the cases, in blocks that mix all times of a zone and in runs of one time.
+fn datetime_zone_failures(cases: [DatetimeZoneCase], unit: col.TimeUnit, repeat: u64) -> u64 fails { expr.SqlError } {
+    let bad: u64 = 0
+    let per_sec: i64 = unit.per_second()
+    let from: u64 = 0
+    while from < cases.len() {
+        let end: u64 = from
+        while end < cases.len() && cases[end].zone == cases[from].zone { end += 1 }
+        let n: u64 = (end - from) * repeat
+        // A fraction of a second must not matter.
+        let v: Vec<i64> = [cases[from + i / repeat].numbers[0] * per_sec + (per_sec - 1) for i in 0..n]
+        let zoned: col.DataType = .Timestamp { unit, tz: .Some(cases[from].zone.clone()) }
+        let x = col.Column.new(zoned.clone(), .None, .I64(v.clone()))
+        let local = datetime_run("to_local_time", [.Column(x)], n, .Timestamp { unit, tz: .None })?
+        for i in 0..n {
+            let want: i64 = v[i] + cases[from + i / repeat].numbers[1] * per_sec
+            let same: bool = match local.scalar(i).value { .Int(got) => got == want, _ => false }
+            if !same { bad += 1 }
+        }
+        for k in 0..6 {
+            let part = col.Scalar.new(.Utf8, .Str(DATETIME_TRUNC_PARTS[k].clone()))
+            let r = datetime_run("date_trunc", [.Scalar(part), .Column(x)], n, zoned)?
+            let got = datetime_i64(r)?
+            for i in 0..n { if got[i] != cases[from + i / repeat].numbers[2 + k] * per_sec { bad += 1 } }
+        }
+        for k in 0..9 {
+            let part = col.Scalar.new(.Utf8, .Str(DATETIME_ZONE_PARTS[k].clone()))
+            let r = datetime_run("date_part", [.Scalar(part), .Column(x)], n, .Int32)?
+            let got = datetime_i32(r)?
+            for i in 0..n { if got[i].to_i64() != cases[from + i / repeat].numbers[8 + k] { bad += 1 } }
+        }
+        from = end
+    }
+    bad
+}
+
+test "truncated times, parts and local times around changes of the clock" {
+    let cases = datetime_zone_cases(DATETIME_ZONE_CASES)
+    assert cases.len() == 300
+    assert datetime_zone_failures(cases, .Second, 1)? == 0
+    assert datetime_zone_failures(cases, .Nanosecond, 1)? == 0
+    assert datetime_zone_failures(cases, .Millisecond, 700)? == 0
+}
+
+fn datetime_type_of(name: str) -> col.DataType fails { expr.SqlError } {
+    let r = SqlReader.new(name, "")
+    r.arrow_type()?
+}
+
+/// The range for which `call(part, column) = constant`, or `none`.
+fn datetime_preimage_text(call: str, part: str, column: str, cast: str, constant: str) -> str fails { expr.SqlError } {
+    let t = datetime_type_of(column)?
+    let reg = registry()
+    let schema = expr.DFSchema.from_schema(col.Schema { fields: [col.Field.new("c", t, true)], metadata: [] }, .None)
+    let c = expr.Expr.column(schema.column(0))
+    if cast != "" { c = expr.Expr.cast(c, datetime_type_of(cast)?) }
+    let r = SqlReader.new(constant, "")
+    let lit = expr.Expr.literal(r.expr(0)?)
+    let info = expr.SimplifyInfo { schema, config: r.config.clone(), registry: reg }
+    let .Some(f) = reg.scalar(call) else { return "no function" }
+    let .Some(hook) = reg.scalar_def(f).preimage else { return "no hook" }
+    match hook([expr.Expr.text(part), c], lit, info) {
+        .Ok(.Some(p)) => "${sql_show(p.lower)?} ${sql_show(p.upper)?} ${p.lower.data_type}"
+        .Ok(.None) => "none"
+        .Err(e) => "$e"
+    }
+}
+
+test "ranges that equal a year" {
+    let year = "arrow_cast(2024, 'Int32')"
+    assert datetime_preimage_text("date_part", "year", "Date32", "", year)? == "2024-01-01 2025-01-01 Date32"
+    assert datetime_preimage_text("date_part", "YEAR", "Timestamp(ms)", "", year)? == "2024-01-01T00:00:00 2025-01-01T00:00:00 Timestamp(ms)"
+    assert datetime_preimage_text("date_part", "year", "Timestamp(s, \"America/New_York\")", "", year)? == "2024-01-01T00:00:00-05:00 2025-01-01T00:00:00-05:00 Timestamp(s, \"America/New_York\")"
+    assert datetime_preimage_text("date_part", "year", "Time64(ns)", "", year)? == "none"
+    assert datetime_preimage_text("date_part", "month", "Date32", "", year)? == "none"
+    assert datetime_preimage_text("date_part", "year", "Date32", "", "2024")? == "none"
+    assert datetime_preimage_text("date_part", "year", "Date32", "", "arrow_cast(300000, 'Int32')")? == "none"
+    // Beyond what 64 bits of nanoseconds hold.
+    assert datetime_preimage_text("date_part", "year", "Timestamp(ns)", "", "arrow_cast(2262, 'Int32')")? == "none"
+}
+
+test "ranges that equal a truncated time" {
+    let ns = "Timestamp(ns)"
+    assert datetime_preimage_text("date_trunc", "month", ns, "", "TIMESTAMP '2024-05-01'")? == "2024-05-01T00:00:00 2024-06-01T00:00:00 Timestamp(ns)"
+    assert datetime_preimage_text("date_trunc", "month", ns, "", "TIMESTAMP '2024-05-02'")? == "none"
+    assert datetime_preimage_text("date_trunc", "quarter", ns, "", "TIMESTAMP '2024-10-01'")? == "2024-10-01T00:00:00 2025-01-01T00:00:00 Timestamp(ns)"
+    assert datetime_preimage_text("date_trunc", "week", ns, "", "TIMESTAMP '2024-05-06'")? == "2024-05-06T00:00:00 2024-05-13T00:00:00 Timestamp(ns)"
+    assert datetime_preimage_text("date_trunc", "millisecond", "Timestamp(s)", "", "arrow_cast(5, 'Timestamp(s)')")? == "1970-01-01T00:00:05 1970-01-01T00:00:06 Timestamp(s)"
+    // The literal must have the type of the column.
+    assert datetime_preimage_text("date_trunc", "day", "Timestamp(s)", "", "TIMESTAMP '2024-05-01'")? == "none"
+    assert datetime_preimage_text("date_trunc", "day", "Timestamp(s, \"UTC\")", "", "arrow_cast(86400, 'Timestamp(s, \"UTC\")')")? == "1970-01-02T00:00:00Z 1970-01-03T00:00:00Z Timestamp(s, \"UTC\")"
+    // Days differ in length in a zone, and so may hours.
+    assert datetime_preimage_text("date_trunc", "day", "Timestamp(s, \"Europe/Paris\")", "", "arrow_cast(82800, 'Timestamp(s, \"Europe/Paris\")')")? == "none"
+    assert datetime_preimage_text("date_trunc", "hour", "Timestamp(s, \"Europe/Paris\")", "", "arrow_cast(3600, 'Timestamp(s, \"Europe/Paris\")')")? == "1970-01-01T02:00:00+01:00 1970-01-01T03:00:00+01:00 Timestamp(s, \"Europe/Paris\")"
+    assert datetime_preimage_text("date_trunc", "hour", "Timestamp(s, \"Australia/Lord_Howe\")", "", "arrow_cast(1728142200, 'Timestamp(s, \"Australia/Lord_Howe\")')")? == "none"
+    assert datetime_preimage_text("date_trunc", "minute", "Time32(s)", "", "arrow_cast('12:30:00', 'Time32(s)')")? == "12:30:00 12:31:00 Time32(s)"
+    assert datetime_preimage_text("date_trunc", "day", "Time32(s)", "", "arrow_cast('12:30:00', 'Time32(s)')")? == "none"
+    // Dates are cast to timestamps by the coercion of arguments; the range is one of dates.
+    assert datetime_preimage_text("date_trunc", "month", "Date32", ns, "TIMESTAMP '2024-02-01'")? == "2024-02-01 2024-03-01 Date32"
+    assert datetime_preimage_text("date_trunc", "hour", "Date64", ns, "TIMESTAMP '2024-02-01'")? == "2024-02-01T00:00:00 2024-02-02T00:00:00 Date64"
+    assert datetime_preimage_text("date_trunc", "hour", "Date32", ns, "TIMESTAMP '2024-02-01 01:00:00'")? == "none"
+}
+
+/// Pseudorandom numbers in all orders of magnitude up to `limit`.
+fn datetime_random(n: u64, limit: i64) -> Vec<i64> {
+    let x: u64 = 88_172_645_463_325_252
+    let v: Vec<i64> = []
+    for i in 0..n {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        let r: i64 = (x >> 1 >> (i % 40)).to_i64() % limit
+        v.push(if i & 1 == 0 { r } else { -r })
+    }
+    v
+}
+
+test "bins of long columns" {
+    let v = datetime_random(3000, std.i64.MAX / 4)
+    for unit in [col.TimeUnit.Second, .Millisecond, .Microsecond, .Nanosecond] {
+        let per_sec: i64 = unit.per_second()
+        let scale: i64 = cal.NANOS_PER_SEC / per_sec
+        let xs: Vec<i64> = [x / scale for x in v]
+        let t: col.DataType = .Timestamp { unit, tz: .None }
+        let x = col.Column.new(t.clone(), .None, .I64(xs.clone()))
+        for stride in [1i64, 7, 1_000_000_000, 900_000_000_000, 86_400_000_000_000, 604_800_000_000_000, 1_234_567_891_234] {
+            for origin in [0i64, 1, -5_000_000_007, 1_700_000_000_123_456_789] {
+                let step = col.Scalar.new(.Interval { unit: .MonthDayNano }, .MonthDayNano(col.MonthDayNano { months: 0, days: 0, nanos: stride }))
+                let start = col.Scalar.new(.Timestamp { unit: .Nanosecond, tz: .None }, .Int(origin))
+                let r = datetime_run("date_bin", [.Scalar(step), .Column(x), .Scalar(start)], xs.len(), t)?
+                let got = datetime_i64(r)?
+                for i in 0..xs.len() { assert got[i] == datetime_bin_wide(xs[i], stride, origin, scale)? }
+            }
+        }
+    }
+}
