@@ -1,0 +1,329 @@
+/// Arithmetic on ranges, and narrowing ranges by what is known about a comparison or a sum.
+namespace phys
+
+/// The range of `a op b` for operators that have one: comparisons, `AND`, `OR` and `+ - * /`.
+pub fn Interval.apply(op: expr.Operator, a: Interval, b: Interval) -> Option<Interval> {
+    match op {
+        .Eq => .Some(a.equal(b))
+        .NotEq => .Some(a.equal(b).not())
+        .Gt => .Some(a.gt(b))
+        .GtEq => .Some(a.gt_eq(b))
+        .Lt => .Some(b.gt(a))
+        .LtEq => .Some(b.gt_eq(a))
+        .And => .Some(a.and(b))
+        .Or => .Some(a.or(b))
+        .Plus => a.add(b)
+        .Minus => a.sub(b)
+        .Multiply => a.mul(b)
+        .Divide => a.div(b)
+        _ => .None
+    }
+}
+
+priv fn result_type(a: Interval, op: expr.Operator, b: Interval) -> Option<col.DataType> {
+    match try expr.binary_types(a.lower.data_type, op, b.lower.data_type) {
+        .Ok(t) => .Some(t.result.clone())
+        .Err(_) => .None
+    }
+}
+
+pub fn Interval.add(a: Interval, b: Interval) -> Option<Interval> {
+    let t = result_type(a, .Plus, b)?
+    .Some(Interval.new(bound(t, .Plus, a.lower, b.lower, false), bound(t, .Plus, a.upper, b.upper, true)))
+}
+
+pub fn Interval.sub(a: Interval, b: Interval) -> Option<Interval> {
+    let t = result_type(a, .Minus, b)?
+    .Some(Interval.new(bound(t, .Minus, a.lower, b.upper, false), bound(t, .Minus, a.upper, b.lower, true)))
+}
+
+priv fn same_typed(a: Interval, op: expr.Operator, b: Interval) -> Option<(Interval, Interval, col.DataType)> {
+    if a.lower.data_type == b.lower.data_type { return .Some((a.clone(), b.clone(), a.lower.data_type.clone())) }
+    let t = result_type(a, op, b)?
+    .Some((a.cast(t)?, b.cast(t)?, t.clone()))
+}
+
+/// Whether no value is above zero.
+priv fn not_positive(r: Interval, zero: col.Scalar) -> bool { !r.upper.is_null() && at_most(r.upper, zero) }
+
+pub fn Interval.mul(a: Interval, b: Interval) -> Option<Interval> {
+    let (l, r, t) = same_typed(a, .Multiply, b)?
+    let zero = zero_of(t)
+    if zero.is_null() { return .None }
+    let lz = l.has(zero)
+    let rz = r.has(zero)
+    if expr.is_unsigned(t) || (!lz && !rz) {
+        return .Some(match (not_positive(l, zero), not_positive(r, zero)) {
+            (true, true) => product(t, l.upper, r.upper, l.lower, r.lower)
+            (true, false) => product(t, l.lower, r.upper, l.upper, r.lower)
+            (false, true) => product(t, r.lower, l.upper, r.upper, l.lower)
+            (false, false) => product(t, l.lower, r.lower, l.upper, r.upper)
+        })
+    }
+    if lz && rz {
+        if l.is_unbounded() || r.is_unbounded() { return .Some(Interval.unbounded(t)) }
+        let x = product(t, l.lower, r.upper, l.upper, r.upper)
+        let y = product(t, r.lower, l.upper, l.lower, r.lower)
+        return x.union(y)
+    }
+    if lz { mul_one_zero(t, l, r, zero) } else { mul_one_zero(t, r, l, zero) }
+}
+
+/// `x1 * x2` and `y1 * y2` as bounds.
+priv fn product(t: col.DataType, x1: col.Scalar, x2: col.Scalar, y1: col.Scalar, y2: col.Scalar) -> Interval {
+    Interval.new(bound(t, .Multiply, x1, x2, false), bound(t, .Multiply, y1, y2, true))
+}
+
+/// `l` contains zero and `r` does not.
+priv fn mul_one_zero(t: col.DataType, l: Interval, r: Interval, zero: col.Scalar) -> Option<Interval> {
+    if not_positive(r, zero) { return .Some(product(t, l.upper, r.lower, l.lower, r.lower)) }
+    .Some(product(t, l.lower, r.upper, l.upper, r.upper))
+}
+
+/// `x1 / x2` and `y1 / y2` as bounds.
+priv fn quotient(t: col.DataType, x1: col.Scalar, x2: col.Scalar, y1: col.Scalar, y2: col.Scalar) -> Interval {
+    Interval.new(bound(t, .Divide, x1, x2, false), bound(t, .Divide, y1, y2, true))
+}
+
+pub fn Interval.div(a: Interval, b: Interval) -> Option<Interval> {
+    let (l, r, t) = same_typed(a, .Divide, b)?
+    let zero = zero_of(t)
+    if zero.is_null() { return .None }
+    let around = if expr.is_float(t) { Interval.point(zero) } else { Interval.new(prev_value(zero), next_value(zero)) }
+    let signed = !expr.is_unsigned(t)
+    if signed && r.contains(around).is_true() { return .Some(Interval.unbounded(t)) }
+    if signed && l.contains(around).is_true() {
+        if not_positive(r, zero) { return .Some(quotient(t, l.upper, r.upper, l.lower, r.upper)) }
+        return .Some(quotient(t, l.lower, r.lower, l.upper, r.lower))
+    }
+    .Some(match (not_positive(l, zero), not_positive(r, zero)) {
+        (true, true) => quotient(t, l.upper, r.lower, l.lower, r.upper)
+        (true, false) => quotient(t, l.lower, r.lower, l.upper, r.upper)
+        (false, true) => quotient(t, l.upper, r.upper, l.lower, r.lower)
+        (false, false) => quotient(t, l.lower, r.upper, l.upper, r.lower)
+    })
+}
+
+/// The range of `-a`; `.None` for types that have no negative.
+pub fn Interval.negate(a: Interval) -> Option<Interval> {
+    .Some(Interval { lower: negative(a.upper)?, upper: negative(a.lower)? })
+}
+
+priv fn negative(s: col.Scalar) -> Option<col.Scalar> {
+    let v: col.Value = match s.value {
+        .Null => .Null
+        .Int(x) => if x == std.i64.MIN { return .None } else { .Int(-x) }
+        .Float(x) => .Float(-x)
+        .I128(x) => .I128(x.wrapping_neg())
+        .I256(x) => .I256(x.wrapping_neg())
+        _ => return .None
+    }
+    .Some(col.Scalar { data_type: s.data_type.clone(), value: v })
+}
+
+/// One bound of `l op r`: null when it is open or too large for the type, the type's limit when the other
+/// side overflows. Floats are rounded outwards.
+priv fn bound(t: col.DataType, op: expr.Operator, l: col.Scalar, r: col.Scalar, upper: bool) -> col.Scalar {
+    if op is .Divide {
+        let zero = zero_of(r.data_type)
+        if l.is_null() || (!r.is_null() && at_most(r, zero) && at_most(zero, r)) || (expr.is_unsigned(t) && r.is_null()) { return col.Scalar.null(t.clone()) }
+        if r.is_null() { return zero_of(t) }
+    } else if l.is_null() || r.is_null() { return col.Scalar.null(t.clone()) }
+    if expr.is_float(t) {
+        if float_value(l) is .Some(x) && float_value(r) is .Some(y) {
+            return col.Scalar { data_type: t.clone(), value: .Float(float_bound(op, x, y, upper, t is .Float64)) }
+        }
+    }
+    match try arith_scalar(op, l, r) {
+        .Ok(s) => s
+        .Err(_) => {
+            let positive = match op {
+                .Multiply | .Divide => less(l, zero_of(l.data_type)) == less(r, zero_of(r.data_type))
+                .Plus => !less(l, zero_of(l.data_type))
+                _ => !less(l, r)
+            }
+            if upper == positive { return col.Scalar.null(t.clone()) }
+            let (lo, hi) = whole_limits(t)
+            whole_like(number_of(t, 0), if upper { lo } else { hi })
+        }
+    }
+}
+
+priv fn arith_scalar(op: expr.Operator, l: col.Scalar, r: col.Scalar) -> col.Scalar fails { expr.SqlError } {
+    let lc = func.scalar_column(l)?
+    let rc = func.scalar_column(r)?
+    let c = func.arith(op, func.Side { c: lc, constant: true }, func.Side { c: rc, constant: true }, 1, true)?
+    c.scalar(0)
+}
+
+/// `x op y`, rounded up or down.
+priv fn float_bound(op: expr.Operator, x: f64, y: f64, upper: bool, wide: bool) -> f64 {
+    // What the rounded result lacks.
+    let (v, rest) = match op {
+        .Plus => two_sum(x, y)
+        .Minus => two_sum(x, -y)
+        .Multiply => (x * y, std.f64.fma(x, y, -(x * y)))
+        _ => {
+            let q = x / y
+            let left = std.f64.fma(-q, y, x)
+            (q, if y < 0.0 { -left } else { left })
+        }
+    }
+    if !std.f64.is_finite(v) { return v }
+    if wide {
+        return if upper && rest > 0.0 { float_step(v, true) } else if !upper && rest < 0.0 { float_step(v, false) } else { v }
+    }
+    let n = v.to_f32().to_f64()
+    if upper && (n < v || (n == v && rest > 0.0)) { return float_step32(n, true) }
+    if !upper && (n > v || (n == v && rest < 0.0)) { return float_step32(n, false) }
+    n
+}
+
+priv fn two_sum(x: f64, y: f64) -> (f64, f64) {
+    let s = x + y
+    let t = s - x
+    (s, (x - (s - t)) + (y - t))
+}
+
+/// The next float up or down.
+priv fn float_step(x: f64, up: bool) -> f64 {
+    if x == 0.0 { return if up { std.f64.from_bits(1) } else { -std.f64.from_bits(1) } }
+    let b = x.to_bits()
+    std.f64.from_bits(if (x > 0.0) == up { b + 1 } else { b - 1 })
+}
+
+priv fn float_step32(x: f64, up: bool) -> f64 {
+    let y = x.to_f32()
+    if x == 0.0 { return if up { std.f32.from_bits(1).to_f64() } else { -std.f32.from_bits(1).to_f64() } }
+    let b = y.to_bits()
+    std.f32.from_bits(if (x > 0.0) == up { b + 1 } else { b - 1 }).to_f64()
+}
+
+/// The next greater value of the type; null at the type's limit.
+pub fn next_value(s: col.Scalar) -> col.Scalar { step_value(s, true) }
+
+/// The next smaller value of the type; null at the type's limit.
+pub fn prev_value(s: col.Scalar) -> col.Scalar { step_value(s, false) }
+
+priv fn step_value(s: col.Scalar, up: bool) -> col.Scalar {
+    if float_value(s) is .Some(x) {
+        let wide = s.data_type is .Float64
+        let max = if wide { std.f64.MAX } else { std.f32.MAX.to_f64() }
+        if x == (if up { max } else { -max }) { return col.Scalar.null(s.data_type.clone()) }
+        return col.Scalar { data_type: s.data_type.clone(), value: .Float(if wide { float_step(x, up) } else { float_step32(x, up) }) }
+    }
+    match whole(s) {
+        .Some(n) => {
+            let one = col.I256.from_u64(1)
+            whole_like(s, if up { n.wrapping_add(one) } else { n.wrapping_sub(one) })
+        }
+        .None => s.clone()
+    }
+}
+
+/// What is left of the ranges when `a > b` (or `a >= b` if not `strict`) holds; `.None` if it cannot.
+pub fn narrow_greater(a: Interval, b: Interval, strict: bool) -> Option<(Interval, Interval)> {
+    if !a.upper.is_null() && at_most(a.upper, b.lower) {
+        if !strict && expr.scalar_eq(a.upper, b.lower) { return .Some((Interval.point(a.upper), Interval.point(a.upper))) }
+        return .None
+    }
+    let lower = if a.lower.is_null() || at_most(a.lower, b.lower) {
+        if strict { next_value(b.lower) } else { b.lower.clone() }
+    } else { a.lower.clone() }
+    let upper = if b.upper.is_null() || (!a.upper.is_null() && at_most(a.upper, b.upper)) {
+        if strict { prev_value(a.upper) } else { a.upper.clone() }
+    } else { b.upper.clone() }
+    .Some((Interval.new(lower, a.upper.clone()), Interval.new(b.lower.clone(), upper)))
+}
+
+priv fn swapped(p: Option<(Interval, Interval)>) -> Option<(Interval, Interval)> {
+    match p {
+        .Some(x) => .Some((x.1.clone(), x.0.clone()))
+        .None => .None
+    }
+}
+
+/// The ranges of the operands of a comparison, given the range of its result; `.None` if that is impossible.
+pub fn narrow_comparison(op: expr.Operator, result: Interval, a: Interval, b: Interval) -> Option<(Interval, Interval)> {
+    if result.is_true() {
+        return match op {
+            .Eq => match a.intersect(b) {
+                .Some(x) => .Some((x.clone(), x.clone()))
+                .None => .None
+            }
+            .Gt => narrow_greater(a, b, true)
+            .GtEq => narrow_greater(a, b, false)
+            .Lt => swapped(narrow_greater(b, a, true))
+            .LtEq => swapped(narrow_greater(b, a, false))
+            _ => .Some((a.clone(), b.clone()))
+        }
+    }
+    if result.is_false() {
+        return match op {
+            .Eq => if a.equal(b).is_true() { .None } else { .Some((a.clone(), b.clone())) }
+            .Gt => swapped(narrow_greater(b, a, false))
+            .GtEq => swapped(narrow_greater(b, a, true))
+            .Lt => narrow_greater(a, b, false)
+            .LtEq => narrow_greater(a, b, true)
+            _ => .Some((a.clone(), b.clone()))
+        }
+    }
+    .Some((a.clone(), b.clone()))
+}
+
+/// The ranges of the operands of `+ - * /`, given the range of the result; `.None` if that is impossible.
+pub fn narrow_arithmetic(op: expr.Operator, result: Interval, a: Interval, b: Interval) -> Option<(Interval, Interval)> {
+    let inverse: expr.Operator = match op {
+        .Plus => .Minus
+        .Minus => .Plus
+        .Multiply => .Divide
+        _ => .Multiply
+    }
+    let left = match Interval.apply(inverse, result, b) {
+        .Some(x) => x.intersect(a)?
+        .None => a.clone()
+    }
+    let right = if op is .Minus | .Divide { Interval.apply(op, left, result) } else { Interval.apply(inverse, result, left) }
+    match right {
+        .Some(x) => .Some((left.clone(), x.intersect(b)?))
+        .None => .Some((left, b.clone()))
+    }
+}
+
+/// How many of the pairs of values satisfy a comparison between two closed integer ranges.
+pub fn comparison_selectivity(op: expr.Operator, a: Interval, b: Interval) -> Option<f64> {
+    let p = match op {
+        .Lt => share_less(a, b)?
+        .LtEq => 1.0 - share_less(b, a)?
+        .Gt => share_less(b, a)?
+        .GtEq => 1.0 - share_less(a, b)?
+        _ => return .None
+    }
+    .Some(std.f64.clamp(p, 0.0, 1.0))
+}
+
+/// The share of pairs with `a < b`.
+priv fn share_less(a: Interval, b: Interval) -> Option<f64> {
+    if a.lower.data_type != b.lower.data_type || !expr.is_integer(a.lower.data_type) { return .None }
+    let (al, au) = (whole(a.lower)?, whole(a.upper)?)
+    let (bl, bu) = (whole(b.lower)?, whole(b.upper)?)
+    if au < bl { return .Some(1.0) }
+    if !(al < bu) { return .Some(0.0) }
+    let one = col.I256.from_u64(1)
+    let na = au.wrapping_sub(al).wrapping_add(one)
+    let nb = bu.wrapping_sub(bl).wrapping_add(one)
+    // Values of `b` inside `a`: each is greater than its distance from the bottom of `a`.
+    let lo = if bl < al.wrapping_add(one) { al.wrapping_add(one) } else { bl }
+    let hi = if au < bu { au } else { bu }
+    let pairs = col.I256.ZERO
+    if !(hi < lo) {
+        let n = hi.wrapping_sub(lo).wrapping_add(one)
+        let ends = lo.wrapping_sub(al).wrapping_add(hi.wrapping_sub(al))
+        pairs = half(n.overflowing_mul(ends).0)
+    }
+    let above = if bl < au.wrapping_add(one) { au.wrapping_add(one) } else { bl }
+    if !(bu < above) { pairs = pairs.wrapping_add(bu.wrapping_sub(above).wrapping_add(one).overflowing_mul(na).0) }
+    .Some(pairs.to_f64() / na.overflowing_mul(nb).0.to_f64())
+}
+
+priv fn half(x: col.I256) -> col.I256 { x.checked_div(col.I256.from_u64(2)) ?? x }

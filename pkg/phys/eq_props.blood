@@ -1,0 +1,405 @@
+/// Equalities, constants and orders that hold for a plan node's output, and the questions the planner asks of
+/// them: is the output sorted like this, and by which of these keys?
+///
+/// This follows DataFusion's `EquivalenceProperties`. `orders` has the orders as they were given; `normal`
+/// has them with canonical expressions and without constants, and is what questions are answered from.
+namespace phys
+
+/// The columns that determine others, as a join with a unique key does.
+@derive(Eq)
+pub struct ColumnDependency { pub source: Vec<u64>, pub target: Vec<u64> }
+
+pub struct EqProperties {
+    pub schema: col.Schema = col.Schema { fields: [] }
+    pub group: EqGroup = EqGroup {}
+    /// Orders that all hold at once.
+    pub orders: Vec<Vec<SortKey>> = []
+    pub normal: Vec<Vec<SortKey>> = []
+    /// Sets of expressions whose equal rows are next to each other.
+    pub groupings: Vec<Vec<PhysExpr>> = []
+    pub normal_groupings: Vec<Vec<PhysExpr>> = []
+    pub constraints: Vec<expr.Constraint> = []
+    pub dependencies: Vec<ColumnDependency> = []
+    /// Column positions and the ranges of their values, for integers with exact statistics.
+    pub ranges: Vec<(u64, Interval)> = []
+}
+
+pub fn EqProperties.new(schema: col.Schema) -> EqProperties { EqProperties { schema: schema.clone() } }
+
+/// Properties of a source that is sorted in all the given ways.
+pub fn EqProperties.sorted(schema: col.Schema, orders: [Vec<SortKey>]) -> EqProperties {
+    let p = EqProperties.new(schema)
+    p.orders = order_class(orders)
+    p.normal = p.without_constants(p.orders)
+    p
+}
+
+/// Take the ranges of integer columns from exact statistics.
+pub fn EqProperties.set_ranges(mut p: EqProperties, columns: [ColumnStatistics]) {
+    p.ranges = []
+    for i in 0..std.num.min(columns.len(), p.schema.fields.len()) {
+        let t: view col.DataType = p.schema.fields[i].data_type
+        if !expr.is_integer(t) { continue }
+        if columns[i].min_value is .Exact(lo) && columns[i].max_value is .Exact(hi) {
+            if lo.value.is_null() || hi.value.is_null() || lo.value.data_type != t { continue }
+            if Interval.checked(lo.value.clone(), hi.value.clone()) is .Some(r) { p.ranges.push((i, r.clone())) }
+        }
+    }
+}
+
+/// The range of a column's values, unbounded if not known.
+fn EqProperties.range_of(p: EqProperties, e: PhysExpr) -> Interval {
+    if e.kind is .Column { index, .. } {
+        for r in p.ranges { if r.0 == index && r.1.data_type() == e.data_type { return r.1.clone() } }
+    }
+    Interval.unbounded(e.data_type)
+}
+
+/// Whether the expression can be null in an input of this schema.
+pub fn PhysExpr.nullable_in(e: PhysExpr, schema: col.Schema) -> bool {
+    if e.kind is .Column { index, .. } { if index < schema.fields.len() { return schema.fields[index].nullable } }
+    e.nullable
+}
+
+/// All expressions that are constant, one by one.
+pub fn EqProperties.constants(p: EqProperties) -> Vec<(PhysExpr, ConstantKind)> {
+    let out: Vec<(PhysExpr, ConstantKind)> = []
+    for c in p.group.classes {
+        if c.constant is .Some(k) {
+            for e in c.exprs {
+                let own: ConstantKind = match e.as_literal() {
+                    .Some(v) => .Uniform(.Some(v.to_owned()))
+                    .None => k.clone()
+                }
+                out.push((e.clone(), own))
+            }
+        }
+    }
+    out
+}
+
+/// One order that has all that is known, normalized. Empty if the output is not sorted.
+pub fn EqProperties.output_order(p: EqProperties) -> Vec<SortKey> {
+    let all: Vec<SortKey> = []
+    for o in p.orders { for k in o { all.push(k.clone()) } }
+    p.normalize_keys(all)
+}
+
+/// Normalize keys, and drop constant and repeated ones.
+pub fn EqProperties.normalize_keys(p: EqProperties, keys: [SortKey]) -> Vec<SortKey> {
+    let keys = p.group.normalize_keys(keys)
+    distinct_keys(keys)
+}
+
+pub fn EqProperties.normalize_needs(p: EqProperties, needs: [SortNeed]) -> Vec<SortNeed> {
+    let out: Vec<SortNeed> = []
+    for n in needs {
+        let e = p.group.normalize(n.expr)
+        if p.group.is_uniform(e) { continue }
+        let seen = false
+        for o in out { if o.expr == e { seen = true } }
+        if !seen { out.push(SortNeed { expr: e, options: n.options }) }
+    }
+    out
+}
+
+pub fn EqProperties.clear_orders(mut p: EqProperties) {
+    p.orders = []
+    p.normal = []
+    p.clear_groupings()
+}
+
+pub fn EqProperties.clear_groupings(mut p: EqProperties) {
+    p.groupings = []
+    p.normal_groupings = []
+}
+
+/// Forget values that are constant only within a partition.
+pub fn EqProperties.clear_per_partition(mut p: EqProperties) {
+    if !p.group.clear_per_partition() { return }
+    let normal: Vec<Vec<SortKey>> = [p.group.normalize_keys(o) for o in p.orders]
+    p.normal = order_class(normal)
+    p.update_groupings()
+}
+
+pub fn EqProperties.add_order(mut p: EqProperties, move keys: Vec<SortKey>) {
+    let one: Vec<Vec<SortKey>> = [move keys]
+    p.add_orders(one)
+}
+
+pub fn EqProperties.add_orders(mut p: EqProperties, orders: [Vec<SortKey>]) {
+    let normal: Vec<Vec<SortKey>> = []
+    for o in orders {
+        let n = p.normalize_keys(o)
+        if n.len() > 0 { normal.push(n) }
+    }
+    if normal.len() == 0 { return }
+    let implied: Vec<Vec<SortKey>> = []
+    for o in normal {
+        for x in p.implied_by(o) { if !implied.contains(x) { implied.push(x.clone()) } }
+    }
+    add_to_order_class(mut p.orders, orders)
+    add_to_order_class(mut p.normal, normal)
+    p.add_orders(implied)
+}
+
+/// Rows that agree on these expressions are next to each other.
+pub fn EqProperties.add_grouping(mut p: EqProperties, exprs: [PhysExpr]) {
+    let raw: Vec<PhysExpr> = []
+    for e in exprs { if !raw.contains(e) { raw.push(e.clone()) } }
+    let normal = p.normalize_grouping(raw)
+    push_grouping(mut p.groupings, raw)
+    push_grouping(mut p.normal_groupings, normal)
+}
+
+fn push_grouping(mut groupings: Vec<Vec<PhysExpr>>, move g: Vec<PhysExpr>) {
+    if g.len() > 0 && !has_grouping(groupings, g) { groupings.push(g) }
+}
+
+/// Whether the same set is there.
+fn has_grouping(groupings: [Vec<PhysExpr>], g: [PhysExpr]) -> bool {
+    for x in groupings { if contains_all(x, g) && contains_all(g, x) { return true } }
+    false
+}
+
+/// Whether every expression of `part` is in `all`.
+pub fn contains_all(all: [PhysExpr], part: [PhysExpr]) -> bool {
+    for e in part { if !has_expr(all, e) { return false } }
+    true
+}
+
+pub fn has_expr(es: [PhysExpr], e: PhysExpr) -> bool {
+    for x in es { if x == e { return true } }
+    false
+}
+
+fn EqProperties.normalize_grouping(p: EqProperties, exprs: [PhysExpr]) -> Vec<PhysExpr> {
+    let out: Vec<PhysExpr> = []
+    for e in exprs {
+        let n = p.group.normalize(e)
+        if p.group.constant_of(n).is_none() && !out.contains(n) { out.push(n) }
+    }
+    out
+}
+
+fn EqProperties.update_groupings(mut p: EqProperties) {
+    let normal: Vec<Vec<PhysExpr>> = []
+    for g in p.groupings { push_grouping(mut normal, p.normalize_grouping(g)) }
+    p.normal_groupings = normal
+}
+
+/// Normalize the known orders again after the equalities changed, and look for orders that now follow.
+fn EqProperties.update_normal(mut p: EqProperties) {
+    let normal: Vec<Vec<SortKey>> = [p.group.normalize_keys(o) for o in p.normal]
+    p.normal = order_class(normal)
+    p.discover_orders()
+}
+
+fn EqProperties.discover_orders(mut p: EqProperties) {
+    let leading: Vec<PhysExpr> = []
+    for o in p.normal { if !leading.contains(o[0].expr) { leading.push(o[0].expr.clone()) } }
+    for e in leading {
+        let found: Vec<Vec<SortKey>> = []
+        for o in p.normal { if o[0].expr == e { for x in p.implied_by(o) { found.push(x.clone()) } } }
+        p.add_orders(found)
+    }
+}
+
+pub fn EqProperties.add_group(mut p: EqProperties, move other: EqGroup) {
+    if other.classes.len() == 0 { return }
+    p.group.extend(other)
+    p.update_normal()
+    p.update_groupings()
+}
+
+/// Say that `l = r` in every row, as a filter does.
+pub fn EqProperties.add_equal(mut p: EqProperties, move l: PhysExpr, move r: PhysExpr) {
+    p.group.add_equal(l, r)
+    p.update_normal()
+    p.update_groupings()
+}
+
+pub fn EqProperties.add_constants(mut p: EqProperties, move constants: Vec<(PhysExpr, ConstantKind)>) {
+    for c in move constants {
+        let (e, k) = move c
+        p.group.add_constant(e, k)
+    }
+    p.normal = p.without_constants(p.normal)
+    p.update_groupings()
+    p.discover_orders()
+}
+
+priv fn EqProperties.without_constants(p: EqProperties, orders: [Vec<SortKey>]) -> Vec<Vec<SortKey>> {
+    let left: Vec<Vec<SortKey>> = []
+    for o in orders { left.push([k.clone() for k in o if p.group.constant_of(k.expr).is_none()]) }
+    order_class(left)
+}
+
+/// Orders that follow from this one: sorting by `f(a, b), a, b` is sorting by `a, b` if `f` allows it.
+priv fn EqProperties.implied_by(p: EqProperties, order: [SortKey]) -> Vec<Vec<SortKey>> {
+    let keys: Vec<SortKey> = [k.clone() for k in order if p.group.constant_of(k.expr).is_none()]
+    let out: Vec<Vec<SortKey>> = []
+    for i in 0..keys.len() {
+        if p.implied_order(keys[i], keys[i + 1..keys.len()]) is .Some(rest) {
+            let o: Vec<SortKey> = []
+            for k in keys[0..i] { push_key(mut o, k.clone()) }
+            for k in rest { push_key(mut o, k.clone()) }
+            if o.len() > 0 { out.push(o) }
+        }
+    }
+    out
+}
+
+/// `rest`, if the leading key can be left out of the order `leading, rest..`.
+fn EqProperties.implied_order(p: EqProperties, leading: SortKey, rest: [SortKey]) -> Option<Vec<SortKey>> {
+    let members: Vec<PhysExpr> = match p.group.find(leading.expr) {
+        .Some(i) => p.group.classes[i].exprs.clone()
+        .None => [leading.expr.clone()]
+    }
+    for m in members {
+        if m.args.len() == 0 { continue }
+        let kids: Vec<ExprProps> = []
+        for i in 0..m.args.len() {
+            if i >= rest.len() || rest[i].expr != m.args[i] { return .None }
+            kids.push(ExprProps { sort: .Ordered(rest[i].options), range: p.range_of(m.args[i]), lex: true, strict: true })
+        }
+        let x = m.props_from(kids)
+        if x.lex && x.sort == SortProperty.Ordered(leading.options) { return .Some([k.clone() for k in rest]) }
+    }
+    .None
+}
+
+/// Whether the output is sorted by the keys.
+pub fn EqProperties.satisfies(p: EqProperties, keys: [SortKey]) -> bool {
+    let normal = p.normalize_keys(keys)
+    normal.len() == 0 || p.common_prefix(normal) == normal.len()
+}
+
+/// Whether the output is sorted as required.
+pub fn EqProperties.satisfies_needs(p: EqProperties, needs: [SortNeed]) -> bool {
+    let normal = p.normalize_needs(needs)
+    if normal.len() == 0 || p.unique_prefix(normal) { return true }
+    let walk = SortKeyWalk.new(p)
+    walk.sorted_prefix(normal) == normal.len()
+}
+
+/// How many leading keys, which are normalized, the output is sorted by.
+priv fn EqProperties.common_prefix(p: EqProperties, normal: [SortKey]) -> u64 {
+    let needs = exact_needs(normal)
+    if p.unique_prefix(needs) { return normal.len() }
+    let walk = SortKeyWalk.new(p)
+    walk.sorted_prefix(needs)
+}
+
+/// The leading keys that the output is sorted by, normalized, and whether that is all of them.
+pub fn EqProperties.sorted_by_prefix(p: EqProperties, keys: [SortKey]) -> (Vec<SortKey>, bool) {
+    let normal = p.normalize_keys(keys)
+    if normal.len() == 0 { return ([], true) }
+    let n = p.common_prefix(normal)
+    let all = n == normal.len()
+    normal.truncate(n)
+    (normal, all)
+}
+
+/// Whether rows that agree on the expressions are next to each other.
+pub fn EqProperties.satisfies_grouping(p: EqProperties, exprs: [PhysExpr]) -> bool {
+    let normal = p.normalize_grouping(exprs)
+    if normal.len() == 0 || has_grouping(p.normal_groupings, normal) { return true }
+    p.longest_order(normal).1.len() == normal.len()
+}
+
+/// Whether the output is sorted by columns that include a unique key, so that further keys do not matter.
+priv fn EqProperties.unique_prefix(p: EqProperties, needs: [SortNeed]) -> bool {
+    for c in p.constraints {
+        let (columns, primary): (Vec<u64>, bool) = match c {
+            .PrimaryKey(ix) => (ix.clone(), true)
+            .Unique(ix) => (ix.clone(), false)
+        }
+        if !primary && !p.never_null(columns) { continue }
+        if columns.len() > needs.len() { continue }
+        for o in p.orders {
+            if columns.len() > o.len() || needs.len() < o.len() || !order_has_columns(o, columns) { continue }
+            let ok = true
+            for i in 0..o.len() { if !key_meets(o[i], needs[i], p.schema) { ok = false } }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+priv fn EqProperties.never_null(p: EqProperties, columns: [u64]) -> bool {
+    for i in columns { if i >= p.schema.fields.len() || p.schema.fields[i].nullable { return false } }
+    columns.len() > 0
+}
+
+priv fn key_meets(have: SortKey, want: SortNeed, schema: col.Schema) -> bool {
+    if have.expr != want.expr { return false }
+    match want.options {
+        .Some(o) => options_fit(have.options, o, have.expr.nullable_in(schema))
+        .None => true
+    }
+}
+
+priv fn order_has_columns(o: [SortKey], columns: [u64]) -> bool {
+    for c in columns {
+        let found = false
+        for k in o { if k.expr.as_column() == .Some(c) { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+/// Whether an input that meets `given` also meets `reference`.
+pub fn EqProperties.needs_compatible(p: EqProperties, given: [SortNeed], reference: [SortNeed]) -> bool {
+    let g = p.normalize_needs(given)
+    let r = p.normalize_needs(reference)
+    if g.len() == 0 || r.len() == 0 { return true }
+    if r.len() > g.len() { return false }
+    for i in 0..r.len() {
+        if g[i].expr != r[i].expr || (r[i].options.is_some() && g[i].options != r[i].options) { return false }
+    }
+    true
+}
+
+/// The output is sorted by these keys now. Other orders go unless this one follows from them.
+/// Whether they went.
+pub fn EqProperties.reorder(mut p: EqProperties, keys: [SortKey]) -> bool {
+    p.clear_groupings()
+    let normal = p.normalize_keys(keys)
+    if normal.len() == 0 || p.common_prefix(normal) == normal.len() { return false }
+    p.clear_orders()
+    p.add_order([k.clone() for k in keys])
+    true
+}
+
+/// As many of the expressions as the output is sorted by, in the order that makes it so: the sort keys and
+/// their positions in `exprs`.
+pub fn EqProperties.longest_order(p: EqProperties, exprs: [PhysExpr]) -> (Vec<SortKey>, Vec<u64>) {
+    let walk = SortKeyWalk.new(p)
+    let keys: Vec<SortKey> = []
+    let at: Vec<u64> = []
+    let left: Vec<u64> = [i for i in 0..exprs.len()]
+    for _ in 0..exprs.len() {
+        let found: Vec<(SortOptions, u64)> = []
+        for i in left {
+            match walk.expr_props(exprs[i]).sort {
+                .Ordered(o) => found.push((o, i))
+                .Singleton => found.push((SortOptions {}, i))
+                .Unordered => {}
+            }
+        }
+        if found.len() == 0 { break }
+        for f in found { left.retain { x => x != f.1 } }
+        if left.len() > 0 { for f in found { walk.pin(p.group.normalize(exprs[f.1])) } }
+        for f in found {
+            keys.push(SortKey { expr: exprs[f.1].clone(), options: f.0 })
+            at.push(f.1)
+        }
+    }
+    (keys, at)
+}
+
+pub fn EqProperties.constant_of(p: EqProperties, e: PhysExpr) -> Option<ConstantKind> { p.group.constant_of(e) }
+
+/// The order and range of an expression over the output.
+pub fn EqProperties.expr_props(p: EqProperties, e: PhysExpr) -> ExprProps { SortKeyWalk.new(p).expr_props(e) }

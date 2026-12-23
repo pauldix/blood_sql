@@ -1,0 +1,168 @@
+/// Which scalar functions keep the order of their arguments, and which ranges they have.
+///
+/// The names are the canonical ones of package `func`. A function that is missing here is only slower to
+/// plan with, never wrong.
+namespace phys
+
+fn function_props(e: PhysExpr, name: str, kids: [ExprProps]) -> ExprProps {
+    let ranges: Vec<Interval> = [k.range.clone() for k in kids]
+    let range = function_range(e, name, ranges)
+    let out = ExprProps { sort: .Unordered, range }
+    let n = kids.len()
+    if name == "pi" { out.sort = .Singleton }
+    if n == 0 { return out }
+    let first: view ExprProps = kids[0]
+    let t: view col.DataType = first.range.data_type()
+    match name {
+        "to_timestamp_seconds" | "to_timestamp_millis" | "to_timestamp_micros" | "to_timestamp_nanos" => {
+            if n == 1 && expr.is_integer(t) {
+                out.sort = first.sort
+                out.lex = true
+                out.strict = first.strict
+            }
+        }
+        "to_unixtime" => {
+            if n == 1 && (expr.is_integer(t) || t is .Date32 | .Date64 | .Timestamp { .. }) {
+                out.sort = first.sort
+                out.lex = true
+                out.strict = first.strict && (expr.is_integer(t) || t is .Date32 | .Timestamp { unit: .Second, .. })
+            }
+        }
+        "from_unixtime" => {
+            out.sort = first.sort
+            out.lex = true
+            out.strict = first.strict
+        }
+        "date_bin" => {
+            if first.sort is .Singleton && (n < 3 || kids[2].sort is .Singleton) { out.sort = kids[1].sort }
+        }
+        "date_trunc" => { if n == 2 && first.sort is .Singleton && trunc_keeps_order(first.range, kids[1].range.data_type()) { out.sort = kids[1].sort } }
+        "round" | "trunc" => { if n == 1 || kids[1].sort is .Singleton { out.sort = first.sort } }
+        "abs" | "cosh" => {
+            let zero = Interval.zero(t)
+            if first.range.gt_eq(zero).is_true() {
+                out.sort = first.sort
+            } else if zero.gt_eq(first.range).is_true() {
+                out.sort = first.sort.negate()
+            }
+        }
+        "signum" | "floor" | "ceil" | "factorial" | "asinh" | "atan" | "cbrt" | "degrees" | "exp" | "radians" | "sinh" | "tanh" => {
+            out.sort = first.sort
+        }
+        "ln" | "log2" | "log10" | "sqrt" => { if first.range.gt_eq(Interval.zero(t)).is_true() { out.sort = first.sort } }
+        "acos" => { if within_one(first.range) { out.sort = first.sort.negate() } }
+        "asin" | "atanh" => { if within_one(first.range) { out.sort = first.sort } }
+        "acosh" => { if first.range.gt_eq(Interval.point(number_of(t, 1))).is_true() { out.sort = first.sort } }
+        "log" => out.sort = log_order(kids)
+        _ => {}
+    }
+    out
+}
+
+priv fn within_one(r: Interval) -> bool {
+    let t: view col.DataType = r.data_type()
+    Interval.new(number_of(t, -1), number_of(t, 1)).contains(r).is_true()
+}
+
+priv fn above_one(r: Interval) -> bool { r.gt(Interval.point(number_of(r.data_type(), 1))).is_true() }
+
+/// `log(base, x)` or `log(x)`.
+priv fn log_order(kids: [ExprProps]) -> SortProperty {
+    if kids.len() == 1 { return kids[0].sort }
+    let base = kids[0].sort
+    let x = kids[1].sort
+    if !above_one(kids[0].range) { return .Unordered }
+    match (x, base) {
+        (.Ordered(a), .Ordered(b)) => if a.descending != b.descending && a.nulls_first == b.nulls_first && above_one(kids[1].range) { x } else { .Unordered }
+        (.Unordered, _) => .Unordered
+        (_, .Singleton) => x
+        (.Singleton, .Ordered(_)) => if above_one(kids[1].range) { base.negate() } else { .Unordered }
+        _ => .Unordered
+    }
+}
+
+priv fn text_of_range(r: Interval) -> Option<str> {
+    let .Some(s) = r.single() else { return .None }
+    if s.value is .Str(x) { .Some(std.text.lower(x)) } else { .None }
+}
+
+/// Whether truncating values of type `t` to a unit keeps their order. A change of the clock can turn around
+/// two times that are truncated in local time.
+priv fn trunc_keeps_order(unit: Interval, t: col.DataType) -> bool {
+    match t {
+        .Time32 { .. } | .Time64 { .. } => true
+        .Timestamp { tz, .. } => match tz {
+            .None => true
+            .Some(name) => {
+                let .Some(u) = text_of_range(unit) else { return false }
+                if u == "second" || u == "minute" || u == "millisecond" || u == "microsecond" { return true }
+                match try cal.Zone.parse(name) {
+                    .Ok(z) => local_trunc_keeps_order(z, u)
+                    .Err(_) => false
+                }
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn local_trunc_keeps_order(z: cal.Zone, unit: str) -> bool {
+    if z.starts.len() == 0 { return true }
+    if unit == "hour" { return false }
+    for i in 0..z.starts.len() {
+        let before = cal.floor_div(z.starts[i] - 1 + z.offsets[i].to_i64(), 86400)
+        let after = cal.floor_div(z.starts[i] + z.offsets[i + 1].to_i64(), 86400)
+        if after < before && local_bin(unit, after) != local_bin(unit, before) { return false }
+    }
+    true
+}
+
+/// The number of the week, month, quarter or year that a day is in.
+priv fn local_bin(unit: str, day: i64) -> i64 {
+    if unit == "day" { return day }
+    if unit == "week" { return cal.floor_div(day + 3, 7) }
+    let c = cal.civil_from_days(day.to_i32())
+    let month = c.year.to_i64() * 12 + c.month.to_i64() - 1
+    match unit {
+        "month" => month
+        "quarter" => cal.floor_div(month, 3)
+        "year" => c.year.to_i64()
+        _ => day
+    }
+}
+
+/// The range of a call given those of its arguments.
+fn function_range(e: PhysExpr, name: str, kids: [Interval]) -> Interval {
+    let open = Interval.unbounded(e.data_type)
+    if kids.len() == 0 { return open }
+    let t = kids[0].lower.data_type.clone()
+    match name {
+        "sin" | "cos" | "tanh" => Interval.new(number_of(t, -1), number_of(t, 1))
+        "acosh" | "exp" | "sqrt" => Interval.new(number_of(t, 0), col.Scalar.null(t.clone()))
+        "cosh" => Interval.new(number_of(t, 1), col.Scalar.null(t.clone()))
+        "asin" | "atan" => float_range(t, -std.f64.HALF_PI, std.f64.HALF_PI)
+        "acos" => float_range(t, 0.0, std.f64.PI)
+        "date_part" => if kids.len() == 2 { year_range(kids[0], kids[1]) ?? open } else { open }
+        _ => open
+    }
+}
+
+/// The floats around the exact bounds.
+priv fn float_range(t: col.DataType, lo: f64, hi: f64) -> Interval {
+    Interval.new(
+        prev_value(col.Scalar { data_type: t.clone(), value: .Float(if t is .Float32 { lo.to_f32().to_f64() } else { lo }) }),
+        next_value(col.Scalar { data_type: t.clone(), value: .Float(if t is .Float32 { hi.to_f32().to_f64() } else { hi }) })
+    )
+}
+
+priv fn year_range(part: Interval, dates: Interval) -> Option<Interval> {
+    let unit = text_of_range(part)?
+    if unit != "year" && unit != "years" || !(dates.data_type() is .Date32) { return .None }
+    let lo = whole(dates.lower)?.to_i64()?
+    let hi = whole(dates.upper)?.to_i64()?
+    Interval.checked(year_scalar(lo), year_scalar(hi))
+}
+
+priv fn year_scalar(day: i64) -> col.Scalar {
+    col.Scalar { data_type: .Int32, value: .Int(cal.civil_from_days(day.to_i32()).year.to_i64()) }
+}

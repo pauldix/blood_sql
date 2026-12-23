@@ -1,0 +1,293 @@
+/// Classes of expressions that are equal in every row.
+///
+/// The first member of a class is its canonical one. Normalizing an expression replaces every part of it that
+/// is in a class by the canonical member, so two equal expressions become the same.
+namespace phys
+
+/// What is known of a value that is the same in all rows of a partition.
+pub enum ConstantKind {
+    /// One value everywhere, if known which.
+    Uniform(Option<col.Scalar>)
+    /// One value in each partition, but not the same one.
+    PerPartition
+}
+
+impl std.Eq for ConstantKind {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.PerPartition, .PerPartition) => true
+            (.Uniform(x), .Uniform(y)) => match (x, y) {
+                (.Some(p), .Some(q)) => expr.scalar_eq(p, q)
+                (.None, .None) => true
+                _ => false
+            }
+            _ => false
+        }
+    }
+}
+
+/// Expressions that are equal in every row. With a `constant`, they also have the same value in every row.
+@derive(Eq)
+pub struct EqClass { pub exprs: Vec<PhysExpr> = [], pub constant: Option<ConstantKind> = .None }
+
+/// No expression is in two classes.
+@derive(Eq)
+pub struct EqGroup { pub classes: Vec<EqClass> = [] }
+
+pub fn EqClass.of(move exprs: Vec<PhysExpr>) -> EqClass {
+    let c = EqClass {}
+    for e in move exprs { c.insert(e) }
+    c.promote()
+    c
+}
+
+pub fn EqClass.push(mut c: EqClass, move e: PhysExpr) {
+    c.insert(e)
+    c.promote()
+}
+
+fn EqClass.insert(mut c: EqClass, move e: PhysExpr) {
+    if e.as_literal() is .Some(v) { c.note_constant(.Uniform(.Some(v.to_owned()))) }
+    if !c.exprs.contains(e) { c.exprs.push(e) }
+}
+
+/// A known value takes the place of `PerPartition`.
+fn EqClass.note_constant(mut c: EqClass, move k: ConstantKind) {
+    let keep = match c.constant {
+        .Some(old) => !(old is .PerPartition)
+        .None => false
+    }
+    if !keep { c.constant = .Some(k) }
+}
+
+/// Put a member that is a part of the first one first, so that normalizing makes expressions smaller.
+fn EqClass.promote(mut c: EqClass) {
+    for _ in 0..c.exprs.len() {
+        let at = c.part_of_first()
+        let .Some(i) = at else { return }
+        let e = c.exprs.remove(i) catch { _ => return }
+        c.exprs.insert(0, e) catch { _ => return }
+    }
+}
+
+fn EqClass.part_of_first(c: EqClass) -> Option<u64> {
+    if c.exprs.len() < 2 || c.exprs[0].args.len() == 0 { return .None }
+    for i in 1..c.exprs.len() {
+        for a in c.exprs[0].args { if (a.any { x => x == c.exprs[i] }) { return .Some(i) } }
+    }
+    .None
+}
+
+fn EqClass.extend(mut c: EqClass, move other: EqClass) {
+    for e in move other.exprs { if !c.exprs.contains(e) { c.exprs.push(e) } }
+    if move other.constant is .Some(k) { c.note_constant(k) }
+    c.promote()
+}
+
+/// Whether the class says nothing.
+pub fn EqClass.is_trivial(c: EqClass) -> bool { c.exprs.len() == 0 || (c.exprs.len() == 1 && c.constant.is_none()) }
+
+/// The class for a side of a join that may be filled with nulls: only equalities between columns are left.
+fn EqClass.null_padded(c: EqClass) -> EqClass { EqClass { exprs: [e.clone() for e in c.exprs if e.kind is .Column { .. }] } }
+
+/// Make a group of classes, merging those that share a member.
+pub fn EqGroup.of(move classes: Vec<EqClass>) -> EqGroup {
+    let g = EqGroup { classes }
+    let i = g.classes.len()
+    while i > 0 {
+        i -= 1
+        if g.classes[i].is_trivial() { let _ = g.classes.swap_remove(i) ?? EqClass {} }
+    }
+    g.bridge()
+    g
+}
+
+/// Merge classes that share a member.
+fn EqGroup.bridge(mut g: EqGroup) {
+    let i: u64 = 0
+    while i < g.classes.len() {
+        match g.overlapping(i) {
+            .Some(j) => {
+                let c = g.classes.swap_remove(j) ?? EqClass {}
+                g.classes[i].extend(c)
+            }
+            .None => i += 1
+        }
+    }
+}
+
+fn EqGroup.overlapping(g: EqGroup, i: u64) -> Option<u64> {
+    let j = g.classes.len()
+    while j > i + 1 {
+        j -= 1
+        for e in g.classes[j].exprs { if g.classes[i].exprs.contains(e) { return .Some(j) } }
+    }
+    .None
+}
+
+/// Add the classes of another group.
+pub fn EqGroup.extend(mut g: EqGroup, move other: EqGroup) {
+    for c in move other.classes { g.classes.push(c) }
+    g.bridge()
+}
+
+/// The position of the class that has `e`.
+pub fn EqGroup.find(g: EqGroup, e: PhysExpr) -> Option<u64> {
+    for i in 0..g.classes.len() { if g.classes[i].exprs.contains(e) { return .Some(i) } }
+    .None
+}
+
+/// Say that `e` is constant.
+pub fn EqGroup.add_constant(mut g: EqGroup, move e: PhysExpr, move kind: ConstantKind) {
+    if e.is_volatile() { return }
+    if g.find(e) is .Some(i) {
+        g.classes[i].note_constant(kind)
+        return
+    }
+    // Constants with the same value are equal.
+    if kind is .Uniform(v) && v.is_some() {
+        for i in 0..g.classes.len() {
+            let same = match g.classes[i].constant {
+                .Some(k) => k == kind
+                .None => false
+            }
+            if same {
+                g.classes[i].push(e)
+                return
+            }
+        }
+    }
+    let c = EqClass.of([move e])
+    if c.constant.is_none() { c.constant = .Some(kind) }
+    g.classes.push(c)
+}
+
+/// Forget values that differ between partitions, as when partitions are merged. Whether anything changed.
+pub fn EqGroup.clear_per_partition(mut g: EqGroup) -> bool {
+    let changed = false
+    let i: u64 = 0
+    while i < g.classes.len() {
+        let per_partition = match g.classes[i].constant {
+            .Some(k) => k is .PerPartition
+            .None => false
+        }
+        if per_partition {
+            changed = true
+            if g.classes[i].exprs.len() == 1 {
+                let _ = g.classes.swap_remove(i) ?? EqClass {}
+                continue
+            }
+            g.classes[i].constant = .None
+        }
+        i += 1
+    }
+    changed
+}
+
+/// Say that `l = r` in every row.
+pub fn EqGroup.add_equal(mut g: EqGroup, move l: PhysExpr, move r: PhysExpr) {
+    if l.is_volatile() || r.is_volatile() { return }
+    match (g.find(l), g.find(r)) {
+        (.Some(a), .Some(b)) => {
+            if a == b { return }
+            let (first, second) = if a < b { (a, b) } else { (b, a) }
+            let c = g.classes.swap_remove(second) ?? EqClass {}
+            g.classes[first].extend(c)
+        }
+        (.Some(a), .None) => g.classes[a].push(r)
+        (.None, .Some(b)) => g.classes[b].push(l)
+        (.None, .None) => {
+            let both: Vec<PhysExpr> = [move l, move r]
+            g.classes.push(EqClass.of(both))
+        }
+    }
+}
+
+/// Replace every part that is in a class by the class's first member.
+pub fn EqGroup.normalize(g: EqGroup, e: PhysExpr) -> PhysExpr {
+    let out = e.clone()
+    if g.classes.len() > 0 { g.normalize_in(mut out) }
+    out
+}
+
+fn EqGroup.normalize_in(g: EqGroup, mut e: PhysExpr) {
+    for a in mut e.args { g.normalize_in(mut a) }
+    if g.find(e) is .Some(i) { if g.classes[i].exprs[0] != e { e = g.classes[i].exprs[0].clone() } }
+}
+
+/// Normalize sort keys and drop those that are constant.
+pub fn EqGroup.normalize_keys(g: EqGroup, keys: [SortKey]) -> Vec<SortKey> {
+    let out: Vec<SortKey> = []
+    for k in keys {
+        let e = g.normalize(k.expr)
+        if !g.is_uniform(e) { out.push(SortKey { expr: e, options: k.options }) }
+    }
+    out
+}
+
+fn EqGroup.is_uniform(g: EqGroup, e: PhysExpr) -> bool {
+    match g.constant_of(e) {
+        .Some(k) => k is .Uniform(_)
+        .None => false
+    }
+}
+
+/// Whether the expression is the same in all rows of a partition, and what is known of its value.
+pub fn EqGroup.constant_of(g: EqGroup, e: PhysExpr) -> Option<ConstantKind> {
+    if e.as_literal() is .Some(v) { return .Some(.Uniform(.Some(v.to_owned()))) }
+    if g.find(e) is .Some(i) { if g.classes[i].constant is .Some(k) { return .Some(k.clone()) } }
+    if e.is_volatile_node() { return .None }
+    if e.args.len() == 0 { return if e.is_singleton_leaf() { .Some(.Uniform(.None)) } else { .None } }
+    for a in e.args { if g.constant_of(a).is_none() { return .None } }
+    .Some(.PerPartition)
+}
+
+/// Whether an expression without operands has one value by its kind.
+fn PhysExpr.is_singleton_leaf(e: PhysExpr) -> bool {
+    match e.kind {
+        .Literal(_) | .ScalarSubquery { .. } => true
+        .ScalarFn { func: f, .. } => e.args.len() == 0 && f.name == "pi"
+        _ => false
+    }
+}
+
+/// Whether the group says that two expressions are equal, part by part.
+pub fn EqGroup.equal(g: EqGroup, l: PhysExpr, r: PhysExpr) -> bool {
+    if l == r { return true }
+    if g.find(l) is .Some(i) { if g.classes[i].exprs.contains(r) { return true } }
+    if l.args.len() == 0 || l.args.len() != r.args.len() || l.kind != r.kind || l.data_type != r.data_type { return false }
+    for i in 0..l.args.len() { if !g.equal(l.args[i], r.args[i]) { return false } }
+    true
+}
+
+/// Move every column by `offset` positions, as for the right side of a join.
+pub fn PhysExpr.shifted(e: PhysExpr, offset: u64) -> PhysExpr {
+    let out = e.clone()
+    out.rewrite_up { x =>
+        if x.kind is .Column { name, index } { x.kind = .Column { name: name.clone(), index: index + offset } }
+    }
+    out
+}
+
+/// The equalities of a join's output. `n_left` is the number of columns on the left.
+pub fn EqGroup.join(l: EqGroup, r: EqGroup, join_type: expr.JoinType, n_left: u64, on: [(PhysExpr, PhysExpr)]) -> EqGroup {
+    match join_type {
+        .Inner | .Left | .Right | .Full => {
+            let classes: Vec<EqClass> = []
+            let pad_left = join_type is .Right | .Full
+            let pad_right = join_type is .Left | .Full
+            for c in l.classes { classes.push(if pad_left { c.null_padded() } else { c.clone() }) }
+            for c in r.classes {
+                let moved = EqClass {}
+                for e in c.exprs { moved.push(e.shifted(n_left)) }
+                moved.constant = c.constant.clone()
+                classes.push(if pad_right { moved.null_padded() } else { moved })
+            }
+            let g = EqGroup.of(classes)
+            if join_type is .Inner { for p in on { g.add_equal(p.0.clone(), p.1.shifted(n_left)) } }
+            g
+        }
+        .LeftSemi | .LeftAnti | .LeftMark => l.clone()
+        .RightSemi | .RightAnti | .RightMark => r.clone()
+    }
+}

@@ -1,0 +1,216 @@
+/// How the order and range of an expression follow from those of its operands.
+namespace phys
+
+@derive(Copy, Eq)
+pub enum SortProperty {
+    Ordered(SortOptions)
+    /// The same value in every row, which fits any order.
+    Singleton
+    Unordered
+}
+
+/// What is known about the values of an expression, row after row.
+pub struct ExprProps {
+    pub sort: SortProperty
+    /// Of the expression's type, or unbounded `Null` if nothing is known.
+    pub range: Interval
+    /// Whether sorting by `[f(a, b), c]` is sorting by `[a, b, c]`.
+    pub lex: bool = false
+    /// Whether two operands compare as their results do, ties included.
+    pub strict: bool = false
+}
+
+pub fn ExprProps.unknown() -> ExprProps { ExprProps { sort: .Unordered, range: Interval.unbounded(.Null) } }
+
+priv fn ordered(descending: bool, nulls_first: bool) -> SortProperty { .Ordered(SortOptions { descending, nulls_first }) }
+
+/// The order of the operand after a function that turns it around, nulls staying where they are.
+pub fn SortProperty.negate(s: SortProperty) -> SortProperty {
+    match s {
+        .Ordered(o) => ordered(!o.descending, o.nulls_first)
+        _ => s
+    }
+}
+
+pub fn SortProperty.add(l: SortProperty, r: SortProperty) -> SortProperty {
+    match (l, r) {
+        (.Singleton, _) => r
+        (_, .Singleton) => l
+        (.Ordered(a), .Ordered(b)) => if a == b { l } else { .Unordered }
+        _ => .Unordered
+    }
+}
+
+pub fn SortProperty.sub(l: SortProperty, r: SortProperty) -> SortProperty { l.add(r.negate()) }
+
+/// The order of `l > r` or `l >= r`.
+pub fn SortProperty.greater(l: SortProperty, r: SortProperty) -> SortProperty {
+    match (l, r) {
+        (.Singleton, .Ordered(_)) => r.negate()
+        (_, .Singleton) => l
+        (.Ordered(a), .Ordered(b)) => if a.descending != b.descending && a.nulls_first == b.nulls_first { l } else { .Unordered }
+        _ => .Unordered
+    }
+}
+
+/// `AND` keeps an order that has null next to `false`, and `OR` one that has null next to `true`.
+priv fn kleene(l: SortProperty, r: SortProperty, is_and: bool) -> SortProperty {
+    let both: SortProperty = match (l, r) {
+        (.Singleton, _) => r
+        (_, .Singleton) => l
+        _ => if l == r { l } else { .Unordered }
+    }
+    match both {
+        .Ordered(o) => if (o.descending == o.nulls_first) == is_and { both } else { .Unordered }
+        _ => both
+    }
+}
+
+/// Whether the function gives different results for equal arguments.
+pub fn PhysExpr.is_volatile_node(e: PhysExpr) -> bool {
+    let .ScalarFn { func, .. } = e.kind else { return false }
+    func.name == "random" || func.name == "uuid" || func.name == "input_file_name" || func.name == "file_row_index"
+}
+
+/// Whether some call in the tree is volatile.
+pub fn PhysExpr.is_volatile(e: PhysExpr) -> bool { e.any { x => x.is_volatile_node() } }
+
+/// Whether a cast keeps every value and so also distinguishes them.
+pub fn is_wider(from: col.DataType, to: col.DataType) -> bool {
+    if from == to { return true }
+    match from {
+        .Int8 => to is .Int16 | .Int32 | .Int64 | .Float32 | .Float64
+        .Int16 => to is .Int32 | .Int64 | .Float32 | .Float64
+        .Int32 => to is .Int64 | .Date32 | .Float64
+        .Date32 => to is .Int32
+        .Int64 => to is .Date64
+        .Date64 => to is .Int64
+        .UInt8 => to is .UInt16 | .UInt32 | .UInt64 | .Int16 | .Int32 | .Int64 | .Float32 | .Float64
+        .UInt16 => to is .UInt32 | .UInt64 | .Int32 | .Int64 | .Float32 | .Float64
+        .UInt32 => to is .UInt64 | .Int64 | .Float64
+        .Utf8 => to is .LargeUtf8 | .Utf8View
+        .Binary => to is .LargeBinary | .BinaryView
+        _ => false
+    }
+}
+
+priv fn is_binary(t: col.DataType) -> bool { t is .Binary | .LargeBinary | .BinaryView | .FixedSizeBinary { .. } }
+
+/// Dates, times and durations are stored as a count.
+priv fn is_count(t: col.DataType) -> bool {
+    t is .Date32 | .Date64 | .Timestamp { .. } | .Time32 { .. } | .Time64 { .. } | .Duration { .. }
+}
+
+priv fn is_fixed_zone(tz: str) -> bool { tz == "UTC" || tz.starts_with("+") || tz.starts_with("-") }
+
+/// Whether a cast that fails instead of giving null keeps the order of values.
+pub fn is_order_preserving_cast(from: col.DataType, to: col.DataType) -> bool {
+    if from == to { return true }
+    let to_number = expr.is_numeric(to)
+    if (expr.is_numeric(from) || from is .Boolean || is_count(from)) && to_number { return true }
+    if expr.is_string(from) && expr.is_string(to) || is_binary(from) && is_binary(to) { return true }
+    if expr.is_numeric(from) && is_count(to) { return true }
+    match from {
+        .Date32 => to is .Date64 | .Timestamp { .. }
+        .Date64 => match to {
+            .Date32 => true
+            .Timestamp { tz, .. } => match tz { .Some(z) => is_fixed_zone(z), .None => true }
+            _ => false
+        }
+        .Timestamp { tz, .. } => match to {
+            .Date32 | .Date64 => match tz { .Some(z) => is_fixed_zone(z), .None => true }
+            .Timestamp { tz: target, .. } => tz.is_some() || (match target { .Some(z) => is_fixed_zone(z), .None => true })
+            _ => false
+        }
+        .Time32 { .. } | .Time64 { .. } => to is .Time32 { .. } | .Time64 { .. }
+        .Duration { .. } => to is .Duration { .. }
+        _ => false
+    }
+}
+
+/// The properties of `e` given those of its operands.
+pub fn PhysExpr.props_from(e: PhysExpr, kids: [ExprProps]) -> ExprProps {
+    match e.kind {
+        .Literal(l) => ExprProps { sort: .Singleton, range: Interval.point(l.value), lex: true, strict: true }
+        .ScalarSubquery { .. } => ExprProps { sort: .Singleton, range: Interval.unbounded(.Null) }
+        .Binary { op, fail_on_overflow } => binary_props(op, fail_on_overflow, kids[0], kids[1])
+        .Cast => cast_props(kids[0], e.data_type)
+        .Negative => {
+            let r: view Interval = kids[0].range
+            let sort = if !(kids[0].sort is .Singleton) && negation_may_wrap(r) { SortProperty.Unordered } else { kids[0].sort.negate() }
+            ExprProps { sort, range: negated(r) }
+        }
+        .ScalarFn { func: f, .. } => function_props(e, f.name, kids)
+        _ => ExprProps.unknown()
+    }
+}
+
+priv fn cast_props(kid: ExprProps, to: col.DataType) -> ExprProps {
+    let from: view col.DataType = kid.range.data_type()
+    let wider = is_wider(from, to)
+    if !wider && !is_order_preserving_cast(from, to) { return ExprProps { sort: .Unordered, range: Interval.unbounded(to) } }
+    ExprProps { sort: kid.sort, range: Interval.unbounded(to), lex: kid.lex, strict: kid.strict && wider }
+}
+
+priv fn negation_may_wrap(r: Interval) -> bool {
+    let t: view col.DataType = r.data_type()
+    t is .Null || (expr.is_signed(t) && (r.lower.is_null() || prev_value(r.lower).is_null()))
+}
+
+priv fn negated(r: Interval) -> Interval {
+    if r.data_type() is .Null { return r.clone() }
+    if expr.is_signed(r.data_type()) && negation_may_wrap(r) { return Interval.unbounded(r.data_type()) }
+    r.negate() ?? Interval.unbounded(r.data_type())
+}
+
+priv fn may_underflow(op: expr.Operator, l: Interval, r: Interval, result: Interval) -> bool {
+    if !(op is .Minus) || !expr.is_unsigned(result.data_type()) { return false }
+    l.lower.is_null() || r.upper.is_null() || !at_most(r.upper, l.lower)
+}
+
+priv fn binary_props(op: expr.Operator, checked: bool, l: ExprProps, r: ExprProps) -> ExprProps {
+    match op {
+        .Plus | .Minus => {
+            let found = binary_range(op, checked, l.range, r.range)
+            let .Some(range) = found else { return ExprProps.unknown() }
+            let sort = if op is .Plus { l.sort.add(r.sort) } else { l.sort.sub(r.sort) }
+            if sort is .Singleton { return ExprProps { sort, range } }
+            let lt: view col.DataType = l.range.data_type()
+            let rt: view col.DataType = r.range.data_type()
+            // Adding to a time of day starts again at midnight.
+            let wraps = is_time(lt) && rt is .Interval { .. } || (op is .Plus && lt is .Interval { .. } && is_time(rt))
+            let fits = !range.is_unbounded() && !may_underflow(op, l.range, r.range, range)
+            ExprProps { sort: if !wraps && (checked || fits) { sort } else { .Unordered }, range }
+        }
+        .Gt => ExprProps { sort: l.sort.greater(r.sort), range: l.range.gt(r.range) }
+        .GtEq => ExprProps { sort: l.sort.greater(r.sort), range: l.range.gt_eq(r.range) }
+        .Lt => ExprProps { sort: r.sort.greater(l.sort), range: r.range.gt(l.range) }
+        .LtEq => ExprProps { sort: r.sort.greater(l.sort), range: r.range.gt_eq(l.range) }
+        .And => ExprProps { sort: kleene(l.sort, r.sort, true), range: l.range.and(r.range) }
+        .Or => ExprProps { sort: kleene(l.sort, r.sort, false), range: l.range.or(r.range) }
+        _ => ExprProps.unknown()
+    }
+}
+
+priv fn is_time(t: col.DataType) -> bool { t is .Time32 { .. } | .Time64 { .. } }
+
+/// The range of `l op r`; open if integers may wrap around.
+priv fn binary_range(op: expr.Operator, checked: bool, l: Interval, r: Interval) -> Option<Interval> {
+    let x = Interval.apply(op, l, r)?
+    let wraps = !checked && expr.is_integer(x.data_type()) && op is .Plus | .Minus | .Multiply
+        && (x.is_unbounded() || may_underflow(op, l, r, x))
+    .Some(if wraps { Interval.unbounded(x.data_type()) } else { x })
+}
+
+/// The range of an expression given those of its operands; `.None` if this kind has no rule.
+pub fn PhysExpr.range_from(e: PhysExpr, kids: [Interval]) -> Option<Interval> {
+    match e.kind {
+        .Literal(l) => .Some(Interval.point(l.value))
+        .Binary { op, fail_on_overflow } => binary_range(op, fail_on_overflow, kids[0], kids[1])
+        .Cast => kids[0].cast(e.data_type)
+        .Negative => .Some(negated(kids[0]))
+        .Not => .Some(kids[0].not())
+        .ScalarFn { func: f, .. } => .Some(function_range(e, f.name, kids))
+        _ => .None
+    }
+}

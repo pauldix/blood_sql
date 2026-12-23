@@ -1,0 +1,218 @@
+/// Walking down a list of sort keys: after rows are sorted by the first keys, only rows that agree on them
+/// remain to be compared, so within those the first keys are constant, and the next key of an order leads.
+namespace phys
+
+struct SortKeyWalk {
+    p: view EqProperties
+    /// Expressions that are constant at this point of the walk.
+    pinned: Vec<PhysExpr>
+    /// Orders that follow from the known ones only at this point.
+    implied: Vec<Vec<SortKey>>
+    /// For each order, normal then implied, the first key that is not constant.
+    heads: Vec<u64>
+    used: Vec<bool>
+}
+
+fn SortKeyWalk.new(p: view EqProperties) -> SortKeyWalk from { p } {
+    let w = SortKeyWalk { p, pinned: [], implied: [], heads: Vec.filled(p.normal.len(), 0u64), used: Vec.filled(p.dependencies.len(), false) }
+    for i in 0..p.normal.len() { w.heads[i] = w.skip_fixed(p.normal[i], 0) }
+    w.pin_determined()
+    w
+}
+
+fn SortKeyWalk.order(w: view SortKeyWalk, i: u64) -> [SortKey] from { w } {
+    let n = w.p.normal.len()
+    if i < n { w.p.normal[i] } else { w.implied[i - n] }
+}
+
+/// The leading key of order `i`, if any is left.
+fn SortKeyWalk.head(w: view SortKeyWalk, i: u64) -> Option<view SortKey> from { w } {
+    let o = w.order(i)
+    if w.heads[i] < o.len() { .Some(o[w.heads[i]]) } else { .None }
+}
+
+fn SortKeyWalk.skip_fixed(w: SortKeyWalk, o: [SortKey], start: u64) -> u64 {
+    let i = start
+    while i < o.len() && w.is_fixed(o[i].expr) { i += 1 }
+    i
+}
+
+/// How many of the needs are met one after another.
+fn SortKeyWalk.sorted_prefix(mut w: SortKeyWalk, needs: [SortNeed]) -> u64 {
+    for i in 0..needs.len() {
+        let ok = match w.expr_props(needs[i].expr).sort {
+            .Singleton => true
+            .Unordered => false
+            .Ordered(have) => match needs[i].options {
+                .None => true
+                .Some(want) => {
+                    let nullable = needs[i].expr.nullable_in(w.p.schema)
+                    options_fit(have, want, nullable) || w.leads(needs[i].expr, want, nullable)
+                }
+            }
+        }
+        if !ok { return i }
+        if i + 1 < needs.len() { w.pin_key(needs[i].expr) }
+    }
+    needs.len()
+}
+
+priv fn SortKeyWalk.leads(w: SortKeyWalk, e: PhysExpr, want: SortOptions, nullable: bool) -> bool {
+    for i in 0..w.heads.len() {
+        if w.head(i) is .Some(h) { if options_fit(h.options, want, nullable) && h.expr == e { return true } }
+    }
+    false
+}
+
+/// Pin a key and, where it tells its operands apart, the operands.
+priv fn SortKeyWalk.pin_key(mut w: SortKeyWalk, key: PhysExpr) {
+    let stack: Vec<PhysExpr> = [key.clone()]
+    let visited: Vec<PhysExpr> = []
+    loop {
+        let .Some(e) = stack.try_pop() else { return }
+        if w.p.group.find(e) is .Some(i) {
+            for m in w.p.group.classes[i].exprs {
+                if m.args.len() > 0 && !visited.contains(m) {
+                    visited.push(m.clone())
+                    stack.push(m.clone())
+                }
+            }
+        }
+        if w.expr_props(e).strict {
+            for a in e.args { if w.expr_props(a).sort is .Ordered(_) { stack.push(a.clone()) } }
+        }
+        w.pin(e)
+    }
+}
+
+/// `e` is constant from here on.
+fn SortKeyWalk.pin(mut w: SortKeyWalk, move e: PhysExpr) {
+    w.insert_pinned(e)
+    w.pin_determined()
+    let first: u64 = 0
+    loop {
+        let n = w.heads.len()
+        let found: Vec<Vec<SortKey>> = []
+        for i in first..n {
+            let at = w.skip_fixed(w.order(i), w.heads[i])
+            if at < w.order(i).len() {
+                let rest: Vec<SortKey> = []
+                for k in at + 1..w.order(i).len() { if !w.is_fixed(w.order(i)[k].expr) { rest.push(w.order(i)[k].clone()) } }
+                if w.p.implied_order(w.order(i)[at], rest) is .Some(o) { if o.len() > 0 { found.push(distinct_keys(o)) } }
+            }
+            w.heads[i] = at
+        }
+        for o in move found {
+            if !w.has_order(o) {
+                w.implied.push(o)
+                w.heads.push(0)
+            }
+        }
+        if w.heads.len() == n { return }
+        first = n
+    }
+}
+
+priv fn SortKeyWalk.has_order(w: SortKeyWalk, o: [SortKey]) -> bool {
+    for i in 0..w.heads.len() {
+        let x = w.order(i)
+        if x.len() != o.len() { continue }
+        let same = true
+        for k in 0..o.len() { if x[k] != o[k] { same = false } }
+        if same { return true }
+    }
+    false
+}
+
+priv fn SortKeyWalk.insert_pinned(mut w: SortKeyWalk, move e: PhysExpr) {
+    match w.p.group.find(e) {
+        .Some(i) => {
+            let members = w.p.group.classes[i].exprs.clone()
+            for m in move members { if !w.pinned.contains(m) { w.pinned.push(m) } }
+        }
+        .None => { if !w.pinned.contains(e) { w.pinned.push(e) } }
+    }
+}
+
+/// Pin the columns that pinned ones determine.
+priv fn SortKeyWalk.pin_determined(mut w: SortKeyWalk) {
+    let again = w.p.dependencies.len() > 0
+    while again {
+        again = false
+        for i in 0..w.p.dependencies.len() {
+            if w.used[i] { continue }
+            let all = true
+            for c in w.p.dependencies[i].source { if !w.is_fixed(w.column(c)) { all = false } }
+            if !all { continue }
+            w.used[i] = true
+            for c in w.p.dependencies[i].target {
+                let e = w.column(c)
+                if !w.is_fixed(e) {
+                    w.insert_pinned(e)
+                    again = true
+                }
+            }
+        }
+    }
+}
+
+priv fn SortKeyWalk.column(w: SortKeyWalk, i: u64) -> PhysExpr { w.p.group.normalize(PhysExpr.col(w.p.schema, i)) }
+
+/// The order and range of an expression at this point of the walk.
+fn SortKeyWalk.expr_props(w: SortKeyWalk, e: PhysExpr) -> ExprProps {
+    let out = w.tree_props(e)
+    if !(out.sort is .Unordered) { return out }
+    if w.p.group.find(e) is .Some(i) {
+        for m in w.p.group.classes[i].exprs {
+            let x = w.tree_props(m)
+            if !(x.sort is .Unordered) {
+                out.sort = x.sort
+                return out
+            }
+        }
+    }
+    out
+}
+
+priv fn SortKeyWalk.tree_props(w: SortKeyWalk, e: PhysExpr) -> ExprProps {
+    let out = if e.args.len() > 0 {
+        let kids: Vec<ExprProps> = [w.tree_props(a) for a in e.args]
+        e.props_from(kids)
+    } else if e.kind is .Column { .. } {
+        ExprProps { sort: .Unordered, range: w.p.range_of(e), strict: true }
+    } else if e.kind is .Literal(_) { e.props_from([]) } else { ExprProps.unknown() }
+    let n = w.p.group.normalize(e)
+    if w.is_fixed(n) || w.leads_both_ways(n) {
+        out.sort = .Singleton
+    } else {
+        for i in 0..w.heads.len() {
+            if w.head(i) is .Some(h) {
+                if h.expr == n {
+                    out.sort = .Ordered(h.options)
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An expression that is sorted both ways at once is constant.
+priv fn SortKeyWalk.leads_both_ways(w: SortKeyWalk, e: PhysExpr) -> bool {
+    let seen: [bool; 4] = [false, false, false, false]
+    for i in 0..w.heads.len() {
+        if w.head(i) is .Some(h) {
+            if h.expr == e { seen[(if h.options.descending { 2u64 } else { 0 }) + (if h.options.nulls_first { 1u64 } else { 0 })] = true }
+        }
+    }
+    seen[1] && seen[2] || seen[0] && seen[3]
+}
+
+fn SortKeyWalk.is_fixed(w: SortKeyWalk, e: PhysExpr) -> bool {
+    if e.kind is .Literal(_) || w.pinned.contains(e) { return true }
+    if w.p.group.find(e) is .Some(i) { if w.p.group.classes[i].constant.is_some() { return true } }
+    if e.kind is .Column { .. } || e.is_volatile_node() { return false }
+    if e.args.len() == 0 { return e.is_singleton_leaf() }
+    for a in e.args { if !w.is_fixed(a) { return false } }
+    true
+}
