@@ -314,6 +314,8 @@ def main():
                 with open(path) as h:
                     j = json.load(h)
                 tables = {k: ([tuple(c) for c in cols], [[decode(c[1], v) for c, v in zip(cols, r)] for r in rows]) for k, (cols, rows) in j["tables"].items()}
+                if "threads" in j and not opts.mutate:
+                    f.ours.threads = j["threads"]
                 c = Case(f, tables, j.get("layout") or gen.LAYOUT)
                 d = c.differences([j["sql"]])[0]
                 c.close()
@@ -345,7 +347,7 @@ def main():
                 with open(path + ".sql", "w") as h:
                     h.write(as_sql(small, sql) + "\n")
                 with open(path + ".json", "w") as h:
-                    json.dump({"sql": sql, "layout": layout, "tables": {k: (c, [[encode(v) for v in r] for r in rows]) for k, (c, rows) in small.items()}}, h)
+                    json.dump({"sql": sql, "threads": opts.threads, "layout": layout, "tables": {k: (c, [[encode(v) for v in r] for r in rows]) for k, (c, rows) in small.items()}}, h)
                 print("== %s, seed %d, %s.sql\n%s\n    %s: %s\n    files: %s" % (
                     d[0], seed, path, as_sql(small, sql)[:3000], d[0], d[1][:1000], layout), flush=True)
             seed += 1

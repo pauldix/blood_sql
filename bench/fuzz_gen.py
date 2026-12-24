@@ -424,7 +424,9 @@ class Gen:
             forms += [(k, ["bool_and(", x, ")"]), (k, ["bool_or(", x, ")"])]
         if num:
             forms += [("dec" if k == "dec" else k, ["sum(", x, ")"])] * 3 + [("other", ["avg(", x, ")"])] * 2
-            forms += [("other", ["stddev(", x, ")"]), (k, ["median(", x, ")"]), (k, ["sum(DISTINCT ", x, ")"])]
+            forms += [("other", ["stddev(", x, ")"]), (k, ["sum(DISTINCT ", x, ")"])]
+            if k != "dec":  # DataFusion 57 cuts what is between two decimals, as we do; 56 does it in another order.
+                forms.append((k, ["median(", x, ")"]))
         kind, parts = r.choice(forms)
         if r.random() < 0.15:
             parts = parts + [" FILTER (WHERE ", self.pred(scope, 1), ")"]
