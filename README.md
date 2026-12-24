@@ -112,7 +112,8 @@ Then run `blood pkg lock`.
 ## Tests
 
 ```sh
-blood test pkg/col examples/quickstart/quickstart_tests.blood
+blood test pkg/sqlparse/parse_tests.blood         # name files: a package also runs the tests of all that use it
+blood test examples/quickstart/quickstart_tests.blood
 scripts/fetch_reference.sh                        # DataFusion's test files, into ~/blood_sql_ref
 scripts/slt.sh aggregate                          # the files whose names contain this; without a name, all
 bench/setup.sh && bench/damage.py                 # damaged files and hostile SQL, see docs/benchmarks.md
