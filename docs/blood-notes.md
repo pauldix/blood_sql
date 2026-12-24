@@ -130,6 +130,10 @@ each further type. Without the one type that contains itself it takes 0.6.
 - Test such a value once: a `match` costs less than two tests, however many arms it has: 15 seconds for `Statement`.
   In a `match`, unlike with
   `is`, patterns joined by `|` can bind a name.
+- Handle the error of a function that returns such a value with `catch`, not with `match try`, and ask the first word of
+  a statement what it is, not the finished `Statement`. That, and fewer uses of one `Vec<Statement>`, brought a cold
+  check of the whole parser from 156 to 104 seconds, with changes in two functions.
+  Fewer calls of functions that return a `Statement` (four less in one `match`) saved nothing.
 - Do not return views of such values in a struct. Two functions that did, and called each other, took 30 seconds.
   Return a position in the list, or do the work where the view is. A plain `Option<view T>` is fine.
 
@@ -144,5 +148,8 @@ The types of `pkg/phys` are cheap, measured with probe functions that push a val
 0.1 CPU seconds per function for `PhysExpr`, `PhysNode` and `PhysicalPlan`. The whole package takes about 10.5.
 Their cycles are short: a plan holds plans, an expression holds expressions, and no expression holds a plan.
 Keep it so: no `PhysicalPlan` inside an expression, `Aggregate`, `Statistics` or `Properties`. Use an id or an input.
+
+`blood test PACKAGE` runs the tests of all packages that reach it (`scope=reaching`), which for `pkg/sqlparse` did not end
+within 25 minutes. Name the files to run only its own: `blood test pkg/sqlparse/parse_tests.blood`.
 
 `blood check` on an unchanged package costs the same again (`0 hit` in the profile), so check once per batch of edits.
