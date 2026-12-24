@@ -1,0 +1,275 @@
+/// Estimates of the rows, sizes and column values that each plan node gives.
+namespace phys
+
+/// What is known about the output of all partitions together.
+pub fn PhysicalPlan.statistics(p: PhysicalPlan) -> Statistics {
+    let of: Vec<Statistics> = [x.statistics() for x in p.inputs]
+    let columns = p.schema.fields.len()
+    let partitions = p.partitions()
+    match p.node {
+        .Scan(s) => s.statistics(p.schema)
+        .Empty => Statistics { num_rows: .Exact(0), total_byte_size: .Exact(0), columns: [ColumnStatistics.empty() for _ in 0..columns] }
+        .PlaceholderRow { partitions: n } => Statistics {
+            num_rows: .Exact(n), total_byte_size: .Exact(0)
+            columns: [ColumnStatistics { null_count: .Exact(n) } for _ in 0..columns]
+        }
+        .Projection { exprs } => project_statistics(of[0], exprs, p.schema)
+        .Filter { predicate, projection, fetch, selectivity } => {
+            let kept = filter_statistics(p.inputs[0].schema, of[0], predicate, selectivity)
+            filter_limited(kept, predicate, fetch, partitions).project(projection)
+        }
+        .Aggregate(a) => a.statistics(of[0], p.schema, partitions)
+        .Sort(s) => of[0].limited_each(s.fetch, partitions)
+        .LocalLimit { fetch } => of[0].limited_each(.Some(fetch), partitions)
+        .GlobalLimit { skip, fetch } => of[0].limited(fetch, skip, 1)
+        .SortPreservingMerge { fetch, .. } => of[0].limited(fetch, 0, 1)
+        .CoalescePartitions { fetch } => of[0].limited(fetch, 0, 1)
+        .PartialSort { .. } | .Repartition { .. } | .ScalarSubquery | .Buffer { .. } | .Cooperative => of[0].clone()
+        .MaterializedCte { .. } => of[1].clone()
+        .MaterializedCteScan { statistics, .. } => match statistics { .Some(s) => s.clone(), .None => Statistics.unknown(columns) }
+        .Union | .Interleave => merge_statistics(of, p.schema, true)
+        .WindowAgg { .. } | .BoundedWindowAgg { .. } => {
+            let s = of[0].clone()
+            while s.columns.len() < columns { s.columns.push(ColumnStatistics {}) }
+            s.total_byte_size = .Absent
+            s
+        }
+        .HashJoin(j) => join_statistics(of[0], of[1], j.on, j.null_equals_null, j.join_type, j.filter).project(j.projection).limited_each(j.fetch, partitions)
+        .SortMergeJoin(j) => join_statistics(of[0], of[1], j.on, j.null_equals_null, j.join_type, j.filter).project(j.projection)
+        .NestedLoopJoin { join_type, filter, projection } => join_statistics(of[0], of[1], [], false, join_type, filter).project(projection)
+        .CrossJoin => cross_statistics(of[0], of[1])
+        .AsOfJoin { projection, .. } => {
+            let s = Statistics { num_rows: of[0].num_rows.clone(), columns: of[0].columns.clone() }
+            for _ in of[1].columns { s.columns.push(ColumnStatistics {}) }
+            s.project(projection)
+        }
+        _ => Statistics.unknown(columns)
+    }
+}
+
+/// After a limit in each of the partitions.
+pub fn Statistics.limited_each(s: Statistics, fetch: Option<u64>, partitions: u64) -> Statistics {
+    let .Some(n) = fetch else { return s.clone() }
+    if partitions <= 1 { return s.limited(fetch, 0, 1) }
+    if s.num_rows is .Exact(rows) && rows <= n { return s.clone() }
+    s.limited(.Some(n.saturating_mul(partitions)), 0, 1).inexact()
+}
+
+fn ScanSource.statistics(s: ScanSource, schema: col.Schema) -> Statistics {
+    match s {
+        .Memory(m) => m.statistics.clone()
+        .Files(f) => {
+            let all = if f.predicate.is_some() && !(f.statistics.num_rows is .Exact(n) && n == 0) { f.statistics.inexact() } else { f.statistics.clone() }
+            project_statistics(all, f.projection, schema)
+        }
+        .Values { rows } => {
+            let out = Statistics { num_rows: .Exact(rows.len()), total_byte_size: .Exact(values_bytes(rows.len(), schema)), columns: [] }
+            for i in 0..schema.fields.len() {
+                let nulls: u64 = 0
+                for r in rows { if r[i].as_literal() is .Some(v) { if v.is_null() { nulls += 1 } } }
+                out.columns.push(ColumnStatistics { null_count: .Exact(nulls) })
+            }
+            out
+        }
+        _ => Statistics.unknown(schema.fields.len())
+    }
+}
+
+/// `n` in type `t`, times `v`.
+fn times(v: Precision<ScalarBox>, n: Precision<u64>) -> Precision<ScalarBox> {
+    let sum = as_sum(v)
+    let (.Some(x), .Some(k)) = (sum.get(), n.get()) else { return .Absent }
+    let count = col.Scalar { data_type: .UInt64, value: .UInt(k) }
+    let Ok(c) = try func.cast_scalar(count, x.value.data_type, true) else { return .Absent }
+    match scalar_arith(.Multiply, x.value, c) {
+        .Some(p) => known(ScalarBox { value: p.clone() }, sum.is_exact() && n.is_exact())
+        .None => .Absent
+    }
+}
+
+// ---- projections
+
+/// After computing `exprs` for each row.
+pub fn project_statistics(input: Statistics, exprs: [NamedExpr], schema: col.Schema) -> Statistics {
+    let out = Statistics { num_rows: input.num_rows.clone(), total_byte_size: input.total_byte_size.clone(), columns: [] }
+    for i in 0..exprs.len() {
+        let e: view PhysExpr = exprs[i].expr
+        let rows: view Precision<u64> = input.num_rows
+        let c = match e.as_literal() {
+            .Some(v) => {
+                let value: Precision<ScalarBox> = .Exact(ScalarBox { value: v.to_owned() })
+                if v.is_null() {
+                    ColumnStatistics {
+                        min_value: value.clone(), max_value: value.clone(), sum_value: value, distinct_count: .Exact(0), byte_size: .Exact(0)
+                        null_count: match rows { .Exact(n) => .Exact(n), _ => .Absent }
+                    }
+                } else {
+                    let distinct: Precision<u64> = match rows {
+                        .Exact(n) => .Exact(if n == 0 { 0 } else { 1 })
+                        .Inexact(n) => .Inexact(if n == 0 { 0 } else { 1 })
+                        .Absent => .Inexact(1)
+                    }
+                    ColumnStatistics {
+                        min_value: value.clone(), max_value: value.clone(), sum_value: times(value, rows), distinct_count: distinct
+                        null_count: .Exact(0)
+                        byte_size: match value_width(v.data_type) { .Some(w) => rows.multiply(.Exact(w)), .None => .Absent }
+                    }
+                }
+            }
+            .None => expr_statistics(e, input.columns)
+        }
+        out.columns.push(c)
+    }
+    out.size_from_rows(schema)
+    out
+}
+
+/// What is known about the values of an expression.
+pub fn expr_statistics(e: PhysExpr, columns: [ColumnStatistics]) -> ColumnStatistics {
+    if e.as_column() is .Some(i) { return if i < columns.len() { columns[i].clone() } else { ColumnStatistics {} } }
+    if e.as_literal() is .Some(v) {
+        if v.is_null() { return ColumnStatistics {} }
+        let value: Precision<ScalarBox> = .Exact(ScalarBox { value: v.to_owned() })
+        return ColumnStatistics { min_value: value.clone(), max_value: value }
+    }
+    if e.kind is .Cast {
+        let c = expr_statistics(e.args[0], columns)
+        let from: view col.DataType = e.args[0].data_type
+        if from == e.data_type { return c }
+        let low = cast_bound(c.min_value, e.data_type)
+        let high = cast_bound(c.max_value, e.data_type)
+        let all_whole = is_whole(c.min_value) && is_whole(c.max_value) && is_whole(low) && is_whole(high)
+        if !is_wider(from, e.data_type) && !all_whole { return ColumnStatistics {} }
+        return ColumnStatistics { min_value: low, max_value: high, null_count: c.null_count, distinct_count: c.distinct_count }
+    }
+    let kids: Vec<Interval> = []
+    for a in e.args {
+        let c = expr_statistics(a, columns)
+        let (.Some(lo), .Some(hi)) = (c.min_value.get(), c.max_value.get()) else { return ColumnStatistics {} }
+        if lo.value.is_null() || hi.value.is_null() || expr.is_float(lo.value.data_type) { return ColumnStatistics {} }
+        let Some(r) = Interval.checked(lo.value, hi.value) else { return ColumnStatistics {} }
+        kids.push(r)
+    }
+    let all_ranges = !kids.any({ k => !has_ranges(k.data_type()) })
+    let usable = match e.kind {
+        .Binary { op, .. } => op is .Plus | .Minus | .And | .Gt | .GtEq | .Lt | .LtEq | .Eq | .Multiply | .Divide && all_ranges
+        .Negative => all_ranges
+        .ScalarFn { .. } => true
+        _ => false
+    }
+    if !usable { return ColumnStatistics {} }
+    let Some(r) = e.range_from(kids) else { return ColumnStatistics {} }
+    if r.is_unbounded() || expr.is_float(r.data_type()) || r.data_type() != e.data_type { return ColumnStatistics {} }
+    ColumnStatistics { min_value: .Inexact(ScalarBox { value: r.lower.clone() }), max_value: .Inexact(ScalarBox { value: r.upper.clone() }) }
+}
+
+priv fn cast_bound(p: Precision<ScalarBox>, t: col.DataType) -> Precision<ScalarBox> {
+    let .Some(v) = p.get() else { return .Absent }
+    match try func.cast_scalar(v.value, t, false) {
+        .Ok(x) => known(ScalarBox { value: x.clone() }, p.is_exact())
+        .Err(_) => .Absent
+    }
+}
+
+priv fn is_whole(p: Precision<ScalarBox>) -> bool { p is .Exact(v) && expr.is_integer(v.value.data_type) && !v.value.is_null() }
+
+// ---- aggregates
+
+priv fn whole_range(c: ColumnStatistics) -> Option<u64> {
+    let lo = c.min_value.get()?.value
+    let hi = c.max_value.get()?.value
+    if lo.is_null() || hi.is_null() || !expr.is_integer(lo.data_type) { return .None }
+    Interval.checked(lo, hi)?.cardinality()
+}
+
+/// How many groups a final aggregation gives, and whether that is only an upper bound.
+priv fn group_count(e: PhysExpr, c: ColumnStatistics) -> Option<(u64, bool)> {
+    let range = whole_range(c)
+    if c.distinct_count.get() is .Some(n) {
+        let least = match range { .Some(r) => std.num.min(n, r), .None => n }
+        let has_nulls = c.null_count.get() is .Some(k) && k > 0
+        return .Some((std.num.max(least.saturating_add(if has_nulls { 1 } else { 0 }), 1), false))
+    }
+    let no_nulls = (c.null_count is .Exact(k) && k == 0) || !e.nullable
+    .Some((range?.saturating_add(if no_nulls { 0 } else { 1 }), true))
+}
+
+priv fn Aggregate.statistics(a: Aggregate, input: Statistics, schema: col.Schema, partitions: u64) -> Statistics {
+    let g: view GroupBy = a.group
+    let plain = !g.has_grouping_set
+    let is_final = !(a.mode is .Partial | .PartialReduce)
+    let bounded = plain && is_final
+    let groups: Option<(u64, bool)> = if bounded { .Some((1u64, false)) } else { .None }
+    let out = Statistics.unknown(schema.fields.len())
+    for i in 0..g.exprs.len() {
+        let e: view PhysExpr = g.exprs[i].expr
+        let key = expr_statistics(e, input.columns)
+        groups = match groups {
+            .Some(so_far) => match group_count(e, key) {
+                .Some(k) => .Some((so_far.0.saturating_mul(k.0), so_far.1 || k.1))
+                .None => .None
+            }
+            .None => .None
+        }
+        if plain {
+            out.columns[i].null_count = if key.null_count is .Exact(n) && n == 0 { .Exact(0) } else if bounded && g.exprs.len() == 1 { key.null_count.inexact().min(.Inexact(1)) } else { .Absent }
+        }
+        out.columns[i].max_value = key.max_value.clone()
+        out.columns[i].min_value = key.min_value.clone()
+        out.columns[i].distinct_count = key.distinct_count.clone()
+    }
+    let copies: u64 = if is_final { 1 } else { partitions }
+    if g.exprs.len() == 0 {
+        let rows = (if g.has_grouping_set { g.sets.len() } else { 1 }) * copies
+        out.num_rows = .Exact(rows)
+        out.total_byte_size = bytes_for(input, rows)
+        return out
+    }
+    let count: Option<u64> = if bounded {
+        match groups { .Some(x) => if input.num_rows is .Absent && x.1 { .None } else { .Some(x.0) }, .None => .None }
+    } else { group_combinations(g, input) }
+    let most = std.num.min(count ?? std.u64.MAX, a.limit ?? std.u64.MAX)
+    out.num_rows = match input.num_rows.get() {
+        .Some(n) => if n > 1 { .Inexact(std.num.min(n, most)) } else if n == 0 {
+            let empty_sets: u64 = 0
+            for s in g.sets { if !s.any({ x => !x }) { empty_sets += 1 } }
+            known(empty_sets * copies, input.num_rows.is_exact())
+        } else { known(std.num.min(g.sets.len(), a.limit ?? std.u64.MAX), input.num_rows.is_exact()) }
+        .None => if most == std.u64.MAX { .Absent } else { .Inexact(most) }
+    }
+    if input.num_rows.get() is .Some(n) { if n == 0 { if out.num_rows.get() is .Some(rows) { if rows > 0 {
+        let exact = out.num_rows.is_exact()
+        for i in 0..g.exprs.len() {
+            let nothing = ScalarBox { value: col.Scalar.null(schema.fields[i].data_type.clone()) }
+            out.columns[i] = ColumnStatistics {
+                min_value: known(nothing.clone(), exact), max_value: known(nothing, exact)
+                distinct_count: known(0, exact), null_count: out.num_rows.clone()
+            }
+        }
+    } } } }
+    out.total_byte_size = match out.num_rows.get() { .Some(n) => bytes_for(input, n), .None => .Absent }
+    out
+}
+
+priv fn bytes_for(input: Statistics, rows: u64) -> Precision<u64> {
+    let (.Some(n), .Some(bytes)) = (input.num_rows.get(), input.total_byte_size.get()) else { return .Absent }
+    if n == 0 { return .Absent }
+    .Inexact(whole_count((bytes.to_f64() / n.to_f64() * rows.to_f64()).ceil()))
+}
+
+/// The sum over the grouping sets of the products of the distinct values.
+priv fn group_combinations(g: GroupBy, input: Statistics) -> Option<u64> {
+    let total: u64 = 0
+    for set in g.sets {
+        let product: u64 = 1
+        for j in 0..g.exprs.len() {
+            if set[j] { continue }
+            let c: view ColumnStatistics = input.columns[g.exprs[j].expr.as_column()?]
+            let n = c.distinct_count.get()?
+            if c.null_count.get() is .Some(k) { if k > 0 { n = n.saturating_add(1) } }
+            product = product.saturating_mul(std.num.max(n, 1))
+        }
+        total = total.saturating_add(product)
+    }
+    .Some(total)
+}

@@ -1,0 +1,76 @@
+/// Which files hold which part of an order, from the least and greatest values in their statistics.
+namespace phys
+
+/// The first and last possible keys of a file. A null stands for null rows.
+pub struct FileBounds { pub first: Vec<col.Scalar>, pub last: Vec<col.Scalar> }
+
+/// Compare rows of values by an order.
+pub fn compare_rows(a: [col.Scalar], b: [col.Scalar], order: [SortKey]) -> Ordering {
+    for i in 0..order.len() {
+        let o: SortOptions = order[i].options
+        let c: Ordering = if a[i].is_null() && b[i].is_null() { .Equal } else if a[i].is_null() {
+            if o.nulls_first { .Less } else { .Greater }
+        } else if b[i].is_null() {
+            if o.nulls_first { .Greater } else { .Less }
+        } else {
+            let x = a[i].cmp(b[i]) ?? Ordering.Equal
+            if o.descending { x.reverse() } else { x }
+        }
+        if !(c is .Equal) { return c }
+    }
+    .Equal
+}
+
+/// Whether statistics say that the file has no rows.
+pub fn FilePart.is_empty(f: FilePart) -> bool { f.statistics is .Some(s) && s.num_rows is .Exact(n) && n == 0 }
+
+/// The bounds of a file; `.None` if the statistics do not have them or a key is not a column.
+pub fn FilePart.bounds(f: FilePart, order: [SortKey], schema: col.Schema) -> Option<FileBounds> {
+    let .Some(s) = f.statistics else { return .None }
+    let out = FileBounds { first: [], last: [] }
+    let n_file = schema.fields.len() - f.partition_values.len()
+    for k in order {
+        let i = k.expr.as_column()?
+        if i >= n_file {
+            out.first.push(f.partition_values[i - n_file].clone())
+            out.last.push(f.partition_values[i - n_file].clone())
+            continue
+        }
+        if i >= s.columns.len() { return .None }
+        let c: view ColumnStatistics = s.columns[i]
+        let only_nulls = c.null_count is .Exact(k) && s.num_rows is .Exact(n) && n > 0 && n == k
+        let some_nulls = if c.null_count is .Exact(k) { k > 0 } else { schema.fields[i].nullable }
+        let nothing = col.Scalar.null(schema.fields[i].data_type.clone())
+        let first = if k.options.descending { c.max_value.get() } else { c.min_value.get() }
+        let last = if k.options.descending { c.min_value.get() } else { c.max_value.get() }
+        out.first.push(if only_nulls || (some_nulls && k.options.nulls_first) { nothing.clone() } else { known_value(first)? })
+        out.last.push(if only_nulls || (some_nulls && !k.options.nulls_first) { nothing } else { known_value(last)? })
+    }
+    .Some(out)
+}
+
+priv fn known_value(v: Option<ScalarBox>) -> Option<col.Scalar> {
+    match v {
+        .Some(x) => if x.value.is_null() { .None } else { .Some(x.value.clone()) }
+        .None => .None
+    }
+}
+
+/// Whether reading the files of each group one after the other gives rows in this order.
+pub fn order_holds(groups: [Vec<FilePart>], order: [SortKey], schema: col.Schema) -> bool {
+    for g in groups {
+        let bounds: Vec<Option<FileBounds>> = []
+        for f in g { if !f.is_empty() { bounds.push(f.bounds(order, schema)) } }
+        for i in 1..bounds.len() {
+            let ok = match bounds[i - 1] {
+                .Some(a) => match bounds[i] {
+                    .Some(b) => !(compare_rows(a.last, b.first, order) is .Greater)
+                    .None => false
+                }
+                .None => false
+            }
+            if !ok { return false }
+        }
+    }
+    true
+}

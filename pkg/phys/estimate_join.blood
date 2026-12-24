@@ -1,0 +1,266 @@
+/// Estimates of the rows that joins give.
+namespace phys
+
+/// All pairs.
+pub fn cross_statistics(l: Statistics, r: Statistics) -> Statistics {
+    let out = Statistics {
+        num_rows: l.num_rows.multiply(r.num_rows)
+        total_byte_size: l.total_byte_size.multiply(r.num_rows).add(r.total_byte_size.multiply(l.num_rows))
+    }
+    for c in l.columns { out.columns.push(c.repeated(r.num_rows)) }
+    for c in r.columns { out.columns.push(c.repeated(l.num_rows)) }
+    out
+}
+
+/// With each value `n` times.
+priv fn ColumnStatistics.repeated(c: ColumnStatistics, n: Precision<u64>) -> ColumnStatistics {
+    ColumnStatistics {
+        null_count: c.null_count.multiply(n)
+        distinct_count: c.distinct_count.clone()
+        min_value: c.min_value.clone()
+        max_value: c.max_value.clone()
+        sum_value: times(c.sum_value, n)
+    }
+}
+
+priv struct KeyStatistics { rows: Precision<u64>, columns: Vec<ColumnStatistics> }
+
+/// The output of a join before its projection.
+pub fn join_statistics(l: Statistics, r: Statistics, on: [(PhysExpr, PhysExpr)], nulls_match: bool, join_type: expr.JoinType, filter: Option<JoinFilter>) -> Statistics {
+    let width = join_width(join_type, l.columns.len(), r.columns.len())
+    let out = join_rows(l, r, on, nulls_match, join_type) ?? Statistics.unknown(width)
+    if join_type is .Inner && out.num_rows.get().is_some() {
+        if filter is .Some(f) { if filter_share(f, l, r) is .Some(share) { out.num_rows = out.num_rows.scaled(share) } }
+    }
+    out
+}
+
+priv fn join_width(t: expr.JoinType, l: u64, r: u64) -> u64 {
+    match t {
+        .LeftSemi | .LeftAnti => l
+        .RightSemi | .RightAnti => r
+        .LeftMark => l + 1
+        .RightMark => r + 1
+        _ => l + r
+    }
+}
+
+/// The share of pairs that an inequality between two columns keeps.
+priv fn filter_share(f: JoinFilter, l: Statistics, r: Statistics) -> Option<f64> {
+    let .Binary { op, .. } = f.expr.kind else { return .None }
+    if !(op is .Lt | .LtEq | .Gt | .GtEq) { return .None }
+    let ranges: Vec<Interval> = []
+    for a in f.expr.args {
+        let i = a.as_column()?
+        let (side, at) = f.columns[i]
+        let c: view ColumnStatistics = if side is .Left { l.columns[at] } else { r.columns[at] }
+        let lo = c.min_value.get()?.value
+        let hi = c.max_value.get()?.value
+        let t: view col.DataType = f.schema.fields[i].data_type
+        if lo.is_null() || hi.is_null() || lo.data_type != t || hi.data_type != t || !at_most(lo, hi) { return .None }
+        ranges.push(Interval.checked(lo, hi)?)
+    }
+    comparison_selectivity(op, ranges[0], ranges[1])
+}
+
+priv fn saturating_add3(a: u64, b: u64, c: u64) -> u64 { a.saturating_add(b).saturating_add(c) }
+
+priv fn join_rows(l: Statistics, r: Statistics, on: [(PhysExpr, PhysExpr)], nulls_match: bool, t: expr.JoinType) -> Option<Statistics> {
+    let lk = KeyStatistics { rows: l.num_rows.clone(), columns: [] }
+    let rk = KeyStatistics { rows: r.num_rows.clone(), columns: [] }
+    let pairs: Vec<(u64, u64)> = []
+    for p in on {
+        let i = p.0.as_column()
+        let j = p.1.as_column()
+        if i is .Some(a) { if j is .Some(b) {
+            pairs.push((a, b))
+            lk.columns.push(l.columns[a].clone())
+            rk.columns.push(r.columns[b].clone())
+            continue
+        } }
+        lk.columns.push(ColumnStatistics {})
+        rk.columns.push(ColumnStatistics {})
+    }
+    match t {
+        .Inner | .Left | .Right | .Full => {
+            let null_pairs: Precision<u64> = if nulls_match && on.len() == 1 { lk.columns[0].null_count.multiply(rk.columns[0].null_count).inexact() } else { .Absent }
+            let matched = std.num.max(inner_rows(lk, rk)?, null_pairs.get() ?? 0)
+            let keeps_left = t is .Left | .Full
+            let keeps_right = t is .Right | .Full
+            let lone_left: u64 = if keeps_left { unmatched(lk, rk, matched, nulls_match)? } else { 0 }
+            let lone_right: u64 = if keeps_right { unmatched(rk, lk, matched, nulls_match)? } else { 0 }
+            let columns: Vec<ColumnStatistics> = []
+            for i in 0..l.columns.len() {
+                let key: Option<u64> = .None
+                for p in pairs { if p.0 == i && (key.is_none() || is_zero(r.columns[p.1].null_count)) { key = .Some(p.1) } }
+                let other: Option<Precision<u64>> = match key { .Some(k) => .Some(r.columns[k].null_count.clone()), .None => .None }
+                columns.push(l.columns[i].joined(other, l.num_rows, matched.saturating_add(lone_left), if keeps_right { .Some(lone_right) } else { .None }, keeps_left, nulls_match, null_pairs))
+            }
+            for i in 0..r.columns.len() {
+                let key: Option<u64> = .None
+                for p in pairs { if p.1 == i && (key.is_none() || is_zero(l.columns[p.0].null_count)) { key = .Some(p.0) } }
+                let other: Option<Precision<u64>> = match key { .Some(k) => .Some(l.columns[k].null_count.clone()), .None => .None }
+                columns.push(r.columns[i].joined(other, r.num_rows, matched.saturating_add(lone_right), if keeps_left { .Some(lone_left) } else { .None }, keeps_right, nulls_match, null_pairs))
+            }
+            .Some(Statistics { num_rows: .Inexact(saturating_add3(matched, lone_left, lone_right)), columns })
+        }
+        .LeftSemi | .LeftAnti => {
+            let keys: Vec<u64> = [p.0 for p in pairs]
+            half_join(l, lk, rk, keys, t is .LeftAnti, nulls_match)
+        }
+        .RightSemi | .RightAnti => {
+            let keys: Vec<u64> = [p.1 for p in pairs]
+            half_join(r, rk, lk, keys, t is .RightAnti, nulls_match)
+        }
+        .LeftMark => with_mark(l)
+        .RightMark => with_mark(r)
+    }
+}
+
+priv fn with_mark(s: Statistics) -> Option<Statistics> {
+    let out = Statistics { num_rows: .Inexact(s.num_rows.get()?), columns: s.columns.clone() }
+    out.columns.push(ColumnStatistics {})
+    .Some(out)
+}
+
+priv fn is_zero(p: Precision<u64>) -> bool { p is .Exact(n) && n == 0 }
+
+/// A column of an inner or outer join: only the number of nulls changes. `key_nulls`: for a join key, the
+/// nulls of the other side's key. `own`: rows that have a value from this side; `padded`: rows that do not.
+priv fn ColumnStatistics.joined(c: ColumnStatistics, key_nulls: Option<Precision<u64>>, input: Precision<u64>, own: u64, padded: Option<u64>, preserved: bool, nulls_match: bool, null_pairs: Precision<u64>) -> ColumnStatistics {
+    let out = c.clone()
+    let n: view Precision<u64> = c.null_count
+    let cannot_match = match key_nulls { .Some(k) => !nulls_match || is_zero(k), .None => false }
+    let nulls: Precision<u64> = if cannot_match {
+        if preserved && !is_zero(n) { n.inexact() } else { .Exact(0) }
+    } else if is_zero(n) { .Exact(0) } else if key_nulls.is_some() {
+        if preserved { null_pairs.max(n).inexact() } else { null_pairs.clone() }
+    } else {
+        match input.get() { .Some(rows) => part_of(n, rows, own), .None => .Absent }
+    }
+    out.null_count = match padded { .Some(k) => nulls.add(.Inexact(k)), .None => nulls }
+    out
+}
+
+/// `count * output / input`, rounded up.
+priv fn part_of(count: Precision<u64>, input: u64, output: u64) -> Precision<u64> {
+    let .Some(n) = count.get() else { return .Absent }
+    if input == 0 { return .Inexact(0) }
+    let at_least = scaled_down(n, output, input)
+    let exact = input != 0 && at_least.wrapping_mul(input) == n.wrapping_mul(output)
+    .Inexact(if exact { at_least } else { at_least.saturating_add(1) })
+}
+
+priv fn half_join(s: Statistics, keys: KeyStatistics, other: KeyStatistics, key_columns: Vec<u64>, anti: bool, nulls_match: bool) -> Option<Statistics> {
+    let rows = s.num_rows.get()?
+    let semi: Option<u64> = if disjoint(keys, other).is_some() { .Some(0) } else { semi_rows(keys, other, nulls_match) }
+    let n = match semi { .Some(k) => if anti { rows.saturating_sub(k) } else { k }, .None => rows }
+    let bytes: Option<u64> = .Some(0)
+    let out = Statistics { num_rows: .Inexact(n), columns: [] }
+    for i in 0..s.columns.len() {
+        let c = s.columns[i].inexact()
+        c.null_count = if key_columns.contains(i) && !nulls_match {
+            if anti { c.null_count.min(.Inexact(n)) } else { .Exact(0) }
+        } else { part_of(c.null_count, rows, n).min(.Inexact(n)) }
+        c.distinct_count = c.distinct_count.min(.Inexact(n.saturating_sub(c.null_count.get() ?? 0)))
+        c.byte_size = part_of(c.byte_size, rows, n)
+        c.sum_value = .Absent
+        bytes = match bytes {
+            .Some(b) => match c.byte_size.get() { .Some(x) => .Some(b.saturating_add(x)), .None => .None }
+            .None => .None
+        }
+        out.columns.push(c)
+    }
+    if bytes is .Some(b) { out.total_byte_size = .Inexact(b) }
+    .Some(out)
+}
+
+priv fn unmatched(keys: KeyStatistics, other: KeyStatistics, matched: u64, nulls_match: bool) -> Option<u64> {
+    let rows = keys.rows.get()?
+    let null_matches: u64 = 0
+    if nulls_match && keys.columns.len() == 1 {
+        if (other.columns[0].null_count.get() ?? 0) > 0 { null_matches = keys.columns[0].null_count.get() ?? 0 }
+    }
+    let found = std.num.min(std.num.max(semi_rows(keys, other, nulls_match) ?? matched, null_matches), matched)
+    let lone_nulls: u64 = 0
+    for i in 0..keys.columns.len() {
+        if !nulls_match || is_zero(other.columns[i].null_count) { lone_nulls = std.num.max(lone_nulls, keys.columns[i].null_count.get() ?? 0) }
+    }
+    .Some(std.num.max(rows.saturating_sub(found), std.num.min(lone_nulls, rows)))
+}
+
+/// Whether the ranges of some key do not overlap, and whether that is certain.
+priv fn disjoint(l: KeyStatistics, r: KeyStatistics) -> Option<bool> {
+    for i in 0..l.columns.len() {
+        let (a, b): (view ColumnStatistics, view ColumnStatistics) = (l.columns[i], r.columns[i])
+        if above(a.min_value, b.max_value) { return .Some(a.min_value.is_exact() && b.max_value.is_exact()) }
+        if above(b.min_value, a.max_value) { return .Some(a.max_value.is_exact() && b.min_value.is_exact()) }
+    }
+    .None
+}
+
+priv fn above(a: Precision<ScalarBox>, b: Precision<ScalarBox>) -> bool {
+    let (.Some(x), .Some(y)) = (a.get(), b.get()) else { return false }
+    x.value.data_type == y.value.data_type && !x.value.is_null() && !y.value.is_null() && less(y.value, x.value)
+}
+
+priv fn inner_rows(l: KeyStatistics, r: KeyStatistics) -> Option<u64> {
+    if disjoint(l, r).is_some() { return .Some(0) }
+    if l.rows.get() is .Some(n) { if n == 0 { return .Some(0) } }
+    if r.rows.get() is .Some(n) { if n == 0 { return .Some(0) } }
+    let most: Precision<u64> = .Absent
+    for i in 0..l.columns.len() {
+        let d = most_distinct(l.rows, l.columns[i]).max(most_distinct(r.rows, r.columns[i]))
+        if !(d is .Absent) { most = if most is .Absent { d } else { most.max(d) } }
+    }
+    let d = most.get()?
+    if d == 0 { return .None }
+    .Some(scaled_down(l.rows.get()?, r.rows.get()?, d))
+}
+
+/// `a * b / d` without overflow in between, cut off at the greatest `u64`.
+priv fn scaled_down(a: u64, b: u64, d: u64) -> u64 {
+    let product = col.I256.from_u64(a).overflowing_mul(col.I256.from_u64(b)).0
+    let q = product.checked_div(col.I256.from_u64(d)) ?? product
+    if q.w1 != 0 { std.u64.MAX } else { q.w0 }
+}
+
+/// How many rows of the first side have a match.
+priv fn semi_rows(keys: KeyStatistics, other: KeyStatistics, nulls_match: bool) -> Option<u64> {
+    let rows = keys.rows.get()?
+    if rows == 0 || other.rows.get()? == 0 { return .Some(0) }
+    let share: f64 = 1.0
+    let found = false
+    for i in 0..keys.columns.len() {
+        let (a, b): (view ColumnStatistics, view ColumnStatistics) = (keys.columns[i], other.columns[i])
+        if !a.has_domain() || !b.has_domain() { continue }
+        let (.Some(x), .Some(y)) = (most_distinct(keys.rows, a).get(), most_distinct(other.rows, b).get()) else { continue }
+        if x == 0 { continue }
+        let nulls = if nulls_match { 0u64 } else { a.null_count.get() ?? 0 }
+        let null_share = if nulls > rows { 0.0 } else { nulls.to_f64() / rows.to_f64() }
+        share *= std.num.min(x, y).to_f64() / x.to_f64() * (1.0 - null_share)
+        found = true
+    }
+    if found { .Some(whole_count((rows.to_f64() * share).ceil())) } else { .None }
+}
+
+priv fn ColumnStatistics.has_domain(c: ColumnStatistics) -> bool {
+    !(c.distinct_count is .Absent) || (!(c.min_value is .Absent) && !(c.max_value is .Absent))
+}
+
+/// An upper bound of the different values, besides null.
+priv fn most_distinct(rows: Precision<u64>, c: ColumnStatistics) -> Precision<u64> {
+    if c.distinct_count.get() is .Some(d) {
+        let .Some(n) = rows.get() else { return c.distinct_count.clone() }
+        return if d <= n { c.distinct_count.clone() } else { rows.inexact() }
+    }
+    let out: Precision<u64> = match rows.get() {
+        .None => .Absent
+        .Some(n) => known(n.saturating_sub(c.null_count.get() ?? 0), rows.is_exact() && c.null_count.is_exact())
+    }
+    let (.Some(lo), .Some(hi)) = (c.min_value.get(), c.max_value.get()) else { return out }
+    let Some(r) = Interval.checked(lo.value, hi.value) else { return out }
+    let Some(size) = r.cardinality() else { return out }
+    if out.get() is .Some(n) { if size >= n { return out } }
+    known(size, c.min_value.is_exact() && c.max_value.is_exact())
+}

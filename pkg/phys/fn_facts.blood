@@ -1,0 +1,142 @@
+/// Facts about aggregate and window functions that plans keep with the calls, and reversing calls.
+namespace phys
+
+priv fn reversal(r: expr.ReversedAggregate, find: str -> Option<expr.FuncRef>) -> Reverse {
+    match r {
+        .Identical => .Same
+        .NotSupported => .NotSupported
+        .Reversed(name) => match find(name) {
+            .Some(f) => .As(f.clone())
+            .None => .NotSupported
+        }
+    }
+}
+
+/// Facts about an aggregate call named `name`.
+pub fn aggregate_facts(reg: expr.Registry, f: expr.FuncRef, name: str, args: [col.Field], result: col.Field, distinct: bool, order_by: [SortKey]) -> AggFacts
+    fails { expr.SqlError } {
+    let d: view expr.AggregateDef = reg.aggregate_def(f)
+    let order_fields: Vec<col.Field> = []
+    for k in order_by { order_fields.push(col.Field.new("${k.expr} ${k.options.suffix()}", k.expr.data_type.clone(), true)) }
+    let state_fields: Vec<col.Field> = match d.state_fields {
+        .Some(h) => match h(name, args, distinct, order_fields) {
+            .Ok(fields) => fields.clone()
+            .Err(e) => { fail e.clone() }
+        }
+        .None => {
+            let out: Vec<col.Field> = [col.Field.new("$name[value]", result.data_type.clone(), true)]
+            for x in order_fields { out.push(x.clone()) }
+            out
+        }
+    }
+    let growing: Option<bool> = match f.name {
+        "count" => .Some(true)
+        "sum" => if args.len() > 0 && expr.is_unsigned(args[0].data_type) { .Some(true) } else { .None }
+        _ => d.is_descending
+    }
+    AggFacts {
+        order_sensitivity: d.order_sensitivity
+        reverse: reversal(d.reversed, { n => reg.aggregate(n) })
+        growing
+        keeps_greatest: d.is_descending
+        state_fields
+    }
+}
+
+/// Facts about a window function.
+pub fn window_facts(reg: expr.Registry, f: expr.FuncRef, ignore_nulls: bool) -> WindowFacts {
+    let d: view expr.WindowDef = reg.window_def(f)
+    let limit = d.limit_effect
+    if ignore_nulls && limit is .Relative(_) | .Absolute(_) { limit = .Unknown }
+    WindowFacts {
+        reverse: reversal(d.reversed, { n => reg.window(n) })
+        order: match d.sort_order {
+            .Some(o) => .Some(SortOptions { descending: !o.asc, nulls_first: o.nulls_first })
+            .None => .None
+        }
+        limit_effect: limit
+        // These need the number of rows of the partition.
+        is_bounded: !(f.name == "percent_rank" || f.name == "cume_dist" || f.name == "ntile")
+        uses_frame: f.name == "first_value" || f.name == "last_value" || f.name == "nth_value"
+    }
+}
+
+/// How much the call's own `ORDER BY` matters.
+pub fn AggExpr.order_sensitivity(a: AggExpr) -> expr.OrderSensitivity {
+    if a.order_by.len() == 0 { .Insensitive } else { a.facts.order_sensitivity }
+}
+
+/// The call that gives the same result over reversed rows. `keep_name`: the output column keeps its name.
+pub fn AggExpr.reverse(a: AggExpr, keep_name: bool) -> Option<AggExpr> {
+    match a.facts.reverse {
+        .NotSupported => .None
+        .Same => .Some(a.clone())
+        .As(f) => {
+            let out = a.clone()
+            let old = a.func.name.clone()
+            let differs = old != f.name
+            if !keep_name && a.human_alias.is_none() { out.name = renamed_call(out.name, old, f.name, differs) }
+            out.human_display = renamed_call(out.human_display, old, f.name, differs)
+            out.facts.reverse = .As(a.func.clone())
+            out.func = f.clone()
+            out.order_by = reversed_keys(a.order_by)
+            out.reversed = !a.reversed
+            .Some(out)
+        }
+    }
+}
+
+/// The text of a call of `old` as one of `new`, with the order turned around if `turn`.
+priv fn renamed_call(text: str, old: str, new: str, turn: bool) -> str {
+    let s = text.clone()
+    if turn { s = turned_order(s) }
+    if !s.starts_with(old) { return s }
+    "$new${s[old.len()..]}"
+}
+
+/// The last key decides which direction the text turns; keys of another direction stay as they are, as in
+/// DataFusion.
+priv fn turned_order(s: str) -> str {
+    let start = (std.text.find(s, "ORDER BY [") ?? return s.clone()) + 9
+    let end = start + (std.text.find(s[start..], "]") ?? return s.clone()) + 1
+    let order = s[start..end]
+    let turns: Vec<(str, str)> = [
+        (" DESC NULLS FIRST]", " ASC NULLS LAST]"), (" ASC NULLS FIRST]", " DESC NULLS LAST]")
+        (" DESC NULLS LAST]", " ASC NULLS FIRST]"), (" ASC NULLS LAST]", " DESC NULLS FIRST]")
+    ]
+    for t in turns {
+        if order.ends_with(t.0) { return "${s[..start]}${order[..order.len() - t.0.len()]}${t.1}${s[end..]}" }
+    }
+    s.clone()
+}
+
+/// The window call that gives the same results over reversed rows.
+pub fn WindowExpr.reverse(w: WindowExpr) -> Option<WindowExpr> {
+    let call: WindowCall = match w.call {
+        .Aggregate(a) => .Aggregate(a.reverse(true)?)
+        .Function { func: f, args, ignore_nulls, reversed, facts } => match facts.reverse {
+            .NotSupported => return .None
+            .Same => w.call.clone()
+            .As(g) => {
+                let turned = facts.clone()
+                turned.reverse = .As(f.clone())
+                .Function { func: g.clone(), args: args.clone(), ignore_nulls, reversed: !reversed, facts: turned }
+            }
+        }
+    }
+    .Some(WindowExpr {
+        call, name: w.name.clone(), field: w.field.clone(), partition_by: w.partition_by.clone()
+        order_by: reversed_keys(w.order_by), frame: w.frame.reverse()
+    })
+}
+
+/// Whether the call can be computed without keeping all rows of a partition.
+pub fn WindowExpr.uses_bounded_memory(w: WindowExpr) -> bool {
+    match w.call {
+        .Aggregate(_) => !w.frame.end.is_unbounded()
+        .Function { facts, .. } => facts.is_bounded && (!facts.uses_frame || !w.frame.end.is_unbounded())
+    }
+}
+
+/// Whether the frame of a row contains that of the row before.
+pub fn is_growing(f: expr.WindowFrame) -> bool { f.start.is_unbounded() }
