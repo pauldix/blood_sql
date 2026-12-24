@@ -137,12 +137,17 @@ Each query below was run in DataFusion 56.0.0 by itself.
    `SELECT a AS x, f AS y FROM u UNION ALL SELECT f * -1.0::DOUBLE, f FROM u ORDER BY 1, 2 LIMIT 2`
 5. Comparing two decimals of different precision can be refused, here `Decimal128(20, 0) >= Decimal128(38, 0)`:
    `SELECT row_number() OVER (ORDER BY a) * 0 >= 1 AS c FROM (VALUES (1)) AS t(a)`
-
 6. `ORDER BY a, b` sorts by `a` alone after a join with a side in which `a` is unique, although the join repeats its rows.
    With `t` as `SELECT * FROM (VALUES (1, 3), (1, 2)) AS t(a, b)`, this returns `b` as 3, 2:
    `SELECT x.a, t.b FROM t RIGHT JOIN (SELECT a FROM t GROUP BY a) AS x ON t.a = x.a GROUP BY x.a, t.b ORDER BY x.a, t.b`
+7. DataFusion refuses some of its own plans with `SanityCheckPlan`, mostly with `UNION` and `ORDER BY`.
+   With `e` as `SELECT * FROM (VALUES (1)) AS t(a) WHERE false`, this fails:
+   `SELECT a AS x, a AS y FROM e UNION ALL SELECT abs(a), abs(a) FROM e ORDER BY 1, 2`
+   The fuzzer does not report these any more.
 
-One difference is a matter of rounding, and we follow 57.0.0-dev, as the tests do.
+Two differences are a matter of rounding, and we follow 57.0.0-dev, as the tests do.
+The average of the decimals 1, 0 and 1 is 0.666666 in 56, which cuts digits off, and 0.666667 here:
+`SELECT avg(a) AS m FROM (VALUES (1::DECIMAL(9,2)), (0::DECIMAL(9,2)), (1::DECIMAL(9,2))) AS t(a)`
 The median of two decimals is -4245.93 in 56 and -4245.92 here, for an exact value of -4245.925:
 `SELECT median(a) AS m FROM (VALUES (-1.25::DECIMAL(9,2)), (-8490.60::DECIMAL(9,2))) AS t(a)`
 
@@ -152,6 +157,7 @@ The median of two decimals is -4245.93 in 56 and -4245.92 here, for an exact val
 |---|---|---:|---:|---:|---:|
 | 2026-12-24 | 74ed164 | 239950 | 260 | 24 | 4, now fixed |
 | 2026-12-24 | f744102 | 440175 | 195 | 7 | 0 |
+| 2026-12-24 | 61bbf44 | 194500 | 237 | 6 | 1, now fixed |
 
 A kind is the smallest query found, without its names and constants, so one error can give several.
 Each kind was looked at:
@@ -161,9 +167,11 @@ Each kind was looked at:
   One is the rounding of the median, and one is a window over 14.9 million rows that needs more than the 2000 MB that the
   fuzzer allows.
 - Second run: three are of number 1 and four of number 2.
+- Third run: one of number 2, one of number 6, two of number 7 and the average of decimals.
+  The error of ours was in the optimizer: a join that lost a side below another join kept its old columns (2cd02da).
 
 A query that DataFusion refuses with an internal error, or as not implemented, counts as compared although only we have a
-result; the runs above did not count those.
+result; the first two runs did not count those.
 
 ## Damaged files and hostile statements
 
