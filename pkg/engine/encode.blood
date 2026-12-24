@@ -1,11 +1,13 @@
 /// Rows as the bytes of a file.
 namespace engine
 
-/// The bytes of a file with the batches at the positions `which`.
-pub fn encode_file(o: FormatOptions, c: Config, schema: col.Schema, batches: [col.Batch], which: [u64]) -> Vec<u8>
+/// The bytes of a file with the batches at the positions `which`, whose rows are sorted by `order`.
+pub fn encode_file(
+    o: FormatOptions, c: Config, schema: col.Schema, order: [ColumnOrder], batches: [col.Batch], which: [u64]
+) -> Vec<u8>
     needs { std.tasks.Tasks } fails { expr.SqlError } {
     match o.kind {
-        .Parquet => encode_parquet(o, schema, batches, which)?
+        .Parquet => encode_parquet(o, schema, order, batches, which)?
         .Csv => compress_file(o, encode_csv(o, c, schema, batches, which)?)?
         .Json => compress_file(o, encode_json(o, schema, batches, which)?)?
         .Arrow => encode_arrow(schema, batches, which, arrow_options(o)?)?
@@ -107,9 +109,52 @@ priv fn text_compression(c: phys.Compression) -> text_io.Compression {
 /// An error of package `text_io`: arrow-rs errors, without the prefix that `SqlError` adds.
 pub fn text_error(e: text_io.Error) -> expr.SqlError { .Arrow(e.message()) }
 
-priv fn encode_parquet(o: FormatOptions, schema: col.Schema, batches: [col.Batch], which: [u64]) -> Vec<u8>
-    needs { std.tasks.Tasks } fails { expr.SqlError } {
+/// A column that rows are sorted by, and the direction.
+pub struct ColumnOrder { pub name: str, pub options: phys.SortOptions }
+
+/// The columns of an order. It ends before the first key that is not a column.
+fn column_order(keys: [phys.SortKey], schema: col.Schema) -> Vec<ColumnOrder> {
+    let out: Vec<ColumnOrder> = []
+    for k in keys {
+        let .Some(i) = k.expr.as_column() else { break }
+        out.push(ColumnOrder { name: schema.fields[i].name.clone(), options: k.options })
+    }
+    out
+}
+
+/// The order in terms of the leaf columns of a Parquet file. A column that the file lacks has the same value in all
+/// rows, because it is in the path.
+priv fn sorting_columns(order: [ColumnOrder], schema: col.Schema) -> Vec<parquet_io.SortingColumn> {
+    let out: Vec<parquet_io.SortingColumn> = []
+    for o in order {
+        let .Some(at) = schema.index_of(o.name) else { continue }
+        if expr.is_nested(schema.fields[at].data_type) { break }
+        let column: u64 = 0
+        for i in 0..at { column += leaf_columns(schema.fields[i].data_type) }
+        out.push(parquet_io.SortingColumn { column, descending: o.options.descending, nulls_first: o.options.nulls_first })
+    }
+    out
+}
+
+/// How many Parquet columns a column of this type becomes.
+priv fn leaf_columns(t: col.DataType) -> u64 {
+    match t {
+        .List { item } | .LargeList { item } | .ListView { item } | .LargeListView { item } => leaf_columns(item.data_type)
+        .FixedSizeList { item, .. } => leaf_columns(item.data_type)
+        .Map { entries, .. } => leaf_columns(entries.data_type)
+        .Struct { fields } => {
+            let n: u64 = 0
+            for f in fields { n += leaf_columns(f.data_type) }
+            n
+        }
+        _ => 1
+    }
+}
+
+priv fn encode_parquet(o: FormatOptions, schema: col.Schema, order: [ColumnOrder], batches: [col.Batch], which: [u64])
+    -> Vec<u8> needs { std.tasks.Tasks } fails { expr.SqlError } {
     let options = try { parquet_write_options(o)? } catch { e => { fail parquet_error(e) } }
+    options.sorting = sorting_columns(order, schema)
     try {
         let w = parquet_io.ParquetWriter.new(schema.clone(), options)?
         for i in which { w.write(batches[i].clone())? }

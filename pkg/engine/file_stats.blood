@@ -33,6 +33,61 @@ fn parquet_statistics(f: parquet_io.ParquetFile, table: col.Schema, n_path: u64)
     out
 }
 
+/// The order that a file's footer says its rows have, as far as the row groups follow it too.
+fn parquet_order(f: parquet_io.ParquetFile, table: col.Schema) -> Vec<phys.SortKey> {
+    let groups: view Vec<parquet_io.RowGroupMeta> = f.meta.row_groups
+    if groups.len() == 0 || groups.any({ g => g.sorting != groups[0].sorting }) { return [] }
+    let n = groups[0].sorting.len()
+    let out: Vec<phys.SortKey> = []
+    // Row groups that do not overlap need no look at the keys that follow.
+    let apart = groups.len() == 1
+    let bounds: Vec<phys.FileBounds> = [phys.FileBounds { first: [], last: [] } for _ in groups]
+    for i in 0..n {
+        let s: parquet_io.SortingColumn = groups[0].sorting[i]
+        if s.column >= f.schema.leaves.len() { break }
+        let .Some(at) = table.index_of(f.schema.leaves[s.column].path) else { break }
+        let options = phys.SortOptions { descending: s.descending, nulls_first: s.nulls_first }
+        let key = phys.SortKey { expr: phys.PhysExpr.col(table, at), options }
+        if apart {
+            out.push(key)
+            continue
+        }
+        if !add_bounds(f, s.column, options, mut bounds) { break }
+        out.push(key)
+        apart = true
+        for g in 1..bounds.len() {
+            match phys.compare_rows(bounds[g - 1].last, bounds[g].first, out) {
+                .Greater => {
+                    let _ = out.pop()
+                    return out
+                }
+                .Equal => apart = false
+                .Less => {}
+            }
+        }
+    }
+    out
+}
+
+/// Add the least and greatest key of a leaf column in each row group. False if they are not known.
+priv fn add_bounds(f: parquet_io.ParquetFile, leaf: u64, o: phys.SortOptions, mut bounds: Vec<phys.FileBounds>) -> bool {
+    let b = match try f.group_bounds(leaf) { .Ok(x) => x, .Err(_) => { return false } }
+    for i in 0..bounds.len() {
+        let c: parquet_io.ColumnChunkMeta = f.meta.row_groups[i].columns[leaf]
+        let .Some(nulls) = c.stats.null_count else { return false }
+        if nulls < c.num_values && (b.min.is_null(i) || b.max.is_null(i)) { return false }
+        let first = if o.descending { b.max.scalar(i) } else { b.min.scalar(i) }
+        let last = if o.descending { b.min.scalar(i) } else { b.max.scalar(i) }
+        if nulls > 0 {
+            let nothing = col.Scalar.null(b.min.data_type.clone())
+            if o.nulls_first { first = nothing } else { last = nothing }
+        }
+        bounds[i].first.push(first)
+        bounds[i].last.push(last)
+    }
+    true
+}
+
 /// The leaf of a column that is not nested.
 priv fn leaf_of(f: parquet_io.ParquetFile, name: str) -> Option<u64> {
     let at = f.schema.schema.index_of(name)?
