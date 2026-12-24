@@ -74,6 +74,8 @@ There are no locks per batch; only an ordered `LIMIT` takes one per morsel.
 `GroupTable` (`hashtable.blood`) numbers distinct keys; aggregation, joins, `UNION` and recursive queries use it.
 It works a batch at a time on a flat open-addressing table.
 Integer keys, and several fixed-width keys that pack into 64 bits, sit in the slot itself.
+In a table for grouping such keys are not hashed while their range is at most 8 times the number of groups: the key minus
+the least key is then a position in an array, as in the joins.
 Other keys have a 32-bit hash tag and the group number in the slot, and are compared a column at a time, only
 where the tags agree.
 
@@ -84,6 +86,8 @@ If that is enough, the tables are merged into one.
 If not, the worker moves its partial states to 64 partitions by hash and starts again, and the partitions are
 merged in parallel.
 A worker that finds hardly any repeated keys stops looking them up and only partitions.
+A lone worker does not partition as long as its table needs no hashing.
+The groups of several grouping sets come set by set for each chunk of rows.
 
 ### Joins
 
@@ -112,6 +116,24 @@ The build side is complete before the probe side opens its files. So a scan ther
 
 Only keys that are plain columns of the same type on both sides are used: another expression could fail for a row that
 the plan drops before the join. Joins for `NOT IN` pass on nothing, because there a null in the probe side counts.
+
+The planner says which scans take a filter, as `EXPLAIN` must show the same plan as DataFusion.
+The executor finds more of them (`find_scans`): a join key that is only passed on by the nodes in between, an equal key of
+another join, or a key that is grouped by. It finds a scan by the number of its node, so a plan must be numbered
+(`PhysicalPlan.number_nodes`, which `phys.optimize` calls).
+
+#### Semi joins that begin on the right
+
+`k IN (SELECT k .. GROUP BY k HAVING ..)` builds on the outer rows by the plan, and these can be the join of the largest
+tables. If the right side is an aggregation, the left side has no filter, and it reads tables of a similar size, the
+right side runs first (`semi.blood`). If it has at most half as many rows as the largest table on the left, the
+join builds on it, and its keys filter the scans of the left side. The order of the rows stays that of the left side.
+
+### Counting runs
+
+`collect_measured` runs a plan node by node as it is printed, and gives the rows and batches of each for
+`EXPLAIN ANALYZE` (`metrics.blood`). A `Final` aggregation then does not take its `Partial` one over, filters do not run
+inside scans, and the executor adds no filters of its own.
 
 ### Scalar subqueries and materialized CTEs
 
