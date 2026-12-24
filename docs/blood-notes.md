@@ -90,6 +90,21 @@ version of our syntax tree: `Expr` 0.07, `Query` 0.7, `Update` 6.1, `CreateFunct
 - Avoid edges from small types back to big ones. One edge from a query back to all statements tied every DDL type
   into the cycle. Hold rarely used parts as text, or as an index into a list, instead.
 
+Taking a value apart by view is not free either: each `x is .Variant(y)` walks the type once. Measured seconds per
+test: `SetExpr` 0.43, `PipeOperator` 0.38, `TableFactor` 0.17, `JoinOperator` 0.16, `Expr` under 0.01.
+
+- Test such a value once: a `match` costs less than two tests, however many arms it has. In a `match`, unlike with
+  `is`, patterns joined by `|` can bind a name.
+- Do not return views of such values in a struct. Two functions that did, and called each other, took 30 seconds.
+  Return a position in the list, or do the work where the view is. A plain `Option<view T>` is fine.
+
+`blood check` of a package also checks the functions of other packages that it reaches, tests included.
+A test in `pkg/plan` that called the parser made its check three times as long (245 seconds, 85 without), so those
+tests are in `pkg/engine`, which reaches the parser anyway.
+For the same reason `blood check pkg.function` can take long: it checks everything that the function calls.
+To find the slow functions, copy the package, replace all bodies but one by a call of
+`fn stub<T>() -> T { stub<T>() }`, and time `blood check pkg.function` on that.
+
 The types of `pkg/phys` are cheap, measured with probe functions that push a value or take it apart: at most about
 0.1 CPU seconds per function for `PhysExpr`, `PhysNode` and `PhysicalPlan`. The whole package takes about 10.5.
 Their cycles are short: a plan holds plans, an expression holds expressions, and no expression holds a plan.
