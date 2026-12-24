@@ -389,7 +389,7 @@ The median of two decimals is -4245.93 in 56 and -4245.92 here, for an exact val
 | 2026-12-24 | 557ddd1, `--nested` | 281300 | 49 | 3 | 1, now fixed |
 | 2026-12-24 | dfe1abb, `--joins` | 115775 | 3 | 0 | 0 |
 | 2026-12-24 | dfe1abb, `--spill` | 6360 | 0 | 0 | 0 |
-| 2026-12-24 | 89f360e, `--groups` | 120 | 0 | 3 | 1, now fixed |
+| 2026-12-24 | 89f360e, `--groups` | 880 | 391 | 5 | 1, now fixed |
 | 2026-12-24 | f12cd7a | 219025 | 118 | 2 | 0 |
 | 2026-12-24 | f12cd7a, `--nested` | 76025 | 1 | 0 | 0 |
 | 2026-12-24 | f12cd7a, `--joins` | 77650 | 0 | 0 | 0 |
