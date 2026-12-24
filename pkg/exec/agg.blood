@@ -26,6 +26,10 @@ pub struct AggPlan {
     pub n_group: u64
     /// Groups must come out in the order in which they first appeared.
     pub keep_order: bool
+    /// Positions of the group expressions by which the input is ordered, if equal ones are neighbours. See `Clusters`.
+    pub clusters: Vec<u64>
+    /// With `clusters`: only the first so many groups are wanted.
+    pub need: Option<u64>
     pub schema: view col.Schema
     /// Groups that one worker keeps before it divides them.
     pub local_groups: u64
@@ -69,6 +73,7 @@ pub struct AggLocal {
     numbers: KeyNumbers = KeyNumbers {}
     last_seq: u64 = 0xffff_ffff_ffff_ffff
     row_base: u64 = 0
+    clusters: Clusters = Clusters {}
     /// What went wrong in `divide_all`.
     failed: Option<expr.SqlError> = .None
 }
@@ -91,7 +96,7 @@ priv fn new_accs(specs: [func.AggSpec]) -> Vec<func.Accumulator> fails { expr.Sq
 }
 
 pub fn AggLocal.new(p: AggPlan) -> AggLocal fails { expr.SqlError } {
-    AggLocal { table: GroupTable.for_groups(p.key_types, p.key_nullable), accs: new_accs(p.specs)? }
+    AggLocal { table: GroupTable.for_groups(p.key_types, p.key_nullable), accs: new_accs(p.specs)?, clusters: Clusters.new(p)? }
 }
 
 /// The key columns of a chunk for one grouping set, with the grouping id last if there are grouping sets.
@@ -123,8 +128,8 @@ priv fn grouping_id(p: AggPlan, set: u64) -> col.Scalar {
     col.Scalar { data_type: p.key_types[p.n_group].clone(), value: .UInt(id) }
 }
 
-/// Add a chunk.
-pub fn AggLocal.push(mut l: AggLocal, p: AggPlan, c: Chunk, seq: u64, cx: EvalCx, mut st: EvalState)
+/// Add a chunk. The answer is how many groups are finished, which happens only with `AggPlan.clusters`.
+pub fn AggLocal.push(mut l: AggLocal, p: AggPlan, c: Chunk, seq: u64, cx: EvalCx, mut st: EvalState) -> u64
     fails { expr.SqlError } {
     if seq != l.last_seq {
         l.last_seq = seq
@@ -148,6 +153,15 @@ pub fn AggLocal.push(mut l: AggLocal, p: AggPlan, c: Chunk, seq: u64, cx: EvalCx
             filters.push(move keep)
         }
     }
+    let v = AggInputs { keys: exprs, args, filters }
+    if p.clusters.len() > 0 { return l.push_runs(p, v, c, seq)? }
+    l.push_inputs(p, v, c, seq)?
+    0
+}
+
+/// Add a chunk whose expressions are evaluated.
+fn AggLocal.push_inputs(mut l: AggLocal, p: AggPlan, v: AggInputs, c: Chunk, seq: u64) fails { expr.SqlError } {
+    let exprs: [col.Datum] = v.keys
     for set in 0..p.group.sets.len() {
         let made = group_keys(p, set, exprs, c)?
         // Borrow plain columns, use the made ones for the rest.
@@ -195,9 +209,9 @@ pub fn AggLocal.push(mut l: AggLocal, p: AggPlan, c: Chunk, seq: u64, cx: EvalCx
                 at.push(i)
             }
             for j in 0..at.len() { keys[at[j]] = made[j] }
-            l.add(p, keys, args, filters, c, seq)?
+            l.add(p, keys, v.args, v.filters, c, seq)?
         } else {
-            l.add(p, keys, args, filters, c, seq)?
+            l.add(p, keys, v.args, v.filters, c, seq)?
         }
         // New groups come in the order of the grouping sets, then in that of the rows.
         l.row_base += c.len
@@ -225,25 +239,7 @@ priv fn AggLocal.add(
     // Rows are in order, so a new group's first row is the first one with its number.
     let at: u64 = (seq << 40) | l.row_base
     if p.keep_order || after <= p.local_groups { note_first(mut l.first, ids, after, at) }
-    for a in 0..l.accs.len() {
-        let one = p.key_types.len() == 0
-        let groups: func.GroupIds = if one { .One } else { .Ids(ids) }
-        if p.from_state {
-            let states: Vec<view col.Column> = []
-            for k in 0..p.state_len[a] {
-                let s: view col.Column = c.col(p.state_at[a] + k)
-                states.push(s)
-            }
-            l.accs[a].merge(states, groups, after)?
-        } else {
-            let xs: Vec<col.Arg> = [c.arg(d) for d in args[a]]
-            let input = func.AggInput { args: xs, to: n, groups, filter: match filters[a] {
-                .Some(b) => .Some(b)
-                .None => .None
-            } }
-            l.accs[a].update(input, after)?
-        }
-    }
+    add_rows(p, mut l.accs, ids, after, args, filters, c)?
     l.rows += n
     l.ids = move ids
     // A lone worker has nobody to merge with, close keys come fast from one large array as well, and to divide texts
@@ -268,6 +264,32 @@ priv fn AggLocal.stop_numbers(mut l: AggLocal, p: AggPlan) fails { expr.SqlError
     let ids: Vec<u32> = Vec.filled(n, 0u32)
     l.table.expect(n)
     l.table.assign(column_refs(keys), mut ids)?
+}
+
+/// Add rows to the states of their groups, of which there are `total`.
+fn add_rows(
+    p: AggPlan, mut accs: Vec<func.Accumulator>, ids: [u32], total: u64, args: [Vec<col.Datum>], filters: [Option<col.Bits>], c: Chunk,
+) fails { expr.SqlError } {
+    let n: u64 = c.len
+    for a in 0..accs.len() {
+        let one = p.key_types.len() == 0
+        let groups: func.GroupIds = if one { .One } else { .Ids(ids) }
+        if p.from_state {
+            let states: Vec<view col.Column> = []
+            for k in 0..p.state_len[a] {
+                let s: view col.Column = c.col(p.state_at[a] + k)
+                states.push(s)
+            }
+            accs[a].merge(states, groups, total)?
+        } else {
+            let xs: Vec<col.Arg> = [c.arg(d) for d in args[a]]
+            let input = func.AggInput { args: xs, to: n, groups, filter: match filters[a] {
+                .Some(b) => .Some(b)
+                .None => .None
+            } }
+            accs[a].update(input, total)?
+        }
+    }
 }
 
 /// The keys of all groups in the table, which is empty afterwards.
@@ -379,6 +401,17 @@ struct AggDone {
 /// Merge all workers' groups and put out the result. The files that this writes are added to `paths` and `counts`.
 pub fn finish_agg(p: AggPlan, move locals: Vec<AggLocal>, env: Env, mut paths: Vec<str>, mut counts: SpillCounts) -> Vec<col.Batch>
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let pieces = take_pieces(mut locals)
+    if pieces.len() == 0 { return merge_locals(p, move locals, env, false, mut paths, mut counts)? }
+    let rest = merge_locals(p, move locals, env, true, mut paths, mut counts)?
+    weave(p, move rest, pieces, env)?
+}
+
+/// Merge what the workers have in their tables. `with_first` adds a column that tells where each group first appeared,
+/// and leaves the order to the caller.
+priv fn merge_locals(
+    p: AggPlan, move locals: Vec<AggLocal>, env: Env, with_first: bool, mut paths: Vec<str>, mut counts: SpillCounts,
+) -> Vec<col.Batch> needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     if p.pool is .Some(m) && locals.any({ l => l.spilled.len() > 0 }) {
         // The rest follows, so that there is one kind of partition.
         let files: Vec<SpillFile> = []
@@ -390,7 +423,7 @@ pub fn finish_agg(p: AggPlan, move locals: Vec<AggLocal>, env: Env, mut paths: V
             for f in move own { files.push(f) }
         }
         let out = merge_spilled(p, m, files)?
-        if p.keep_order { return order_batches(p, move out)? }
+        if p.keep_order && !with_first { return order_batches(p, move out)? }
         return out
     }
     let divided = false
@@ -405,7 +438,7 @@ pub fn finish_agg(p: AggPlan, move locals: Vec<AggLocal>, env: Env, mut paths: V
     let heavy = env.workers > 1 && p.key_types.len() > 0 && total >= PARTITIONS && state >= HEAVY_STATE + total * 64
     if !divided && !heavy && (total <= p.local_groups || locals.len() == 1) {
         let done = merge_small(p, move locals)?
-        return [agg_output(p, move done, false)?]
+        return [agg_output(p, move done, with_first)?]
     }
     divide_all(p, mut locals, env)?
     let parts: Vec<Vec<AggPart>> = []
@@ -428,11 +461,9 @@ pub fn finish_agg(p: AggPlan, move locals: Vec<AggLocal>, env: Env, mut paths: V
             .Err(e) => { fail e }
         }
     }
-    if p.keep_order { return order_batches(p, move out)? }
+    if p.keep_order && !with_first { return order_batches(p, move out)? }
     out
 }
-
-
 
 priv fn merge_part(p: AggPlan, parts: [AggPart]) -> Result<col.Batch, expr.SqlError> { .Ok((try merge_part_rows(p, parts))?) }
 
@@ -528,6 +559,21 @@ priv fn merge_small(p: AggPlan, move locals: Vec<AggLocal>) -> AggDone fails { e
 
 priv fn AggLocal.first_at(l: AggLocal) -> u64 { if l.first.len() > 0 { l.first[0] } else { std.u64.MAX } }
 
+/// The results or states of all aggregates for `n` groups.
+fn results_of(p: AggPlan, mut accs: Vec<func.Accumulator>, n: u64) -> Vec<col.Column> fails { expr.SqlError } {
+    let out: Vec<col.Column> = []
+    for a in mut accs {
+        a.resize(n)
+        a.seal()?
+        if p.to_state {
+            for s in move a.state(0, n)? { out.push(s) }
+        } else {
+            out.push(a.evaluate(0, n)?)
+        }
+    }
+    out
+}
+
 /// The output batch: keys, then results or states. Groups are in order of first appearance if that is known.
 /// `with_first` adds a column that tells where each group first appeared.
 priv fn agg_output(p: AggPlan, move d: AggDone, with_first: bool) -> col.Batch fails { expr.SqlError } {
@@ -535,15 +581,7 @@ priv fn agg_output(p: AggPlan, move d: AggDone, with_first: bool) -> col.Batch f
     let columns: Vec<col.Column> = []
     let AggDone { keys, accs, first, .. } = move d
     for k in move keys { columns.push(k) }
-    for a in mut accs {
-        a.resize(n)
-        a.seal()?
-        if p.to_state {
-            for s in move a.state(0, n)? { columns.push(s) }
-        } else {
-            columns.push(a.evaluate(0, n)?)
-        }
-    }
+    for x in move results_of(p, mut accs, n)? { columns.push(x) }
     if with_first {
         while first.len() < n { first.push(std.u64.MAX) }
         columns.push(col.Column.new(.UInt64, .None, .U64(move first)))

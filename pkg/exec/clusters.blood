@@ -1,0 +1,293 @@
+/// Aggregation of rows that arrive ordered by the group keys, or by some of them.
+///
+/// Rows with equal ordered keys, a run, come one after the other. So the groups of every run that begins and ends
+/// inside a chunk are complete when the worker has seen the chunk, and their results are made right away. Only the
+/// chunk's first and last run may go on in other chunks: they take the usual way, see `agg.blood`. At the end both
+/// kinds are put in order. Little is in memory, nothing is merged, and a limit can stop the input early.
+namespace exec
+
+/// What an aggregation finishes early.
+pub struct Clusters {
+    /// One if the runs have several groups.
+    table: Vec<GroupTable> = []
+    accs: Vec<func.Accumulator> = []
+    ids: Vec<u32> = []
+    done: Vec<ClusterPiece> = []
+}
+
+/// Results of the runs inside one chunk.
+struct ClusterPiece {
+    /// Morsel and row of its first row, as in `AggLocal.first`.
+    first: u64
+    rows: col.Batch
+}
+
+/// What an aggregation needs of a chunk: group expressions, and each aggregate's arguments and filter.
+struct AggInputs {
+    keys: Vec<col.Datum> = []
+    args: Vec<Vec<col.Datum>> = []
+    filters: Vec<Option<col.Bits>> = []
+}
+
+/// Rows per batch that the finished groups are put together in.
+const CLUSTER_ROWS: u64 = 16384
+
+fn Clusters.new(p: AggPlan) -> Clusters fails { expr.SqlError } {
+    if p.clusters.len() == 0 { return Clusters {} }
+    let c = Clusters { accs: new_accs(p.specs)? }
+    if p.clusters.len() < p.n_group { c.table.push(GroupTable.for_groups(p.key_types, p.key_nullable)) }
+    c
+}
+
+/// Rows `from..to`. States are read from the chunk itself, so its columns are cut only if it has some.
+priv fn AggInputs.cut(v: AggInputs, c: Chunk, from: u64, to: u64, states: bool) -> (AggInputs, Chunk) {
+    let out = AggInputs {}
+    for k in v.keys { out.keys.push(cut_datum(k, c, from, to)) }
+    for a in v.args { out.args.push([cut_datum(x, c, from, to) for x in a]) }
+    for f in v.filters {
+        out.filters.push(match f {
+            .Some(b) => .Some(b.slice(from, to - from))
+            .None => .None
+        })
+    }
+    let columns: Vec<col.Column> = []
+    if states { for i in 0..c.width() { columns.push(c.col(i).slice(from, to - from)) } }
+    (out, Chunk.own(move columns, to - from))
+}
+
+priv fn cut_datum(d: col.Datum, c: Chunk, from: u64, to: u64) -> col.Datum {
+    match c.arg(d) {
+        .Column(x) => .Column(x.slice(from, to - from))
+        .Scalar(s) => .Scalar(s.to_owned())
+    }
+}
+
+/// Where the chunk's first run ends and its last one begins. Without columns all rows are one run.
+priv fn inner_runs(keys: [view col.Column], n: u64) -> (u64, u64) {
+    // Equal rows are neighbours, so each side of a border is known by one comparison.
+    let low: u64 = 0
+    let high: u64 = n
+    while low + 1 < high {
+        let mid: u64 = low + (high - low) / 2
+        if equal_keys(keys, 0, mid) { low = mid } else { high = mid }
+    }
+    let end: u64 = high
+    if end == n { return (n, n) }
+    low = end - 1
+    high = n - 1
+    while low + 1 < high {
+        let mid: u64 = low + (high - low) / 2
+        if equal_keys(keys, n - 1, mid) { high = mid } else { low = mid }
+    }
+    (end, high)
+}
+
+priv fn equal_keys(keys: [view col.Column], a: u64, b: u64) -> bool {
+    for k in keys { if !k.eq_rows(a, k, b) { return false } }
+    true
+}
+
+/// Mark each row that differs from the one before it. The first is left alone.
+priv fn mark_changes(c: view col.Column, mut out: [bool]) {
+    if c.nulls is .None {
+        match c.data {
+            .I32(v) => { changes_each(v, mut out); return }
+            .I64(v) => { changes_each(v, mut out); return }
+            .U32(v) => { changes_each(v, mut out); return }
+            .U64(v) => { changes_each(v, mut out); return }
+            _ => {}
+        }
+    }
+    for i in 1..out.len() { if !out[i] && !c.eq_rows(i - 1, c, i) { out[i] = true } }
+}
+
+priv fn changes_each<T: std.Copy + std.Eq + std.Storable>(v: [T], mut out: [bool]) {
+    let n: u64 = out.len()
+    let xs: [T] = v[0..n]
+    for i in 1..n { if xs[i] != xs[i - 1] { out[i] = true } }
+}
+
+/// Finish the runs inside a chunk and give the rest to the hash table. The answer is how many groups are finished.
+/// Without a limit, chunks with little to finish are left to the table as a whole.
+fn AggLocal.push_runs(mut l: AggLocal, p: AggPlan, v: AggInputs, c: Chunk, seq: u64) -> u64 fails { expr.SqlError } {
+    let (end, last): (u64, u64) = {
+        let keys: Vec<view col.Column> = []
+        for i in p.clusters { if c.arg(v.keys[i]) is .Column(x) { let k: view col.Column = x; keys.push(k) } }
+        inner_runs(keys, c.len)
+    }
+    let limited = p.pool.is_some() || p.need.is_some()
+    if last <= end || (!limited && (last - end) * 2 < c.len) {
+        l.push_inputs(p, v, c, seq)?
+        return 0
+    }
+    let (a, head) = v.cut(c, 0, end, p.from_state)
+    l.push_inputs(p, a, head, seq)?
+    let (b, inner) = v.cut(c, end, last, p.from_state)
+    let made: u64 = l.finish_runs(p, b, inner, (seq << 40) | l.row_base)?
+    l.row_base += inner.len
+    let (d, tail) = v.cut(c, last, c.len, p.from_state)
+    l.push_inputs(p, d, tail, seq)?
+    made
+}
+
+/// Make the results of rows whose groups are all complete.
+priv fn AggLocal.finish_runs(mut l: AggLocal, p: AggPlan, v: AggInputs, c: Chunk, first: u64) -> u64 fails { expr.SqlError } {
+    let n: u64 = c.len
+    let several = l.clusters.table.len() > 0
+    let made: Vec<col.Column> = []
+    let at: Vec<Option<u64>> = []
+    for i in 0..v.keys.len() {
+        match c.arg(v.keys[i]) {
+            .Column(x) => {
+                if several && x.data is .Dict(_) && !(p.key_types[i].layout() is .Dict) {
+                    at.push(.Some(made.len()))
+                    made.push(x.flatten())
+                } else { at.push(.None) }
+            }
+            .Scalar(s) => {
+                at.push(.Some(made.len()))
+                made.push(repeated(s, n)?)
+            }
+        }
+    }
+    let keys: Vec<view col.Column> = []
+    for i in 0..v.keys.len() {
+        if at[i] is .Some(k) {
+            let m: view col.Column = made[k]
+            keys.push(m)
+        } else if c.arg(v.keys[i]) is .Column(x) {
+            let m: view col.Column = x
+            keys.push(m)
+        }
+    }
+    let ids = std.mem.replace(mut l.clusters.ids, [])
+    if ids.len() > n { ids.truncate(n) }
+    if ids.len() < n { ids = Vec.filled(n, 0u32) }
+    let columns: Vec<col.Column> = []
+    let groups: u64 = 0
+    if several {
+        l.clusters.table[0].assign(keys, mut ids)?
+        groups = l.clusters.table[0].len
+        columns = l.clusters.table[0].take_keys()
+    } else {
+        let starts = number_runs(keys, mut ids)
+        groups = starts.len()
+        for i in 0..keys.len() {
+            let k = keys[i].take(starts)
+            columns.push(if k.data is .Dict(_) && !(p.key_types[i].layout() is .Dict) { k.flatten() } else { k })
+        }
+    }
+    add_rows(p, mut l.clusters.accs, ids, groups, v.args, v.filters, c)?
+    for x in move results_of(p, mut l.clusters.accs, groups)? { columns.push(x) }
+    for a in mut l.clusters.accs { a.clear() }
+    l.clusters.ids = move ids
+    l.clusters.done.push(ClusterPiece { first, rows: col.Batch { columns, len: groups } })
+    groups
+}
+
+/// Number the runs, and give the first row of each.
+priv fn number_runs(keys: [view col.Column], mut ids: [u32]) -> Vec<u32> {
+    let n: u64 = ids.len()
+    let marks: Vec<bool> = Vec.filled(n, false)
+    for k in keys { mark_changes(k, mut marks) }
+    let starts: Vec<u32> = [0]
+    let now: u32 = 0
+    ids[0] = 0
+    for i in 1..n {
+        if marks[i] {
+            now += 1
+            starts.push(i.to_u32())
+        }
+        ids[i] = now
+    }
+    starts
+}
+
+/// What all workers have finished, in the order of the input.
+fn take_pieces(mut locals: Vec<AggLocal>) -> Vec<ClusterPiece> {
+    let out: Vec<ClusterPiece> = []
+    for l in mut locals { out.append_move(std.mem.replace(mut l.clusters.done, [])) }
+    out.sort_by { a, b => a.first.cmp(b.first) }
+    out
+}
+
+/// Put finished groups and the others, whose last column tells where each first appeared, in the order of the input.
+fn weave(p: AggPlan, move rest: Vec<col.Batch>, pieces: [ClusterPiece], env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let all = concat_all(move rest)?
+    let others: Vec<col.Column> = []
+    let first: Vec<u64> = []
+    if all.columns.len() > 0 {
+        if all.columns[all.columns.len() - 1].data is .U64(v) { first = v.clone() }
+        let order = col.identity(all.len)
+        order.sort_unstable_by { a, b => first[a.to_u64()].cmp(first[b.to_u64()]) }
+        for i in 0..all.columns.len() - 1 { others.push(all.columns[i].take(order)) }
+        first.sort_unstable()
+    }
+    // Before piece i come the other groups up to cuts[i + 1].
+    let cuts: Vec<u64> = [0]
+    let at: u64 = 0
+    for x in pieces {
+        while at < first.len() && first[at] < x.first { at += 1 }
+        cuts.push(at)
+    }
+    let jobs: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let rows: u64 = 0
+    for i in 0..pieces.len() {
+        rows += pieces[i].rows.len + cuts[i + 1] - cuts[i]
+        if rows >= CLUSTER_ROWS || i + 1 == pieces.len() {
+            jobs.push((from, i + 1))
+            from = i + 1
+            rows = 0
+        }
+    }
+    let done: Vec<Result<col.Batch, expr.SqlError>> = if env.workers == 1 || jobs.len() == 1 {
+        [weave_part(p, others, first.len(), pieces, cuts, j.0, j.1) for j in jobs]
+    } else {
+        std.tasks.par_map_dynamic(jobs, 1, { j => weave_part(p, others, first.len(), pieces, cuts, j.0, j.1) })
+    }
+    let out: Vec<col.Batch> = []
+    for d in move done { match move d { .Ok(b) => out.push(b), .Err(e) => { fail e } } }
+    out
+}
+
+/// The pieces `from..to`, each after the other groups that come before it. After the last piece come all that are left.
+priv fn weave_part(p: AggPlan, others: [col.Column], n: u64, pieces: [ClusterPiece], cuts: [u64], from: u64, to: u64)
+    -> Result<col.Batch, expr.SqlError> {
+    let out: Vec<col.Column> = []
+    let len: u64 = 0
+    for k in 0..pieces[from].rows.columns.len() {
+        let between: Vec<col.Column> = []
+        if others.len() > 0 {
+            for i in from..to { between.push(others[k].slice(cuts[i], cuts[i + 1] - cuts[i])) }
+            if to == pieces.len() { between.push(others[k].slice(cuts[to], n - cuts[to])) }
+        }
+        let parts: Vec<view col.Column> = []
+        for i in from..to {
+            if i - from < between.len() { let b: view col.Column = between[i - from]; if b.len > 0 { parts.push(b) } }
+            let x: view col.Column = pieces[i].rows.columns[k]
+            parts.push(x)
+        }
+        if between.len() > to - from { let b: view col.Column = between[to - from]; if b.len > 0 { parts.push(b) } }
+        // The planner's types win where only the tag differs.
+        let made = col.concat(pieces[from].rows.columns[k].data_type, parts) catch { e => { return .Err(col_error(e)) } }
+        if k < p.schema.fields.len() { made.data_type = p.schema.fields[k].data_type.clone() }
+        len = made.len
+        out.push(made)
+    }
+    .Ok(col.Batch { columns: out, len })
+}
+
+/// Whether the rows of a plan come as one stream in the order that its properties state. Partitions that are each
+/// sorted would come one after the other.
+fn is_one_stream(p: phys.PhysicalPlan) -> bool {
+    match p.node {
+        .Repartition { .. } => is_one_stream(p.inputs[0])
+        .Aggregate(a) => !(a.order_mode is .Linear) && is_one_stream(p.inputs[0])
+        .Filter { .. } | .Projection { .. } | .Cooperative => is_one_stream(p.inputs[0])
+        // This sorts all partitions together.
+        .Sort(_) | .SortPreservingMerge { .. } => true
+        _ => p.partitions() == 1
+    }
+}

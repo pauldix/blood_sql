@@ -47,7 +47,7 @@ priv fn node_rows(plan: phys.PhysicalPlan, env: Env, need: Option<u64>) -> Vec<c
         // Breakers whose result needs no pass through a sink.
         .Sort(s) => { return env.counted(plan, limit_batches(sort_node(plan, s.keys, min_fetch(s.fetch, need), env)?, 0, need)) }
         .Aggregate(a) => {
-            let made = aggregate_node(plan, a, env)?
+            let made = aggregate_node(plan, a, env, need)?
             if env.meter.is_some() && a.mode is .Partial && a.group.exprs.len() == 0 { for b in made { env.learn(plan.id, b.clone()) } }
             return env.counted(plan, limit_batches(move made, 0, need))
         }
@@ -136,7 +136,7 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
             }
             drive(plan.inputs[0], env, with_op(ops, .Filter { predicate, projection }), sink, mut run)?
         }
-        .Sort(_) | .Aggregate(_) | .GlobalLimit { .. } => send(rows_of(plan, env, .None)?, env, ops, sink, mut run)?
+        .Sort(_) | .Aggregate(_) | .GlobalLimit { .. } => send(rows_of(plan, env, passed_need(ops, sink, env))?, env, ops, sink, mut run)?
         .PartialSort { keys, fetch, .. } => send(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
         .SortPreservingMerge { keys, fetch } => {
             if plan.inputs[0].node is .Sort(s) && fetch is .None {
@@ -310,6 +310,13 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
         .DataSink { .. } | .MemDelete { .. } | .MemUpdate { .. } | .Analyze { .. } =>
             { fail expr.SqlError.Internal("the engine runs this statement itself") }
     }
+}
+
+/// How many rows the sink wants, if each row that comes in reaches it. A measured run counts all rows.
+priv fn passed_need(ops: [Op], sink: Sink, env: Env) -> Option<u64> {
+    if env.meter.is_some() { return .None }
+    for o in ops { if !(o is .Project { .. } | .Select { .. }) { return .None } }
+    if sink is .Collect { need } { need } else { .None }
 }
 
 /// The filter, if there is one.
@@ -516,18 +523,18 @@ priv fn partial_below(p: view phys.PhysicalPlan) -> Option<view phys.PhysicalPla
     }
 }
 
-priv fn aggregate_node(plan: phys.PhysicalPlan, a: phys.Aggregate, env: Env) -> Vec<col.Batch>
+priv fn aggregate_node(plan: phys.PhysicalPlan, a: phys.Aggregate, env: Env, need: Option<u64>) -> Vec<col.Batch>
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let is_final = a.mode is .Final | .FinalPartitioned
     let ordered = !(a.order_mode is .Linear)
     if is_final && env.meter.is_none() {
         if partial_below(plan.inputs[0]) is .Some(below) && below.node is .Aggregate(part) {
-            let p = agg_plan(part, below.inputs[0], false, false, ordered, plan.schema, env)?
+            let p = agg_plan(part, below.inputs[0], false, false, ordered, need, plan.schema, env)?
             return run_aggregate(p, below.inputs[0], env.meter_of(plan), env)?
         }
     }
     let from_state = is_final || a.mode is .PartialReduce
-    let p = agg_plan(a, plan.inputs[0], from_state, a.mode is .Partial | .PartialReduce, ordered, plan.schema, env)?
+    let p = agg_plan(a, plan.inputs[0], from_state, a.mode is .Partial | .PartialReduce, ordered, need, plan.schema, env)?
     run_aggregate(p, plan.inputs[0], env.meter_of(plan), env)?
 }
 
@@ -554,7 +561,7 @@ priv fn run_aggregate(p: AggPlan, input: phys.PhysicalPlan, meter: Option<view N
 }
 
 priv fn agg_plan(
-    a: view phys.Aggregate, input: phys.PhysicalPlan, from_state: bool, to_state: bool, keep_order: bool,
+    a: view phys.Aggregate, input: phys.PhysicalPlan, from_state: bool, to_state: bool, keep_order: bool, need: Option<u64>,
     schema: view col.Schema, env: Env,
 ) -> AggPlan from { a, schema, env } fails { expr.SqlError } {
     let group: view phys.GroupBy = a.group
@@ -599,8 +606,18 @@ priv fn agg_plan(
     } else {
         .Some(std.num.max(env.cx.config.target_partitions, 1))
     }
+    // A result that depends on the split must see the same rows together as ever.
+    let clusters: Vec<u64> = if split.is_some() || group.has_grouping_set || !is_one_stream(input) { [] } else {
+        match a.order_mode {
+            .Linear => []
+            .PartiallySorted(ix) => ix.clone()
+            .Sorted => [k for k in 0..n_group]
+        }
+    }
+    let need: Option<u64> = if clusters.len() == 0 { .None } else { need }
     AggPlan {
-        group, aggs: a.aggs, from_state, state_at, state_len, to_state, key_types, key_nullable, specs, n_group, keep_order, schema
+        group, aggs: a.aggs, from_state, state_at, state_len, to_state, key_types, key_nullable, specs, n_group
+        keep_order: keep_order || clusters.len() > 0, clusters, need, schema
         local_groups: env.cx.local_groups
         alone: (split ?? env.workers) == 1
         split

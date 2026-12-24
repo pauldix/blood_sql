@@ -95,6 +95,16 @@ A worker that finds hardly any repeated keys stops looking them up and only part
 A lone worker does not partition as long as its table needs no hashing.
 The groups of several grouping sets come set by set for each chunk of rows.
 
+If the input arrives as one stream ordered by the group keys, or by some of them, equal ones are neighbours
+(`clusters.blood`).
+A run of rows with equal ordered keys that begins and ends inside a chunk is complete, so the worker makes the results of
+its groups right away.
+Without other group keys the runs are the groups, and no hash table is needed.
+Only the first and the last run of each chunk go to the table as above.
+At the end both kinds of groups are put in the order of the input.
+A limit above stops the input as soon as enough groups are finished.
+Runs of the ordered keys that are longer than a chunk gain nothing, and with a memory limit their groups may spill.
+
 ### Joins
 
 The left input is the build side.
