@@ -125,6 +125,8 @@ pub struct Run {
     pub seq: u64 = 0
     /// Set when no more morsels are needed.
     pub finished: bool = false
+    /// Local `w` of `n` takes the morsels w, w + n, w + 2n and so on, so that the split does not depend on timing.
+    pub fixed: bool = false
 }
 
 /// Rows per morsel when a batch is cut up.
@@ -144,16 +146,17 @@ pub fn Env.eval_cx(e: view Env) -> EvalCx from { e } {
     EvalCx { config: e.cx.config, subqueries: e.subqueries }
 }
 
-/// A run for this sink with one local per worker.
+/// A run for this sink with one local per worker, or as many as the aggregation asks for.
 pub fn Run.new(env: Env, sink: Sink) -> Run fails { expr.SqlError } {
     let locals: Vec<Local> = []
-    for _ in 0..env.workers {
+    let split: Option<u64> = if sink is .Aggregate { spec } { spec.split } else { .None }
+    for _ in 0..split ?? env.workers {
         let l = Local {}
         if sink is .Aggregate { spec } { l.agg.push(AggLocal.new(spec)?) }
         if sink is .TopK { k, .. } { l.topk.push(TopKLocal.new(k)) }
         locals.push(l)
     }
-    Run { locals }
+    Run { locals, fixed: split.is_some() }
 }
 
 /// The pieces that a source is handed out in: batch and row range.
@@ -200,11 +203,20 @@ pub fn run_source(source: Source, ops: [Op], sink: Sink, env: Env, mut run: Run)
     let few = total <= FEW_ROWS && !(source is .Files(_))
     // The workers have clocks of their own.
     let node: u64 = env.turn_to(0)
-    if run.locals.len() == 1 || morsels.len() == 1 || few {
-        work(mut run.locals[0], source, morsels, ops, sink, cx, base, shared, progress)
+    if run.fixed {
+        let n: u64 = run.locals.len()
+        if few || env.workers == 1 || morsels.len() == 1 {
+            for w in 0..n { work(mut run.locals[w], source, morsels, ops, sink, cx, base, shared, progress, .Some((w, n))) }
+        } else {
+            std.tasks.par_for_chunks_mut(mut run.locals, 1, { w, mut l =>
+                work(mut l[0], source, morsels, ops, sink, cx, base, shared, progress, .Some((w, n)))
+            })
+        }
+    } else if run.locals.len() == 1 || morsels.len() == 1 || few {
+        work(mut run.locals[0], source, morsels, ops, sink, cx, base, shared, progress, .None)
     } else {
         std.tasks.par_for_chunks_mut(mut run.locals, 1, { _, mut l =>
-            work(mut l[0], source, morsels, ops, sink, cx, base, shared, progress)
+            work(mut l[0], source, morsels, ops, sink, cx, base, shared, progress, .None)
         })
     }
     let _ = env.turn_to(node)
@@ -243,12 +255,15 @@ struct Progress {
     prefix_rows: u64 = 0
 }
 
+/// Work on morsels until there are none left: on the next free one, or with `turn: (w, n)` on every n-th from w.
 priv fn work(
     mut l: Local, source: Source, morsels: [Morsel], ops: [Op], sink: Sink, cx: EvalCx, base: u64,
-    shared: Shared, progress: std.sync.Mutex<Progress>,
+    shared: Shared, progress: std.sync.Mutex<Progress>, turn: Option<(u64, u64)>,
 ) needs { std.tasks.Tasks, std.sys.Fs } {
+    let round: u64 = 0
     loop {
-        let i: u64 = shared.next.fetch_add(1, .Relaxed)
+        let i: u64 = if turn is .Some(t) { t.0 + round * t.1 } else { shared.next.fetch_add(1, .Relaxed) }
+        round += 1
         if i >= shared.stop.load(.Relaxed) || i >= morsels.len() { break }
         l.seq = base + i
         l.morsel_rows = 0

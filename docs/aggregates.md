@@ -74,6 +74,9 @@ passes the flags and the extra key columns:
 
 The estimates of `approx_percentile_cont` and `approx_median` change a little when a digest is merged, even into an
 empty one, and with the way in which rows are divided into batches and partitions.
+`AggSpec.depends_on_split` tells for which calls that is so; `approx_top_k` is the third.
+For them the executor divides the input of a partial aggregation into `target_partitions` parts, a morsel to each in
+turn, and a single aggregation runs in one part, so that the result does not depend on which worker is free first.
 
 ## Inside
 

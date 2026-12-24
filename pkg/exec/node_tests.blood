@@ -275,3 +275,48 @@ priv fn check_scattered_window() needs { std.tasks.Tasks, std.sys.Fs } fails { e
         assert b.columns[2].value(i) is .UInt(n) && n == seen[g]
     }
 }
+
+test "estimates do not depend on the number of workers" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_estimates()? } }
+
+/// The approximate median of 1 to `n`, in batches of `batch` rows.
+priv fn estimate(n: u64, batch: u64, two_phases: bool, workers: Option<u64>) -> f64
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let config = expr.PlanConfig { target_partitions: 4 }
+    let options = phys.PhysOptions {}
+    let batches: Vec<col.Batch> = []
+    let at: u64 = 0
+    while at < n {
+        let end: u64 = std.num.min(at + batch, n)
+        let v: Vec<f64> = [(i + 1).to_f64() for i in at..end]
+        batches.push(col.Batch { columns: [col.Column.new(.Float64, .None, .F64(v))], len: end - at })
+        at = end
+    }
+    let t = MemTable { schema: schema_of(["v"], .Float64), partitions: [batches] }
+    let v = phys.PhysExpr.col(t.schema, 0)
+    let agg = phys.AggExpr {
+        func: registry.aggregate("approx_median") ?? expr.FuncRef { id: 0, name: "" }
+        arg_fields: [phys.arg_field(v)], args: [v], return_field: col.Field.new("m", .Float64, true), name: "m"
+    }
+    let modes: Vec<phys.AggregateMode> = if two_phases { [.Partial, .Final] } else { [.Single] }
+    let made = scan_of(t)
+    for mode in move modes {
+        made = phys.PhysicalPlan.new(.Aggregate(phys.Aggregate {
+            mode, group: phys.GroupBy { exprs: [], sets: [[]] }, aggs: [agg.clone()], input_schema: t.schema.clone()
+        }), [made], schema_of(["m"], .Float64))
+    }
+    let cx = ExecContext { registry, config, options, tables: [TableRef { id: 1, table: t }], workers }
+    let out = collect(made, cx)?
+    let .F64(x) = out[0].columns[0].data else { fail expr.SqlError.Internal("no floats") }
+    x[0]
+}
+
+priv fn check_estimates() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    // Four digests are merged, or there is one: the estimates that DataFusion has for these.
+    for w in [1u64, 2, 7] {
+        assert estimate(100, 10, true, .Some(w))? == 50.5
+        assert estimate(100, 10, false, .Some(w))? == 50.375
+    }
+    let many = estimate(300000, 1000, true, .Some(1))?
+    for _ in 0..5 { assert estimate(300000, 1000, true, .None)? == many }
+}
