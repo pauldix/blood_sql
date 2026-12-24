@@ -1,0 +1,230 @@
+/// `ceil`, `floor`, `round` and `trunc`.
+namespace func
+
+/// `ceil` or `floor`.
+fn math_whole(c: col.Column, up: bool, to: col.DataType) -> col.Column fails { expr.SqlError } {
+    let code: u32 = if up { MATH_CEIL } else { MATH_FLOOR }
+    let name: str = if up { "ceil" } else { "floor" }
+    let .Some((_, scale)) = decimal_parts(c.data_type) else {
+        if !(c.data_type is .Float32 | .Float64) { fail math_unsupported(c.data_type, name) }
+        return math_unary(code, c)?
+    }
+    if scale <= 0 { return c.clone() }
+    let s: u64 = scale.to_u64()
+    let data: col.ColumnData = match c.data {
+        .I32(v) => .I32(math_whole_decimals(v, s, up))
+        .I64(v) => .I64(math_whole_decimals(v, s, up))
+        .I128(v) => .I128(math_whole_decimals(v, s, up))
+        .I256(v) => .I256(math_whole_decimals(v, s, up))
+        _ => { fail math_unsupported(c.data_type, name) }
+    }
+    col.Column.new(to.clone(), c.nulls.clone(), move data)
+}
+
+/// The result type has a digit for the carry, so this cannot overflow.
+priv fn math_whole_decimals<T: Dec + std.Copy + std.Storable>(v: [T], scale: u64, up: bool) -> Vec<T> {
+    if v.len() == 0 { return [] }
+    let (factor, _) = Dec.ten_to<T>(v[0], scale)
+    let one: T = Dec.small<T>(v[0], 1)
+    [math_whole_decimal(x, factor, one, up) for x in v]
+}
+
+@inline
+priv fn math_whole_decimal<T: Dec + std.Copy>(x: T, factor: T, one: T, up: bool) -> T {
+    let (q, r, _) = x.quot_rem(factor)
+    if r.is_nil() || x.below_zero() == up { return q }
+    if up { q.plus(one).0 } else { q.minus(one).0 }
+}
+
+/// Cut off after `places` digits, toward zero.
+fn math_trunc(x: Side, places: Side, n: u64) -> col.Column fails { expr.SqlError } {
+    let .I64(p) = places.c.data else {
+        fail expr.SqlError.Execution("trunc function requires precision to be Int64, got ${places.c.data_type}")
+    }
+    let (kx, kp): (bool, bool) = (x.constant, places.constant)
+    let bad: bool = false
+    let data: col.ColumnData = match x.c.data {
+        .F64(v) => {
+            if kp && p[0] == 0 {
+                .F64(map1(v, 0.0f64, { a => a.trunc() }))
+            } else {
+                let factor: Vec<f64> = [math_powi(10.0, math_low_half(k)) for k in p]
+                .F64(zip2(v, kx, factor, kp, n, 0.0f64, mut bad, { a, f => (a * f).trunc() / f }, { _, _ => false }))
+            }
+        }
+        .F32(v) => {
+            if kp && p[0] == 0 {
+                .F32(map1(v, 0.0f32, { a => a.trunc() }))
+            } else {
+                let factor: Vec<f32> = [math_powi_single(10.0, math_low_half(k)) for k in p]
+                .F32(zip2(v, kx, factor, kp, n, 0.0f32, mut bad, { a, f => (a * f).trunc() / f }, { _, _ => false }))
+            }
+        }
+        .I32(v) => .I32(math_trunc_decimals(v, x, p, kp, n))
+        .I64(v) => .I64(math_trunc_decimals(v, x, p, kp, n))
+        .I128(v) => .I128(math_trunc_decimals(v, x, p, kp, n))
+        .I256(v) => .I256(math_trunc_decimals(v, x, p, kp, n))
+        _ => { fail math_unsupported(x.c.data_type, "trunc") }
+    }
+    col.Column.new(x.c.data_type.clone(), math_nulls(x, places), move data)
+}
+
+/// The low 32 bits as a signed number: DataFusion narrows the places of floats like this.
+@inline
+priv fn math_low_half(x: i64) -> i64 { x << 32 >> 32 }
+
+priv fn math_trunc_decimals<T: Dec + std.Copy + std.Storable>(v: [T], x: Side, places: [i64], places_constant: bool, n: u64) -> Vec<T> {
+    let (_, scale) = decimal_parts(x.c.data_type) ?? (0, 0)
+    let most: i64 = decimal_max_precision(x.c.data_type).to_i64()
+    [math_trunc_decimal(v[if x.constant { 0 } else { i }], scale.to_i64(), most, places[if places_constant { 0 } else { i }]) for i in 0..n]
+}
+
+priv fn math_trunc_decimal<T: Dec + std.Copy>(x: T, scale: i64, most: i64, places: i64) -> T {
+    if places >= scale { return x }
+    // Far fewer places than any decimal has digits; this also avoids an overflow of the difference.
+    if places < 0 - 1000 || scale - places >= most { return Dec.small<T>(x, 0) }
+    let (factor, _) = Dec.ten_to<T>(x, (scale - places).to_u64())
+    let (q, _, _) = x.quot_rem(factor)
+    q.times(factor).0
+}
+
+/// Round to `places` digits, halves away from zero.
+fn math_round(x: Side, places: Side, n: u64, to: col.DataType) -> col.Column fails { expr.SqlError } {
+    let .I32(p) = places.c.data else { fail expr.SqlError.Internal("Unexpected datatype for decimal_places: ${places.c.data_type}") }
+    let nulls: Option<col.Bits> = math_nulls(x, places)
+    let (kx, kp): (bool, bool) = (x.constant, places.constant)
+    let bad: bool = false
+    if is_integer(x.c.data_type) {
+        if kp && p[0] >= 0 { return x.c.to_owned() }
+        return math_round_integers(x, p, kp, move nulls, n)?
+    }
+    let data: col.ColumnData = match x.c.data {
+        .F64(v) => {
+            let factor: Vec<f64> = [math_powi(10.0, k.to_i64()) for k in p]
+            .F64(zip2(v, kx, factor, kp, n, 0.0f64, mut bad, { a, f => (a * f).round() / f }, { _, _ => false }))
+        }
+        .F32(v) => {
+            let factor: Vec<f32> = [math_powi(10.0, k.to_i64()).to_f32() for k in p]
+            .F32(zip2(v, kx, factor, kp, n, 0.0f32, mut bad, { a, f => (a * f).round() / f }, { _, _ => false }))
+        }
+        .I32(v) => .I32(math_round_decimals(v, x, p, kp, nulls, n, to)?)
+        .I64(v) => .I64(math_round_decimals(v, x, p, kp, nulls, n, to)?)
+        .I128(v) => .I128(math_round_decimals(v, x, p, kp, nulls, n, to)?)
+        .I256(v) => .I256(math_round_decimals(v, x, p, kp, nulls, n, to)?)
+        _ => { fail math_unsupported(x.c.data_type, "round") }
+    }
+    col.Column.new(to.clone(), move nulls, move data)
+}
+
+/// Integers, rounded to tens, hundreds and so on by negative places.
+priv fn math_round_integers(x: Side, places: [i32], places_constant: bool, move nulls: Option<col.Bits>, n: u64) -> col.Column fails { expr.SqlError } {
+    let t: view col.DataType = x.c.data_type
+    if t is .UInt64 {
+        let .U64(v) = x.c.data else { fail math_unsupported(t, "round") }
+        let out: Vec<u64> = Vec.filled(n, 0)
+        for i in 0..n {
+            if !bit_valid(nulls, i) { continue }
+            let a: u64 = v[if x.constant { 0 } else { i }]
+            let k: i64 = places[if places_constant { 0 } else { i }].to_i64()
+            out[i] = math_round_u64(a, k)?
+        }
+        return col.Column.new(.UInt64, move nulls, .U64(move out))
+    }
+    let wide: col.Column = cast_column(x.c, .Int64, false)?
+    let .I64(v) = wide.data else { fail math_unsupported(t, "round") }
+    let (least, most): (i64, i64) = match t {
+        .Int8 => (std.i8.MIN.to_i64(), std.i8.MAX.to_i64())
+        .Int16 => (std.i16.MIN.to_i64(), std.i16.MAX.to_i64())
+        .Int32 => (std.i32.MIN.to_i64(), std.i32.MAX.to_i64())
+        .UInt8 => (0, std.u8.MAX.to_i64())
+        .UInt16 => (0, std.u16.MAX.to_i64())
+        .UInt32 => (0, std.u32.MAX.to_i64())
+        _ => (std.i64.MIN, std.i64.MAX)
+    }
+    let out: Vec<i64> = Vec.filled(n, 0)
+    for i in 0..n {
+        if !bit_valid(nulls, i) { continue }
+        let a: i64 = v[if x.constant { 0 } else { i }]
+        let k: i64 = places[if places_constant { 0 } else { i }].to_i64()
+        let r: Option<i64> = math_round_i64(a, k, most)
+        let fits: bool = if r is .Some(y) { y >= least && y <= most } else { false }
+        if !fits { fail compute_error("Overflow while rounding $t") }
+        out[i] = r ?? 0
+    }
+    let done: col.Column = col.Column.new(.Int64, move nulls, .I64(move out))
+    cast_column(done, t, false)?
+}
+
+/// `.None` on overflow. A power of ten above `most` rounds everything to 0.
+priv fn math_round_i64(x: i64, places: i64, most: i64) -> Option<i64> {
+    if places >= 0 { return .Some(x) }
+    if places < 0 - 18 { return .Some(0) }
+    let f: i64 = col.pow10_i64((0 - places).to_u64())
+    if f > most { return .Some(0) }
+    let q: i64 = x / f
+    let r: i64 = x % f
+    if r >= f / 2 { q += 1 } else if r <= 0 - f / 2 { q -= 1 }
+    if q.mul_over(f) { .None } else { .Some(q * f) }
+}
+
+priv fn math_round_u64(x: u64, places: i64) -> u64 fails { expr.SqlError } {
+    if places >= 0 { return x }
+    if places < 0 - 19 { return 0 }
+    let f: u64 = if places == 0 - 19 { 10_000_000_000_000_000_000 } else { col.pow10_i64((0 - places).to_u64()).to_u64() }
+    let q: u64 = x / f
+    if x % f >= f / 2 { q += 1 }
+    if q.mul_over(f) { fail compute_error("Overflow while rounding UInt64") }
+    q * f
+}
+
+priv fn math_round_decimals<T: Dec + std.Copy + std.Storable>(
+    v: [T], x: Side, places: [i32], places_constant: bool, nulls: Option<col.Bits>, n: u64, to: col.DataType
+) -> Vec<T> fails { expr.SqlError } {
+    let (precision, from) = decimal_parts(x.c.data_type) ?? (0, 0)
+    let (new_precision, scale) = decimal_parts(to) ?? (0, 0)
+    let full: bool = new_precision == decimal_max_precision(to)
+    let out: Vec<T> = []
+    for i in 0..n {
+        let a: T = v[if x.constant { 0 } else { i }]
+        if !bit_valid(nulls, i) {
+            out.push(Dec.small<T>(a, 0))
+            continue
+        }
+        let k: i64 = places[if places_constant { 0 } else { i }].to_i64()
+        let r: T = math_round_decimal(a, precision.to_i64(), from.to_i64(), scale.to_i64(), k)?
+        if full && (!places_constant || from == 0 && k < 0) && !r.to_wide().fits_precision(new_precision) {
+            let e: expr.SqlError = precision_error(r.to_wide(), to)
+            let why: str = if e is .Arrow(m) { m.clone() } else { "" }
+            fail compute_error("Decimal overflow: rounded value exceeds precision $new_precision: $why")
+        }
+        out.push(r)
+    }
+    out
+}
+
+priv fn math_round_decimal<T: Dec + std.Copy>(x: T, precision: i64, from: i64, to: i64, places: i64) -> T fails { expr.SqlError } {
+    // Rounding away all digits gives 0.
+    if places < 0 && (precision - from <= 0 || 0 - places > precision - from) { return Dec.small<T>(x, 0) }
+    if from <= places { return x }
+    let (factor, large) = Dec.ten_to<T>(x, (from - places).to_u64())
+    if large { fail math_round_overflow(from, places) }
+    let (half, _, _) = factor.quot_rem(Dec.small<T>(x, 2))
+    let (q, r, _) = x.quot_rem(factor)
+    let one: T = Dec.small<T>(x, 1)
+    if !r.under(half) {
+        q = q.plus(one).0
+    } else {
+        let (below, _) = Dec.small<T>(x, 0).minus(half)
+        if !below.under(r) { q = q.minus(one).0 }
+    }
+    if to == places { return q }
+    let (shift, larger) = Dec.ten_to<T>(x, (to - places).to_u64())
+    if larger { fail math_round_overflow(from, places) }
+    let (y, over) = q.times(shift)
+    if over { fail compute_error("Overflow while rounding decimal") }
+    y
+}
+
+priv fn math_round_overflow(scale: i64, places: i64) -> expr.SqlError {
+    compute_error("Overflow while rounding decimal with scale $scale and decimal places $places")
+}

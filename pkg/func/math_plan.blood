@@ -1,0 +1,254 @@
+/// What planning asks about the mathematical functions: signatures, result types and rewrites.
+namespace func
+
+fn math_exact(move t: expr.TypeClass) -> expr.Coercion { expr.Coercion.exact(move t) }
+
+/// Any number, cast to `Float64`.
+fn math_to_double() -> expr.Coercion { expr.Coercion.implicit(.Native(.Float64), [.Numeric], .Float64) }
+
+fn math_log_rule() -> expr.TypeSignature {
+    let any: expr.Coercion = expr.Coercion.implicit(.Float, [.Numeric], .Float64)
+    let half: expr.Coercion = math_exact(.Native(.Float16))
+    let single: expr.Coercion = expr.Coercion.implicit(.Native(.Float32), [.Native(.Float16)], .Float32)
+    .OneOf([
+        .Coercible([math_exact(.Decimal)])
+        .Coercible([any.clone()])
+        .Coercible([any.clone(), math_exact(.Decimal)])
+        .Coercible([half.clone(), half.clone()])
+        .Coercible([single.clone(), single.clone()])
+        .Coercible([math_to_double(), math_to_double()])
+    ])
+}
+
+fn math_nanvl_rule() -> expr.TypeSignature {
+    let exact_number: expr.Coercion = expr.Coercion.implicit(.Native(.Float64), [.Integer, .Decimal], .Float64)
+    .OneOf([
+        .Coercible([exact_number.clone(), math_to_double()])
+        .Coercible([math_to_double(), exact_number.clone()])
+        .Exact([.Float16, .Float16])
+        .Exact([.Float32, .Float32])
+        .Exact([.Float64, .Float64])
+    ])
+}
+
+/// `round` and `trunc`: a number, and how many decimal places to keep. Only `round` leaves integers alone.
+fn math_round_rule(round: bool) -> expr.TypeSignature {
+    let places: expr.Coercion = if round {
+        expr.Coercion.implicit(.Native(.Int32), [.Integer], .Int32)
+    } else {
+        expr.Coercion.implicit(.Native(.Int64), [.Integer], .Int64)
+    }
+    let numbers: Vec<expr.Coercion> = [math_exact(.Decimal)]
+    if round { numbers.push(math_exact(.Integer)) }
+    numbers.push(math_exact(.Native(.Float32)))
+    numbers.push(math_to_double())
+    let out: Vec<expr.TypeSignature> = []
+    for x in numbers {
+        out.push(.Coercible([x.clone(), places.clone()]))
+        out.push(.Coercible([x.clone()]))
+    }
+    .OneOf(move out)
+}
+
+/// `Float32` if all arguments are, else `Float64`.
+fn math_float_type(ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    for t in ts { if !(t is .Float32) { return .Ok(.Float64) } }
+    .Ok(.Float32)
+}
+
+fn math_nanvl_type(ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if ts[0] is .Float16 && ts[1] is .Float16 { return .Ok(.Float16) }
+    math_float_type(ts)
+}
+
+fn math_log_type(ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if ts.len() == 0 { return .Err(.Plan("No args")) }
+    let last: view col.DataType = ts[ts.len() - 1]
+    .Ok(if last is .Float16 { .Float16 } else if last is .Float32 { .Float32 } else { .Float64 })
+}
+
+/// `ceil` and `floor` of a decimal are decimals without a fraction, with room for a carry.
+fn math_whole_type(ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if ts[0] is .Null { return .Ok(.Float64) }
+    let .Some((p, s)) = decimal_parts(ts[0]) else { return .Ok(ts[0].clone()) }
+    if s <= 0 { return .Ok(ts[0].clone()) }
+    let digits: i64 = std.num.clamp(p.to_i64() - s.to_i64() + 1, 1, decimal_max_precision(ts[0]).to_i64())
+    .Ok(decimal_like(ts[0], digits.to_u8(), 0))
+}
+
+fn math_trunc_type(ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if ts[0] is .Float32 | .Float64 || is_decimal(ts[0]) { return .Ok(ts[0].clone()) }
+    if ts[0] is .Null { return .Ok(.Float64) }
+    .Err(.Plan("Unsupported data type ${ts[0]} for function trunc"))
+}
+
+fn math_gcd_types(ts: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { try math_common_type("gcd", ts) }
+
+fn math_lcm_types(ts: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { try math_common_type("lcm", ts) }
+
+/// Integers become `Int64`, and decimals their common decimal type.
+priv fn math_common_type(name: str, ts: [col.DataType]) -> Vec<col.DataType> fails { expr.SqlError } {
+    if ts.len() != 2 { fail expr.SqlError.Execution("$name function requires 2 arguments, got ${ts.len()}") }
+    if ts[0] is .Null || ts[1] is .Null || is_integer(ts[0]) && is_integer(ts[1]) { return [.Int64, .Int64] }
+    let .Some(t) = expr.decimal_common(ts[0], ts[1]) else {
+        fail expr.SqlError.Plan("Unsupported argument types ${ts[0]} and ${ts[1]} for function $name")
+    }
+    [t.clone(), t.clone()]
+}
+
+/// The result of rounding a decimal can have another scale, and one more digit: 9.9 becomes 10.
+fn math_round_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let from: view col.DataType = a.fields[0].data_type
+    // `.None` for places that differ by row.
+    let places: Option<i64> = .Some(0)
+    if a.scalars.len() > 1 {
+        match a.scalars[1] {
+            .None => { places = .None }
+            .Some(s) => { if !s.is_null() { places = .Some((try math_places(s))?) } }
+        }
+    }
+    let to: col.DataType = if is_integer(from) || from is .Float32 {
+        from.to_owned()
+    } else if decimal_parts(from) is .Some((p, s)) {
+        math_round_decimal_type(from, p, s, places)
+    } else {
+        .Float64
+    }
+    let nullable: bool = false
+    for f in a.fields { if f.nullable { nullable = true } }
+    .Ok(col.Field.new("round", move to, nullable))
+}
+
+/// The decimal places that a constant asks for.
+priv fn math_places(s: col.Scalar) -> i64 fails { expr.SqlError } {
+    match s.value {
+        .Int(n) => {
+            if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail math_places_range("$n") }
+            n
+        }
+        .UInt(n) => {
+            if n > std.i32.MAX.to_u64() { fail math_places_range("$n") }
+            n.to_i64()
+        }
+        _ => { fail expr.SqlError.Execution("Unexpected datatype for decimal_places: ${s.data_type}") }
+    }
+}
+
+priv fn math_places_range(n: str) -> expr.SqlError { .Execution("round decimal_places $n is out of supported i32 range") }
+
+priv fn math_round_decimal_type(t: col.DataType, p: u8, s: i8, places: Option<i64>) -> col.DataType {
+    let wider: u8 = std.num.min(p.to_i64() + 1, decimal_max_precision(t).to_i64()).to_u8()
+    let .Some(n) = places else { return decimal_like(t, wider, s) }
+    let scale: i64 = if s < 0 {
+        std.num.max(std.num.min(s.to_i64(), n), 0 - p.to_i64())
+    } else {
+        std.num.min(s.to_i64(), std.num.max(n, 0))
+    }
+    decimal_like(t, if s == 0 && n < 0 && 0 - n <= p.to_i64() { wider } else { p }, scale.to_i8())
+}
+
+/// `x ^ 0` is 1, and `x ^ 1` is x.
+fn math_power_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> { try math_power_simplified(args, info) }
+
+priv fn math_power_simplified(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> expr.Simplified fails { expr.SqlError } {
+    if args.len() != 2 { fail expr.SqlError.Execution("power function requires 2 arguments, got ${args.len()}") }
+    let base: col.DataType = args[0].data_type(info.schema, info.registry)?
+    if base is .Null || args[1].data_type(info.schema, info.registry)? is .Null {
+        return .Expr(expr.Expr.literal(col.Scalar.null(.Float64)))
+    }
+    let .Literal(exponent) = args[1].kind else { return .Original(args.clone()) }
+    if is_decimal(exponent.value.data_type) { return .Original(args.clone()) }
+    // -0.0 is not taken for 0 here, as in DataFusion.
+    let (zero, one): (bool, bool) = match exponent.value.value {
+        .Int(k) => (k == 0, k == 1)
+        .UInt(k) => (k == 0, k == 1)
+        .Float(k) => (k.to_bits() == 0, k == 1.0)
+        _ => (false, false)
+    }
+    if zero && !args[0].nullable(info.schema, info.registry)? { return .Expr(expr.Expr.literal(col.Scalar.new(.Float64, .Float(1.0)))) }
+    if one { return .Expr(if base is .Float64 { args[0].clone() } else { expr.Expr.cast(args[0].clone(), .Float64) }) }
+    .Original(args.clone())
+}
+
+/// `floor(x) = n` is `n <= x < n + 1`.
+fn math_floor_preimage(args: Vec<expr.Expr>, constant: expr.Expr, info: expr.SimplifyInfo) -> Result<Option<expr.Preimage>, expr.SqlError> {
+    .Ok(math_preimage(args[0], constant, info, false))
+}
+
+/// `ceil(x) = n` is `n - 1 < x <= n`. The bounds are the next values that the type of `x` has.
+fn math_ceil_preimage(args: Vec<expr.Expr>, constant: expr.Expr, info: expr.SimplifyInfo) -> Result<Option<expr.Preimage>, expr.SqlError> {
+    .Ok(math_preimage(args[0], constant, info, true))
+}
+
+priv fn math_preimage(x: expr.Expr, constant: expr.Expr, info: expr.SimplifyInfo, ceil: bool) -> Option<expr.Preimage> {
+    let .Literal(l) = constant.kind else { return .None }
+    let v: view col.Scalar = l.value
+    let bounds: Option<(col.Scalar, col.Scalar)> = match v.value {
+        .Float(n) => math_float_bounds(n, v.data_type, ceil)
+        .I128(_) | .I256(_) => {
+            let t: Option<col.DataType> = try { .Some(x.data_type(info.schema, info.registry)?) } catch { _ => .None }
+            let .Some(arg) = t else { return .None }
+            math_decimal_bounds(v, arg, ceil)
+        }
+        _ => .None
+    }
+    let .Some((lower, upper)) = bounds else { return .None }
+    .Some(expr.Preimage { expr: x.clone(), lower: lower.clone(), upper: upper.clone() })
+}
+
+/// `.None` if `n` is not whole, or so large that `n + 1` is not another number.
+fn math_float_bounds(n: f64, t: col.DataType, ceil: bool) -> Option<(col.Scalar, col.Scalar)> {
+    if !n.is_finite() || n.trunc() != n { return .None }
+    let single: bool = t is .Float32
+    if !single && !(t is .Float64) { return .None }
+    let other: f64 = if ceil { n - 1.0 } else { n + 1.0 }
+    if single { other = other.to_f32().to_f64() }
+    if other == n { return .None }
+    let (lower, upper): (f64, f64) = if ceil { (math_next_up(other, single), math_next_up(n, single)) } else { (n, other) }
+    .Some((col.Scalar.new(t.clone(), .Float(lower)), col.Scalar.new(t.clone(), .Float(upper))))
+}
+
+/// The next larger float. The one after either zero is the smallest positive number.
+priv fn math_next_up(x: f64, single: bool) -> f64 {
+    if single {
+        let y: f32 = x.to_f32()
+        if y == 0.0 { return std.f32.from_bits(1).to_f64() }
+        return std.f32.from_bits(if y > 0.0 { y.to_bits() + 1 } else { y.to_bits() - 1 }).to_f64()
+    }
+    if x == 0.0 { return std.f64.from_bits(1) }
+    std.f64.from_bits(if x > 0.0 { x.to_bits() + 1 } else { x.to_bits() - 1 })
+}
+
+/// The bounds in the argument's own type. `.None` if the constant has a fraction or does not fit that type.
+fn math_decimal_bounds(v: col.Scalar, arg: col.DataType, ceil: bool) -> Option<(col.Scalar, col.Scalar)> {
+    let wide: bool = v.data_type is .Decimal256 { .. }
+    if wide != (arg is .Decimal256 { .. }) || !(arg is .Decimal128 { .. } | .Decimal256 { .. }) { return .None }
+    let .Some((_, from)) = decimal_parts(v.data_type) else { return .None }
+    let .Some((p, to)) = decimal_parts(arg) else { return .None }
+    // 1 cannot be written with a negative scale.
+    if to < 0 { return .None }
+    let n: col.I256 = match v.value {
+        .I128(x) => col.I256.from_i128(x)
+        .I256(x) => x
+        _ => return .None
+    }
+    let made: Option<(col.I256, col.I256)> = try {
+        let whole: col.I256 = if from > 0 {
+            let (q, r) = n.checked_div_rem(col.I256.pow10(from.to_u64()))?
+            if !r.is_zero() { return .None }
+            q
+        } else {
+            n.checked_mul(col.I256.pow10((0 - from.to_i64()).to_u64()))?
+        }
+        let one: col.I256 = col.I256.pow10(to.to_u64())
+        let base: col.I256 = whole.checked_mul(one)?
+        if !base.fits_precision(p) || !one.fits_precision(p) { return .None }
+        let step: col.I256 = col.I256.from_u64(1)
+        .Some(if ceil { (base.checked_sub(one)?.checked_add(step)?, base.checked_add(step)?) } else { (base, base.checked_add(one)?) })
+    } catch { _ => .None }
+    let .Some((lower, upper)) = made else { return .None }
+    if wide { return .Some((col.Scalar.new(arg.clone(), .I256(lower)), col.Scalar.new(arg.clone(), .I256(upper)))) }
+    let .Some(lo) = lower.to_i128() else { return .None }
+    let .Some(hi) = upper.to_i128() else { return .None }
+    .Some((col.Scalar.new(arg.clone(), .I128(lo)), col.Scalar.new(arg.clone(), .I128(hi))))
+}

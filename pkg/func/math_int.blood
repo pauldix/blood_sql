@@ -1,0 +1,154 @@
+/// Mathematical functions over integers.
+namespace func
+
+fn math_abs(c: col.Column) -> col.Column fails { expr.SqlError } {
+    let data: col.ColumnData = match c.data {
+        .F64(v) => .F64(map1(v, 0.0f64, { x => x.abs() }))
+        .F32(v) => .F32(map1(v, 0.0f32, { x => x.abs() }))
+        .F16(v) => {
+            let zero: f16 = (0.0f32).to_f16()
+            .F16(map1(v, zero, { x => x.to_f32().abs().to_f16() }))
+        }
+        .I8(v) => .I8(math_abs_of(v, 0i8, c, "Int8", std.i8.MIN)?)
+        .I16(v) => .I16(math_abs_of(v, 0i16, c, "Int16", std.i16.MIN)?)
+        .I32(v) => .I32(math_abs_of(v, 0i32, c, "Int32", std.i32.MIN)?)
+        .I64(v) => .I64(math_abs_of(v, 0i64, c, "Int64", std.i64.MIN)?)
+        .I128(v) => .I128(map1(v, col.I128.ZERO, { x => x.wrapping_abs() }))
+        .I256(v) => .I256(map1(v, col.I256.ZERO, { x => x.wrapping_abs() }))
+        .U8(_) | .U16(_) | .U32(_) | .U64(_) => return c.clone()
+        _ => { fail expr.SqlError.NotImplemented("Unsupported data type ${c.data_type} for function abs") }
+    }
+    col.Column.new(c.data_type.clone(), c.nulls.clone(), move data)
+}
+
+/// The smallest integer has no absolute value. That is an error, except in a decimal column.
+priv fn math_abs_of<T: Num + std.Copy + std.Storable + std.Eq>(v: [T], zero: T, c: col.Column, name: str, least: T) -> Vec<T> fails { expr.SqlError } {
+    let any: bool = false
+    for x in v { if x.same(least) { any = true } }
+    if any && !is_decimal(c.data_type) {
+        for i in 0..v.len() {
+            if v[i].same(least) && c.is_valid(i) { fail compute_error("${name}Array overflow on abs(${v[i].text()})") }
+        }
+    }
+    map1(v, zero, { x => if x.less(zero) { zero.sub(x) } else { x } })
+}
+
+const MATH_FACTORIALS: [i64; 21] = [
+    1, 1, 2, 6, 24, 120, 720, 5040, 40320, 362880, 3628800, 39916800, 479001600, 6227020800, 87178291200
+    1307674368000, 20922789888000, 355687428096000, 6402373705728000, 121645100408832000, 2432902008176640000
+]
+
+fn math_factorial(c: col.Column) -> col.Column fails { expr.SqlError } {
+    let .I64(v) = c.data else { fail expr.SqlError.Internal("Unexpected data type ${c.data_type} for function factorial") }
+    let out: Vec<i64> = Vec.filled(c.len, 0)
+    for i in 0..c.len {
+        let x: i64 = v[i]
+        if x >= 0 && x <= 20 {
+            out[i] = MATH_FACTORIALS[x.to_u64()]
+        } else if c.is_valid(i) {
+            fail expr.SqlError.Execution(if x < 0 { "factorial of a negative number is undefined" } else { "Overflow happened on FACTORIAL($x)" })
+        }
+    }
+    col.Column.new(.Int64, c.nulls.clone(), .I64(move out))
+}
+
+/// The greatest common divisor by halving and subtracting. 0 has every divisor.
+priv fn math_gcd_u64(x: u64, y: u64) -> u64 {
+    if x == 0 { return y }
+    if y == 0 { return x }
+    let shift: u64 = (x | y).trailing_zeros()
+    let a: u64 = x >> x.trailing_zeros()
+    let b: u64 = y
+    loop {
+        b = b >> b.trailing_zeros()
+        if a > b { std.mem.swap(mut a, mut b) }
+        b -= a
+        if b == 0 { return a << shift }
+    }
+}
+
+/// The magnitude, also of the smallest number.
+@inline
+priv fn math_magnitude(x: i64) -> u64 { if x < 0 { (~x).to_u64() + 1 } else { x.to_u64() } }
+
+/// `gcd`, or `lcm` if `multiple`, over two columns of the same type.
+fn math_gcd(x: Side, y: Side, n: u64, multiple: bool) -> col.Column fails { expr.SqlError } {
+    let nulls: Option<col.Bits> = math_nulls(x, y)
+    let data: col.ColumnData = match (x.c.data, y.c.data) {
+        (.I64(a), .I64(b)) => {
+            if x.c.data_type is .Int64 {
+                let out: Vec<i64> = Vec.filled(n, 0)
+                for i in 0..n {
+                    if !bit_valid(nulls, i) { continue }
+                    let p: i64 = a[if x.constant { 0 } else { i }]
+                    let q: i64 = b[if y.constant { 0 } else { i }]
+                    out[i] = if multiple { math_lcm_i64(p, q)? } else { math_gcd_i64(p, q)? }
+                }
+                .I64(move out)
+            } else {
+                .I64(math_gcd_decimals(a, x.constant, b, y.constant, nulls, n, multiple)?)
+            }
+        }
+        (.I32(a), .I32(b)) => .I32(math_gcd_decimals(a, x.constant, b, y.constant, nulls, n, multiple)?)
+        (.I128(a), .I128(b)) => .I128(math_gcd_decimals(a, x.constant, b, y.constant, nulls, n, multiple)?)
+        (.I256(a), .I256(b)) => .I256(math_gcd_decimals(a, x.constant, b, y.constant, nulls, n, multiple)?)
+        _ => {
+            let name: str = if multiple { "lcm" } else { "gcd" }
+            fail expr.SqlError.Execution("Unsupported data types ${x.c.data_type} and ${y.c.data_type} for function $name")
+        }
+    }
+    col.Column.new(x.c.data_type.clone(), move nulls, move data)
+}
+
+priv fn math_gcd_i64(x: i64, y: i64) -> i64 fails { expr.SqlError } {
+    let g: u64 = math_gcd_u64(math_magnitude(x), math_magnitude(y))
+    if g > std.i64.MAX.to_u64() { fail compute_error("Signed integer overflow in GCD($x, $y)") }
+    g.to_i64()
+}
+
+priv fn math_lcm_i64(x: i64, y: i64) -> i64 fails { expr.SqlError } {
+    if x == 0 || y == 0 { return 0 }
+    let (a, b): (u64, u64) = (math_magnitude(x), math_magnitude(y))
+    let w = (a / math_gcd_u64(a, b)).mul_wide(b)
+    if w.hi != 0 || w.lo > std.i64.MAX.to_u64() { fail compute_error("Signed integer overflow in LCM($x, $y)") }
+    w.lo.to_i64()
+}
+
+priv fn math_gcd_decimals<T: Dec + std.Copy + std.Storable>(
+    a: [T], a_constant: bool, b: [T], b_constant: bool, nulls: Option<col.Bits>, n: u64, multiple: bool
+) -> Vec<T> fails { expr.SqlError } {
+    let out: Vec<T> = []
+    for i in 0..n {
+        let x: T = a[if a_constant { 0 } else { i }]
+        let y: T = b[if b_constant { 0 } else { i }]
+        out.push(if bit_valid(nulls, i) { math_gcd_decimal(x, y, multiple)? } else { Dec.small<T>(x, 0) })
+    }
+    out
+}
+
+priv fn math_gcd_decimal<T: Dec + std.Copy>(x: T, y: T, multiple: bool) -> T fails { expr.SqlError } {
+    let zero: T = Dec.small<T>(x, 0)
+    if multiple && (x.is_nil() || y.is_nil()) { return zero }
+    let p: T = math_positive(x)?
+    let q: T = math_positive(y)?
+    let g: T = p
+    let r: T = q
+    while !r.is_nil() {
+        let (_, rest, _) = g.quot_rem(r)
+        g = r
+        r = rest
+    }
+    if !multiple { return g }
+    let (part, _, _) = p.quot_rem(g)
+    let (product, over) = part.times(q)
+    if over { fail compute_error("Signed integer overflow in LCM(${x.digits()}, ${y.digits()})") }
+    product
+}
+
+priv fn math_positive<T: Dec + std.Copy>(x: T) -> T fails { expr.SqlError } {
+    if !x.below_zero() { return x }
+    let zero: T = Dec.small<T>(x, 0)
+    let (r, over) = zero.minus(x)
+    if over { fail compute_error("Signed integer overflow") }
+    r
+}
