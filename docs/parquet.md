@@ -74,12 +74,29 @@ read the values as DataFusion spells them.
 | Codecs | Snappy, gzip, zstd, brotli, LZ4 (Hadoop framing) and LZ4_RAW, reading and writing |
 | Pruning | Statistics, page indexes, bloom filters, reading and writing |
 
-Missing:
+## Encryption
 
-* Encryption, for reading and for writing.
-  A statement with any `format.crypto.*` option fails with "not implemented" when it reads or writes a file, so that
-  data that was meant to be encrypted is never written in the clear.
-  A file with an encrypted footer, or an encrypted column that a query reads, is an error too.
+`pkg/parquet_io/crypt.blood` has Parquet modular encryption with AES-GCM from `std.crypto`: one key for all or keys for
+columns, encrypted or signed footers, and prefixes that identify a file.
+
+* Reading: `open_locked` with `ReadKeys`.
+  A wrong key, a changed byte, and a part that was moved to another place are errors, and no data is returned.
+  With keys, a file that is not encrypted is an error too, because somebody may have put it there; arrow-rs reads it.
+  A column whose key is missing fails when it is read; the other columns can be read.
+* Writing: `ParquetWriter.encrypting` with `WriteOptions.encryption`.
+  `ParquetWriter.new` refuses keys.
+  If only some columns have keys, the others are not encrypted, as the format says.
+* Nonces start at a random number for each file and count up.
+  A key seals at most 2^32 parts of one file; nothing counts its uses over many files.
+* Page checksums are not written for encrypted pages, and not checked: the tag of each part covers more.
+* `AES_GCM_CTR_V1` is an error, as in arrow-rs, because its pages have no tag, so that changed data would not be noticed.
+  It could be read without a cipher of our own: the key stream starts with the tag of an empty message, and goes on
+  with that of GCM.
+
+## Missing
+
+* The encryption algorithm `AES_GCM_CTR_V1`; see above.
+  Bloom filters of encrypted columns are neither written nor used.
 * LZO, column chunks in other files, and the variant, geometry and geography types as more than
   their storage.
 * Writing unions and run-end encoded columns, size statistics, and content-defined chunks.
@@ -88,6 +105,8 @@ Missing:
 
 ## Validation
 
+`scripts/parquet_encryption.py` compares encrypted files with pyarrow in both directions, and reads those of
+parquet-testing.
 `scripts/parquet_compare.py` compares every value with pyarrow, and `scripts/parquet_gen.py` writes 214 files over
 types, null rates, encodings, page versions and codecs.
 Both scripts explain their arguments; `pkg/parquet_tool` is the program they drive.

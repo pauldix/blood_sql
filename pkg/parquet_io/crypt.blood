@@ -1,0 +1,392 @@
+/// Parquet modular encryption with AES-GCM: keys, the sealed parts of a file, and what ties a part to its place.
+///
+/// Each part ("module") is stored as its length, a nonce, the encrypted bytes and a tag. The tag also covers which
+/// file, row group, column and page the part belongs to, so that parts cannot be exchanged. The cipher is that of
+/// `std.crypto`. Keys are not in any error, and the types that hold them cannot be printed.
+namespace parquet_io
+
+/// Bytes that a module takes besides its content: length, nonce and tag.
+const SEAL_EXTRA: u64 = 32
+priv const NONCE: u64 = 12
+priv const TAG: u64 = 16
+/// Most modules that one key may seal (Encryption.md, 4.1.3).
+priv const MOST_SEALS: u64 = 0x1_0000_0000
+/// Largest ordinal of a row group, column or page: the format stores 16 bits, with a sign.
+const MAX_ORDINAL: u64 = 0x7fff
+
+/// The kinds of modules, with the format's numbers.
+@derive(Copy, Eq)
+enum Module {
+    Footer
+    ColumnMeta
+    DataPage
+    DictionaryPage
+    DataPageHeader
+    DictionaryPageHeader
+    ColumnIndex
+    OffsetIndex
+}
+
+priv fn Module.code(m: Module) -> u8 {
+    match m {
+        .Footer => 0
+        .ColumnMeta => 1
+        .DataPage => 2
+        .DictionaryPage => 3
+        .DataPageHeader => 4
+        .DictionaryPageHeader => 5
+        .ColumnIndex => 6
+        .OffsetIndex => 7
+    }
+}
+
+/// Where a module belongs. The footer has no place, and only data pages have a page.
+@derive(Copy)
+struct Slot {
+    module: Module
+    group: u64 = 0
+    column: u64 = 0
+    page: u64 = 0
+}
+
+priv fn push_ordinal(mut out: Vec<u8>, x: u64) {
+    out.push((x & 255).to_u8())
+    out.push(((x >> 8) & 255).to_u8())
+}
+
+/// The bytes that the tag covers besides the content. `file` identifies the file.
+priv fn Slot.aad(s: Slot, file: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(file.len() + 7)
+    out.push_bytes(file)
+    out.push(s.module.code())
+    if s.module == .Footer { return out }
+    push_ordinal(mut out, s.group)
+    push_ordinal(mut out, s.column)
+    if s.module is .DataPage | .DataPageHeader { push_ordinal(mut out, s.page) }
+    out
+}
+
+/// Keys to read encrypted files with. Keys have 16 or 32 bytes.
+pub struct ReadKeys {
+    pub footer: Vec<u8>
+    /// Keys of columns by their dotted path. Other encrypted columns have the footer's key.
+    pub columns: Vec<(str, Vec<u8>)> = []
+    /// Identifies the file, if whoever wrote it chose a text for that. Empty means that the file says it.
+    pub aad_prefix: Vec<u8> = []
+    /// Check the signature of a footer that is not encrypted.
+    pub check_footer: bool = true
+}
+
+/// The key of one column, to write with.
+pub struct ColumnKey {
+    /// Dotted path of the leaf column.
+    pub path: str
+    pub key: Vec<u8>
+    /// Stored in the file, so that a reader can find the key.
+    pub metadata: Option<Vec<u8>> = .None
+}
+
+/// Keys to write an encrypted file with. Keys have 16 or 32 bytes.
+pub struct WriteKeys {
+    pub footer: Vec<u8>
+    pub footer_metadata: Option<Vec<u8>> = .None
+    /// Without any, all columns are encrypted with the footer's key. With some, only those columns are encrypted.
+    pub columns: Vec<ColumnKey> = []
+    /// Sign the footer and leave it readable, except for what it says about encrypted columns.
+    pub plaintext_footer: bool = false
+    /// Identifies the file. Readers must know it, unless it is stored.
+    pub aad_prefix: Vec<u8> = []
+    pub store_aad_prefix: bool = false
+}
+
+/// A key ready for use. `whose` says which one it is in an error.
+priv fn key_of(bytes: [u8], whose: str) -> std.crypto.AesGcmKey fails { Error } {
+    std.crypto.AesGcmKey.new(bytes) catch {
+        _ => fail .Locked("Invalid $whose. It has ${bytes.len()} bytes, and AES needs 16 or 32")
+    }
+}
+
+/// Opens the module at `at` of `d` into `out`, and moves `at` past it. `said` is the error if the tag does not fit.
+priv fn open_module(k: std.crypto.AesGcmKey, aad: [u8], d: [u8], mut at: u64, mut out: std.bytes.Bytes, said: str)
+    fails { Error } {
+    out.clear()
+    if at > d.len() || d.len() - at < 4 { fail .Truncated("encrypted module") }
+    let n: u64 = std.bytes.load_u32_le(d, at).to_u64()
+    if n > d.len() - at - 4 { fail .Truncated("encrypted module") }
+    if n < NONCE + TAG { fail .Malformed("size of an encrypted module") }
+    if n > MAX_PAGE { fail .TooLarge("encrypted module") }
+    let from: u64 = at + 4
+    k.open(d[from..from + NONCE], aad, d[from + NONCE..from + n], mut out) catch { _ => fail .Locked(said.clone()) }
+    at = from + n
+}
+
+/// What the footer says about how the file is encrypted.
+struct FileCrypto {
+    /// AES_GCM_V1, the only method supported.
+    gcm: bool = false
+    prefix: Option<Vec<u8>> = .None
+    unique: Option<Vec<u8>> = .None
+    /// The reader has to know the prefix.
+    supply_prefix: bool = false
+}
+
+/// Reads the union `EncryptionAlgorithm`.
+fn read_algorithm(mut c: Cur) -> FileCrypto fails { Error } {
+    let out: FileCrypto = FileCrypto {}
+    let last: i32 = 0
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { return out }
+        if f.kind != T_STRUCT { fail .Malformed("encryption algorithm") }
+        out.gcm = f.id == 1
+        let at: i32 = 0
+        loop {
+            let g: FieldHead = c.field(mut at)?
+            if g.kind == T_STOP { break }
+            if g.id <= 2 && g.kind == T_BINARY {
+                let s: Span = c.span()?
+                let bytes: Vec<u8> = c.d[s.at..s.at + s.len].to_vec()
+                if g.id == 1 { out.prefix = .Some(move bytes) } else { out.unique = .Some(move bytes) }
+            }
+            else if g.id == 3 { out.supply_prefix = g.kind == T_TRUE }
+            else { c.skip(g.kind)? }
+        }
+    }
+}
+
+/// The opened keys of one file, which its metadata keeps.
+struct FileLock {
+    /// What identifies the file in the tag of each module.
+    aad: Vec<u8>
+    footer: std.crypto.AesGcmKey
+    columns: Vec<(str, Vec<u8>)>
+}
+
+/// Prepares to open the modules of a file.
+fn FileLock.new(keys: ReadKeys, f: FileCrypto) -> FileLock fails { Error } {
+    if !f.gcm { fail .Unsupported("the encryption algorithm AES_GCM_CTR_V1") }
+    let .Some(unique) = f.unique else { fail .Locked("AAD unique file identifier is not set") }
+    if f.supply_prefix && keys.aad_prefix.is_empty() {
+        fail .Locked("Parquet file was encrypted with an AAD prefix that is not stored in the file, but no AAD prefix was provided in the file decryption properties")
+    }
+    let aad: Vec<u8> = []
+    if !keys.aad_prefix.is_empty() { aad.push_bytes(keys.aad_prefix) } else if f.prefix is .Some(p) { aad.push_bytes(p) }
+    aad.push_bytes(unique)
+    FileLock { aad: move aad, footer: key_of(keys.footer, "footer key")?, columns: keys.columns.clone() }
+}
+
+/// Decrypts the footer, which is the module at `at`.
+fn FileLock.open_footer(l: FileLock, d: [u8], at: u64) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = at
+    open_module(l.footer, Slot { module: .Footer }.aad(l.aad), d, mut pos, mut out,
+        "Provided footer key and AAD were unable to decrypt parquet footer")?
+    if pos != d.len() { fail .Malformed("bytes after the encrypted footer") }
+    out.view_of().to_vec()
+}
+
+/// Checks the signature of a readable footer: a nonce and the tag of the footer's encrypted form.
+fn FileLock.check_signature(l: FileLock, footer: [u8], signature: [u8]) fails { Error } {
+    if signature.len() != NONCE + TAG { fail .Locked("The footer has no signature") }
+    let aad: Vec<u8> = Slot { module: .Footer }.aad(l.aad)
+    let sealed: Vec<u8> = seal(l.footer, signature[0..NONCE], aad, footer)?
+    if !std.crypto.ct_eq(sealed.view_of()[footer.len()..], signature[NONCE..]) {
+        fail .Locked("Footer signature verification failed")
+    }
+}
+
+/// The key of a column that is not encrypted with the footer's, if it is known.
+fn FileLock.column_key(l: FileLock, path: str) -> Option<std.crypto.AesGcmKey> fails { Error } {
+    for c in l.columns { if c.0 == path { return .Some(key_of(c.1, "key of column '$path'")?) } }
+    .None
+}
+
+/// The key of one column chunk, and its place in the file.
+struct ChunkLock {
+    key: std.crypto.AesGcmKey
+    aad: Vec<u8>
+    path: str
+    group: u64
+    column: u64
+    /// Data pages start here; a dictionary page is before them.
+    data_start: u64 = 0
+}
+
+/// Opens the module at `at` of `d` into `out`, and moves `at` past it.
+fn ChunkLock.open(l: ChunkLock, module: Module, page: u64, d: [u8], mut at: u64, mut out: std.bytes.Bytes) fails { Error } {
+    if page > MAX_ORDINAL { fail .Malformed("too many pages in an encrypted column chunk") }
+    let aad: Vec<u8> = Slot { module, group: l.group, column: l.column, page }.aad(l.aad)
+    open_module(l.key, aad, d, mut at, mut out, "Unable to decrypt column '${l.path}', perhaps the column key is wrong?")?
+}
+
+/// Reads the page header at `pos`, and moves `pos` past it. `page` counts the data pages before it. The sizes in the
+/// result are those of the decrypted page; `stored` becomes the size of its module.
+fn ChunkLock.page_header(l: ChunkLock, d: [u8], mut pos: u64, page: u64, mut stored: u64, mut buf: std.bytes.Bytes)
+    -> PageHeader fails { Error } {
+    let dictionary: bool = pos < l.data_start
+    l.open(if dictionary { .DictionaryPageHeader } else { .DataPageHeader }, page, d, mut pos, mut buf)?
+    let at: u64 = 0
+    let h: PageHeader = read_page_header(buf.view_of(), mut at)?
+    if h.kind == .Index || dictionary != (h.kind == .Dictionary) { fail .Malformed("kind of an encrypted page") }
+    if h.compressed < SEAL_EXTRA { fail .Malformed("size of an encrypted page") }
+    stored = h.compressed
+    h.compressed -= SEAL_EXTRA
+    if h.def_len + h.rep_len > h.compressed { fail .Malformed("level lengths") }
+    h
+}
+
+/// Decrypts the body of page `h`, whose module starts at `at`, into `out`.
+fn ChunkLock.page_body(l: ChunkLock, d: [u8], at: u64, h: PageHeader, page: u64, mut out: std.bytes.Bytes) fails { Error } {
+    let pos: u64 = at
+    l.open(if h.kind == .Dictionary { .DictionaryPage } else { .DataPage }, page, d, mut pos, mut out)?
+    if out.len() != h.compressed { fail .Malformed("size of an encrypted page") }
+}
+
+/// Encrypts `plain`, giving the encrypted bytes and the tag.
+priv fn seal(k: std.crypto.AesGcmKey, nonce: [u8], aad: [u8], plain: [u8]) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len() + TAG)
+    k.seal(nonce, aad, plain, mut out) catch { _ => fail .TooLarge("encrypted module") }
+    out.view_of().to_vec()
+}
+
+/// A key to write with, and how many modules it may still seal.
+priv struct SealKey { key: std.crypto.AesGcmKey, left: u64 }
+
+/// Encrypts the modules of one new file.
+struct Sealer {
+    aad: Vec<u8>
+    unique: Vec<u8>
+    /// The footer's key is first. Equal keys are here once, so that their uses are counted together.
+    keys: Vec<SealKey>
+    /// For each leaf column, its key.
+    of_leaf: Vec<Option<u64>>
+    /// The next nonce. Starts at a random number and counts up, so that none is used twice in the file, and one of
+    /// another file with the same key only if the random numbers are close.
+    next: Vec<u8>
+}
+
+/// Checks the keys, and gives the file its random identity. `leaves` are the paths of the leaf columns.
+fn Sealer.new(k: WriteKeys, leaves: [str]) -> Sealer needs { std.sys.Random } fails { Error } {
+    if k.store_aad_prefix && k.aad_prefix.is_empty() { fail .Locked("There is no AAD prefix to store") }
+    let unknown: Vec<str> = [c.path.clone() for c in k.columns if !leaves.any { l => l == c.path }]
+    if unknown.len() > 0 {
+        fail .Locked("The following columns with encryption keys specified were not found in the schema: ${std.text.join(unknown, ", ")}")
+    }
+    let known: Vec<Vec<u8>> = [k.footer.clone()]
+    let keys: Vec<SealKey> = [SealKey { key: key_of(k.footer, "footer key")?, left: MOST_SEALS }]
+    let of_leaf: Vec<Option<u64>> = []
+    for path in leaves {
+        // The footer's key is for all columns if none has its own.
+        let mine: Option<u64> = if k.columns.is_empty() { .Some(0) } else { .None }
+        for c in k.columns {
+            if c.path != path { continue }
+            for i in 0..known.len() { if known[i] == c.key { mine = .Some(i) } }
+            if mine.is_none() {
+                mine = .Some(known.len())
+                keys.push(SealKey { key: key_of(c.key, "key of column '$path'")?, left: MOST_SEALS })
+                known.push(c.key.clone())
+            }
+        }
+        of_leaf.push(mine)
+    }
+    let random: Vec<u8> = std.sys.Random.bytes(8 + NONCE) catch { _ => fail .Locked("There are no random numbers to encrypt with") }
+    let unique: Vec<u8> = random.view_of()[0..8].to_vec()
+    let aad: Vec<u8> = k.aad_prefix.clone()
+    aad.push_bytes(unique)
+    Sealer { aad: move aad, unique: move unique, keys: move keys, of_leaf: move of_leaf, next: random.view_of()[8..].to_vec() }
+}
+
+/// The number of the key of a column that is to be encrypted.
+fn Sealer.key_of_leaf(s: Sealer, leaf: u64) -> u64 fails { Error } {
+    let .Some(k) = s.of_leaf[leaf] else { fail .Locked("There is no key for column $leaf") }
+    k
+}
+
+/// Counts a use of a key, and gives a nonce for it.
+fn Sealer.nonce(mut s: Sealer, key: u64) -> Vec<u8> fails { Error } {
+    if s.keys[key].left == 0 { fail .Locked("A key was used as often as AES-GCM allows") }
+    s.keys[key].left -= 1
+    let out: Vec<u8> = s.next.clone()
+    for i in 0..NONCE {
+        if s.next[i] < 0xff {
+            s.next[i] += 1
+            break
+        }
+        s.next[i] = 0
+    }
+    out
+}
+
+/// Appends `plain` as a module sealed with key `key`.
+fn Sealer.put(mut s: Sealer, key: u64, slot: Slot, plain: [u8], mut out: Vec<u8>) fails { Error } {
+    if slot.group > MAX_ORDINAL || slot.column > MAX_ORDINAL || slot.page > MAX_ORDINAL {
+        fail .Locked("An encrypted file can have at most 32768 row groups, columns, and pages in a column chunk")
+    }
+    if plain.len() > MAX_PAGE - SEAL_EXTRA { fail .TooLarge("encrypted module") }
+    let nonce: Vec<u8> = s.nonce(key)?
+    let sealed: Vec<u8> = seal(s.keys[key].key, nonce, slot.aad(s.aad), plain)?
+    push_u32(mut out, (NONCE + sealed.len()).to_u32())
+    out.push_bytes(nonce)
+    out.push_bytes(sealed)
+}
+
+/// Appends the signature of a footer that stays readable.
+fn Sealer.sign(mut s: Sealer, footer: [u8], mut out: Vec<u8>) fails { Error } {
+    let nonce: Vec<u8> = s.nonce(0)?
+    let sealed: Vec<u8> = seal(s.keys[0].key, nonce, Slot { module: .Footer }.aad(s.aad), footer)?
+    out.push_bytes(nonce)
+    out.push_bytes(sealed.view_of()[footer.len()..])
+}
+
+/// Encrypts the pages of a chunk, and changes offsets and sizes to those of the encrypted form.
+fn Sealer.seal_chunk(mut s: Sealer, key: u64, group: u64, column: u64, mut c: EncodedChunk) fails { Error } {
+    let plain: Vec<u8> = std.mem.take(mut c.bytes)
+    let out: Vec<u8> = Vec.with_capacity(plain.len() + (c.pages.len() + 1) * 2 * SEAL_EXTRA)
+    if c.dictionary_size > 0 {
+        let head: [u8] = plain.view_of()[0..c.dictionary_header]
+        s.put(key, Slot { module: .DictionaryPageHeader, group, column }, head, mut out)?
+        let body: [u8] = plain.view_of()[c.dictionary_header..c.dictionary_size]
+        s.put(key, Slot { module: .DictionaryPage, group, column }, body, mut out)?
+        c.dictionary_size = out.len()
+    }
+    for page in 0..c.pages.len() {
+        let from: u64 = c.pages[page].offset
+        let mid: u64 = from + c.pages[page].header
+        let to: u64 = from + c.pages[page].size
+        let at: u64 = out.len()
+        s.put(key, Slot { module: .DataPageHeader, group, column, page }, plain.view_of()[from..mid], mut out)?
+        s.put(key, Slot { module: .DataPage, group, column, page }, plain.view_of()[mid..to], mut out)?
+        c.pages[page].offset = at
+        c.pages[page].size = out.len() - at
+    }
+    c.bytes = move out
+}
+
+/// Writes the union `EncryptionAlgorithm` as field `id`.
+fn Sealer.write_algorithm(s: Sealer, k: WriteKeys, id: i32, mut w: ThriftWriter) {
+    w.struct_field(id)
+    w.struct_field(1)
+    if k.store_aad_prefix { w.bytes(1, k.aad_prefix) }
+    w.bytes(2, s.unique)
+    if !k.aad_prefix.is_empty() { w.bool(3, !k.store_aad_prefix) }
+    w.end()
+    w.end()
+}
+
+/// Writes the field `crypto_metadata` of a column chunk.
+fn write_chunk_crypto(mut w: ThriftWriter, k: WriteKeys, path: [str]) {
+    w.struct_field(8)
+    let full: str = joined(path)
+    let own: bool = false
+    for c in k.columns {
+        if c.path != full { continue }
+        own = true
+        w.struct_field(2)
+        w.list(1, T_BINARY, path.len())
+        for x in path { w.elem_bytes(x) }
+        if c.metadata is .Some(m) { w.bytes(2, m) }
+        w.end()
+    }
+    if !own { w.empty_struct(1) }
+    w.end()
+}

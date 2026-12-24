@@ -27,12 +27,18 @@ pub struct ReadOptions {
 }
 
 /// Parses the footer of a whole file and resolves its schema.
-pub fn open(bytes: [u8], opts: SchemaOptions) -> ParquetFile fails { Error } {
-    let meta: FileMeta = read_metadata(bytes)?
+pub fn open(bytes: [u8], opts: SchemaOptions) -> ParquetFile fails { Error } { open_locked(bytes, opts, .None)? }
+
+/// As `open`, for a file that is encrypted if there are keys. A column whose key is missing fails when it is read. The
+/// result has the keys in it.
+pub fn open_locked(bytes: [u8], opts: SchemaOptions, keys: Option<view ReadKeys>) -> ParquetFile fails { Error } {
+    let meta: FileMeta = read_locked_metadata(bytes, keys)?
     let schema: FileSchema = resolve_schema(meta, opts)?
     for g in meta.row_groups {
         if g.columns.len() != schema.leaves.len() { fail .Malformed("row group and schema differ in columns") }
     }
+    let paths: Vec<str> = [l.path.clone() for l in schema.leaves]
+    meta.unlock_columns(paths)?
     ParquetFile { meta: move meta, schema: move schema }
 }
 
@@ -60,6 +66,7 @@ pub fn ColumnReader.new(s: Source, group: u64, column: u64, opts: ReadOptions) -
     for i in node.first_leaf..node.first_leaf + node.leaf_count {
         let info: view LeafColumn = s.info.schema.leaves[i]
         let l: Leaf = Leaf.new(s.bytes, g.columns[i], info, g.num_rows, opts.check_crc, s.info.meta.marks_v2_wrongly())?
+        l.lock = s.info.meta.chunk_lock(group, i, info.path)?
         l.want_codes = info.as_dictionary
         leaves.push(move l)
     }
@@ -162,11 +169,14 @@ fn Leaf.codes_ahead(mut l: Leaf, file: [u8], n: u64) -> bool fails { Error } {
     if (l.head.encoding != .PlainDictionary && l.head.encoding != .RleDictionary) || !l.has_dict { return false }
     let have: u64 = l.left
     let pos: u64 = l.pos
+    let page: u64 = l.pages
     while have < n {
         if pos >= l.end { return false }
-        let h: PageHeader = read_page_header(file[0..l.end], mut pos)?
-        if h.compressed > l.end - pos { fail .Truncated("page") }
-        pos += h.compressed
+        let stored: u64 = 0
+        let h: PageHeader = l.header_at(file, mut pos, page, mut stored)?
+        if stored > l.end - pos { fail .Truncated("page") }
+        pos += stored
+        page += 1
         if h.kind == .Index { continue }
         if h.kind == .Dictionary || (h.encoding != .PlainDictionary && h.encoding != .RleDictionary) { return false }
         have += h.num_values

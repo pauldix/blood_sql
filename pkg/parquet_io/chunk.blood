@@ -6,6 +6,8 @@ priv struct PageInfo {
     offset: u64
     /// Stored size, header included.
     size: u64
+    /// Size of the header.
+    header: u64
     first_row: u64
     nulls: u64
     /// The page has no values that statistics cover: all null, or all NaN.
@@ -17,8 +19,11 @@ priv struct PageInfo {
 /// An encoded column chunk, not yet placed in a file.
 struct EncodedChunk {
     bytes: Vec<u8> = []
-    /// Size of the dictionary page, or 0.
+    /// The page headers have the sizes of encrypted pages, so the pages must be encrypted.
+    to_seal: bool = false
+    /// Size of the dictionary page, or 0, and of its header.
     dictionary_size: u64 = 0
+    dictionary_header: u64 = 0
     /// Level entries.
     entries: u64 = 0
     nulls: u64 = 0
@@ -52,7 +57,7 @@ const SMALL_CHUNK: u64 = 65536
 
 /// Encodes the levels and values of a leaf.
 fn encode_chunk(l: LeafPlan, o: WriteOptions, sh: Shredded) -> EncodedChunk fails { Error } {
-    let out: EncodedChunk = EncodedChunk { entries: sh.entries, nulls: sh.entries - sh.values.len }
+    let out: EncodedChunk = EncodedChunk { entries: sh.entries, nulls: sh.entries - sh.values.len, to_seal: l.to_seal }
     let s: view Stored = sh.values
     let scratch: PressScratch = PressScratch.new()
     let dict: Dictionary = Dictionary {}
@@ -146,9 +151,9 @@ fn encode_chunk(l: LeafPlan, o: WriteOptions, sh: Shredded) -> EncodedChunk fail
             num_nulls: (e1 - e0) - (v1 - v0), num_rows: r1 - r0, def_len: defs, rep_len: reps,
         }
         let at: u64 = out.bytes.len()
-        push_page(mut h, l.compression, o.checksums, body, mut scratch, mut out)?
+        let header: u64 = push_page(mut h, l.compression, o.checksums, body, mut scratch, mut out)?
         let info: PageInfo = PageInfo {
-            offset: at, size: out.bytes.len() - at, first_row: r0, nulls: h.num_nulls, empty: true,
+            offset: at, size: out.bytes.len() - at, header, first_row: r0, nulls: h.num_nulls, empty: true,
         }
         if l.statistics != .Page || (l.order == .None && v1 > v0) { out.indexable = false }
         if l.statistics != .None {
@@ -260,16 +265,16 @@ priv fn write_dictionary(
         s.push_plain(i.to_u64(), mut body)
     }
     let h: PageHeader = PageHeader { kind: .Dictionary, encoding: .Plain, num_values: dict.firsts.len() }
-    push_page(mut h, l.compression, o.checksums, body, mut scratch, mut out)?
+    out.dictionary_header = push_page(mut h, l.compression, o.checksums, body, mut scratch, mut out)?
     out.dictionary_size = out.bytes.len()
     out.dictionary_pages = 1
     out.encodings |= 1u32 << encoding_code(.Plain).to_u32()
 }
 
-/// Compresses a page body and appends the page.
+/// Compresses a page body and appends the page. Returns the size of its header.
 priv fn push_page(
     mut h: PageHeader, c: Compression, crc: bool, body: [u8], mut scratch: PressScratch, mut out: EncodedChunk,
-) fails { Error } {
+) -> u64 fails { Error } {
     if body.len() > MAX_PAGE { fail .TooLarge("page") }
     h.uncompressed = body.len()
     let levels: u64 = h.def_len + h.rep_len
@@ -283,13 +288,16 @@ priv fn push_page(
     }
     h.is_compressed = !raw
     let page: [u8] = if raw { body } else { packed.view_of() }
-    if page.len() > MAX_PAGE { fail .TooLarge("page") }
-    h.compressed = page.len()
-    if crc { h.crc = .Some(std.hash.crc32(page)) }
+    // The header gives the size that the page has in the file.
+    h.compressed = if out.to_seal { page.len() + SEAL_EXTRA } else { page.len() }
+    if h.compressed > MAX_PAGE { fail .TooLarge("page") }
+    if crc && !out.to_seal { h.crc = .Some(std.hash.crc32(page)) }
     let at: u64 = out.bytes.len()
     write_page_header(h, mut out.bytes)
-    out.plain_size += out.bytes.len() - at + body.len()
+    let header: u64 = out.bytes.len() - at
+    out.plain_size += header + body.len()
     out.bytes.push_bytes(page)
+    header
 }
 
 fn write_page_header(h: PageHeader, mut out: Vec<u8>) {

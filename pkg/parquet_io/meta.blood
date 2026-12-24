@@ -105,8 +105,22 @@ pub struct ColumnChunkMeta {
     pub offset_index: Option<Span> = .None
     pub column_index: Option<Span> = .None
     priv has_meta: bool = false
-    /// The chunk is encrypted, or lives in another file. Reading it fails.
+    /// The chunk lives in another file. Reading it fails.
     pub external: bool = false
+    /// How the chunk is encrypted. Without its key, nothing else here is known, and reading it fails.
+    seal: ChunkSeal = .None
+    /// The encrypted metadata in the footer.
+    priv sealed_meta: Option<Span> = .None
+}
+
+/// How a column chunk is encrypted.
+@derive(Copy, Eq)
+enum ChunkSeal {
+    None
+    FooterKey
+    ColumnKey
+    /// Encrypted with a key that the reader does not have.
+    Unknown
 }
 
 /// A column a row group is sorted by.
@@ -143,8 +157,12 @@ pub struct FileMeta {
     pub created_by: Option<str> = .None
     /// The footer defines the order of min and max for each leaf column.
     pub column_orders: bool = false
-    /// The footer's Thrift bytes. Statistics spans point here.
+    /// The footer's Thrift bytes, and after them the decrypted metadata of column chunks. Statistics spans point here.
     pub footer: Vec<u8>
+    /// What the footer says about encryption, if it can be read without a key.
+    crypto: Option<FileCrypto> = .None
+    /// Opens the encrypted parts of the file.
+    lock: Option<FileLock> = .None
 }
 
 /// The bytes of a statistics value.
@@ -249,21 +267,108 @@ fn encoding_code(e: Encoding) -> i32 {
     }
 }
 
-/// Reads the footer of a whole Parquet file.
-pub fn read_metadata(file: [u8]) -> FileMeta fails { Error } {
+/// Reads the footer of a whole Parquet file that is not encrypted, or whose footer is not.
+pub fn read_metadata(file: [u8]) -> FileMeta fails { Error } { read_locked_metadata(file, .None)? }
+
+/// Reads the footer of a whole Parquet file. With keys, the file must be an encrypted one: otherwise somebody could put
+/// a file of their own in its place.
+fn read_locked_metadata(file: [u8], keys: Option<view ReadKeys>) -> FileMeta fails { Error } {
     let n: u64 = file.len()
     if n < 12 { fail .Truncated("file is smaller than 12 bytes") }
     let magic: u32 = std.bytes.load_u32_le(file, n - 4)
-    if magic == 0x4552_4150 { fail .Unsupported("encrypted footer") }
-    if magic != 0x3152_4150 { fail .Malformed("missing PAR1 magic at the end") }
+    if magic != 0x3152_4150 && magic != 0x4552_4150 { fail .Malformed("missing PAR1 magic at the end") }
+    if keys.is_some() && std.bytes.load_u32_le(file, 0) != magic { fail .Malformed("different magic at the start and at the end") }
     let len: u64 = std.bytes.load_u32_le(file, n - 8).to_u64()
     if len > n - 8 { fail .Truncated("footer length is larger than the file") }
     if len > MAX_FOOTER { fail .TooLarge("footer") }
-    parse_metadata(file[n - 8 - len..n - 8])?
+    let footer: [u8] = file[n - 8 - len..n - 8]
+    if magic == 0x4552_4150 {
+        let .Some(k) = keys else {
+            fail .Locked("Parquet file has an encrypted footer but decryption properties were not provided")
+        }
+        let c: Cur = Cur.new(footer, 0)
+        let lock: FileLock = FileLock.new(k, read_file_crypto(mut c)?)?
+        let end: u64 = 0
+        let m: FileMeta = parse_metadata(lock.open_footer(footer, c.pos)?, mut end)?
+        m.lock = .Some(move lock)
+        return m
+    }
+    let end: u64 = 0
+    let m: FileMeta = parse_metadata(footer, mut end)?
+    if keys is .Some(k) {
+        let .Some(crypto) = std.mem.take(mut m.crypto) else {
+            fail .Locked("The file is not encrypted, but decryption properties were provided")
+        }
+        let lock: FileLock = FileLock.new(k, crypto)?
+        if k.check_footer { lock.check_signature(footer[0..end], footer[end..])? }
+        m.lock = .Some(move lock)
+    }
+    m
 }
 
-/// Reads footer Thrift bytes.
-pub fn parse_metadata(footer: [u8]) -> FileMeta fails { Error } {
+/// Reads the struct `FileCryptoMetaData`, which is before an encrypted footer.
+priv fn read_file_crypto(mut c: Cur) -> FileCrypto fails { Error } {
+    let out: Option<FileCrypto> = .None
+    let last: i32 = 0
+    loop {
+        let f: FieldHead = c.field(mut last)?
+        if f.kind == T_STOP { break }
+        if f.id == 1 && f.kind == T_STRUCT { out = .Some(read_algorithm(mut c)?) } else { c.skip(f.kind)? }
+    }
+    let .Some(x) = out else { fail .Malformed("encrypted footer without an algorithm") }
+    x
+}
+
+/// Decrypts the metadata of the encrypted columns whose keys are known, and forgets what the footer says about the
+/// others. `paths` are those of the leaf columns.
+fn FileMeta.unlock_columns(mut m: FileMeta, paths: [str]) fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for g in 0..m.row_groups.len() {
+        for i in 0..m.row_groups[g].columns.len() {
+            let c: ColumnChunkMeta = m.row_groups[g].columns[i]
+            if c.seal == .None {
+                if c.sealed_meta.is_some() { fail .Malformed("encrypted column metadata without a key") }
+                continue
+            }
+            let lock: Option<ChunkLock> = m.chunk_lock(g, i, paths[i])?
+            let .Some(l) = lock else {
+                m.row_groups[g].columns[i] = ColumnChunkMeta { physical: c.physical, num_values: c.num_values, seal: .Unknown }
+                continue
+            }
+            if c.sealed_meta is .Some(s) {
+                let at: u64 = s.at
+                l.open(.ColumnMeta, 0, m.footer.view_of()[0..s.at + s.len], mut at, mut buf)?
+                if at != s.at + s.len { fail .Malformed("bytes after encrypted column metadata") }
+                // What the readable part of the footer says does not count.
+                let fresh: ColumnChunkMeta = ColumnChunkMeta {
+                    seal: c.seal, external: c.external, offset_index: c.offset_index, column_index: c.column_index
+                }
+                let from: u64 = m.footer.len()
+                m.footer.push_bytes(buf.view_of())
+                let cur: Cur = Cur.new(m.footer, from)
+                read_column_meta(mut cur, mut fresh)?
+                m.row_groups[g].columns[i] = fresh
+            } else if !c.has_meta { fail .Malformed("column chunk without metadata") }
+        }
+    }
+}
+
+/// What opens the modules of an encrypted column chunk, or `.None` if its key is not known.
+fn FileMeta.chunk_lock(m: FileMeta, group: u64, column: u64, path: str) -> Option<ChunkLock> fails { Error } {
+    let .Some(l) = m.lock else { return .None }
+    if group > MAX_ORDINAL || column > MAX_ORDINAL { fail .Malformed("too many row groups or columns in an encrypted file") }
+    let c: ColumnChunkMeta = m.row_groups[group].columns[column]
+    let key: Option<std.crypto.AesGcmKey> = match c.seal {
+        .FooterKey => .Some(l.footer.clone())
+        .ColumnKey => l.column_key(path)?
+        .None | .Unknown => .None
+    }
+    let .Some(k) = key else { return .None }
+    .Some(ChunkLock { key: move k, aad: l.aad.clone(), path: path.clone(), group, column, data_start: c.data_page_offset })
+}
+
+/// Reads footer Thrift bytes. `end` becomes the position after them.
+priv fn parse_metadata(footer: [u8], mut end: u64) -> FileMeta fails { Error } {
     let c: Cur = Cur.new(footer, 0)
     let m: FileMeta = FileMeta {
         schema: Vec.new(),
@@ -296,13 +401,13 @@ pub fn parse_metadata(footer: [u8]) -> FileMeta fails { Error } {
             m.column_orders = true
             let (k, n): (u8, u64) = c.list()?
             for _ in 0..n { c.skip(k)? }
-        } else if f.id == 8 {
-            // A plaintext footer with encrypted columns: the metadata reads, the columns may not.
-            c.skip(f.kind)?
+        } else if f.id == 8 && f.kind == T_STRUCT {
+            m.crypto = .Some(read_algorithm(mut c)?)
         } else {
             c.skip(f.kind)?
         }
     }
+    end = c.pos
     if !seen_schema || m.schema.len() == 0 { fail .Malformed("footer has no schema") }
     m.footer = footer.to_vec()
     m
@@ -565,15 +670,24 @@ priv fn read_column_chunk(mut c: Cur) -> ColumnChunkMeta fails { Error } {
         else if f.id == 5 && f.kind == T_I32 { oi_len = .Some(c.count()?) }
         else if f.id == 6 && f.kind == T_I64 { ci_at = .Some(c.count()?) }
         else if f.id == 7 && f.kind == T_I32 { ci_len = .Some(c.count()?) }
-        else if f.id == 8 {
-            external = true
-            c.skip(f.kind)?
-        } else { c.skip(f.kind)? }
+        else if f.id == 8 && f.kind == T_STRUCT {
+            // A union of two structs: the footer's key, or a key of the column's own.
+            let at: i32 = 0
+            loop {
+                let u: FieldHead = c.field(mut at)?
+                if u.kind == T_STOP { break }
+                m.seal = if u.id == 1 { .FooterKey } else { .ColumnKey }
+                c.skip(u.kind)?
+            }
+            if m.seal == .None { fail .Malformed("column encryption") }
+        }
+        else if f.id == 9 && f.kind == T_BINARY { m.sealed_meta = .Some(c.span()?) }
+        else { c.skip(f.kind)? }
     }
     m.offset_index = range_of(oi_at, oi_len)
     m.column_index = range_of(ci_at, ci_len)
     m.external = external
-    if !m.has_meta && !external { fail .Malformed("column chunk without metadata") }
+    if !m.has_meta && !external && m.seal == .None { fail .Malformed("column chunk without metadata") }
     m
 }
 

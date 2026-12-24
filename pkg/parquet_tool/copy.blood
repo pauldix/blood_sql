@@ -1,7 +1,58 @@
 /// Rewrites a Parquet file with other settings.
 namespace parquet_tool
 
-/// Reads settings such as `compression=snappy`; names are those of `parquet_io.WriteOptions`.
+/// Bytes written as pairs of hexadecimal digits.
+fn hex_bytes(s: str) -> Vec<u8> fails { Stop } {
+    std.text.from_hex(s) catch { _ => fail Stop { msg: "not hexadecimal" } }
+}
+
+/// A column's path and its key, from `path:HEX`.
+priv fn column_key(value: str) -> (str, Vec<u8>) fails { Stop } {
+    let at: u64 = value.find(":") catch { _ => fail Stop { msg: "a column key is PATH:HEX" } }
+    (value[0..at].clone(), hex_bytes(value[at + 1..value.len()])?)
+}
+
+/// Keys to read with, from words such as `read_footer_key=HEX`, or `.None` without that one.
+fn read_keys(words: [str]) -> Option<parquet_io.ReadKeys> fails { Stop } {
+    let k: parquet_io.ReadKeys = parquet_io.ReadKeys { footer: [] }
+    for w in words {
+        let at: u64 = w.find("=") catch { _ => continue }
+        let value: str = w[at + 1..w.len()].clone()
+        match w[0..at] {
+            "read_footer_key" => k.footer = hex_bytes(value)?
+            "read_column_key" => k.columns.push(column_key(value)?)
+            "read_aad_prefix" => k.aad_prefix = hex_bytes(value)?
+            "read_check_footer" => k.check_footer = value == "true"
+            _ => {}
+        }
+    }
+    if k.footer.is_empty() { .None } else { .Some(move k) }
+}
+
+/// The keys to write with. The first setting about them adds them.
+priv fn set_key(mut o: parquet_io.WriteOptions, key: str, value: str) -> bool fails { Stop } {
+    if !(key is "footer_key" | "column_key" | "aad_prefix" | "store_aad_prefix" | "plaintext_footer" | "footer_metadata") { return false }
+    let k: parquet_io.WriteKeys = std.mem.take(mut o.encryption) ?? parquet_io.WriteKeys { footer: [] }
+    match key {
+        "footer_key" => k.footer = hex_bytes(value)?
+        "footer_metadata" => k.footer_metadata = .Some(hex_bytes(value)?)
+        "column_key" => {
+            // PATH:HEX, or PATH:HEX:HEX with what the file says about the key.
+            let parts: Vec<str> = [x.clone() for x in value.split(":")]
+            if parts.len() < 2 || parts.len() > 3 { fail Stop { msg: "a column key is PATH:HEX or PATH:HEX:HEX" } }
+            let metadata: Option<Vec<u8>> = if parts.len() == 3 { .Some(hex_bytes(parts[2])?) } else { .None }
+            k.columns.push(parquet_io.ColumnKey { path: parts[0].clone(), key: hex_bytes(parts[1])?, metadata })
+        }
+        "aad_prefix" => k.aad_prefix = hex_bytes(value)?
+        "store_aad_prefix" => k.store_aad_prefix = value == "true"
+        _ => k.plaintext_footer = value == "true"
+    }
+    o.encryption = .Some(move k)
+    true
+}
+
+/// Reads settings such as `compression=snappy`; names are those of `parquet_io.WriteOptions`. Those that start with
+/// `read_` are for `read_keys`.
 fn write_options(words: [str]) -> parquet_io.WriteOptions fails { Stop } {
     let o: parquet_io.WriteOptions = parquet_io.WriteOptions {}
     for w in words {
@@ -9,6 +60,7 @@ fn write_options(words: [str]) -> parquet_io.WriteOptions fails { Stop } {
         let key: str = w[0..at].clone()
         let value: str = w[at + 1..w.len()].clone()
         let on: bool = value == "true"
+        if key.starts_with("read_") || set_key(mut o, key, value)? { continue }
         try {
             if key == "compression" { o.compression = parquet_io.parse_compression(value)? }
             else if key == "encoding" { o.encoding = .Some(parquet_io.parse_encoding(value)?) }
@@ -33,10 +85,11 @@ fn write_options(words: [str]) -> parquet_io.WriteOptions fails { Stop } {
 }
 
 /// Reads all of a file and returns it rewritten.
-fn copy_file(bytes: [u8], move o: parquet_io.WriteOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { parquet_io.Error } {
-    let f: parquet_io.ParquetFile = parquet_io.open(bytes, parquet_io.SchemaOptions {})?
+fn copy_file(bytes: [u8], move o: parquet_io.WriteOptions, keys: Option<parquet_io.ReadKeys>) -> Vec<u8>
+    needs { std.tasks.Tasks, std.sys.Random } fails { parquet_io.Error } {
+    let f: parquet_io.ParquetFile = open_file(bytes, keys)?
     let s: parquet_io.Source = f.source(bytes)
-    let w: parquet_io.ParquetWriter = parquet_io.ParquetWriter.new(f.schema.schema.clone(), move o)?
+    let w: parquet_io.ParquetWriter = parquet_io.ParquetWriter.encrypting(f.schema.schema.clone(), move o)?
     let columns: Vec<u64> = [i for i in 0..f.schema.nodes.len()]
     let out: Vec<u8> = []
     for g in 0..f.meta.row_groups.len() {

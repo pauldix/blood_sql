@@ -17,6 +17,10 @@ struct Leaf {
     /// Next page header, and the end of the chunk.
     pos: u64
     end: u64
+    /// Opens the pages if the chunk is encrypted, with the last page header, and the number of data pages passed.
+    lock: Option<ChunkLock> = .None
+    header: std.bytes.Bytes = std.bytes.Bytes.new()
+    pages: u64 = 0
     /// Values (level entries) in pages not yet seen.
     unseen: u64
 
@@ -67,7 +71,8 @@ struct Leaf {
 
 /// Prepares to read a column chunk of `rows` rows.
 fn Leaf.new(file: [u8], c: ColumnChunkMeta, l: LeafColumn, rows: u64, check_crc: bool, v2_compressed: bool) -> Leaf fails { Error } {
-    if c.external { fail .Unsupported("column chunk in another file, or encrypted") }
+    if c.external { fail .Unsupported("column chunk in another file") }
+    if c.seal == .Unknown { fail .Locked("No column decryption key set for encrypted column '${l.path}'") }
     if c.physical != l.storage.physical { fail .Malformed("column chunk type differs from the schema") }
     if l.max_rep == 0 && c.num_values != rows { fail .Malformed("column chunk and row group differ in length") }
     let start: u64 = c.data_page_offset
@@ -83,6 +88,17 @@ fn Leaf.new(file: [u8], c: ColumnChunkMeta, l: LeafColumn, rows: u64, check_crc:
     }
 }
 
+/// Reads the page header at `at`, and moves `at` past it. `page` counts the data pages before it, and `stored` becomes the
+/// size of the page's body in the file.
+fn Leaf.header_at(mut l: Leaf, file: [u8], mut at: u64, page: u64, mut stored: u64) -> PageHeader fails { Error } {
+    let .Some(lock) = l.lock else {
+        let h: PageHeader = read_page_header(file[0..l.end], mut at)?
+        stored = h.compressed
+        return h
+    }
+    lock.page_header(file[0..l.end], mut at, page, mut stored, mut l.header)?
+}
+
 /// Moves to the header of the next data page that has values. False at the end of the chunk.
 fn Leaf.next_page(mut l: Leaf, file: [u8]) -> bool fails { Error } {
     l.is_open = false
@@ -92,12 +108,16 @@ fn Leaf.next_page(mut l: Leaf, file: [u8]) -> bool fails { Error } {
     while l.unseen > 0 {
         if l.pos >= l.end { fail .Truncated("column chunk has fewer values than its metadata says") }
         let at: u64 = l.pos
-        let h: PageHeader = read_page_header(file[0..l.end], mut at)?
-        if h.compressed > l.end - at { fail .Truncated("page") }
-        l.pos = at + h.compressed
+        let stored: u64 = 0
+        let h: PageHeader = l.header_at(file, mut at, l.pages, mut stored)?
+        if stored > l.end - at { fail .Truncated("page") }
+        l.pos = at + stored
         if h.kind == .Dictionary {
             load_dictionary(mut l, file, h, at)?
-        } else if h.kind != .Index && h.num_values > 0 {
+            continue
+        }
+        l.pages += 1
+        if h.kind != .Index && h.num_values > 0 {
             if h.num_values > l.unseen { fail .Malformed("pages have more values than the column chunk") }
             l.unseen -= h.num_values
             l.head = h
@@ -116,8 +136,10 @@ priv fn check_crc(h: PageHeader, body: [u8]) fails { Error } {
 @cold
 priv fn load_dictionary(mut l: Leaf, file: [u8], h: PageHeader, at: u64) fails { Error } {
     if h.encoding != .Plain && h.encoding != .PlainDictionary { fail .Malformed("dictionary page encoding") }
-    let body: [u8] = file[at..at + h.compressed]
-    if l.check_crc { check_crc(h, body)? }
+    if l.lock is .Some(x) { x.page_body(file, at, h, 0, mut l.buf.opened)? }
+    let body: [u8] = if l.lock.is_some() { l.buf.opened.view_of() } else { file[at..at + h.compressed] }
+    // The tag of an encrypted page checks more than a checksum does.
+    if l.check_crc && l.lock.is_none() { check_crc(h, body)? }
     if l.codec == .Uncompressed {
         read_dictionary(l.t, body, h.num_values, mut l.dict)?
     } else {
@@ -159,20 +181,26 @@ priv fn v1_levels(
 /// Opens the current page: decompresses it, finds its levels and values, and passes over `owed` entries.
 fn Leaf.open_page(mut l: Leaf, file: [u8]) fails { Error } {
     let h: PageHeader = l.head
-    let body: [u8] = file[l.body..l.body + h.compressed]
-    if l.check_crc { check_crc(h, body)? }
-    let place: Place = .File
+    // The bytes that have the stored page, and where it starts there.
+    let sealed: bool = l.lock.is_some()
+    let raw: Place = if sealed { .Opened } else { .File }
+    let start: u64 = if sealed { 0 } else { l.body }
+    if l.lock is .Some(x) { x.page_body(file, l.body, h, l.pages - 1, mut l.buf.opened)? }
+    let stored: [u8] = if sealed { l.buf.opened.view_of() } else { file }
+    let body: [u8] = stored[start..start + h.compressed]
+    if l.check_crc && !sealed { check_crc(h, body)? }
+    let place: Place = raw
     let at: u64 = 0
     let end: u64 = 0
     l.legacy_levels = false
     if h.kind == .DataV2 {
         let levels: u64 = h.rep_len + h.def_len
-        l.rep = Rle.new(l.body, l.body + h.rep_len, level_bits(l.max_rep))
-        l.def = Rle.new(l.body + h.rep_len, l.body + levels, level_bits(l.max_def))
-        l.level_place = .File
+        l.rep = Rle.new(start, start + h.rep_len, level_bits(l.max_rep))
+        l.def = Rle.new(start + h.rep_len, start + levels, level_bits(l.max_def))
+        l.level_place = raw
         if l.codec == .Uncompressed || !(h.is_compressed || l.v2_compressed) || h.compressed == levels {
-            at = l.body + levels
-            end = l.body + h.compressed
+            at = start + levels
+            end = start + h.compressed
         } else {
             decompress(l.codec, body[levels..], h.uncompressed - levels, 0, mut l.scratch, mut l.buf.page)?
             place = .Page
@@ -180,15 +208,15 @@ fn Leaf.open_page(mut l: Leaf, file: [u8]) fails { Error } {
         }
     } else {
         if l.codec == .Uncompressed {
-            at = l.body
-            end = l.body + h.compressed
+            at = start
+            end = start + h.compressed
         } else {
             decompress(l.codec, body, h.uncompressed, 0, mut l.scratch, mut l.buf.page)?
             place = .Page
             end = h.uncompressed
         }
         l.level_place = place
-        let src: [u8] = if place == .File { file } else { l.buf.page.view_of() }
+        let src: [u8] = if place == raw { stored } else { l.buf.page.view_of() }
         let rep_legacy: bool = false
         let def_legacy: bool = false
         l.buf.levels.clear()
@@ -201,7 +229,7 @@ fn Leaf.open_page(mut l: Leaf, file: [u8]) fails { Error } {
         if (l.max_rep > 0 && l.max_def > 0 && rep_legacy != def_legacy) { fail .Unsupported("mixed level encodings") }
         l.legacy_levels = rep_legacy || def_legacy
     }
-    let src: [u8] = if place == .File { file } else { l.buf.page.view_of() }
+    let src: [u8] = if place == raw { stored } else { l.buf.page.view_of() }
     l.vals = open_values(
         l.t, h.encoding, place, src, at, end, h.num_values, l.has_dict, mut l.buf.side, mut l.buf.offsets, mut l.buf.nums,
     )?
@@ -218,7 +246,8 @@ fn Leaf.open_page(mut l: Leaf, file: [u8]) fails { Error } {
 /// The bytes that hold the levels of the open page.
 @inline
 fn level_bytes(file: [u8], buf: Buffers, legacy: bool, place: Place) -> [u8] {
-    if legacy { buf.levels.view_of() } else if place == .File { file } else { buf.page.view_of() }
+    if legacy { return buf.levels.view_of() }
+    bytes_at(file, buf.page, buf.side, buf.opened.view_of(), place)
 }
 
 /// Reads `n` definition levels of a column without lists and counts the present values.
@@ -244,7 +273,7 @@ priv fn count_present(mut l: Leaf, file: [u8], n: u64) -> u64 fails { Error } {
 /// Passes over `n` present values of the open page.
 fn Leaf.drop_values(mut l: Leaf, file: [u8], n: u64) fails { Error } {
     if n == 0 { return }
-    let src: [u8] = bytes_at(file, l.buf.page, l.buf.side, l.vals.place)
+    let src: [u8] = bytes_at(file, l.buf.page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
     skip_values(mut l.vals, src, n)?
 }
 
@@ -405,10 +434,11 @@ fn Leaf.take(mut l: Leaf, file: [u8], n: u64, count: u64, picked: bool) fails { 
         if l.codes.len > 0 && l.codes_from != l.dict_pages { fail .Unsupported("several dictionaries in a column chunk") }
         l.codes_from = l.dict_pages
         let pos: [u32] = l.pos_buf.view_of()[0..count]
-        take_codes(mut l.vals, file, l.buf.page, l.dict.len, mut l.buf.index, n, pos, picked, mut l.codes)?
+        let src: [u8] = bytes_at(file, l.buf.page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
+        take_codes(mut l.vals, src, l.dict.len, mut l.buf.index, n, pos, picked, mut l.codes)?
         return
     }
-    let src: [u8] = bytes_at(file, l.buf.page, l.buf.side, l.vals.place)
+    let src: [u8] = bytes_at(file, l.buf.page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
     let pos: [u32] = l.pos_buf.view_of()[0..count]
     take_values(l.t, mut l.vals, src, l.buf.offsets, l.buf.nums, l.dict, mut l.buf.index, n, pos, picked, mut l.out)?
 }

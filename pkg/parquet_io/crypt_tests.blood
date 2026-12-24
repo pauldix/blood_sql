@@ -1,0 +1,345 @@
+/// Encrypted files: they read back, and every change of them, of their keys or of the places of their parts is an error.
+namespace parquet_io
+
+priv const FOOTER_KEY: str = "0123456789012345"
+priv const A_KEY: str = "1234567890123450"
+priv const B_KEY: str = "abcdefghijklmnopqrstuvwxyz012345"
+
+priv fn bytes_of(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// The footer's key for all.
+priv fn one_key() -> WriteKeys { WriteKeys { footer: bytes_of(FOOTER_KEY) } }
+
+priv fn two_keys() -> WriteKeys {
+    let k: WriteKeys = one_key()
+    k.columns.push(ColumnKey { path: "a", key: bytes_of(A_KEY), metadata: .Some(bytes_of("ka")) })
+    k.columns.push(ColumnKey { path: "b", key: bytes_of(B_KEY) })
+    k
+}
+
+priv fn readers() -> ReadKeys {
+    ReadKeys { footer: bytes_of(FOOTER_KEY), columns: [("a", bytes_of(A_KEY)), ("b", bytes_of(B_KEY))] }
+}
+
+priv fn encrypt(t: Rows, move o: WriteOptions, move k: WriteKeys) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Random } fails { Error } {
+    o.encryption = .Some(move k)
+    let w: ParquetWriter = ParquetWriter.encrypting(t.schema.clone(), move o)?
+    w.write(t.batch.clone())?
+    w.finish()?
+    w.take_bytes()
+}
+
+/// Columns `a`, `b` and `c` of `n` whole numbers without nulls, so that their pages have the same sizes.
+priv fn three_columns(n: u64) -> Rows fails { col.Error } {
+    let t: Rows = Rows { schema: col.Schema.new([]), batch: col.Batch { columns: [], len: n } }
+    let k: i64 = 0
+    for name in ["a", "b", "c"] {
+        let b: col.Builder = col.Builder.new(.Int64, n)
+        for i in 0..n { b.push_int(i.to_i64() * 1000 + k)? }
+        add(mut t, name, b.finish())
+        k += 1
+    }
+    t
+}
+
+/// Plain pages of 8 rows and groups of 24.
+priv fn small_pages() -> WriteOptions {
+    WriteOptions {
+        dictionary: false, compression: Compression { codec: .Uncompressed }, data_page_rows: 8, write_batch_size: 8, row_group_rows: 24,
+    }
+}
+
+/// Reads all rows and page indexes. A sum of the values and the number of rows.
+priv fn read_all(file: [u8], keys: Option<view ReadKeys>) -> (i64, u64) fails { Error } {
+    let f: ParquetFile = open_locked(file, SchemaOptions {}, keys)?
+    let s: Source = f.source(file)
+    let sum: i64 = 0
+    let rows: u64 = 0
+    for i in 0..f.schema.nodes.len() {
+        for g in 0..f.meta.row_groups.len() {
+            let r: ColumnReader = ColumnReader.new(s, g, i, ReadOptions {})?
+            let c: col.Column = r.read(s, r.rows_left)?
+            rows += c.len
+            if c.data is .I64(v) { for x in v { sum += x } }
+            let _ = s.page_bounds(g, i)?
+        }
+    }
+    (sum, rows)
+}
+
+/// The error of reading the file. Fails the test if there is none, or if it shows a key.
+priv fn refusal(file: [u8], keys: Option<view ReadKeys>) -> str {
+    match try read_all(file, keys) {
+        .Ok((_, rows)) => "read $rows rows"
+        .Err(e) => {
+            let m: str = e.message()
+            assert !m.contains(FOOTER_KEY) && !m.contains(A_KEY) && !m.contains(B_KEY)
+            m
+        }
+    }
+}
+
+priv fn has_bytes(file: [u8], text: str) -> bool {
+    let x: [u8] = std.bytes.of_str(text)
+    for i in 0..file.len() - x.len() { if file[i..i + x.len()] == x { return true } }
+    false
+}
+
+test "every type survives encryption" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let t: Rows = everything(1500)?
+        let r: ReadKeys = ReadKeys { footer: bytes_of(FOOTER_KEY) }
+        for v2 in [false, true] {
+            for codec in [Codec.Uncompressed, Codec.Zstd] {
+                for plaintext in [false, true] {
+                    let o: WriteOptions = WriteOptions {
+                        version_2: v2, compression: Compression { codec }, data_page_rows: 90, row_group_rows: 611, write_batch_size: 30
+                    }
+                    let k: WriteKeys = one_key()
+                    k.plaintext_footer = plaintext
+                    let file: Vec<u8> = encrypt(t, move o, move k)?
+                    expect_table(open_locked(file, plain_views(), .Some(r))?, file, t, 256)?
+                }
+            }
+        }
+    }
+}
+
+test "columns have keys of their own" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let t: Rows = three_columns(100)?
+        let r: ReadKeys = readers()
+        for plaintext in [false, true] {
+            let k: WriteKeys = two_keys()
+            k.plaintext_footer = plaintext
+            let file: Vec<u8> = encrypt(t, small_pages(), move k)?
+            let f: ParquetFile = open_locked(file, SchemaOptions {}, .Some(r))?
+            expect_table(f, file, t, 30)?
+            assert f.meta.row_groups[0].columns[0].seal == .ColumnKey && f.meta.row_groups[0].columns[2].seal == .None
+            assert f.group_bounds(0)?.rows.len() == 5
+            assert read_all(file, .Some(r))? == (1000 * 99 * 100 / 2 * 3 + 300, 300)
+            // Without the key of `b`, the rest can be read, but nothing is known about `b`.
+            let less: ReadKeys = readers()
+            let _ = try less.columns.pop()
+            assert refusal(file, .Some(less)) == "Parquet error: No column decryption key set for encrypted column 'b'"
+            let g: ParquetFile = open_locked(file, SchemaOptions {}, .Some(less))?
+            let c: ColumnChunkMeta = g.meta.row_groups[0].columns[1]
+            assert !c.has_stats && c.column_index.is_none() && c.offset_index.is_none()
+            let a: ColumnReader = ColumnReader.new(g.source(file), 1, 0, ReadOptions {})?
+            assert a.read(g.source(file), 24)?.len == 24
+            // A wrong one is found when the file is opened.
+            less.columns.push(("b", bytes_of(A_KEY)))
+            assert refusal(file, .Some(less)) == "Parquet error: Unable to decrypt column 'b', perhaps the column key is wrong?"
+        }
+    }
+}
+
+test "wrong and missing keys" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let t: Rows = three_columns(50)?
+        let r: ReadKeys = readers()
+        let wrong: ReadKeys = ReadKeys { footer: bytes_of(A_KEY) }
+        let hidden: Vec<u8> = encrypt(t, small_pages(), one_key())?
+        assert refusal(hidden, .None) == "Parquet error: Parquet file has an encrypted footer but decryption properties were not provided"
+        assert refusal(hidden, .Some(wrong)) == "Parquet error: Provided footer key and AAD were unable to decrypt parquet footer"
+        wrong.footer.pop() catch { _ => 0 }
+        assert refusal(hidden, .Some(wrong)).contains("It has 15 bytes")
+        let k: WriteKeys = one_key()
+        k.plaintext_footer = true
+        let signed: Vec<u8> = encrypt(t, small_pages(), move k)?
+        assert refusal(signed, .None) == "Parquet error: No column decryption key set for encrypted column 'a'"
+        wrong.footer = bytes_of(A_KEY)
+        assert refusal(signed, .Some(wrong)) == "Parquet error: Footer signature verification failed"
+        wrong.check_footer = false
+        assert refusal(signed, .Some(wrong)).contains("Unable to decrypt column 'a'")
+        // Somebody may have put a file without encryption in the place of an encrypted one.
+        assert refusal(encode(t, small_pages(), 50)?, .Some(r)) == "Parquet error: The file is not encrypted, but decryption properties were provided"
+    }
+}
+
+test "the prefix identifies the file" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let t: Rows = three_columns(30)?
+        for plaintext in [false, true] {
+            let k: WriteKeys = one_key()
+            k.plaintext_footer = plaintext
+            k.aad_prefix = bytes_of("table/1")
+            let r: ReadKeys = readers()
+            let file: Vec<u8> = encrypt(t, small_pages(), move k)?
+            assert refusal(file, .Some(r)).contains("AAD prefix that is not stored in the file")
+            r.aad_prefix = bytes_of("table/2")
+            assert refusal(file, .Some(r)).starts_with("Parquet error: ")
+            r.aad_prefix = bytes_of("table/1")
+            assert read_all(file, .Some(r))?.1 == 90
+            let stored: WriteKeys = one_key()
+            stored.plaintext_footer = plaintext
+            stored.aad_prefix = bytes_of("table/1")
+            stored.store_aad_prefix = true
+            assert read_all(encrypt(t, small_pages(), move stored)?, .Some(readers()))?.1 == 90
+        }
+    }
+}
+
+test "every changed byte is found" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let t: Rows = three_columns(30)?
+        let r: ReadKeys = ReadKeys { footer: bytes_of(FOOTER_KEY) }
+        for plaintext in [false, true] {
+            let k: WriteKeys = one_key()
+            k.plaintext_footer = plaintext
+            k.footer_metadata = .Some(bytes_of("kf"))
+            let file: Vec<u8> = encrypt(t, small_pages(), move k)?
+            let good: (i64, u64) = read_all(file, .Some(r))?
+            let n: u64 = file.len()
+            let footer: u64 = n - 8 - std.bytes.load_u32_le(file, n - 8).to_u64()
+            let missed: u64 = 0
+            for i in 0..n {
+                let was: u8 = file[i]
+                file[i] = was ^ (1u64 << (i & 7)).to_u8()
+                if (try read_all(file, .Some(r))) is .Ok(x) {
+                    // Only the name of the footer's key and the end of its struct are not protected, and they do not matter.
+                    assert !plaintext && i > footer && i < footer + 40 && x == good
+                    missed += 1
+                }
+                file[i] = was
+            }
+            assert missed <= 3
+            assert read_all(file, .Some(r))? == good
+        }
+    }
+}
+
+/// Exchanges two ranges of the same size.
+priv fn swap(mut d: Vec<u8>, a: u64, b: u64, n: u64) {
+    for i in 0..n {
+        let x: u8 = d[a + i]
+        d[a + i] = d[b + i]
+        d[b + i] = x
+    }
+}
+
+test "parts cannot be exchanged" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let t: Rows = three_columns(48)?
+        let r: ReadKeys = readers()
+        let file: Vec<u8> = encrypt(t, small_pages(), one_key())?
+        let other: Vec<u8> = encrypt(t, small_pages(), one_key())?
+        let f: ParquetFile = open_locked(file, SchemaOptions {}, .Some(r))?
+        let s: Source = f.source(file)
+        let .Some(home) = s.page_rows(0, 0)? else { fail Error.Invalid("no index") }
+        let .Some(column) = s.page_rows(0, 1)? else { fail Error.Invalid("no index") }
+        let .Some(group) = s.page_rows(1, 0)? else { fail Error.Invalid("no index") }
+        let size: u64 = home.size[0]
+        let head: u64 = 4 + std.bytes.load_u32_le(file, home.offset[0]).to_u64()
+        // With another column, another row group, and another page of the same chunk.
+        for (at, n) in [(column.offset[0], column.size[0]), (group.offset[0], group.size[0]), (home.offset[1], home.size[1])] {
+            assert n == size
+            // Header and body, only the header, only the body.
+            for (from, len) in [(0u64, size), (0u64, head), (head, size - head)] {
+                let d: Vec<u8> = file.clone()
+                swap(mut d, home.offset[0] + from, at + from, len)
+                assert d != file && refusal(d, .Some(r)).starts_with("Parquet error: Unable to decrypt column")
+            }
+        }
+        // The same place of another file with the same keys.
+        let d: Vec<u8> = file.clone()
+        for i in home.offset[0]..home.offset[0] + size { d[i] = other[i] }
+        assert refusal(d, .Some(r)).starts_with("Parquet error: Unable to decrypt column 'a'")
+        // The index of another column.
+        let x: Span = f.meta.row_groups[0].columns[0].column_index ?? Span {}
+        let y: Span = f.meta.row_groups[0].columns[1].column_index ?? Span {}
+        assert x.len == y.len && x.len > 0
+        d = file.clone()
+        swap(mut d, x.at, y.at, x.len)
+        assert refusal(d, .Some(r)).starts_with("Parquet error: Unable to decrypt column 'a'")
+    }
+}
+
+test "nothing readable is left in the file" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let t: Rows = Rows { schema: col.Schema.new([]), batch: col.Batch { columns: [], len: 0 } }
+        for name in ["a", "b", "other"] {
+            let b: col.Builder = col.Builder.new(.Utf8, 40)
+            for i in 0..40u64 { b.push_str("$name says $i")? }
+            add(mut t, name, b.finish())
+        }
+        let open_file: Vec<u8> = encode(t, small_pages(), 40)?
+        assert has_bytes(open_file, "a says 1") && has_bytes(open_file, "other")
+        let all: Vec<u8> = encrypt(t, small_pages(), one_key())?
+        assert !has_bytes(all, "says") && !has_bytes(all, "other") && !has_bytes(all, "ARROW") && !has_bytes(all, "PAR1")
+        for plaintext in [false, true] {
+            let k: WriteKeys = two_keys()
+            k.plaintext_footer = plaintext
+            let some: Vec<u8> = encrypt(t, small_pages(), move k)?
+            assert !has_bytes(some, "a says") && !has_bytes(some, "b says") && has_bytes(some, "other says")
+        }
+    }
+}
+
+test "no nonce is used twice" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let file: Vec<u8> = encrypt(three_columns(480)?, small_pages(), one_key())?
+        let seen: Set<str> = Set.new()
+        let n: u64 = file.len()
+        let end: u64 = n - 8 - std.bytes.load_u32_le(file, n - 8).to_u64()
+        let at: u64 = 4
+        let count: u64 = 0
+        while at < end {
+            assert seen.insert("${file.view_of()[at + 4..at + 16].to_vec()}")
+            at += 4 + std.bytes.load_u32_le(file, at).to_u64()
+            count += 1
+        }
+        // 20 groups of 3 columns with 3 pages of 2 parts, and 2 indexes.
+        assert at == end && count == 20 * 3 * (3 * 2 + 2)
+        let s: Sealer = Sealer.new(one_key(), ["a"])?
+        s.next = Vec.filled(12, 0xffu8)
+        s.next[11] = 0
+        seen = Set.new()
+        for _ in 0..70000u64 { assert seen.insert("${s.nonce(0)?}") }
+        // The count of a key's uses ends.
+        s.keys[0].left = 1
+        let _ = s.nonce(0)?
+        assert (try s.nonce(0)) is .Err(.Locked(_))
+    }
+}
+
+/// The error of writing with these keys.
+priv fn write_refusal(move o: WriteOptions, move k: WriteKeys) -> str needs { std.tasks.Tasks, std.sys.Random } fails { col.Error } {
+    match try encrypt(three_columns(10)?, move o, move k) {
+        .Ok(_) => "written"
+        .Err(e) => e.message()
+    }
+}
+
+test "keys that cannot be used are refused before anything is written" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let k: WriteKeys = two_keys()
+        k.columns[1].path = "z"
+        assert write_refusal(small_pages(), move k)?.ends_with("columns with encryption keys specified were not found in the schema: z")
+        k = two_keys()
+        k.columns[1].key = bytes_of("short")
+        assert write_refusal(small_pages(), move k)? == "Parquet error: Invalid key of column 'b'. It has 5 bytes, and AES needs 16 or 32"
+        assert write_refusal(small_pages(), WriteKeys { footer: [] })?.contains("Invalid footer key")
+        let o: WriteOptions = small_pages()
+        o.bloom_filter = true
+        assert write_refusal(move o, one_key())?.contains("not currently supported with bloom filters")
+        // The writer without random numbers does not take keys.
+        o = small_pages()
+        o.encryption = .Some(one_key())
+        assert (try ParquetWriter.new(three_columns(1)?.schema.clone(), move o)) is .Err(.Locked(_))
+    }
+}
+
+test "a group encoded for a file without encryption does not go into an encrypted one" {
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let t: Rows = three_columns(10)?
+        let plain: ParquetWriter = ParquetWriter.new(t.schema.clone(), small_pages())?
+        let o: WriteOptions = small_pages()
+        o.encryption = .Some(one_key())
+        let sealed: ParquetWriter = ParquetWriter.encrypting(t.schema.clone(), move o)?
+        let batches: Vec<col.Batch> = [t.batch.clone()]
+        assert (try sealed.append_group(plain.plan.encode_group(batches, 0, 10)?)) is .Err(_)
+        assert (try plain.append_group(sealed.plan.encode_group(batches, 0, 10)?)) is .Err(_)
+        assert sealed.take_bytes() == bytes_of("PARE") && plain.take_bytes() == bytes_of("PAR1")
+    }
+}

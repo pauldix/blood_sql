@@ -23,6 +23,8 @@ priv struct PlacedChunk {
     bloom_size: u64 = 0
     column_index: Span = Span {}
     offset_index: Span = Span {}
+    /// The metadata of an encrypted column, encrypted, if the footer does not hide it.
+    sealed_meta: Vec<u8> = []
 }
 
 priv struct PlacedGroup {
@@ -48,6 +50,8 @@ pub struct ParquetWriter {
     priv pos: u64
     priv groups: Vec<PlacedGroup>
     priv done: bool
+    /// Encrypts: one if the options have keys, otherwise none.
+    priv sealers: Vec<Sealer>
 }
 
 /// Encodes `rows` rows of `batches`, from row `from` on, as one row group. Columns are encoded in parallel.
@@ -102,14 +106,54 @@ priv fn WritePlan.encode_leaf(p: WritePlan, leaf: u64, batches: [col.Batch], fro
     encode_chunk(l, p.options, sh)?
 }
 
-/// Starts a file.
+/// Starts a file that is not encrypted. Fails if the options have keys.
 pub fn ParquetWriter.new(move schema: col.Schema, move options: WriteOptions) -> ParquetWriter fails { Error } {
-    let w: ParquetWriter = ParquetWriter {
-        plan: WritePlan.new(move schema, move options)?, rows_written: 0, pending: [], used: 0, waiting: 0, waiting_bytes: 0,
-        out: [], pos: 0, groups: [], done: false,
+    if options.encryption.is_some() { fail .Locked("Keys to encrypt with need `ParquetWriter.encrypting`") }
+    start_file(WritePlan.new(move schema, move options)?, [])
+}
+
+/// Starts a file that is encrypted if the options have keys. Nothing that has to be encrypted leaves the writer in
+/// another form. The nonces start at a number from `std.sys.Random`, which must be a source that never repeats: with the
+/// same key, a nonce that is used twice breaks the encryption.
+pub fn ParquetWriter.encrypting(move schema: col.Schema, move options: WriteOptions) -> ParquetWriter
+    needs { std.sys.Random } fails { Error }
+{
+    let plan: WritePlan = WritePlan.new(move schema, move options)?
+    let sealers: Vec<Sealer> = []
+    if plan.options.encryption is .Some(k) {
+        let paths: Vec<str> = [joined(l.path) for l in plan.leaves]
+        sealers.push(Sealer.new(k, paths)?)
     }
-    w.put("PAR1")
+    start_file(move plan, move sealers)
+}
+
+priv fn start_file(move plan: WritePlan, move sealers: Vec<Sealer>) -> ParquetWriter {
+    let w: ParquetWriter = ParquetWriter {
+        plan: move plan, rows_written: 0, pending: [], used: 0, waiting: 0, waiting_bytes: 0,
+        out: [], pos: 0, groups: [], done: false, sealers: move sealers,
+    }
+    w.put(w.plan.magic())
     w
+}
+
+/// The first and last four bytes of the file.
+priv fn WritePlan.magic(p: WritePlan) -> str { if p.hides_footer() { "PARE" } else { "PAR1" } }
+
+/// The footer is to be encrypted.
+priv fn WritePlan.hides_footer(p: WritePlan) -> bool {
+    let .Some(k) = p.options.encryption else { return false }
+    !k.plaintext_footer
+}
+
+/// Appends a part of the file that belongs to a leaf column, encrypted if the column is. Returns where it went.
+priv fn ParquetWriter.put_module(mut w: ParquetWriter, slot: Slot, plain: [u8]) -> Span fails { Error } {
+    let at: u64 = w.pos
+    if w.plan.leaves[slot.column].to_seal {
+        let sealed: Vec<u8> = []
+        w.sealers[0].put(w.sealers[0].key_of_leaf(slot.column)?, slot, plain, mut sealed)?
+        w.put(sealed)
+    } else { w.put(plain) }
+    Span { at, len: w.pos - at }
 }
 
 priv fn ParquetWriter.put(mut w: ParquetWriter, bytes: [u8]) {
@@ -166,6 +210,15 @@ pub fn ParquetWriter.append_group(mut w: ParquetWriter, move g: EncodedGroup) fa
     if w.done { fail .Invalid("the file is finished") }
     if g.chunks.len() != w.plan.leaves.len() { fail .Invalid("row group and schema differ in columns") }
     let p: PlacedGroup = PlacedGroup { rows: g.rows, start: w.pos, chunks: [] }
+    let ordinal: u64 = w.groups.len()
+    for i in 0..g.chunks.len() {
+        if g.chunks[i].to_seal != w.plan.leaves[i].to_seal { fail .Invalid("row group and file differ in encryption") }
+    }
+    // All chunks before any goes out: after a failure the file has no part of the group.
+    for i in 0..g.chunks.len() {
+        if !w.plan.leaves[i].to_seal { continue }
+        w.sealers[0].seal_chunk(w.sealers[0].key_of_leaf(i)?, ordinal, i, mut g.chunks[i])?
+    }
     w.rows_written += g.rows
     for c in move g.chunks {
         let start: u64 = w.pos
@@ -192,32 +245,72 @@ pub fn ParquetWriter.finish(mut w: ParquetWriter) needs { std.tasks.Tasks } fail
     if w.done { return }
     w.flush()?
     let groups: Vec<PlacedGroup> = std.mem.take(mut w.groups)
-    for g in mut groups {
-        for c in mut g.chunks {
+    for i in 0..groups.len() {
+        for j in 0..groups[i].chunks.len() {
+            let c: view PlacedChunk = groups[i].chunks[j]
             if c.chunk.indexable && c.chunk.pages.len() > 0 {
                 let t: ThriftWriter = column_index(c.chunk)
-                c.column_index = Span { at: w.pos, len: t.out.len() }
-                w.put(t.out)
+                groups[i].chunks[j].column_index = w.put_module(Slot { module: .ColumnIndex, group: i, column: j }, t.out)?
             }
         }
     }
-    for g in mut groups {
-        for c in mut g.chunks {
+    for i in 0..groups.len() {
+        for j in 0..groups[i].chunks.len() {
+            let c: view PlacedChunk = groups[i].chunks[j]
             if c.chunk.pages.len() > 0 {
                 let t: ThriftWriter = offset_index(c.chunk, c.start)
-                c.offset_index = Span { at: w.pos, len: t.out.len() }
-                w.put(t.out)
+                groups[i].chunks[j].offset_index = w.put_module(Slot { module: .OffsetIndex, group: i, column: j }, t.out)?
             }
         }
     }
-    let t: ThriftWriter = footer(w.plan, groups, w.rows_written)
-    if t.out.len() > MAX_FOOTER { fail .TooLarge("footer") }
-    w.put(t.out)
+    w.seal_metadata(mut groups)?
+    let last: Vec<u8> = w.closing(groups)?
+    if last.len() > MAX_FOOTER { fail .TooLarge("footer") }
+    w.put(last)
     let end: Vec<u8> = []
-    push_u32(mut end, t.out.len().to_u32())
-    end.push_bytes("PAR1")
+    push_u32(mut end, last.len().to_u32())
+    end.push_bytes(w.plan.magic())
     w.put(end)
     w.done = true
+}
+
+/// Encrypts the metadata of the encrypted columns that the footer does not hide: those with a key of their own, or all
+/// of them if the footer is readable.
+priv fn ParquetWriter.seal_metadata(mut w: ParquetWriter, mut groups: [PlacedGroup]) fails { Error } {
+    let .Some(k) = w.plan.options.encryption else { return }
+    if !k.plaintext_footer && k.columns.is_empty() { return }
+    for i in 0..groups.len() {
+        for j in 0..groups[i].chunks.len() {
+            if !w.plan.leaves[j].to_seal { continue }
+            let t: ThriftWriter = ThriftWriter.new()
+            t.begin()
+            write_column_meta(mut t, w.plan.leaves[j], groups[i].chunks[j], false)
+            let sealed: Vec<u8> = []
+            w.sealers[0].put(w.sealers[0].key_of_leaf(j)?, Slot { module: .ColumnMeta, group: i, column: j }, t.out, mut sealed)?
+            groups[i].chunks[j].sealed_meta = move sealed
+        }
+    }
+}
+
+/// The footer as it is stored: plain, encrypted after a description of the encryption, or signed.
+priv fn ParquetWriter.closing(mut w: ParquetWriter, groups: [PlacedGroup]) -> Vec<u8> fails { Error } {
+    let t: ThriftWriter = footer(w.plan, groups, w.rows_written, w.sealers)
+    let plain: Vec<u8> = std.mem.take(mut t.out)
+    let .Some(k) = w.plan.options.encryption else { return plain }
+    if k.plaintext_footer {
+        let signature: Vec<u8> = []
+        w.sealers[0].sign(plain, mut signature)?
+        plain.push_bytes(signature)
+        return plain
+    }
+    let head: ThriftWriter = ThriftWriter.new()
+    head.begin()
+    w.sealers[0].write_algorithm(k, 1, mut head)
+    if k.footer_metadata is .Some(m) { head.bytes(2, m) }
+    head.end()
+    let out: Vec<u8> = std.mem.take(mut head.out)
+    w.sealers[0].put(0, Slot { module: .Footer }, plain, mut out)?
+    out
 }
 
 priv fn column_index(c: EncodedChunk) -> ThriftWriter {
@@ -252,7 +345,7 @@ priv fn offset_index(c: EncodedChunk, start: u64) -> ThriftWriter {
     w
 }
 
-priv fn footer(p: WritePlan, groups: [PlacedGroup], rows: u64) -> ThriftWriter {
+priv fn footer(p: WritePlan, groups: [PlacedGroup], rows: u64, sealers: [Sealer]) -> ThriftWriter {
     let w: ThriftWriter = ThriftWriter.new()
     w.begin()
     w.i32(1, if p.options.version_2 { 2 } else { 1 })
@@ -284,6 +377,10 @@ priv fn footer(p: WritePlan, groups: [PlacedGroup], rows: u64) -> ThriftWriter {
         w.empty_struct(1)
         w.end()
     }
+    if p.options.encryption is .Some(k) && k.plaintext_footer {
+        sealers[0].write_algorithm(k, 8, mut w)
+        if k.footer_metadata is .Some(m) { w.bytes(9, m) }
+    }
     w.end()
     w
 }
@@ -294,7 +391,7 @@ priv fn write_group_meta(mut w: ThriftWriter, p: WritePlan, g: PlacedGroup, ordi
     w.begin()
     w.list(1, T_STRUCT, g.chunks.len())
     for i in 0..g.chunks.len() {
-        write_chunk_meta(mut w, p.leaves[i], g.chunks[i])
+        write_chunk_meta(mut w, p, p.leaves[i], g.chunks[i])
         plain += g.chunks[i].chunk.plain_size
         stored += g.chunks[i].size
     }
@@ -316,11 +413,31 @@ priv fn write_group_meta(mut w: ThriftWriter, p: WritePlan, g: PlacedGroup, ordi
     w.end()
 }
 
-priv fn write_chunk_meta(mut w: ThriftWriter, l: LeafPlan, c: PlacedChunk) {
-    let k: view EncodedChunk = c.chunk
+priv fn write_chunk_meta(mut w: ThriftWriter, p: WritePlan, l: LeafPlan, c: PlacedChunk) {
+    let sealed: bool = c.sealed_meta.len() > 0
     w.begin()
     w.i64(2, 0)
-    w.struct_field(3)
+    // Readers without the key may expect the metadata in a readable footer. They get it without statistics.
+    if !sealed || !p.hides_footer() {
+        w.struct_field(3)
+        write_column_meta(mut w, l, c, sealed)
+    }
+    if c.offset_index.len > 0 {
+        w.i64(4, c.offset_index.at.to_i64())
+        w.i32(5, c.offset_index.len.to_i32())
+    }
+    if c.column_index.len > 0 {
+        w.i64(6, c.column_index.at.to_i64())
+        w.i32(7, c.column_index.len.to_i32())
+    }
+    if l.to_seal && p.options.encryption is .Some(k) { write_chunk_crypto(mut w, k, l.path) }
+    if sealed { w.bytes(9, c.sealed_meta) }
+    w.end()
+}
+
+/// Writes the fields of `ColumnMetaData` and its end. `bare` leaves out what tells something about the values.
+priv fn write_column_meta(mut w: ThriftWriter, l: LeafPlan, c: PlacedChunk, bare: bool) {
+    let k: view EncodedChunk = c.chunk
     w.i32(1, physical_code(l.physical))
     let used: Vec<i64> = [i for i: i64 in 0..11 if (k.encodings >> i.to_u32()) & 1 == 1]
     w.list(2, T_I32, used.len())
@@ -333,6 +450,10 @@ priv fn write_chunk_meta(mut w: ThriftWriter, l: LeafPlan, c: PlacedChunk) {
     w.i64(7, c.size.to_i64())
     w.i64(9, (c.start + k.dictionary_size).to_i64())
     if k.dictionary_pages > 0 { w.i64(11, c.start.to_i64()) }
+    if bare {
+        w.end()
+        return
+    }
     if k.has_stats {
         w.struct_field(12)
         w.i64(3, k.nulls.to_i64())
@@ -363,15 +484,6 @@ priv fn write_chunk_meta(mut w: ThriftWriter, l: LeafPlan, c: PlacedChunk) {
     if c.bloom_size > 0 {
         w.i64(14, c.bloom_at.to_i64())
         w.i32(15, c.bloom_size.to_i32())
-    }
-    w.end()
-    if c.offset_index.len > 0 {
-        w.i64(4, c.offset_index.at.to_i64())
-        w.i32(5, c.offset_index.len.to_i32())
-    }
-    if c.column_index.len > 0 {
-        w.i64(6, c.column_index.at.to_i64())
-        w.i32(7, c.column_index.len.to_i32())
     }
     w.end()
 }
