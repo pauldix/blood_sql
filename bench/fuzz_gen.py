@@ -201,11 +201,13 @@ class Gen:
                 return E(kind, r.choice(cols))
             return E(kind, literal(kind, random_value(r, kind)))
         e = lambda k: self.expr(scope, k, depth - 1)  # noqa: E731
+        zero = " + CAST(0.0 AS DOUBLE)" if kind == "float" else ""
         same = [
             lambda: E(kind, "CASE WHEN ", e("bool"), " THEN ", e(kind), " ELSE ", e(kind), " END"),
             lambda: E(kind, "CASE WHEN ", e("bool"), " THEN ", e(kind), " END"),
             lambda: E(kind, "coalesce(", e(kind), ", ", e(kind), ")"),
-            lambda: E(kind, "nullif(", e(kind), ", ", e(kind), ")"),
+            # DataFusion's nullif tells -0.0 from 0.0, though its `=` does not. Adding 0.0 leaves no -0.0.
+            lambda: E(kind, "nullif(", e(kind), zero, ", ", e(kind), zero, ")"),
         ]
         own = {
             "int": [
