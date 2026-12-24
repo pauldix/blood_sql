@@ -140,7 +140,9 @@ join builds on it, and its keys filter the scans of the left side. The order of 
 `collect_measured` runs a plan node by node as it is printed, and gives the rows and batches of each for
 `EXPLAIN ANALYZE` (`metrics.blood`). A `Final` aggregation then does not take its `Partial` one over, filters do not run
 inside scans, and the executor adds no filters of its own.
-Aggregations also have the counts of what they wrote to disk, and hash joins how many rows found a match.
+Every node has the time that workers and the query's thread spent in it, without its inputs, and the bytes of its rows.
+Other counts depend on the node: what it wrote to disk, how many rows of a hash join found a match, and so on.
+`NodeMetrics` lists them.
 
 ### Memory limit
 
@@ -149,13 +151,23 @@ After each morsel an aggregation takes what its groups have grown by.
 If that is over the limit, the worker writes its partial states to an Arrow file, with one batch per partition, and
 starts again.
 At the end all workers write the rest, and the partitions are merged one after the other within the limit.
+Without a limit, keys that are close together come into the same partition, which saves hashing.
+With one, the partitions come from a hash of the keys, because otherwise a few groups with much state can all be in one.
 The query fails with "Resources exhausted" if one partition does not fit, if an aggregation has no keys, or if the
 build side of a hash join does not fit.
 A sort takes what each worker has collected after a morsel.
 If that is over the limit, the worker sorts its rows and writes them to a file as a run (`runs.blood`).
 The runs are merged a chunk of each at a time, as many together as fit, and if that is not all, into a new run.
 The query fails if not even two chunks fit.
-Not counted are the results of sorts, windows, sort-merge and nested-loop joins, and rows that wait between two pipelines.
+A nested-loop join whose left side does not fit writes both sides to a file each (`spool.blood`).
+It then reads as much of one side as fits, compares it with the whole other file, and goes on with the next part.
+That one side is the left one, or the right one if the join type puts out right rows by whether they matched.
+A full join does both, one after the other.
+A sort-merge join keeps the keys and the columns that its filter needs (`late.blood`).
+The other columns of each batch of the build side go to a file of their own if they do not fit, and output rows fetch
+them from there.
+Not counted are the results of sorts, windows, materialized CTEs, the keys of sort-merge joins, and rows that wait
+between two pipelines.
 Without a limit nothing is counted.
 
 ### Scalar subqueries and materialized CTEs
@@ -197,7 +209,7 @@ as much as grouping by a small number.
 
 ### Not done yet
 
-Spilling of joins, and dynamic filters from aggregates.
+Spilling of hash joins, windows and materialized CTEs, and dynamic filters from aggregates.
 `DISTINCT ON` needs no operator: the optimizer turns it into `first_value` with an order.
 
 ### Known differences
