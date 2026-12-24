@@ -1,0 +1,670 @@
+// The grammar of queries: WITH, set operations, SELECT and what follows it, and pipe operators.
+
+namespace sqlparse
+
+// A query, with its WITH clause.
+fn Parser.query(mut p: Parser) -> Query fails { Reject } {
+    p.enter()?
+    let with: Option<With> = .None
+    if p.eat_kw(K_WITH) { with = .Some(With { recursive: p.eat_kw(K_RECURSIVE), cte_tables: p.list(Parser.cte)? }) }
+    if p.kw() is K_INSERT | K_UPDATE | K_DELETE | K_MERGE {
+        let at = p.token().pos
+        let body: SetExpr = .Statement { sql: p.data_changing_text()?, at }
+        p.leave()
+        return Query { with, body }
+    }
+    let q = Query { with, body: p.query_body(0)? }
+    q.order_by = p.optional_order_by()?
+    q.limit_clause = p.optional_limit_clause()?
+    if p.d.supports_settings && p.eat_kw(K_SETTINGS) { q.settings = p.list(Parser.setting)? }
+    if p.eat_kw(K_FETCH) { q.fetch = .Some(p.fetch()?) }
+    while p.eat_kw(K_FOR) { q.locks.push(p.lock()?) }
+    if q.limit_clause is .None { q.limit_clause = p.optional_limit_clause()? }
+    if p.d.supports_select_format && p.eat_kw(K_FORMAT) { q.format_clause = .Some(p.ident()?) }
+    if p.d.supports_pipe_operator {
+        while p.eat(.VerticalBarRightAngleBracket) { q.pipe_operators.push(p.pipe_operator()?) }
+    }
+    p.leave()
+    q
+}
+
+// `(query)`
+fn Parser.paren_query(mut p: Parser) -> Query fails { Reject } {
+    p.expect(.LParen)?
+    let q = p.query()?
+    p.expect(.RParen)?
+    q
+}
+
+priv fn Parser.cte(mut p: Parser) -> Cte fails { Reject } {
+    let name = p.ident()?
+    if p.d.supports_cte_without_as && !p.is_kw(K_AS) {
+        let m = p.mark()
+        match try p.paren_query() {
+            .Ok(query) => {
+                let from: Option<Ident> = if p.eat_kw(K_FROM) { .Some(p.ident()?) } else { .None }
+                return Cte { alias: TableAlias { explicit: false, name }, query, from }
+            }
+            .Err(r) => p.rewind(m, move r)?
+        }
+    }
+    let columns: Vec<TableAliasColumnDef> = []
+    if !p.eat_kw(K_AS) {
+        columns = p.table_alias_columns()?
+        if !p.eat_kw(K_AS) && !p.d.supports_cte_without_as { fail p.expected("AS") }
+    }
+    let materialized: Option<bool> = .None
+    if p.d.kind is .PostgreSql {
+        if p.eat_kw(K_MATERIALIZED) {
+            materialized = .Some(true)
+        } else if p.eat_kws([K_NOT, K_MATERIALIZED]) {
+            materialized = .Some(false)
+        }
+    }
+    let query = p.paren_query()?
+    let from: Option<Ident> = if p.d.supports_from_first_insert && p.eat_kw(K_FROM) { .Some(p.ident()?) } else { .None }
+    Cte { alias: TableAlias { explicit: false, name, columns }, query, from, materialized }
+}
+
+// The body of a query, with the set operators that bind tighter than `precedence`.
+fn Parser.query_body(mut p: Parser, precedence: u8) -> SetExpr fails { Reject } {
+    let left: SetExpr = match p.kw() {
+        K_SELECT => .Select(p.select()?)
+        K_FROM if p.d.supports_from_first_select => .Select(p.select()?)
+        K_VALUES | K_VALUE => {
+            let value_keyword = p.kw() == K_VALUE
+            p.advance()
+            .Values(p.values(p.d.kind is .MySql, value_keyword)?)
+        }
+        K_TABLE => {
+            p.advance()
+            p.table_command()?
+        }
+        _ => {
+            if p.peek() != .LParen { fail p.expected("SELECT, VALUES, or a subquery in the query body") }
+            .Query(p.paren_query()?)
+        }
+    }
+    while true {
+        let op: SetOperator = match p.kw() {
+            K_UNION => .Union
+            K_EXCEPT => .Except
+            K_MINUS => .Minus
+            K_INTERSECT => .Intersect
+            _ => break
+        }
+        let next: u8 = if op == .Intersect { 20 } else { 10 }
+        if precedence >= next { break }
+        p.advance()
+        let quantifier = p.set_quantifier()
+        left = .SetOperation { left: move left, op, quantifier, right: p.query_body(next)? }
+    }
+    left
+}
+
+priv fn Parser.set_quantifier(mut p: Parser) -> SetQuantifier {
+    if p.eat_kws([K_DISTINCT, K_BY, K_NAME]) { return .DistinctByName }
+    if p.eat_kws([K_BY, K_NAME]) { return .ByName }
+    if p.eat_kws([K_ALL, K_BY, K_NAME]) { return .AllByName }
+    if p.eat_kw(K_ALL) { return .All }
+    if p.eat_kw(K_DISTINCT) { return .Distinct }
+    .None
+}
+
+// The rows after `VALUES`.
+fn Parser.values(mut p: Parser, allow_empty: bool, value_keyword: bool) -> Values fails { Reject } {
+    let explicit_row = false
+    let rows: Vec<Vec<Expr>> = []
+    while true {
+        if p.eat_kw(K_ROW) { explicit_row = true }
+        p.expect(.LParen)?
+        if allow_empty && p.peek() == .RParen { rows.push([]) } else { rows.push(p.list(Parser.expr)?) }
+        p.expect(.RParen)?
+        if p.list_ends() { break }
+    }
+    Values { explicit_row, value_keyword, rows }
+}
+
+// `TABLE [schema.]name`
+priv fn Parser.table_command(mut p: Parser) -> SetExpr fails { Reject } {
+    let t = p.next()
+    if p.peek() != .Period {
+        if t.kind != .Word { fail p.expected_before("Table name") }
+        // sqlparser-rs takes three tokens here whatever they are.
+        p.at += 2
+        return .Table { schema: .None, name: p.text(t) }
+    }
+    if t.kind != .Word { fail p.expected_before("Schema name") }
+    p.advance()
+    let n = p.next()
+    if n.kind != .Word { fail p.expected_before("Table name") }
+    .Table { schema: .Some(p.text(t)), name: p.text(n) }
+}
+
+// ---- SELECT
+
+fn Parser.select(mut p: Parser) -> Select fails { Reject } {
+    let s = Select.empty()
+    s.span = p.span_of(p.token())
+    if p.is_kw(K_FROM) {
+        p.advance()
+        s.from = p.list(Parser.table_and_joins)?
+        if !p.is_kw(K_SELECT) {
+            s.flavor = .FromFirstNoSelect
+            return s
+        }
+        s.flavor = .FromFirst
+    }
+    p.expect_kw(K_SELECT)?
+    if p.d.kind is .BigQuery { s.value_table_mode = p.value_table_mode()? }
+    if p.d.supports_top_before_distinct && p.eat_kw(K_TOP) {
+        s.top = .Some(p.top()?)
+        s.top_before_distinct = true
+    }
+    s.distinct = p.all_or_distinct()?
+    if !p.d.supports_top_before_distinct && p.eat_kw(K_TOP) { s.top = .Some(p.top()?) }
+    if !(p.d.supports_empty_projections && p.is_kw(K_FROM)) { s.projection = p.projection()? }
+    if p.d.supports_select_exclude {
+        if p.exclude_columns()? is .Some(e) { s.exclude = .Some(e.columns.clone()) }
+    }
+    if p.eat_kw(K_INTO) { s.into = .Some(p.select_into()?) }
+    if s.flavor == .Standard && p.eat_kw(K_FROM) { s.from = p.list(Parser.table_and_joins)? }
+    p.select_clauses(mut s)?
+    s
+}
+
+// What may follow FROM.
+priv fn Parser.select_clauses(mut p: Parser, mut s: Select) fails { Reject } {
+    while p.eat_kws([K_LATERAL, K_VIEW]) { s.lateral_views.push(p.lateral_view()?) }
+    if p.d.supports_prewhere && p.eat_kw(K_PREWHERE) { s.prewhere = .Some(p.expr()?) }
+    if p.eat_kw(K_WHERE) { s.selection = .Some(p.expr()?) }
+    while true {
+        if p.eat_kws([K_START, K_WITH]) {
+            s.connect_by.push(.StartWith(p.expr_text()?))
+        } else if p.eat_kws([K_CONNECT, K_BY]) {
+            let nocycle = p.eat_kw(K_NOCYCLE)
+            let state = p.state
+            p.state = .ConnectBy
+            let from = p.token().start
+            let _ = p.list(Parser.expr)?
+            p.state = state
+            s.connect_by.push(.ConnectBy { nocycle, relationships: p.source(from, p.token_at(p.at - 1).end) })
+        } else {
+            break
+        }
+    }
+    if p.eat_kws([K_GROUP, K_BY]) { s.group_by = p.group_by()? }
+    if p.eat_kws([K_CLUSTER, K_BY]) { s.cluster_by = p.list(Parser.expr)? }
+    if p.eat_kws([K_DISTRIBUTE, K_BY]) { s.distribute_by = p.list(Parser.expr)? }
+    if p.eat_kws([K_SORT, K_BY]) { s.sort_by = p.list(Parser.order_by_expr)? }
+    if p.eat_kw(K_HAVING) { s.having = .Some(p.expr()?) }
+    if p.eat_kw(K_WINDOW) {
+        s.named_window = p.list(Parser.named_window)?
+        s.window_before_qualify = true
+        if p.eat_kw(K_QUALIFY) { s.qualify = .Some(p.expr()?) }
+    } else if p.eat_kw(K_QUALIFY) {
+        s.qualify = .Some(p.expr()?)
+        if p.eat_kw(K_WINDOW) { s.named_window = p.list(Parser.named_window)? }
+    }
+}
+
+priv fn Parser.value_table_mode(mut p: Parser) -> Option<ValueTableMode> fails { Reject } {
+    if p.eat_kws([K_DISTINCT, K_AS, K_VALUE]) { return .Some(.DistinctAsValue) }
+    if p.eat_kws([K_DISTINCT, K_AS, K_STRUCT]) { return .Some(.DistinctAsStruct) }
+    if p.eat_kws([K_AS, K_VALUE]) || p.eat_kws([K_ALL, K_AS, K_VALUE]) { return .Some(.AsValue) }
+    if p.eat_kws([K_AS, K_STRUCT]) || p.eat_kws([K_ALL, K_AS, K_STRUCT]) { return .Some(.AsStruct) }
+    if p.eat_kw(K_AS) { fail p.expected("VALUE or STRUCT") }
+    .None
+}
+
+fn Parser.all_or_distinct(mut p: Parser) -> Option<Distinct> fails { Reject } {
+    let first = p.kw()
+    if first != K_ALL && first != K_DISTINCT { return .None }
+    p.advance()
+    if first == K_ALL {
+        if p.is_kw(K_DISTINCT) { fail p.refusal_here("Cannot specify ALL then DISTINCT") }
+        return .Some(.All)
+    }
+    if p.is_kw(K_ALL) { fail p.refusal_here("Cannot specify DISTINCT then ALL") }
+    if !p.eat_kw(K_ON) { return .Some(.Distinct) }
+    p.expect(.LParen)?
+    if p.eat(.RParen) { return .Some(.On([])) }
+    let exprs = p.list(Parser.expr)?
+    p.expect(.RParen)?
+    .Some(.On(exprs))
+}
+
+priv fn Parser.top(mut p: Parser) -> Top fails { Reject } {
+    let quantity: TopQuantity = .Constant(0)
+    if p.eat(.LParen) {
+        quantity = .Expr(p.expr()?)
+        p.expect(.RParen)?
+    } else {
+        quantity = .Constant(p.literal_uint()?)
+    }
+    let percent = p.eat_kw(K_PERCENT)
+    Top { quantity: .Some(quantity), percent, with_ties: p.eat_kws([K_WITH, K_TIES]) }
+}
+
+priv fn Parser.select_into(mut p: Parser) -> SelectInto fails { Reject } {
+    let temporary = p.eat_one_of([K_TEMP, K_TEMPORARY]) != NO_KEYWORD
+    let unlogged = p.eat_kw(K_UNLOGGED)
+    let table = p.eat_kw(K_TABLE)
+    SelectInto { temporary, unlogged, table, targets: [p.object_name(false)?] }
+}
+
+// The SQL of an expression, as written.
+fn Parser.expr_text(mut p: Parser) -> str fails { Reject } {
+    let from = p.token().start
+    let _ = p.expr()?
+    p.source(from, p.token_at(p.at - 1).end)
+}
+
+// `(query)` as an expression.
+priv fn Parser.subquery_expr(mut p: Parser) -> Expr fails { Reject } { .Subquery(p.paren_query()?) }
+
+priv fn Parser.lateral_view(mut p: Parser) -> LateralView fails { Reject } {
+    let outer = p.eat_kw(K_OUTER)
+    let view_expr = p.expr_text()?
+    let name = p.object_name(false)?
+    let col_alias: Vec<Ident> = []
+    while true {
+        let explicit = p.eat_kw(K_AS)
+        let t = p.token()
+        if t.kind is .SingleQuotedString | .DoubleQuotedString
+            || (t.kind == .Word && (explicit || !(t.keyword is K_WHERE | K_GROUP | K_CLUSTER | K_HAVING | K_LATERAL))) {
+            p.advance()
+            col_alias.push(p.ident_of(t))
+        } else if explicit {
+            fail p.expected("an identifier after AS")
+        }
+        if p.list_ends() { break }
+    }
+    LateralView { view_expr, name, col_alias, outer }
+}
+
+priv fn Parser.group_by(mut p: Parser) -> GroupByExpr fails { Reject } {
+    let g = GroupByExpr.none()
+    if p.eat_kw(K_ALL) { g.all = true } else { g.exprs = p.list(Parser.group_by_item)? }
+    if p.d.supports_group_by_with_modifier {
+        while p.eat_kw(K_WITH) {
+            match p.expect_one_of([K_ROLLUP, K_CUBE, K_TOTALS])? {
+                K_ROLLUP => g.modifiers.push(.Rollup)
+                K_CUBE => g.modifiers.push(.Cube)
+                _ => g.modifiers.push(.Totals)
+            }
+        }
+    }
+    if p.eat_kws([K_GROUPING, K_SETS]) { g.modifiers.push(.GroupingSets(.GroupingSets(p.paren_list(Parser.grouping_set)?))) }
+    g
+}
+
+priv fn Parser.group_by_item(mut p: Parser) -> Expr fails { Reject } {
+    if !p.d.supports_group_by_expr { return p.expr()? }
+    if p.eat_kws([K_GROUPING, K_SETS]) { return .GroupingSets(p.paren_list(Parser.grouping_set)?) }
+    if p.eat_kw(K_CUBE) { return .Cube(p.paren_list(Parser.grouping_set)?) }
+    if p.eat_kw(K_ROLLUP) { return .Rollup(p.paren_list(Parser.grouping_set)?) }
+    if p.peek() == .LParen && p.peek_nth(1) == .RParen {
+        p.at += 2
+        return .Tuple([])
+    }
+    p.expr()?
+}
+
+// `(a, b)`, `()` or one expression without parentheses.
+priv fn Parser.grouping_set(mut p: Parser) -> Vec<Expr> fails { Reject } {
+    if !p.eat(.LParen) { return [p.expr()?] }
+    if p.eat(.RParen) { return [] }
+    let out = p.list(Parser.expr)?
+    p.expect(.RParen)?
+    out
+}
+
+priv fn Parser.named_window(mut p: Parser) -> NamedWindowDefinition fails { Reject } {
+    let name = p.ident()?
+    p.expect_kw(K_AS)?
+    if p.eat(.LParen) { return NamedWindowDefinition { name, window: .WindowSpec(p.window_spec()?) } }
+    if !p.d.supports_window_clause_named_window_reference { fail p.expected("(") }
+    NamedWindowDefinition { name, window: .NamedWindow(p.ident()?) }
+}
+
+// ---- The select list
+
+fn Parser.projection(mut p: Parser) -> Vec<SelectItem> fails { Reject } {
+    let trailing = p.d.supports_trailing_commas || p.d.supports_projection_trailing_commas
+    let out: Vec<SelectItem> = []
+    while true {
+        out.push(p.select_item()?)
+        if p.list_ends_with(trailing) { break }
+    }
+    out
+}
+
+fn Parser.select_item(mut p: Parser) -> SelectItem fails { Reject } {
+    let e = p.wildcard_expr()?
+    if e is .Wildcard(span) { return .Wildcard(p.wildcard_options(span)?) }
+    if e is .QualifiedWildcard { name, span } {
+        return .QualifiedWildcard { name: name.clone(), options: p.wildcard_options(span)? }
+    }
+    if e is .Identifier(i) {
+        if i.quote == 0 && std.text.ascii_lower_str(i.value) == "from" {
+            fail p.refusal_here("Expected an expression, found: ${i.value}")
+        }
+    }
+    if p.d.supports_eq_alias_assignment {
+        if e is .BinaryOp { left: .Identifier(alias), op: .Eq, right } {
+            return .ExprWithAlias { expr: right.clone(), alias: alias.clone() }
+        }
+    }
+    if p.d.supports_select_expr_star && p.peek() == .Period && p.peek_nth(1) == .Mul {
+        p.at += 2
+        return .ExprWildcard { expr: e, options: p.wildcard_options(p.span_of(p.token_at(p.at - 1)))? }
+    }
+    if p.d.supports_select_item_multi_column_alias && p.is_kw(K_AS) && p.peek_nth(1) == .LParen {
+        p.advance()
+        return .ExprWithAliases { expr: e, aliases: p.paren_list(Parser.ident)? }
+    }
+    if p.select_item_alias()? is .Some(alias) { return .ExprWithAlias { expr: e, alias: alias.clone() } }
+    .UnnamedExpr(e)
+}
+
+// `[AS] name`, if there is one.
+fn Parser.select_item_alias(mut p: Parser) -> Option<Ident> fails { Reject } {
+    let explicit = p.eat_kw(K_AS)
+    let t = p.token()
+    let ok = match t.kind {
+        .Word => p.is_select_alias(explicit, t.keyword)
+        .SingleQuotedString | .DoubleQuotedString => true
+        _ => false
+    }
+    p.alias_if(ok, explicit)?
+}
+
+// The name the parser stands on when `ok`; nothing is an error after `AS`.
+fn Parser.alias_if(mut p: Parser, ok: bool, explicit: bool) -> Option<Ident> fails { Reject } {
+    if ok { return .Some(p.ident_of(p.next())) }
+    if explicit { fail p.expected("an identifier after AS") }
+    .None
+}
+
+// `[AS] name` where any name goes.
+fn Parser.optional_name(mut p: Parser) -> Option<Ident> fails { Reject } {
+    if p.eat_kw(K_AS) { return .Some(p.ident()?) }
+    if p.peek() is .Word | .SingleQuotedString | .DoubleQuotedString { return .Some(p.ident_of(p.next())) }
+    .None
+}
+
+fn Parser.wildcard_options(mut p: Parser, span: Span) -> WildcardOptions fails { Reject } {
+    let o = WildcardOptions { span }
+    if p.peek() != .Word { return o }
+    if p.d.supports_select_wildcard_ilike && p.eat_kw(K_ILIKE) {
+        if p.peek() != .SingleQuotedString { fail p.expected("ilike pattern") }
+        o.ilike = .Some(p.text(p.next()))
+    } else if p.d.supports_select_wildcard_exclude {
+        o.exclude = p.exclude_columns()?
+    }
+    if p.d.supports_select_wildcard_except && p.eat_kw(K_EXCEPT) {
+        o.except = if p.peek() == .LParen { .Some(p.column_list(false, false)?) } else { .Some([p.ident()?]) }
+    }
+    if p.d.supports_select_wildcard_replace && p.eat_kw(K_REPLACE) {
+        if p.peek() != .LParen { fail p.expected("( after REPLACE but") }
+        o.replace = .Some(p.paren_list(Parser.replace_element)?)
+    }
+    if p.d.supports_select_wildcard_rename && p.eat_kw(K_RENAME) {
+        let parens = p.peek() == .LParen
+        let items: Vec<IdentWithAlias> = if parens { p.paren_list(Parser.ident_with_alias)? } else { [p.ident_with_alias()?] }
+        o.rename = .Some(RenameSelectItem { items, parens })
+    }
+    if p.d.supports_select_wildcard_with_alias { o.alias = p.select_item_alias()? }
+    o
+}
+
+// Whether nothing follows the `*`.
+fn WildcardOptions.is_plain(o: WildcardOptions) -> bool {
+    o.ilike is .None && o.exclude is .None && o.except is .None && o.replace is .None && o.rename is .None
+        && o.alias is .None
+}
+
+priv fn Parser.exclude_columns(mut p: Parser) -> Option<ExcludeSelectItem> fails { Reject } {
+    if !p.eat_kw(K_EXCLUDE) { return .None }
+    if p.peek() != .LParen { return .Some(ExcludeSelectItem { columns: [p.object_name(false)?], parens: false }) }
+    .Some(ExcludeSelectItem { columns: p.paren_list { q => q.object_name(false)? }?, parens: true })
+}
+
+priv fn Parser.replace_element(mut p: Parser) -> ReplaceSelectElement fails { Reject } {
+    let expr = p.expr()?
+    let as_keyword = p.eat_kw(K_AS)
+    ReplaceSelectElement { expr, column_name: p.ident()?, as_keyword }
+}
+
+fn Parser.ident_with_alias(mut p: Parser) -> IdentWithAlias fails { Reject } {
+    let ident = p.ident()?
+    p.expect_kw(K_AS)?
+    IdentWithAlias { ident, alias: p.ident()? }
+}
+
+// ---- After the body
+
+fn Parser.optional_order_by(mut p: Parser) -> Option<OrderBy> fails { Reject } {
+    if !p.eat_kws([K_ORDER, K_BY]) { return .None }
+    if p.d.supports_order_by_all && p.eat_kw(K_ALL) { return .Some(OrderBy { kind: .All(p.order_by_options()) }) }
+    let exprs = p.list(Parser.order_by_expr)?
+    let interpolate: Option<Vec<InterpolateExpr>> = .None
+    if p.d.supports_interpolate && p.eat_kw(K_INTERPOLATE) {
+        interpolate = .Some([])
+        if p.eat(.LParen) {
+            interpolate = .Some(p.list0(.RParen, Parser.interpolation)?)
+            p.expect(.RParen)?
+        }
+    }
+    .Some(OrderBy { kind: .Expressions(exprs), interpolate })
+}
+
+priv fn Parser.interpolation(mut p: Parser) -> InterpolateExpr fails { Reject } {
+    let column = p.ident()?
+    let expr: Option<str> = if p.eat_kw(K_AS) { .Some(p.expr_text()?) } else { .None }
+    InterpolateExpr { column, expr }
+}
+
+fn Parser.order_by_expr(mut p: Parser) -> OrderByExpr fails { Reject } {
+    let expr = p.expr()?
+    let options = OrderByOptions {}
+    if p.d.supports_order_by_using_operator && p.eat_kw(K_USING) {
+        options.sort = .Some(.Using(p.order_by_operator()?))
+        options.nulls_first = p.nulls_order()
+    } else {
+        options = p.order_by_options()
+    }
+    let with_fill: Option<str> = .None
+    if p.d.supports_with_fill && p.are_kws([K_WITH, K_FILL]) {
+        let from = p.token().start
+        p.at += 2
+        if p.eat_kw(K_FROM) { let _ = p.expr()? }
+        if p.eat_kw(K_TO) { let _ = p.expr()? }
+        if p.eat_kw(K_STEP) { let _ = p.expr()? }
+        with_fill = .Some(p.source(from, p.token_at(p.at - 1).end))
+    }
+    OrderByExpr { expr, options, with_fill }
+}
+
+priv fn Parser.order_by_operator(mut p: Parser) -> ObjectName fails { Reject } {
+    if !p.eat_kw(K_OPERATOR) { return ObjectName { parts: [Ident.new(p.shown(p.next()))] } }
+    p.expect(.LParen)?
+    let parts: Vec<Ident> = []
+    while true {
+        parts.push(Ident.new(p.shown(p.next())))
+        if !p.eat(.Period) { break }
+    }
+    p.expect(.RParen)?
+    ObjectName { parts }
+}
+
+fn Parser.order_by_options(mut p: Parser) -> OrderByOptions {
+    let sort: Option<OrderBySort> = .None
+    if p.eat_kw(K_ASC) { sort = .Some(.Asc) } else if p.eat_kw(K_DESC) { sort = .Some(.Desc) }
+    OrderByOptions { sort, nulls_first: p.nulls_order() }
+}
+
+priv fn Parser.nulls_order(mut p: Parser) -> Option<bool> {
+    if p.eat_kws([K_NULLS, K_FIRST]) { return .Some(true) }
+    if p.eat_kws([K_NULLS, K_LAST]) { return .Some(false) }
+    .None
+}
+
+priv fn Parser.optional_limit_clause(mut p: Parser) -> Option<LimitClause> fails { Reject } {
+    let offset: Option<Offset> = if p.eat_kw(K_OFFSET) { .Some(p.offset()?) } else { .None }
+    let limit: Option<Expr> = .None
+    let limit_by: Vec<Expr> = []
+    if p.eat_kw(K_LIMIT) {
+        if !p.eat_kw(K_ALL) {
+            let first = p.expr()?
+            if p.d.supports_limit_comma && offset is .None && p.eat(.Comma) {
+                return .Some(.OffsetCommaLimit { offset: first, limit: p.expr()? })
+            }
+            limit = .Some(first)
+        }
+        if p.d.supports_limit_by && p.eat_kw(K_BY) { limit_by = p.list(Parser.expr)? }
+        if offset is .None && p.eat_kw(K_OFFSET) { offset = .Some(p.offset()?) }
+    }
+    if offset is .None && limit is .None && limit_by.is_empty() { return .None }
+    .Some(.LimitOffset { limit, offset, limit_by })
+}
+
+priv fn Parser.offset(mut p: Parser) -> Offset fails { Reject } {
+    let value = p.expr()?
+    let rows: OffsetRows = if p.eat_kw(K_ROW) { .Row } else if p.eat_kw(K_ROWS) { .Rows } else { .None }
+    Offset { value, rows }
+}
+
+priv fn Parser.fetch(mut p: Parser) -> Fetch fails { Reject } {
+    let _ = p.eat_one_of([K_FIRST, K_NEXT])
+    let quantity: Option<Expr> = .None
+    let percent = false
+    if p.eat_one_of([K_ROW, K_ROWS]) == NO_KEYWORD {
+        quantity = .Some(.Value(p.value()?))
+        percent = p.eat_kw(K_PERCENT)
+        let _ = p.eat_one_of([K_ROW, K_ROWS])
+    }
+    let with_ties = !p.eat_kw(K_ONLY) && p.eat_kws([K_WITH, K_TIES])
+    Fetch { with_ties, percent, quantity }
+}
+
+priv fn Parser.lock(mut p: Parser) -> LockClause fails { Reject } {
+    let share = p.expect_one_of([K_UPDATE, K_SHARE])? == K_SHARE
+    let of: Option<ObjectName> = if p.eat_kw(K_OF) { .Some(p.object_name(false)?) } else { .None }
+    let nonblock: Option<NonBlock> = .None
+    if p.eat_kw(K_NOWAIT) {
+        nonblock = .Some(.Nowait)
+    } else if p.eat_kws([K_SKIP, K_LOCKED]) {
+        nonblock = .Some(.SkipLocked)
+    }
+    LockClause { share, of, nonblock }
+}
+
+fn Parser.setting(mut p: Parser) -> Setting fails { Reject } {
+    let key = p.ident()?
+    p.expect(.Eq)?
+    Setting { key, value: p.expr_text()? }
+}
+
+// ---- Pipe operators
+
+// What follows `|>`.
+priv fn Parser.pipe_operator(mut p: Parser) -> PipeOperator fails { Reject } {
+    let k = p.expect_one_of([
+        K_SELECT, K_EXTEND, K_SET, K_DROP, K_AS, K_WHERE, K_LIMIT, K_AGGREGATE, K_ORDER, K_TABLESAMPLE, K_RENAME,
+        K_UNION, K_INTERSECT, K_EXCEPT, K_CALL, K_PIVOT, K_UNPIVOT, K_JOIN, K_INNER, K_LEFT, K_RIGHT, K_FULL, K_CROSS,
+    ])?
+    match k {
+        K_SELECT => .Select(p.list(Parser.select_item)?)
+        K_EXTEND => .Extend(p.list(Parser.select_item)?)
+        K_SET => .Set(p.list(Parser.assignment)?)
+        K_DROP => .Drop(p.idents_to_end())
+        K_AS => .As(p.ident()?)
+        K_WHERE => .Where(p.expr()?)
+        K_LIMIT => {
+            let expr = p.expr()?
+            let offset: Option<Expr> = if p.eat_kw(K_OFFSET) { .Some(p.expr()?) } else { .None }
+            .Limit { expr, offset }
+        }
+        K_AGGREGATE => {
+            let full_table_exprs = if p.is_kw(K_GROUP) { [] } else { p.list(Parser.pipe_aggregate)? }
+            let group_by_expr = if p.eat_kws([K_GROUP, K_BY]) { p.list(Parser.pipe_aggregate)? } else { [] }
+            .Aggregate { full_table_exprs, group_by_expr }
+        }
+        K_ORDER => {
+            p.expect_one_of([K_BY])?
+            .OrderBy(p.list(Parser.order_by_expr)?)
+        }
+        K_TABLESAMPLE => .TableSample(p.table_sample(false, false)?)
+        K_RENAME => .Rename(p.list(Parser.pipe_rename)?)
+        K_UNION => {
+            let quantifier = p.set_quantifier()
+            .Union { quantifier, queries: p.list(Parser.subquery_expr)? }
+        }
+        K_INTERSECT => {
+            let quantifier = p.pipe_distinct("INTERSECT")?
+            .Intersect { quantifier, queries: p.list(Parser.subquery_expr)? }
+        }
+        K_EXCEPT => {
+            let quantifier = p.pipe_distinct("EXCEPT")?
+            .Except { quantifier, queries: p.list(Parser.subquery_expr)? }
+        }
+        K_CALL => {
+            let name = p.object_name(false)?
+            let function: Expr = .Function(p.function_call(name)?)
+            .Call { function, alias: p.optional_name()? }
+        }
+        K_PIVOT => {
+            p.expect(.LParen)?
+            let aggregate_functions = p.list(Parser.pivot_aggregate)?
+            p.expect_kw(K_FOR)?
+            let value_column: Vec<Ident> = [p.ident()?]
+            while p.eat(.Period) { value_column.push(p.ident()?) }
+            p.expect_kw(K_IN)?
+            let value_source = p.pivot_values()?
+            p.expect(.RParen)?
+            .Pivot { aggregate_functions, value_column, value_source, alias: p.optional_name()? }
+        }
+        K_UNPIVOT => {
+            p.expect(.LParen)?
+            let value_column = p.ident()?
+            p.expect_kw(K_FOR)?
+            let name_column = p.ident()?
+            p.expect_kw(K_IN)?
+            let unpivot_columns = p.paren_list(Parser.ident)?
+            p.expect(.RParen)?
+            .Unpivot { value_column, name_column, unpivot_columns, alias: p.optional_name()? }
+        }
+        _ => {
+            p.back()
+            let joins = p.joins()?
+            if joins.len() != 1 { fail refusal("Join pipe operator must have a single join") }
+            .Join(joins.pop() catch { NotFound { .. } => fail refusal("Join pipe operator must have a single join") })
+        }
+    }
+}
+
+priv fn Parser.pipe_distinct(mut p: Parser, name: str) -> SetQuantifier fails { Reject } {
+    let q = p.set_quantifier()
+    if q is .Distinct | .DistinctByName { return q }
+    fail refusal("$name pipe operator requires DISTINCT modifier")
+}
+
+priv fn Parser.pipe_rename(mut p: Parser) -> IdentWithAlias fails { Reject } {
+    let ident = p.ident()?
+    let _ = p.eat_kw(K_AS)
+    IdentWithAlias { ident, alias: p.ident()? }
+}
+
+priv fn Parser.pipe_aggregate(mut p: Parser) -> ExprWithAliasAndOrderBy fails { Reject } {
+    let expr = p.expr()?
+    let explicit = p.eat_kw(K_AS)
+    let t = p.token()
+    let ok = t.kind is .SingleQuotedString | .DoubleQuotedString
+        || (t.kind == .Word && (explicit || !(t.keyword is K_ASC | K_DESC | K_GROUP)))
+    let alias = p.alias_if(ok, explicit)?
+    let order_by = OrderByOptions {}
+    if p.eat_kw(K_ASC) { order_by.sort = .Some(.Asc) } else if p.eat_kw(K_DESC) { order_by.sort = .Some(.Desc) }
+    ExprWithAliasAndOrderBy { expr: ExprWithAlias { expr, alias }, order_by }
+}

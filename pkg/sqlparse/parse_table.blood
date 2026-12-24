@@ -1,0 +1,475 @@
+// The grammar of FROM: tables, joins, samples and pivots.
+
+namespace sqlparse
+
+fn Parser.table_and_joins(mut p: Parser) -> TableWithJoins fails { Reject } {
+    let relation = p.table_factor()?
+    TableWithJoins { relation, joins: p.joins()? }
+}
+
+@derive(Copy, Eq)
+priv enum JoinKind { Join, Inner, Left, LeftOuter, LeftSemi, LeftAnti, Right, RightOuter, RightSemi, RightAnti, Semi, Anti, Full, Straight }
+
+fn Parser.joins(mut p: Parser) -> Vec<Join> fails { Reject } {
+    let joins: Vec<Join> = []
+    while true {
+        if p.peek() != .Word { break }
+        let global = p.eat_kw(K_GLOBAL)
+        if p.eat_kw(K_CROSS) {
+            let apply = !p.eat_kw(K_JOIN)
+            if apply && !p.eat_kw(K_APPLY) { fail p.expected("JOIN or APPLY after CROSS") }
+            let relation = p.table_factor()?
+            let op: JoinOperator = .CrossApply
+            if !apply {
+                op = if p.d.supports_cross_join_constraint { .CrossJoin(p.join_constraint(false)?) } else { .CrossJoin(.None) }
+            }
+            joins.push(Join { relation, global, join_operator: op })
+        } else if p.is_kw(K_OUTER) {
+            p.advance()
+            p.expect_kw(K_APPLY)?
+            joins.push(Join { relation: p.table_factor()?, global, join_operator: .OuterApply })
+        } else if p.eat_kw(K_ASOF) {
+            p.expect_kw(K_JOIN)?
+            let relation = p.table_factor()?
+            p.expect_kw(K_MATCH_CONDITION)?
+            p.expect(.LParen)?
+            let match_condition = p.expr()?
+            p.expect(.RParen)?
+            let constraint = p.join_constraint(false)?
+            joins.push(Join { relation, global, join_operator: .AsOf { match_condition, constraint } })
+        } else if p.d.supports_array_join_syntax && p.eat_kws([K_INNER, K_ARRAY, K_JOIN]) {
+            joins.push(Join { relation: p.table_factor()?, global, join_operator: .InnerArrayJoin })
+        } else if p.d.supports_array_join_syntax && p.eat_kws([K_LEFT, K_ARRAY, K_JOIN]) {
+            joins.push(Join { relation: p.table_factor()?, global, join_operator: .LeftArrayJoin })
+        } else if p.d.supports_array_join_syntax && p.eat_kws([K_ARRAY, K_JOIN]) {
+            joins.push(Join { relation: p.table_factor()?, global, join_operator: .ArrayJoin })
+        } else {
+            let natural = p.eat_kw(K_NATURAL)
+            let Some(kind) = p.join_kind(natural)? else { break }
+            joins.push(p.constrained_join(global, natural, kind)?)
+        }
+    }
+    joins
+}
+
+// The words up to `JOIN`; nothing when no join follows.
+priv fn Parser.join_kind(mut p: Parser, natural: bool) -> Option<JoinKind> fails { Reject } {
+    let k = p.kw()
+    let kind: JoinKind = match k {
+        K_INNER => .Inner
+        K_JOIN => .Join
+        K_LEFT | K_RIGHT => {
+            p.advance()
+            let side = p.eat_one_of([K_OUTER, K_SEMI, K_ANTI, K_JOIN])
+            if side == NO_KEYWORD { fail refusal("expected OUTER, SEMI, ANTI or JOIN after ${keyword_text(k)}") }
+            if side != K_JOIN { p.expect_kw(K_JOIN)? }
+            let left = k == K_LEFT
+            return .Some(match side {
+                K_OUTER => if left { JoinKind.LeftOuter } else { JoinKind.RightOuter }
+                K_SEMI => if left { JoinKind.LeftSemi } else { JoinKind.RightSemi }
+                K_ANTI => if left { JoinKind.LeftAnti } else { JoinKind.RightAnti }
+                _ => if left { JoinKind.Left } else { JoinKind.Right }
+            })
+        }
+        K_ANTI => .Anti
+        K_SEMI => .Semi
+        K_FULL => {
+            p.advance()
+            let _ = p.eat_kw(K_OUTER)
+            p.expect_kw(K_JOIN)?
+            return .Some(.Full)
+        }
+        K_OUTER => fail p.expected("LEFT, RIGHT, or FULL")
+        K_STRAIGHT_JOIN => {
+            p.advance()
+            return .Some(.Straight)
+        }
+        _ => {
+            if natural { fail p.expected("a join type after NATURAL") }
+            return .None
+        }
+    }
+    if k != K_JOIN { p.advance() }
+    p.expect_kw(K_JOIN)?
+    .Some(kind)
+}
+
+priv fn Parser.constrained_join(mut p: Parser, global: bool, natural: bool, kind: JoinKind) -> Join fails { Reject } {
+    let relation = p.table_factor()?
+    // `a JOIN b JOIN c ON .. ON ..`: the inner join comes first.
+    if !p.d.supports_left_associative_joins_without_parens && !natural
+        && p.kw() is K_JOIN | K_INNER | K_LEFT | K_RIGHT | K_FULL {
+        let joins = p.joins()?
+        relation = .NestedJoin { table_with_joins: TableWithJoins { relation: move relation, joins }, alias: .None }
+    }
+    let on = p.join_constraint(natural)?
+    let join_operator: JoinOperator = match kind {
+        .Join => .Join(on)
+        .Inner => .Inner(on)
+        .Left => .Left(on)
+        .LeftOuter => .LeftOuter(on)
+        .LeftSemi => .LeftSemi(on)
+        .LeftAnti => .LeftAnti(on)
+        .Right => .Right(on)
+        .RightOuter => .RightOuter(on)
+        .RightSemi => .RightSemi(on)
+        .RightAnti => .RightAnti(on)
+        .Semi => .Semi(on)
+        .Anti => .Anti(on)
+        .Full => .FullOuter(on)
+        .Straight => .StraightJoin(on)
+    }
+    Join { relation, global, join_operator }
+}
+
+priv fn Parser.join_constraint(mut p: Parser, natural: bool) -> JoinConstraint fails { Reject } {
+    if natural { return .Natural }
+    if p.eat_kw(K_ON) { return .On(p.expr()?) }
+    if p.eat_kw(K_USING) { return .Using(p.qualified_column_list(false, false)?) }
+    .None
+}
+
+// ---- Tables
+
+fn Parser.table_factor(mut p: Parser) -> TableFactor fails { Reject } {
+    p.enter()?
+    let t = p.table_factor_inner()?
+    p.leave()
+    t
+}
+
+priv fn Parser.table_factor_inner(mut p: Parser) -> TableFactor fails { Reject } {
+    if p.eat_kw(K_LATERAL) {
+        if p.eat(.LParen) { return p.derived_table(true)? }
+        let name = p.object_name(false)?
+        p.expect(.LParen)?
+        let args = p.list0(.RParen, Parser.function_arg)?
+        p.expect(.RParen)?
+        let with_ordinality = p.eat_kws([K_WITH, K_ORDINALITY])
+        return .Function { lateral: true, name, args, with_ordinality, alias: p.table_alias()? }
+    }
+    if p.eat_kw(K_TABLE) {
+        p.expect(.LParen)?
+        let expr = p.expr()?
+        p.expect(.RParen)?
+        return .TableFunction { expr, alias: p.table_alias()? }
+    }
+    if p.eat(.LParen) { return p.parenthesized_table()? }
+    if p.d.supports_values_as_table_factor && p.is_kw(K_VALUES) && p.peek_nth(1) == .LParen {
+        p.advance()
+        let subquery = Query.of_body(.Values(p.values(false, false)?))
+        return .Derived { lateral: false, subquery, alias: p.table_alias()?, sample: .None }
+    }
+    if p.d.kind is .BigQuery | .PostgreSql | .Generic && p.eat_kw(K_UNNEST) { return p.unnest()? }
+    p.named_table()?
+}
+
+priv fn Parser.derived_table(mut p: Parser, lateral: bool) -> TableFactor fails { Reject } {
+    let subquery = p.query()?
+    p.expect(.RParen)?
+    let alias = p.table_alias()?
+    .Derived { lateral, subquery, alias, sample: p.optional_sample(true)? }
+}
+
+// What follows `(` in FROM: a query, or a join.
+priv fn Parser.parenthesized_table(mut p: Parser) -> TableFactor fails { Reject } {
+    let at = p.at
+    if !p.is_bad(at, BAD_DERIVED) {
+        let m = p.mark()
+        match try p.derived_table(false) {
+            .Ok(t) => return p.pivots(t)?
+            .Err(r) => {
+                p.rewind(m, move r)?
+                p.set_bad(at, BAD_DERIVED)
+            }
+        }
+    }
+    let inner = p.table_and_joins()?
+    if !inner.joins.is_empty() || inner.relation is .NestedJoin { .. } {
+        p.expect(.RParen)?
+        return .NestedJoin { table_with_joins: inner, alias: p.table_alias()? }
+    }
+    if !p.d.supports_parens_around_table_factor { fail p.expected("joined table") }
+    p.expect(.RParen)?
+    let relation = inner.relation
+    if p.table_alias()? is .Some(outer) {
+        if relation.alias() is .Some(a) { fail refusal("duplicate alias ${if a.explicit { "AS " } else { "" }}${a.name}") }
+        return relation.with_alias(.Some(outer.clone()))
+    }
+    relation
+}
+
+fn TableFactor.alias(t: TableFactor) -> Option<TableAlias> {
+    match t {
+        .Table(r) => r.alias.clone()
+        .Derived { alias, .. } | .TableFunction { alias, .. } | .Function { alias, .. } | .Unnest { alias, .. }
+            | .NestedJoin { alias, .. } | .Pivot { alias, .. } | .Unpivot { alias, .. } => alias.clone()
+    }
+}
+
+fn TableFactor.with_alias(move t: TableFactor, alias: Option<TableAlias>) -> TableFactor {
+    match move t {
+        .Table(r) => {
+            r.alias = alias.clone()
+            .Table(r)
+        }
+        .Derived { lateral, subquery, sample, .. } => .Derived { lateral, subquery, alias: alias.clone(), sample }
+        .TableFunction { expr, .. } => .TableFunction { expr, alias: alias.clone() }
+        .Function { lateral, name, args, with_ordinality, .. } => {
+            .Function { lateral, name, args, with_ordinality, alias: alias.clone() }
+        }
+        .Unnest { array_exprs, with_offset, with_offset_alias, with_ordinality, .. } => {
+            .Unnest { alias: alias.clone(), array_exprs, with_offset, with_offset_alias, with_ordinality }
+        }
+        .NestedJoin { table_with_joins, .. } => .NestedJoin { table_with_joins, alias: alias.clone() }
+        .Pivot { table, aggregate_functions, value_column, value_source, default_on_null, .. } => {
+            .Pivot { table, aggregate_functions, value_column, value_source, default_on_null, alias: alias.clone() }
+        }
+        .Unpivot { table, value, name, columns, include_nulls, .. } => {
+            .Unpivot { table, value, name, columns, include_nulls, alias: alias.clone() }
+        }
+    }
+}
+
+priv fn Parser.unnest(mut p: Parser) -> TableFactor fails { Reject } {
+    let array_exprs = p.paren_list(Parser.expr)?
+    let with_ordinality = p.eat_kws([K_WITH, K_ORDINALITY])
+    let alias = p.table_alias()?
+    // Like sqlparser-rs, a WITH that OFFSET does not follow is taken all the same.
+    let with_offset = p.eat_kw(K_WITH) && p.eat_kw(K_OFFSET)
+    let with_offset_alias: Option<Ident> = .None
+    if with_offset {
+        let explicit = p.eat_kw(K_AS)
+        let t = p.token()
+        let ok = t.kind is .SingleQuotedString | .DoubleQuotedString
+            || (t.kind == .Word && (explicit || KEYWORD_FLAGS[t.keyword.to_u64()] & FLAG_COLUMN_ALIAS == 0))
+        with_offset_alias = p.alias_if(ok, explicit)?
+    }
+    .Unnest { alias, array_exprs, with_offset, with_offset_alias, with_ordinality }
+}
+
+priv fn Parser.named_table(mut p: Parser) -> TableFactor fails { Reject } {
+    let t = TableRef { name: p.object_name(true)? }
+    if p.d.kind is .MySql | .Generic && p.eat_kw(K_PARTITION) { t.partitions = p.paren_list(Parser.ident)? }
+    if p.d.supports_table_versioning { t.version = p.table_version()? }
+    if p.eat(.LParen) {
+        let args: Vec<FunctionArg> = []
+        if !p.eat(.RParen) {
+            while true {
+                if p.d.supports_settings && p.eat_kw(K_SETTINGS) {
+                    t.settings = p.list(Parser.setting)?
+                    break
+                }
+                args.push(p.function_arg()?)
+                if p.list_ends() { break }
+            }
+            p.expect(.RParen)?
+        }
+        t.args = .Some(args)
+    }
+    t.with_ordinality = p.eat_kws([K_WITH, K_ORDINALITY])
+    if p.d.supports_table_sample_before_alias { t.sample = p.optional_sample(false)? }
+    t.alias = p.table_alias()?
+    if p.is_kw(K_WITH) && p.peek_nth(1) == .LParen {
+        p.advance()
+        t.with_hints = p.paren_list(Parser.expr_text)?
+    }
+    if !p.d.supports_table_sample_before_alias { t.sample = p.optional_sample(true)? }
+    p.pivots(.Table(t))?
+}
+
+// `FOR SYSTEM_TIME AS OF e` and the like, as written.
+priv fn Parser.table_version(mut p: Parser) -> Option<str> fails { Reject } {
+    let from = p.token().start
+    if p.kw() is K_AT | K_BEFORE {
+        let name = p.object_name(true)?
+        let _ = p.function_call(name)?
+    } else if p.eat_kws([K_FOR, K_SYSTEM_TIME, K_AS, K_OF]) || p.eat_kws([K_TIMESTAMP, K_AS, K_OF]) {
+        let _ = p.expr()?
+    } else if p.eat_kws([K_VERSION, K_AS, K_OF]) {
+        let _ = p.number_value()?
+    } else {
+        return .None
+    }
+    .Some(p.source(from, p.token_at(p.at - 1).end))
+}
+
+// `[AS] name [(columns)]`, if there is one.
+fn Parser.table_alias(mut p: Parser) -> Option<TableAlias> fails { Reject } {
+    let explicit = p.eat_kw(K_AS)
+    let t = p.token()
+    let ok = match t.kind {
+        .Word => p.is_table_alias(explicit, t.keyword)
+        .SingleQuotedString | .DoubleQuotedString => true
+        _ => false
+    }
+    let Some(name) = p.alias_if(ok, explicit)? else { return .None }
+    let columns = p.table_alias_columns()?
+    let at: Option<Ident> = if p.d.supports_partiql && p.eat_kw(K_AT) { .Some(p.ident()?) } else { .None }
+    .Some(TableAlias { explicit, name, columns, at })
+}
+
+fn Parser.table_alias_columns(mut p: Parser) -> Vec<TableAliasColumnDef> fails { Reject } {
+    if p.peek() != .LParen { return [] }
+    p.paren_list { q =>
+        let c = TableAliasColumnDef { name: q.ident()? }
+        if q.peek() == .Word { c.data_type = q.maybe_data_type()? }
+        c
+    }?
+}
+
+// A data type, or nothing.
+priv fn Parser.maybe_data_type(mut p: Parser) -> Option<DataType> fails { Reject } {
+    let m = p.mark()
+    match try p.data_type() {
+        .Ok(t) => .Some(t)
+        .Err(r) => {
+            p.rewind(m, move r)?
+            .None
+        }
+    }
+}
+
+// ---- Samples and pivots
+
+priv fn Parser.optional_sample(mut p: Parser, after_alias: bool) -> Option<TableSample> fails { Reject } {
+    if p.eat_kw(K_TABLESAMPLE) { return .Some(p.table_sample(after_alias, false)?) }
+    if p.eat_kw(K_SAMPLE) { return .Some(p.table_sample(after_alias, true)?) }
+    .None
+}
+
+// What follows `TABLESAMPLE`, or `SAMPLE` when `short`.
+fn Parser.table_sample(mut p: Parser, after_alias: bool, short: bool) -> TableSample fails { Reject } {
+    let s = TableSample { after_alias, short }
+    s.method = match p.eat_one_of([K_BERNOULLI, K_ROW, K_SYSTEM, K_BLOCK]) {
+        K_BERNOULLI => .Some(.Bernoulli)
+        K_ROW => .Some(.Row)
+        K_SYSTEM => .Some(.System)
+        K_BLOCK => .Some(.Block)
+        _ => .None
+    }
+    let parenthesized = p.eat(.LParen)
+    if parenthesized && p.eat_kw(K_BUCKET) {
+        let bucket = p.number_value()?
+        p.expect_kws([K_OUT, K_OF])?
+        let total = p.number_value()?
+        let on: Option<str> = if p.eat_kw(K_ON) { .Some(p.expr_text()?) } else { .None }
+        s.bucket = .Some(TableSampleBucket { bucket, total, on })
+    } else {
+        let value = p.sample_quantity()?
+        let unit: Option<TableSampleUnit> = .None
+        if p.eat_kw(K_ROWS) { unit = .Some(.Rows) } else if p.eat_kw(K_PERCENT) { unit = .Some(.Percent) }
+        s.quantity = .Some(TableSampleQuantity { parenthesized, value, unit })
+    }
+    if parenthesized { p.expect(.RParen)? }
+    let seed = p.eat_one_of([K_REPEATABLE, K_SEED])
+    if seed != NO_KEYWORD {
+        p.expect(.LParen)?
+        s.seed = .Some(TableSampleSeed { seed_keyword: seed == K_SEED, value: p.number_value()? })
+        p.expect(.RParen)?
+    }
+    if p.eat_kw(K_OFFSET) { s.offset = .Some(p.expr()?) }
+    s
+}
+
+priv fn Parser.sample_quantity(mut p: Parser) -> Expr fails { Reject } {
+    let m = p.mark()
+    match try p.expr() {
+        .Ok(e) => e
+        .Err(r) => {
+            p.rewind(m, move r)?
+            let t = p.next()
+            if t.kind != .Word { fail p.refusal_here("Expecting number or byte length e.g. 100M") }
+            .Value(ValueWithSpan { value: .Placeholder(p.text(t)), span: p.span_of(t) })
+        }
+    }
+}
+
+// The PIVOTs and UNPIVOTs after `table`.
+priv fn Parser.pivots(mut p: Parser, move table: TableFactor) -> TableFactor fails { Reject } {
+    while true {
+        if p.eat_kw(K_PIVOT) {
+            table = p.pivot(move table)?
+        } else if p.eat_kw(K_UNPIVOT) {
+            table = p.unpivot(move table)?
+        } else {
+            break
+        }
+    }
+    table
+}
+
+priv fn Parser.pivot(mut p: Parser, move table: TableFactor) -> TableFactor fails { Reject } {
+    p.expect(.LParen)?
+    let aggregate_functions = p.list(Parser.pivot_aggregate)?
+    p.expect_kw(K_FOR)?
+    let value_column: Vec<Expr> = if p.peek() == .LParen { p.paren_list(Parser.pivot_column)? } else { [p.pivot_column()?] }
+    p.expect_kw(K_IN)?
+    let value_source = p.pivot_values()?
+    let default_on_null: Option<Expr> = .None
+    if p.eat_kws([K_DEFAULT, K_ON, K_NULL]) {
+        p.expect(.LParen)?
+        default_on_null = .Some(p.expr()?)
+        p.expect(.RParen)?
+    }
+    p.expect(.RParen)?
+    .Pivot { table, aggregate_functions, value_column, value_source, default_on_null, alias: p.table_alias()? }
+}
+
+priv fn Parser.pivot_column(mut p: Parser) -> Expr fails { Reject } { p.subexpr(p.d.prec(.Between))? }
+
+fn Parser.pivot_aggregate(mut p: Parser) -> ExprWithAlias fails { Reject } {
+    let t = p.next()
+    if t.kind != .Word { fail p.expected("a function identifier") }
+    let expr: Expr = .Function(p.function_call(ObjectName { parts: [Ident.new(p.text(t))] })?)
+    let explicit = p.eat_kw(K_AS)
+    let a = p.token()
+    let ok = match a.kind {
+        .Word => a.keyword != K_FOR && p.is_select_alias(explicit, a.keyword)
+        .SingleQuotedString | .DoubleQuotedString => true
+        _ => false
+    }
+    ExprWithAlias { expr, alias: p.alias_if(ok, explicit)? }
+}
+
+// `(..)` after `IN`
+fn Parser.pivot_values(mut p: Parser) -> PivotValueSource fails { Reject } {
+    p.expect(.LParen)?
+    let source: PivotValueSource = .Any([])
+    if p.eat_kw(K_ANY) {
+        if p.eat_kws([K_ORDER, K_BY]) { source = .Any(p.list(Parser.order_by_expr)?) }
+    } else if p.at_subquery() {
+        source = .Subquery(.Subquery(p.query()?))
+    } else {
+        source = .List(p.list { q =>
+            let expr = q.expr()?
+            ExprWithAlias { expr, alias: q.optional_name()? }
+        }?)
+    }
+    p.expect(.RParen)?
+    source
+}
+
+fn Parser.expr_with_alias(mut p: Parser) -> ExprWithAlias fails { Reject } {
+    let expr = p.expr()?
+    let alias: Option<Ident> = if p.eat_kw(K_AS) { .Some(p.ident()?) } else { .None }
+    ExprWithAlias { expr, alias }
+}
+
+priv fn Parser.unpivot(mut p: Parser, move table: TableFactor) -> TableFactor fails { Reject } {
+    let include_nulls: Option<bool> = .None
+    let k = p.eat_one_of([K_INCLUDE, K_EXCLUDE])
+    if k != NO_KEYWORD {
+        p.expect_kw(K_NULLS)?
+        include_nulls = .Some(k == K_INCLUDE)
+    }
+    p.expect(.LParen)?
+    let value = p.expr()?
+    p.expect_kw(K_FOR)?
+    let name = p.ident()?
+    p.expect_kw(K_IN)?
+    if p.peek() != .LParen { fail p.expected("a list of columns in parentheses") }
+    let columns = p.paren_list(Parser.expr_with_alias)?
+    p.expect(.RParen)?
+    .Unpivot { table, value, name, columns, include_nulls, alias: p.table_alias()? }
+}

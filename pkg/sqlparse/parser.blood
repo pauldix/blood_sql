@@ -1,0 +1,546 @@
+// The parser's state, its token navigation and its errors. The grammar is in the `parse_*.blood` files,
+// one per topic, as package-private methods of `Parser`.
+
+namespace sqlparse
+
+/// Why SQL text was refused. The messages are sqlparser-rs's.
+@derive(Eq)
+pub enum ParseError {
+    /// The lexer refused the text; the message ends with the location.
+    TokenizerError(str)
+    /// The parser refused it; the message ends with the location where there is one.
+    ParserError(str)
+    RecursionLimitExceeded
+    /// An option of a DataFusion statement was refused by name or value.
+    Configuration(str)
+    Plan(str)
+}
+
+/// The message, as sqlparser-rs displays it.
+pub fn ParseError.message(e: ParseError) -> str {
+    match e {
+        .TokenizerError(m) | .ParserError(m) => "sql parser error: $m"
+        .RecursionLimitExceeded => "sql parser error: recursion limit exceeded"
+        .Configuration(m) | .Plan(m) => m.clone()
+    }
+}
+
+/// The error in Rust's `Debug` form, which DataFusion's messages embed: `ParserError("..")`.
+pub fn ParseError.debug(e: ParseError) -> str {
+    match e {
+        .TokenizerError(m) => "TokenizerError(${debug_text(m)})"
+        .ParserError(m) => "ParserError(${debug_text(m)})"
+        .RecursionLimitExceeded => "RecursionLimitExceeded"
+        .Configuration(m) | .Plan(m) => m.clone()
+    }
+}
+
+impl std.Show for ParseError {
+    fn show(x: Self, mut out: str) { out.push(x.message()) }
+}
+
+// `s` as a Rust string literal.
+priv fn debug_text(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            out.push("\\")
+            out.push(std.text.from_scalar(c))
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+@derive(Copy, Eq)
+priv enum RejectKind { Expected, Message, MessageAt, Recursion, Configuration, Plan }
+
+// A refusal inside the parser, cheap to raise and to drop when an alternative is tried next. The text of a
+// public error is only written by `Parser.explain`.
+//
+// `Expected`: `text` was expected at token `at`. `Message`: `text` is the whole message. `MessageAt`: the
+// location of token `at` follows it.
+priv struct Reject { kind: RejectKind, text: str = "", at: u64 = 0 }
+
+@derive(Copy, Eq)
+priv enum ParserState { Normal, ConnectBy, ColumnDefinition }
+
+const BAD_PREFIX: u8 = 1
+const BAD_PREFIX_DEPTH: u8 = 2
+const BAD_DERIVED: u8 = 4
+
+/// A parser over the tokens of one SQL text.
+pub struct Parser {
+    priv sql: str
+    priv d: Dialect
+    // Always ends with an `Eof` token.
+    priv toks: Vec<Token>
+    // The next token; may pass the end, where every token is `Eof`.
+    priv at: u64 = 0
+    // How much deeper the grammar may recurse.
+    priv depth: u64
+    priv state: ParserState = .Normal
+    // `>>` closes two type brackets: the token index plus one when its first half is used.
+    priv split: u64 = 0
+    // Per token, the constructs known to fail there (`BAD_*`); empty until something fails.
+    priv bad: Vec<u8> = []
+}
+
+/// How deep statements may nest by default; DataFusion's default.
+pub const DEFAULT_RECURSION_LIMIT: u64 = 50
+
+// Where to go back to when an alternative fails.
+@derive(Copy)
+priv struct Mark { at: u64, depth: u64, state: ParserState }
+
+/// A parser for `sql`, or the lexer's error.
+pub fn Parser.new(sql: str, d: Dialect, recursion_limit: u64) -> Parser fails { ParseError } {
+    let toks = lex(sql, d) catch {
+        LexError { message, at } => fail .TokenizerError("$message${location(at)}")
+    }
+    let end = sql.len().to_u32()
+    toks.push(Token { kind: .Eof, start: end, end, pos: Pos {} })
+    Parser { sql: sql.clone(), d, toks, depth: recursion_limit }
+}
+
+// ` at Line: 1, Column: 2`, or nothing for the end of the text.
+priv fn location(p: Pos) -> str {
+    if p.line == 0 { "" } else { " at Line: ${p.line}, Column: ${p.col}" }
+}
+
+// The public error for `r`.
+fn Parser.explain(p: Parser, r: Reject) -> ParseError {
+    let t = p.token_at(r.at)
+    match r.kind {
+        .Expected => .ParserError("Expected: ${r.text}, found: ${p.shown(t)}${location(t.pos)}")
+        .Message => .ParserError(r.text.clone())
+        .MessageAt => .ParserError("${r.text}${location(t.pos)}")
+        .Recursion => .RecursionLimitExceeded
+        .Configuration => .Configuration(r.text.clone())
+        .Plan => .Plan(r.text.clone())
+    }
+}
+
+fn Parser.shown(p: Parser, t: Token) -> str { token_display(p.sql, t, p.d) }
+
+// ---- Refusals
+
+// `what` was expected where the parser stands.
+fn Parser.expected(p: Parser, what: str) -> Reject { Reject { kind: .Expected, text: what.clone(), at: p.at } }
+
+// `what` was expected at the token just taken.
+fn Parser.expected_before(p: Parser, what: str) -> Reject {
+    Reject { kind: .Expected, text: what.clone(), at: p.at - 1 }
+}
+
+priv fn refusal(message: str) -> Reject { Reject { kind: .Message, text: message.clone() } }
+
+fn Parser.refusal_here(p: Parser, message: str) -> Reject {
+    Reject { kind: .MessageAt, text: message.clone(), at: p.at }
+}
+
+// ---- Looking ahead
+
+@inline
+fn Parser.token_at(p: Parser, i: u64) -> Token {
+    let last = p.toks.len() - 1
+    p.toks[if i < last { i } else { last }]
+}
+
+@inline
+fn Parser.token(p: Parser) -> Token { p.token_at(p.at) }
+
+@inline
+fn Parser.peek(p: Parser) -> Tok { p.token_at(p.at).kind }
+
+@inline
+fn Parser.peek_nth(p: Parser, n: u64) -> Tok { p.token_at(p.at + n).kind }
+
+// The keyword the parser stands on, or `NO_KEYWORD`.
+@inline
+fn Parser.kw(p: Parser) -> u16 { p.token_at(p.at).keyword }
+
+@inline
+fn Parser.kw_nth(p: Parser, n: u64) -> u16 { p.token_at(p.at + n).keyword }
+
+@inline
+fn Parser.is_kw(p: Parser, k: u16) -> bool { p.token_at(p.at).keyword == k }
+
+fn Parser.are_kws(p: Parser, ks: [u16]) -> bool {
+    for i in 0..ks.len() {
+        if p.kw_nth(i) != ks[i] { return false }
+    }
+    true
+}
+
+fn Parser.is_one_of(p: Parser, ks: [u16]) -> bool {
+    let k = p.kw()
+    if k == NO_KEYWORD { return false }
+    for x in ks {
+        if x == k { return true }
+    }
+    false
+}
+
+// Whether nothing separates token `i` from the one before it.
+fn Parser.touches(p: Parser, i: u64) -> bool { i > 0 && p.token_at(i).start == p.token_at(i - 1).end }
+
+fn Parser.is(p: Parser, ks: [DialectKind]) -> bool {
+    for k in ks {
+        if k == p.d.kind { return true }
+    }
+    false
+}
+
+// ---- Moving
+
+// Take the next token.
+@inline
+fn Parser.next(mut p: Parser) -> Token {
+    let t = p.token_at(p.at)
+    p.at += 1
+    t
+}
+
+@inline
+fn Parser.advance(mut p: Parser) { p.at += 1 }
+
+@inline
+fn Parser.back(mut p: Parser) { p.at -= 1 }
+
+@inline
+fn Parser.eat(mut p: Parser, t: Tok) -> bool {
+    if p.peek() != t { return false }
+    p.at += 1
+    true
+}
+
+@inline
+fn Parser.eat_kw(mut p: Parser, k: u16) -> bool {
+    if p.token_at(p.at).keyword != k { return false }
+    p.at += 1
+    true
+}
+
+// Take all of `ks` or nothing.
+fn Parser.eat_kws(mut p: Parser, ks: [u16]) -> bool {
+    if !p.are_kws(ks) { return false }
+    p.at += ks.len()
+    true
+}
+
+// Take the keyword the parser stands on when it is one of `ks`; `NO_KEYWORD` otherwise.
+fn Parser.eat_one_of(mut p: Parser, ks: [u16]) -> u16 {
+    if !p.is_one_of(ks) { return NO_KEYWORD }
+    let k = p.kw()
+    p.at += 1
+    k
+}
+
+@inline
+fn Parser.expect(mut p: Parser, t: Tok) fails { Reject } {
+    if p.peek() != t { fail p.expected(t.symbol()) }
+    p.at += 1
+}
+
+@inline
+fn Parser.expect_kw(mut p: Parser, k: u16) fails { Reject } {
+    if p.token_at(p.at).keyword != k { fail p.expected(keyword_text(k)) }
+    p.at += 1
+}
+
+fn Parser.expect_kws(mut p: Parser, ks: [u16]) fails { Reject } {
+    for k in ks { p.expect_kw(k)? }
+}
+
+fn Parser.expect_one_of(mut p: Parser, ks: [u16]) -> u16 fails { Reject } {
+    let k = p.eat_one_of(ks)
+    if k != NO_KEYWORD { return k }
+    let what = "one of "
+    for i in 0..ks.len() {
+        if i > 0 { what.push(" or ") }
+        what.push(keyword_text(ks[i]))
+    }
+    fail p.expected(what)
+}
+
+// ---- Recursion and alternatives
+
+// Go one level deeper; pair with `leave` on success. `rewind` restores the depth after a failure.
+@inline
+fn Parser.enter(mut p: Parser) fails { Reject } {
+    if p.depth == 0 { fail Reject { kind: .Recursion } }
+    p.depth -= 1
+}
+
+@inline
+fn Parser.leave(mut p: Parser) { p.depth += 1 }
+
+fn Parser.mark(p: Parser) -> Mark { Mark { at: p.at, depth: p.depth, state: p.state } }
+
+// Go back to `m` after the alternative tried there failed with `r`. The recursion limit is not an
+// alternative that failed: it goes on.
+fn Parser.rewind(mut p: Parser, m: Mark, move r: Reject) fails { Reject } {
+    p.at = m.at
+    p.depth = m.depth
+    p.state = m.state
+    p.split = 0
+    if r.kind == .Recursion { fail r }
+}
+
+fn Parser.is_bad(p: Parser, at: u64, bit: u8) -> bool { at < p.bad.len() && p.bad[at] & bit != 0 }
+
+fn Parser.set_bad(mut p: Parser, at: u64, bit: u8) {
+    while p.bad.len() < p.toks.len() { p.bad.push(0) }
+    if at < p.bad.len() { p.bad[at] |= bit }
+}
+
+// ---- Lists
+
+// Whether a comma-separated list ends here; takes the comma when it goes on.
+@inline
+fn Parser.list_ends(mut p: Parser) -> bool { p.list_ends_with(p.d.supports_trailing_commas) }
+
+// The same, where a trailing comma may be allowed: it is one before a closing bracket, the end, or a
+// keyword that cannot be a column alias.
+fn Parser.list_ends_with(mut p: Parser, trailing_commas: bool) -> bool {
+    if !p.eat(.Comma) { return true }
+    trailing_commas && (p.at_list_close() || (p.peek() == .Word && !p.is_column_alias(p.kw(), p.at + 1)))
+}
+
+fn Parser.at_list_close(p: Parser) -> bool { p.peek() is .RParen | .SemiColon | .Eof | .RBracket | .RBrace }
+
+// One or more of `f`, separated by commas.
+fn Parser.list<T>(mut p: Parser, f: (mut Parser) -> T fails E) -> Vec<T> fails E {
+    let out: Vec<T> = []
+    while true {
+        out.push(f(mut p)?)
+        if p.list_ends() { return out }
+    }
+    out
+}
+
+// One or more of `f` separated by commas, in parentheses.
+fn Parser.paren_list<T>(mut p: Parser, f: (mut Parser) -> T fails E) -> Vec<T> fails { E, Reject } {
+    p.expect(.LParen)?
+    let out = p.list(f)?
+    p.expect(.RParen)?
+    out
+}
+
+// Zero or more of `f` separated by commas, before `end`, which is left in place.
+fn Parser.list0<T>(mut p: Parser, end: Tok, f: (mut Parser) -> T fails E) -> Vec<T> fails E {
+    if p.peek() == end { return [] }
+    if p.d.supports_trailing_commas && p.peek() == .Comma && p.peek_nth(1) == end {
+        p.advance()
+        return []
+    }
+    p.list(f)?
+}
+
+// ---- Names and small literals
+
+fn Parser.text(p: Parser, t: Token) -> str { token_text(p.sql, t, p.d) }
+
+// The SQL from byte `from` to `to`, as written.
+fn Parser.source(p: Parser, from: u32, to: u32) -> str {
+    let s: view str = p.sql[from.to_u64()..to.to_u64()]
+    s.to_owned()
+}
+
+// The name in word or string token `t`.
+fn Parser.ident_of(p: Parser, t: Token) -> Ident {
+    let quote: u8 = match t.kind {
+        .SingleQuotedString => '\''
+        .DoubleQuotedString => '"'
+        _ => t.quote
+    }
+    Ident { value: p.text(t), quote, span: p.span_of(t) }
+}
+
+fn Parser.span_of(p: Parser, t: Token) -> Span {
+    let line = t.pos.line
+    let col = t.pos.col
+    for c in p.sql[t.start.to_u64()..t.end.to_u64()].chars() {
+        if c == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    Span { start: t.pos, end: Pos { line, col } }
+}
+
+fn Parser.ident(mut p: Parser) -> Ident fails { Reject } {
+    let t = p.token()
+    if !(t.kind is .Word | .SingleQuotedString | .DoubleQuotedString) { fail p.expected("identifier") }
+    p.at += 1
+    p.ident_of(t)
+}
+
+// Names up to the end of the statement, skipping whatever else is there.
+fn Parser.idents_to_end(mut p: Parser) -> Vec<Ident> {
+    let out: Vec<Ident> = []
+    while !(p.peek() is .Eof | .Eq | .SemiColon | .VerticalBarRightAngleBracket) {
+        let t = p.next()
+        if t.kind == .Word { out.push(p.ident_of(t)) }
+    }
+    out
+}
+
+// `(a, b)`. When it is optional and absent, no names.
+fn Parser.column_list(mut p: Parser, optional: bool, allow_empty: bool) -> Vec<Ident> fails { Reject } {
+    if !p.starts_column_list(optional, allow_empty)? { return [] }
+    let out = p.list(Parser.ident)?
+    p.expect(.RParen)?
+    out
+}
+
+// Whether a parenthesized list with something in it starts here; takes `(`, or `()`.
+fn Parser.starts_column_list(mut p: Parser, optional: bool, allow_empty: bool) -> bool fails { Reject } {
+    if !p.eat(.LParen) {
+        if optional { return false }
+        fail p.expected("a list of columns in parentheses")
+    }
+    !(allow_empty && p.eat(.RParen))
+}
+
+fn Parser.qualified_column_list(mut p: Parser, optional: bool, allow_empty: bool) -> Vec<ObjectName> fails { Reject } {
+    if !p.starts_column_list(optional, allow_empty)? { return [] }
+    let out = p.list { q => q.object_name(true)? }?
+    p.expect(.RParen)?
+    out
+}
+
+fn Parser.object_name(mut p: Parser, in_table_clause: bool) -> ObjectName fails { Reject } {
+    let parts: Vec<Ident> = []
+    if in_table_clause && (p.d.kind is .BigQuery) {
+        while true {
+            let ends_with_period = p.hyphenated_ident(mut parts)?
+            if !p.eat(.Period) && !ends_with_period { break }
+        }
+        return ObjectName { parts: split_dotted(move parts) }
+    }
+    while true {
+        if p.d.supports_object_name_double_dot_notation && parts.len() == 1 && p.peek() == .Period {
+            parts.push(Ident.new(""))
+        } else {
+            parts.push(p.ident()?)
+        }
+        if !p.eat(.Period) { break }
+    }
+    if p.d.kind is .BigQuery { return ObjectName { parts: split_dotted(move parts) } }
+    ObjectName { parts }
+}
+
+// BigQuery quotes a whole path at once: `a.b`.c is three parts.
+priv fn split_dotted(move parts: Vec<Ident>) -> Vec<Ident> {
+    let out: Vec<Ident> = []
+    for p in parts {
+        for piece in p.value.split(".") { out.push(Ident { value: piece.clone(), quote: p.quote, span: p.span }) }
+    }
+    out
+}
+
+// A BigQuery name such as `my-project`. Whether a number at its end took the period after it.
+fn Parser.hyphenated_ident(mut p: Parser, mut parts: Vec<Ident>) -> bool fails { Reject } {
+    let id = p.ident()?
+    if id.quote != 0 {
+        parts.push(move id)
+        return false
+    }
+    let needs_space = false
+    while p.peek() == .Minus && p.touches(p.at) {
+        p.advance()
+        id.value.push("-")
+        let t = p.next()
+        let touching = p.touches(p.at - 1)
+        if touching && t.kind == .Word && t.quote == 0 {
+            id.value.push(p.text(t))
+            needs_space = false
+        } else if touching && t.kind == .Number {
+            let text = p.text(t)
+            if text.ends_with(".") {
+                id.value.push(text[..text.len() - 1])
+                parts.push(move id)
+                return true
+            }
+            id.value.push(text)
+            needs_space = p.peek() != .Period
+        } else {
+            fail p.expected_before("continuation of hyphenated identifier")
+        }
+    }
+    if needs_space && p.peek() != .Eof && p.touches(p.at) {
+        fail p.expected("whitespace following hyphenated identifier")
+    }
+    parts.push(move id)
+    false
+}
+
+fn Parser.literal_uint(mut p: Parser) -> u64 fails { Reject } {
+    let t = p.token()
+    if t.kind != .Number { fail p.expected("literal int") }
+    p.at += 1
+    p.parse_int(t, "u64")?
+}
+
+fn Parser.parse_int(p: Parser, t: Token, ty: str) -> u64 fails { Reject } {
+    let text = p.text(t)
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } => fail refusal("Could not parse '$text' as $ty: invalid digit found in string${location(t.pos)}")
+        std.Overflow { .. } => fail refusal("Could not parse '$text' as $ty: number too large to fit in target type${location(t.pos)}")
+    }
+}
+
+fn Parser.signed_integer(mut p: Parser) -> i64 fails { Reject } {
+    let negative = p.eat(.Minus)
+    if !negative { p.eat(.Plus) }
+    let t = p.token()
+    if t.kind != .Number { fail p.expected("number") }
+    p.at += 1
+    let v = p.parse_int(t, "i64")?
+    if v > 9223372036854775807 {
+        fail refusal("Could not parse '${p.text(t)}' as i64: number too large to fit in target type${location(t.pos)}")
+    }
+    if negative { -v.to_i64() } else { v.to_i64() }
+}
+
+// A string, or a word that is no keyword.
+fn Parser.literal_string(mut p: Parser) -> str fails { Reject } {
+    let t = p.token()
+    let ok = match t.kind {
+        .Word => t.keyword == NO_KEYWORD
+        .SingleQuotedString | .DoubleQuotedString | .UnicodeString => true
+        .EscapedString => p.d.kind is .PostgreSql | .Generic
+        _ => false
+    }
+    if !ok { fail p.expected("literal string") }
+    p.at += 1
+    p.text(t)
+}
+
+fn Parser.optional_precision(mut p: Parser) -> Option<u64> fails { Reject } {
+    if !p.eat(.LParen) { return .None }
+    let n = p.literal_uint()?
+    p.expect(.RParen)?
+    .Some(n)
+}
+
+// `(n[, scale])`
+fn Parser.optional_precision_scale(mut p: Parser) -> (Option<u64>, Option<u64>) fails { Reject } {
+    if !p.eat(.LParen) { return (.None, .None) }
+    let n = p.literal_uint()?
+    let scale: Option<u64> = if p.eat(.Comma) { .Some(p.literal_uint()?) } else { .None }
+    p.expect(.RParen)?
+    (.Some(n), scale)
+}

@@ -1,0 +1,758 @@
+// The grammar of expressions: a Pratt parser. Calls and the functions with a syntax of their own are in
+// `parse_function.blood`.
+
+namespace sqlparse
+
+const BAD_RESERVED: u8 = 8
+const BAD_RESERVED_DEPTH: u8 = 16
+
+fn Parser.expr(mut p: Parser) -> Expr fails { Reject } { p.subexpr(0)? }
+
+// An expression of operators that bind tighter than `precedence`.
+fn Parser.subexpr(mut p: Parser, precedence: u8) -> Expr fails { Reject } {
+    p.enter()?
+    let e = p.prefix()?
+    if p.peek() is .Period | .LBracket | .LParen { e = p.compound(move e)? }
+    if p.is_kw(K_COLLATE) && p.state != .ColumnDefinition {
+        p.advance()
+        e = .Collate { expr: move e, collation: p.object_name(false)? }
+    }
+    while true {
+        let next = p.next_precedence()
+        if precedence >= next || p.peek() == .Period { break }
+        e = p.infix(move e, next)?
+    }
+    p.leave()
+    e
+}
+
+// An expression, or `*` or `a.*`.
+fn Parser.wildcard_expr(mut p: Parser) -> Expr fails { Reject } {
+    let at = p.at
+    let t = p.token()
+    match t.kind {
+        .Mul => {
+            p.advance()
+            return .Wildcard(p.span_of(t))
+        }
+        .LParen if p.peek_nth(1) == .Mul && p.peek_nth(2) == .RParen => {
+            p.at += 3
+            return .Wildcard(p.span_of(p.token_at(at + 1)))
+        }
+        .Word | .SingleQuotedString if p.peek_nth(1) == .Period => {
+            // Only a path that ends with `*` is taken here.
+            let i = at + 2
+            while true {
+                let k = p.token_at(i).kind
+                if k == .Mul { break }
+                if !(k is .Word | .SingleQuotedString | .Placeholder) {
+                    fail Reject { kind: .Expected, text: "an identifier or a '*' after '.'", at: i }
+                }
+                if p.token_at(i + 1).kind != .Period { return p.expr()? }
+                i += 2
+            }
+            let parts: Vec<Ident> = []
+            while p.at < i {
+                parts.push(p.ident_of(p.next()))
+                p.advance()
+            }
+            let star = p.next()
+            return .QualifiedWildcard { name: ObjectName { parts }, span: p.span_of(star) }
+        }
+        _ => {}
+    }
+    p.expr()?
+}
+
+// ---- Prefixes
+
+// An operand, with the operators written before it.
+fn Parser.prefix(mut p: Parser) -> Expr fails { Reject } {
+    let at = p.at
+    if p.is_bad(at, BAD_PREFIX) { fail p.expected("an expression") }
+    if p.is_bad(at, BAD_PREFIX_DEPTH) { fail Reject { kind: .Recursion } }
+    p.prefix_inner() catch {
+        r => {
+            p.set_bad(at, if r.kind == .Recursion { BAD_PREFIX_DEPTH } else { BAD_PREFIX })
+            fail r
+        }
+    }
+}
+
+priv fn Parser.prefix_inner(mut p: Parser) -> Expr fails { Reject } {
+    // sqlparser-rs tries a data type first, one level deeper.
+    if p.depth == 0 { fail Reject { kind: .Recursion } }
+    let t = p.token()
+    if t.kind == .Word {
+        if p.may_start_typed_string(t) {
+            let m = p.mark()
+            match try p.typed_string() {
+                .Ok(e) => return e
+                .Err(r) => p.rewind(m, move r)?
+            }
+        }
+        return p.word_prefix(t)?
+    }
+    p.advance()
+    match t.kind {
+        .Number | .SingleQuotedString | .DoubleQuotedString | .TripleSingleQuotedString | .TripleDoubleQuotedString
+            | .DollarQuotedString | .SingleQuotedByteString | .DoubleQuotedByteString | .TripleSingleQuotedByteString
+            | .TripleDoubleQuotedByteString | .SingleQuotedRawString | .DoubleQuotedRawString
+            | .TripleSingleQuotedRawString | .TripleDoubleQuotedRawString | .NationalString | .QuoteDelimitedString
+            | .NationalQuoteDelimitedString | .HexString | .UnicodeString | .Placeholder | .Colon | .AtSign => {
+            if t.kind == .AtSign && (p.d.kind is .PostgreSql) { return p.unary(.PGAbs, .PlusMinus)? }
+            p.back()
+            .Value(p.value()?)
+        }
+        .EscapedString if p.d.kind is .PostgreSql | .Generic => {
+            p.back()
+            .Value(p.value()?)
+        }
+        .Minus => p.unary(.Minus, .MulDivMod)?
+        .Plus => p.unary(.Plus, .MulDivMod)?
+        .LParen => p.parenthesized()?
+        .LBracket => p.array_literal(false)?
+        .LBrace => p.brace_expr()?
+        .ExclamationMark if p.d.supports_bang_not_operator => p.unary(.BangNot, .UnaryNot)?
+        .DoubleExclamationMark if p.d.kind is .PostgreSql => p.unary(.PGPrefixFactorial, .PlusMinus)?
+        .PGSquareRoot if p.d.kind is .PostgreSql => p.unary(.PGSquareRoot, .PlusMinus)?
+        .PGCubeRoot if p.d.kind is .PostgreSql => p.unary(.PGCubeRoot, .PlusMinus)?
+        .Tilde => p.unary(.BitwiseNot, .PlusMinus)?
+        .Sharp if p.d.supports_geometric_types => p.unary(.Hash, .PlusMinus)?
+        .AtDashAt if p.d.supports_geometric_types => p.unary(.AtDashAt, .PlusMinus)?
+        .AtAt if p.d.supports_geometric_types => p.unary(.DoubleAt, .PlusMinus)?
+        .QuestionMarkDash if p.d.supports_geometric_types => p.unary(.QuestionDash, .PlusMinus)?
+        .QuestionPipe if p.d.supports_geometric_types => p.unary(.QuestionPipe, .PlusMinus)?
+        _ => fail p.expected_before("an expression")
+    }
+}
+
+priv fn Parser.unary(mut p: Parser, op: UnaryOperator, prec: Prec) -> Expr fails { Reject } {
+    .UnaryOp { op, expr: p.subexpr(p.d.prec(prec))? }
+}
+
+// Whether word `t` may be a data type with a literal after it (`DATE '2020-01-01'`). Only a shortcut:
+// answering yes for something else costs an attempt.
+priv fn Parser.may_start_typed_string(p: Parser, t: Token) -> bool {
+    if t.keyword == NO_KEYWORD { return p.d.supports_xml_expressions && t.quote == 0 && t.end - t.start == 3 && p.word_is(t, "xml") }
+    if p.peek_nth(1) is .Comma | .RParen | .Period | .Eof | .Eq | .SemiColon | .Plus | .Minus | .Mul | .Div { return false }
+    match t.keyword {
+        K_BOOLEAN | K_BOOL | K_FLOAT | K_REAL | K_FLOAT4 | K_FLOAT32 | K_FLOAT64 | K_FLOAT8 | K_DOUBLE | K_TINYINT
+            | K_INT2 | K_SMALLINT | K_MEDIUMINT | K_INT | K_INT4 | K_INT8 | K_INT16 | K_INT32 | K_INT64 | K_INT128
+            | K_INT256 | K_INTEGER | K_BIGINT | K_HUGEINT | K_UBIGINT | K_UHUGEINT | K_USMALLINT | K_UTINYINT
+            | K_UINT8 | K_UINT16 | K_UINT32 | K_UINT64 | K_UINT128 | K_UINT256 | K_VARCHAR | K_NVARCHAR
+            | K_CHARACTER | K_CHAR | K_CLOB | K_BINARY | K_VARBINARY | K_BLOB | K_TINYBLOB | K_MEDIUMBLOB
+            | K_LONGBLOB | K_LONG | K_BYTES | K_BIT | K_VARBIT | K_UUID | K_DATE | K_DATE32 | K_DATETIME
+            | K_DATETIME64 | K_TIMESTAMP | K_TIMESTAMPTZ | K_TIMESTAMP_NTZ | K_TIME | K_TIMETZ | K_INTERVAL | K_JSON
+            | K_JSONB | K_REGCLASS | K_STRING | K_FIXEDSTRING | K_TEXT | K_TINYTEXT | K_MEDIUMTEXT | K_LONGTEXT
+            | K_BYTEA | K_NUMERIC | K_DECIMAL | K_DEC | K_BIGNUMERIC | K_BIGDECIMAL | K_ENUM | K_ENUM8 | K_ENUM16
+            | K_SET | K_ARRAY | K_STRUCT | K_UNION | K_NULLABLE | K_LOWCARDINALITY | K_MAP | K_NESTED | K_TUPLE
+            | K_TRIGGER | K_ANY | K_TABLE | K_SIGNED | K_UNSIGNED | K_TSVECTOR | K_TSQUERY => true
+        // `foo ARRAY '{1}'` and the like: a named type followed by its array form.
+        _ => false
+    }
+}
+
+// Whether the unquoted word `t` spells `name` in any case.
+fn Parser.word_is(p: Parser, t: Token, name: str) -> bool {
+    if t.kind != .Word || t.quote != 0 || (t.end - t.start).to_u64() != name.len() { return false }
+    let b: [u8] = p.sql
+    for i in 0..name.len() {
+        if upper(b[t.start.to_u64() + i]) != upper(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn Parser.typed_string(mut p: Parser) -> Expr fails { Reject } {
+    let ty = p.data_type()?
+    match ty {
+        .Interval { .. } => return p.interval()?
+        .Custom { name, modifiers } => {
+            let xml = modifiers.is_empty() && name.is_word("xml") && p.d.supports_xml_expressions
+            if !xml { fail refusal("dummy") }
+        }
+        .Binary(_) if p.d.supports_binary_kw_as_cast => {
+            return .Cast { kind: .Cast, expr: p.expr()?, data_type: .Binary(.None), format: .None }
+        }
+        _ => {}
+    }
+    .TypedString { data_type: ty, value: p.value()?, odbc: false }
+}
+
+// Whether the name is the single unquoted word `word`, in any case.
+fn ObjectName.is_word(n: ObjectName, word: str) -> bool {
+    n.parts.len() == 1 && n.parts[0].quote == 0 && std.text.ascii_lower_str(n.parts[0].value) == word
+}
+
+// An expression that starts with word `t`: one of the grammar's words, or a name.
+priv fn Parser.word_prefix(mut p: Parser, t: Token) -> Expr fails { Reject } {
+    let at = p.at
+    if t.keyword == NO_KEYWORD {
+        p.advance()
+        return p.name_prefix(t)?
+    }
+    if p.is_bad(at, BAD_RESERVED) {
+        p.advance()
+        fail p.expected_before("an expression")
+    }
+    if p.is_bad(at, BAD_RESERVED_DEPTH) { fail Reject { kind: .Recursion } }
+    p.advance()
+    let m = p.mark()
+    match try p.reserved_prefix(t) {
+        .Ok(.Some(e)) => e
+        .Ok(.None) => p.name_prefix(t)?
+        .Err(r) => {
+            p.set_bad(at, if r.kind == .Recursion { BAD_RESERVED_DEPTH } else { BAD_RESERVED })
+            if !p.is_reserved_identifier(t.keyword) {
+                p.at = m.at
+                p.depth = m.depth
+                p.state = m.state
+                match try p.name_prefix(t) {
+                    .Ok(e) => return e
+                    .Err(_) => {}
+                }
+            }
+            fail r
+        }
+    }
+}
+
+priv fn Parser.is_reserved_identifier(p: Parser, k: u16) -> bool {
+    match p.d.kind {
+        .PostgreSql => k != K_INTERVAL && KEYWORD_FLAGS[k.to_u64()] & 8 != 0
+        .Redshift => false
+        .Snowflake => match k {
+            K_INTERVAL if p.peek_nth(0) is .LParen | .Comma | .RParen => false
+            _ => KEYWORD_FLAGS[k.to_u64()] & 8 != 0
+        }
+        _ => KEYWORD_FLAGS[k.to_u64()] & 8 != 0
+    }
+}
+
+// The construct that keyword `t`, just taken, starts; `.None` when it is a name here.
+priv fn Parser.reserved_prefix(mut p: Parser, t: Token) -> Option<Expr> fails { Reject } {
+    let e: Expr = match t.keyword {
+        K_TRUE | K_FALSE if p.d.supports_boolean_literals => {
+            .Value(ValueWithSpan { value: .Boolean(t.keyword == K_TRUE), span: p.span_of(t) })
+        }
+        K_NULL => .Value(ValueWithSpan { value: .Null, span: p.span_of(t) })
+        K_CASE => p.case_expr(t)?
+        K_CAST => p.cast(.Cast)?
+        K_NOT => p.not_expr()?
+        K_CURRENT_CATALOG | K_CURRENT_USER | K_SESSION_USER | K_USER if p.d.kind is .PostgreSql | .Generic => {
+            .Function(Function { name: ObjectName { parts: [p.ident_of(t)] }, parameters: .None, args: .None })
+        }
+        K_CURRENT_TIMESTAMP | K_CURRENT_TIME | K_CURRENT_DATE | K_LOCALTIME | K_LOCALTIMESTAMP => {
+            let args: FunctionArguments = if p.eat(.LParen) { .List(p.argument_list()?) } else { .None }
+            .Function(Function { name: ObjectName { parts: [p.ident_of(t)] }, parameters: .None, args })
+        }
+        K_CONVERT => p.convert(false)?
+        K_TRY_CONVERT if p.d.supports_try_convert => p.convert(true)?
+        K_TRY_CAST => p.cast(.TryCast)?
+        K_SAFE_CAST => p.cast(.SafeCast)?
+        K_EXISTS if !(p.d.kind is .Databricks) || p.kw_nth(1) == K_SELECT || p.kw_nth(1) == K_WITH => p.exists(false)?
+        K_EXTRACT => p.extract()?
+        K_CEIL => p.ceil_floor(true)?
+        K_FLOOR => p.ceil_floor(false)?
+        K_POSITION if p.peek() == .LParen => p.position(t)?
+        K_SUBSTR | K_SUBSTRING => p.substring(t.keyword == K_SUBSTR)?
+        K_OVERLAY => p.overlay()?
+        K_TRIM => p.trim()?
+        K_INTERVAL => p.interval()?
+        K_ARRAY if p.peek() == .LBracket => {
+            p.advance()
+            p.array_literal(true)?
+        }
+        K_ARRAY if p.peek() == .LParen && !(p.d.kind is .ClickHouse | .Databricks) => {
+            p.advance()
+            let query = p.query()?
+            p.expect(.RParen)?
+            .Function(Function { name: ObjectName { parts: [p.ident_of(t)] }, parameters: .None, args: .Subquery(.Subquery(query)) })
+        }
+        K_MATCH if p.d.supports_match_against => p.match_against()?
+        K_STRUCT if p.d.supports_struct_literal => p.struct_literal()?
+        K_PRIOR if p.state == .ConnectBy => .Prior(p.subexpr(p.d.prec(.PlusMinus))?)
+        K_MAP if p.peek() == .LBrace && p.d.support_map_literal_syntax => p.map_literal()?
+        K_LAMBDA if p.d.supports_lambda_functions => p.lambda_keyword()?
+        K_CIRCLE | K_BOX | K_PATH | K_LINE | K_LSEG | K_POINT | K_POLYGON if p.d.supports_geometric_types => {
+            let kind: GeometricTypeKind = match t.keyword {
+                K_CIRCLE => .Circle
+                K_BOX => .GeometricBox
+                K_PATH => .GeometricPath
+                K_LINE => .Line
+                K_LSEG => .LineSegment
+                K_POINT => .Point
+                _ => .Polygon
+            }
+            .TypedString { data_type: .GeometricType(kind), value: p.value()?, odbc: false }
+        }
+        _ => return .None
+    }
+    .Some(e)
+}
+
+// A name: a function call, a lambda, a string with a character set, or an identifier. `t` was just taken.
+priv fn Parser.name_prefix(mut p: Parser, t: Token) -> Expr fails { Reject } {
+    match p.peek() {
+        .LParen if !p.at_outer_join() => return .Function(p.function_call(ObjectName { parts: [p.ident_of(t)] })?)
+        .SingleQuotedString | .DoubleQuotedString | .HexString if t.quote == 0 && p.sql.byte(t.start.to_u64()) == '_' => {
+            return .Prefixed { prefix: p.ident_of(t), value: .Value(p.value()?) }
+        }
+        .Arrow if p.d.supports_lambda_functions => {
+            p.advance()
+            let params: Vec<LambdaParameter> = [LambdaParameter { name: p.ident_of(t) }]
+            return .Lambda(LambdaFunction { params, parens: false, body: p.expr()?, syntax: .Arrow })
+        }
+        .Word if p.d.supports_lambda_functions && p.peek_nth(1) == .Arrow => {
+            let data_type = p.data_type()?
+            p.expect(.Arrow)?
+            let params: Vec<LambdaParameter> = [LambdaParameter { name: p.ident_of(t), data_type: .Some(data_type) }]
+            return .Lambda(LambdaFunction { params, parens: false, body: p.expr()?, syntax: .Arrow })
+        }
+        _ => {}
+    }
+    .Identifier(p.ident_of(t))
+}
+
+// What follows `(`: a subquery, a lambda's parameters, one expression or a tuple.
+priv fn Parser.parenthesized(mut p: Parser) -> Expr fails { Reject } {
+    if p.at_subquery() {
+        let query = p.query()?
+        p.expect(.RParen)?
+        return .Subquery(move query)
+    }
+    if p.d.supports_lambda_functions {
+        let m = p.mark()
+        match try p.lambda_after_paren() {
+            .Ok(e) => return e
+            .Err(r) => p.rewind(m, move r)?
+        }
+    }
+    let state = p.state
+    p.state = .Normal
+    let first = p.expr()?
+    if p.list_ends() {
+        p.state = state
+        p.expect(.RParen)?
+        return .Nested(move first)
+    }
+    let items: Vec<Expr> = [move first]
+    while true {
+        items.push(p.expr()?)
+        if p.list_ends() { break }
+    }
+    p.state = state
+    p.expect(.RParen)?
+    .Tuple(items)
+}
+
+fn Parser.at_subquery(p: Parser) -> bool { p.is_kw(K_SELECT) || p.is_kw(K_WITH) }
+
+priv fn Parser.lambda_after_paren(mut p: Parser) -> Expr fails { Reject } {
+    let params = p.list(Parser.lambda_parameter)?
+    p.expect(.RParen)?
+    p.expect(.Arrow)?
+    .Lambda(LambdaFunction { params, parens: true, body: p.expr()?, syntax: .Arrow })
+}
+
+// `LAMBDA x, y : body`
+priv fn Parser.lambda_keyword(mut p: Parser) -> Expr fails { Reject } {
+    let parens = p.peek() == .LParen
+    let params = if parens { p.paren_list(Parser.lambda_parameter)? } else { p.list(Parser.lambda_parameter)? }
+    p.expect(.Colon)?
+    .Lambda(LambdaFunction { params, parens: parens || params.len() > 1, body: p.expr()?, syntax: .LambdaKeyword })
+}
+
+priv fn Parser.lambda_parameter(mut p: Parser) -> LambdaParameter fails { Reject } {
+    let name = p.ident()?
+    if p.peek() != .Word { return LambdaParameter { name } }
+    let m = p.mark()
+    match try p.data_type() {
+        .Ok(ty) => LambdaParameter { name, data_type: .Some(ty) }
+        .Err(r) => {
+            p.rewind(m, move r)?
+            LambdaParameter { name }
+        }
+    }
+}
+
+// The items of an array up to its `]`; `[` is taken.
+priv fn Parser.array_literal(mut p: Parser, named: bool) -> Expr fails { Reject } {
+    let elem = p.list0(.RBracket, Parser.expr)?
+    p.expect(.RBracket)?
+    .Array { elem, named }
+}
+
+// What follows `{`: an ODBC call or literal, or a dictionary.
+priv fn Parser.brace_expr(mut p: Parser) -> Expr fails { Reject } {
+    let m = p.mark()
+    if p.eat_kw(K_FN) {
+        match try p.odbc_function() {
+            .Ok(e) => {
+                p.expect(.RBrace)?
+                return e
+            }
+            .Err(r) => p.rewind(m, move r)?
+        }
+    }
+    let t = p.token()
+    let odbc_type: Option<DataType> = if t.kind != .Word || t.quote != 0 { .None } else {
+        match p.text(t) {
+            "t" => .Some(.Time { precision: .None, zone: .None })
+            "d" => .Some(.Date)
+            "ts" => .Some(.Timestamp { precision: .None, zone: .None })
+            _ => .None
+        }
+    }
+    if move odbc_type is .Some(data_type) {
+        p.advance()
+        match try p.value() {
+            .Ok(value) => {
+                p.expect(.RBrace)?
+                return .TypedString { data_type, value, odbc: true }
+            }
+            .Err(r) => p.rewind(m, move r)?
+        }
+    }
+    if !p.d.supports_dictionary_syntax { fail p.expected_before("an expression") }
+    let fields = p.list0(.RBrace) { q =>
+        let key = q.ident()?
+        q.expect(.Colon)?
+        DictionaryField { key, value: q.expr()? }
+    }?
+    p.expect(.RBrace)?
+    .Dictionary(fields)
+}
+
+priv fn Parser.odbc_function(mut p: Parser) -> Expr fails { Reject } {
+    let name = p.object_name(false)?
+    let f = p.function_call(move name)?
+    f.odbc = true
+    .Function(f)
+}
+
+// `MAP {k: v}` after `MAP`
+priv fn Parser.map_literal(mut p: Parser) -> Expr fails { Reject } {
+    p.expect(.LBrace)?
+    let colon = p.d.prec(.Colon)
+    let entries = p.list0(.RBrace) { q =>
+        let key = q.subexpr(colon)?
+        q.expect(.Colon)?
+        MapEntry { key, value: q.expr()? }
+    }?
+    p.expect(.RBrace)?
+    .Map(entries)
+}
+
+// `STRUCT<a INT>(1)` or `STRUCT(1 AS a)` after `STRUCT`
+priv fn Parser.struct_literal(mut p: Parser) -> Expr fails { Reject } {
+    let fields = p.struct_type_fields()?
+    if p.split == p.at + 1 {
+        p.split = 0
+        p.advance()
+        fail p.refusal_here("unmatched > in STRUCT literal")
+    }
+    let typed = !fields.is_empty()
+    let values = p.paren_list { q =>
+        let e = q.expr()?
+        if q.is_kw(K_AS) {
+            if typed { fail q.refusal_here("Typed syntax does not allow AS") }
+            q.advance()
+            Expr.Named { expr: move e, name: q.ident()? }
+        } else {
+            e
+        }
+    }?
+    .Struct { values, fields }
+}
+
+// ---- Literals
+
+fn Parser.value(mut p: Parser) -> ValueWithSpan fails { Reject } {
+    let t = p.token()
+    p.advance()
+    let value: Value = match t.kind {
+        .Number => .Number { text: p.text(t), long: p.sql.byte(t.end.to_u64() - 1) == 'L' }
+        .SingleQuotedString => .SingleQuotedString(p.joined_string(t))
+        .DoubleQuotedString => .DoubleQuotedString(p.joined_string(t))
+        .Word => match t.keyword {
+            K_TRUE if p.d.supports_boolean_literals => .Boolean(true)
+            K_FALSE if p.d.supports_boolean_literals => .Boolean(false)
+            K_NULL => .Null
+            NO_KEYWORD if t.quote == '"' => .DoubleQuotedString(p.text(t))
+            NO_KEYWORD if t.quote != 0 => fail p.expected_before("A value?")
+            _ => fail p.expected_before("a concrete value")
+        }
+        .TripleSingleQuotedString => .TripleSingleQuotedString(p.text(t))
+        .TripleDoubleQuotedString => .TripleDoubleQuotedString(p.text(t))
+        .DollarQuotedString => {
+            let tag = dollar_tag(p.sql, t)
+            let shown: Option<str> = if tag.is_empty() { .None } else { .Some(tag.to_owned()) }
+            .DollarQuotedString { value: p.text(t), tag: shown }
+        }
+        .SingleQuotedByteString => .SingleQuotedByteStringLiteral(p.text(t))
+        .DoubleQuotedByteString => .DoubleQuotedByteStringLiteral(p.text(t))
+        .TripleSingleQuotedByteString => .TripleSingleQuotedByteStringLiteral(p.text(t))
+        .TripleDoubleQuotedByteString => .TripleDoubleQuotedByteStringLiteral(p.text(t))
+        .SingleQuotedRawString => .SingleQuotedRawStringLiteral(p.text(t))
+        .DoubleQuotedRawString => .DoubleQuotedRawStringLiteral(p.text(t))
+        .TripleSingleQuotedRawString => .TripleSingleQuotedRawStringLiteral(p.text(t))
+        .TripleDoubleQuotedRawString => .TripleDoubleQuotedRawStringLiteral(p.text(t))
+        .NationalString => .NationalStringLiteral(p.text(t))
+        .QuoteDelimitedString | .NationalQuoteDelimitedString => {
+            let national = t.kind == .NationalQuoteDelimitedString
+            let open = p.sql.byte(t.start.to_u64() + if national { 3 } else { 2 })
+            .QuoteDelimitedStringLiteral { national, open, close: p.sql.byte(t.end.to_u64() - 2), value: p.text(t) }
+        }
+        .EscapedString => .EscapedStringLiteral(p.text(t))
+        .UnicodeString => .UnicodeStringLiteral(p.text(t))
+        .HexString => .HexStringLiteral(p.text(t))
+        .Placeholder => .Placeholder(p.text(t))
+        .Colon | .AtSign => {
+            // `:name`, `:1`, `@name`
+            let n = p.token()
+            if !p.touches(p.at) || !(n.kind is .Word | .Number) || (n.kind == .Number && p.shown(n).ends_with("L")) {
+                p.advance()
+                fail p.expected_before("placeholder")
+            }
+            p.advance()
+            let shown = "${t.kind.symbol()}${p.text(n)}"
+            return ValueWithSpan { value: .Placeholder(shown), span: p.span_of(t).union(p.span_of(n)) }
+        }
+        _ => fail p.expected_before("a value")
+    }
+    ValueWithSpan { value, span: p.span_of(t) }
+}
+
+// The text of string `t`, just taken, and of the strings after it that the dialect joins to it.
+priv fn Parser.joined_string(mut p: Parser, t: Token) -> str {
+    let s = p.text(t)
+    if p.d.supports_string_literal_concatenation {
+        while p.peek() is .SingleQuotedString | .DoubleQuotedString { s.push(p.text(p.next())) }
+    } else if p.d.supports_string_literal_concatenation_with_newline {
+        let end = t.end.to_u64()
+        while p.peek() is .SingleQuotedString | .DoubleQuotedString {
+            let n = p.token()
+            let gap: view str = p.sql[end..n.start.to_u64()]
+            if !gap.contains("\n") || gap.contains("-") || gap.contains("/") { break }
+            s.push(p.text(n))
+            end = n.end.to_u64()
+            p.advance()
+        }
+    }
+    s
+}
+
+// A number or a placeholder.
+fn Parser.number_value(mut p: Parser) -> ValueWithSpan fails { Reject } {
+    let v = p.value()?
+    if v.value is .Number { .. } | .Placeholder(_) { return v }
+    p.back()
+    fail p.expected("literal number")
+}
+
+// A number with an optional sign.
+fn Parser.number_expr(mut p: Parser) -> Expr fails { Reject } {
+    if p.eat(.Plus) { return .UnaryOp { op: .Plus, expr: .Value(p.number_value()?) } }
+    if p.eat(.Minus) { return .UnaryOp { op: .Minus, expr: .Value(p.number_value()?) } }
+    .Value(p.number_value()?)
+}
+
+// ---- Paths and subscripts
+
+// The fields and subscripts after `root`: `a.b.c`, `a[1].b`, `a.f(x)`.
+priv fn Parser.compound(mut p: Parser, move root: Expr) -> Expr fails { Reject } {
+    // The common case, a plain dotted name, without a chain of accesses.
+    if root is .Identifier(_) && p.peek() == .Period { return p.dotted_name(move root)? }
+    p.access_chain(move root, [])?
+}
+
+priv fn Parser.dotted_name(mut p: Parser, move root: Expr) -> Expr fails { Reject } {
+    let .Identifier(first) = move root else { fail refusal("expected a name") }
+    let parts: Vec<Ident> = [move first]
+    while p.peek() == .Period && p.peek_nth(1) == .Word && p.peek_nth(2) != .LParen {
+        p.advance()
+        parts.push(p.ident_of(p.next()))
+    }
+    if !(p.peek() is .Period | .LBracket | .LParen) { return .CompoundIdentifier(parts) }
+    let chain: Vec<AccessExpr> = []
+    let start: Option<Ident> = .None
+    for part in move parts {
+        if start is .None { start = .Some(move part) } else { chain.push(.Dot(.Identifier(move part))) }
+    }
+    let .Some(name) = move start else { fail refusal("expected a name") }
+    p.access_chain(.Identifier(name), move chain)?
+}
+
+priv fn Parser.access_chain(mut p: Parser, move root: Expr, move chain: Vec<AccessExpr>) -> Expr fails { Reject } {
+    let star: Option<Token> = .None
+    while true {
+        if p.eat(.Period) {
+            let t = p.token()
+            match t.kind {
+                .Mul => {
+                    if p.d.kind is .PostgreSql { star = .Some(p.next()) } else { p.back() }
+                    break
+                }
+                .SingleQuotedString | .Placeholder => {
+                    p.advance()
+                    chain.push(.Dot(.Identifier(p.ident_of(t))))
+                }
+                .Word if p.peek_nth(1) != .LParen => chain.push(.Dot(.Identifier(p.ident()?)))
+                _ => p.field_access(mut chain)?
+            }
+        } else if p.peek() == .LBracket && !p.d.supports_partiql {
+            p.advance()
+            chain.push(.Subscript(p.subscript()?))
+        } else {
+            break
+        }
+    }
+    if star is .Some(t) {
+        if !all_idents(root, chain) { fail p.expected("an identifier or a '*' after '.'") }
+        return .QualifiedWildcard { name: ObjectName { parts: into_idents(move root, move chain) }, span: p.span_of(t) }
+    }
+    if p.at_outer_join() {
+        if !all_idents(root, chain) { fail p.expected_before("column identifier before (+)") }
+        p.at += 3
+        if chain.is_empty() { return .OuterJoin(move root) }
+        return .OuterJoin(.CompoundIdentifier(into_idents(move root, move chain)))
+    }
+    compound_of(move root, move chain)
+}
+
+// A field that is not a plain word: a call or a literal.
+priv fn Parser.field_access(mut p: Parser, mut chain: Vec<AccessExpr>) fails { Reject } {
+    let m = p.mark()
+    match try p.prefix() {
+        .Ok(e) => match move e {
+            .CompoundFieldAccess { root, access_chain } => {
+                chain.push(.Dot(move root))
+                for a in move access_chain { chain.push(move a) }
+            }
+            .CompoundIdentifier(parts) => {
+                for i in move parts { chain.push(.Dot(.Identifier(move i))) }
+            }
+            .Identifier(i) => chain.push(.Dot(.Identifier(move i)))
+            .Value(v) => chain.push(.Dot(.Value(move v)))
+            .Function(f) => chain.push(.Dot(.Function(move f)))
+            _ => {
+                p.at = m.at
+                chain.push(.Dot(.Identifier(p.ident()?)))
+            }
+        }
+        .Err(r) => {
+            p.rewind(m, move r)?
+            chain.push(.Dot(.Identifier(p.ident()?)))
+        }
+    }
+}
+
+fn Parser.at_outer_join(p: Parser) -> bool {
+    p.d.supports_outer_join_operator && p.peek() == .LParen && p.peek_nth(1) == .Plus && p.peek_nth(2) == .RParen
+}
+
+priv fn all_idents(root: Expr, chain: Vec<AccessExpr>) -> bool {
+    if !(root is .Identifier(_)) { return false }
+    for a in chain {
+        if !(a is .Dot(.Identifier(_))) { return false }
+    }
+    true
+}
+
+// The names in a path that `all_idents` accepted.
+priv fn into_idents(move root: Expr, move chain: Vec<AccessExpr>) -> Vec<Ident> {
+    let out: Vec<Ident> = []
+    match move root {
+        .Identifier(i) => out.push(move i)
+        _ => {}
+    }
+    for a in move chain {
+        match move a {
+            .Dot(.Identifier(i)) => out.push(move i)
+            _ => {}
+        }
+    }
+    out
+}
+
+// The expression for `root` and what follows it: a dotted name, a call of a dotted name, or field access.
+priv fn compound_of(move root: Expr, move chain: Vec<AccessExpr>) -> Expr {
+    if chain.is_empty() { return root }
+    if all_idents(root, chain) { return .CompoundIdentifier(into_idents(move root, move chain)) }
+    let last = chain.pop() catch { NotFound { .. } => return root }
+    if last is .Dot(.Function(_)) && all_idents(root, chain) {
+        return match move last {
+            .Dot(.Function(f)) => {
+                let parts = into_idents(move root, move chain)
+                let own = std.mem.take(mut f.name.parts)
+                for i in move own { parts.push(i) }
+                f.name = ObjectName { parts }
+                .Function(f)
+            }
+            _ => .CompoundIdentifier(into_idents(move root, move chain))
+        }
+    }
+    chain.push(move last)
+    .CompoundFieldAccess { root, access_chain: chain }
+}
+
+// What follows `[`, with its `]`.
+priv fn Parser.subscript(mut p: Parser) -> Subscript fails { Reject } {
+    let colon = p.d.prec(.Colon)
+    let lower: Option<Expr> = if p.eat(.Colon) { .None } else { .Some(p.subexpr(colon)?) }
+    if p.eat(.RBracket) {
+        return match move lower {
+            .Some(index) => .Index(index)
+            .None => .Slice { lower_bound: .None, upper_bound: .None, stride: .None }
+        }
+    }
+    if lower is .Some(_) { p.expect(.Colon)? }
+    if p.eat(.RBracket) { return .Slice { lower_bound: lower, upper_bound: .None, stride: .None } }
+    let upper: Option<Expr> = .Some(p.subexpr(colon)?)
+    if p.eat(.RBracket) { return .Slice { lower_bound: lower, upper_bound: upper, stride: .None } }
+    p.expect(.Colon)?
+    if p.eat(.RBracket) { return .Slice { lower_bound: lower, upper_bound: upper, stride: .None } }
+    let stride: Option<Expr> = .Some(p.expr()?)
+    p.expect(.RBracket)?
+    .Slice { lower_bound: lower, upper_bound: upper, stride }
+}
+
+// `:a.b[1]`
+fn Parser.json_path(mut p: Parser) -> Vec<JsonPathElem> fails { Reject } {
+    let path: Vec<JsonPathElem> = []
+    while true {
+        match p.peek() {
+            .Colon if path.is_empty() => {
+                p.advance()
+                if p.eat(.LBracket) {
+                    let key = p.wildcard_expr()?
+                    p.expect(.RBracket)?
+                    path.push(.ColonBracket(move key))
+                } else {
+                    path.push(p.json_path_key()?)
+                }
+            }
+            .Period if !path.is_empty() => {
+                p.advance()
+                path.push(p.json_path_key()?)
+            }
+            .LBracket => {
+                p.advance()
+                let key = p.wildcard_expr()?
+                p.expect(.RBracket)?
+                path.push(.Bracket(move key))
+            }
+            _ => break
+        }
+    }
+    path
+}
+
+priv fn Parser.json_path_key(mut p: Parser) -> JsonPathElem fails { Reject } {
+    let t = p.next()
+    if !(t.kind == .DoubleQuotedString || (t.kind == .Word && t.quote != '[')) {
+        fail p.expected_before("variant object key name")
+    }
+    .Dot { key: p.text(t), quoted: t.kind == .DoubleQuotedString || t.quote != 0 }
+}

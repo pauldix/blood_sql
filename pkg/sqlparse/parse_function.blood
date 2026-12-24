@@ -1,0 +1,496 @@
+// The grammar of function calls, windows, and the functions with a syntax of their own.
+
+namespace sqlparse
+
+// `(..)` and what may follow it, for the function `name`.
+fn Parser.function_call(mut p: Parser, move name: ObjectName) -> Function fails { Reject } {
+    p.expect(.LParen)?
+    if p.d.supports_subquery_as_function_arg && p.at_subquery() {
+        let query = p.query()?
+        p.expect(.RParen)?
+        return Function { name, parameters: .None, args: .Subquery(.Subquery(query)) }
+    }
+    let args = if p.d.supports_xml_expressions && name.is_word("xmlparse") { p.xmlparse_arguments()? } else { p.argument_list()? }
+    let parameters: FunctionArguments = .None
+    if p.peek() == .LParen && p.is_clickhouse_like() {
+        p.advance()
+        parameters = .List(move args)
+        args = p.argument_list()?
+    }
+    let f = Function { name, parameters, args: .None }
+    // Nothing but a word can follow.
+    if p.peek() == .Word && p.kw() != NO_KEYWORD { p.function_suffix(mut f, args)? }
+    f.args = .List(args)
+    f
+}
+
+priv fn Parser.function_suffix(mut p: Parser, mut f: Function, args: FunctionArgumentList) fails { Reject } {
+    if p.eat_kws([K_WITHIN, K_GROUP]) {
+        p.expect(.LParen)?
+        p.expect_kws([K_ORDER, K_BY])?
+        f.within_group = p.list(Parser.order_by_expr)?
+        p.expect(.RParen)?
+    }
+    if p.d.supports_filter_during_aggregation && p.eat_kw(K_FILTER) && p.eat(.LParen) && p.eat_kw(K_WHERE) {
+        f.filter = .Some(p.expr()?)
+        p.expect(.RParen)?
+    }
+    let has_treatment = false
+    for c in args.clauses {
+        if c is .IgnoreOrRespectNulls(_) { has_treatment = true }
+    }
+    if !has_treatment { f.null_treatment = p.null_treatment()? }
+    if p.eat_kw(K_OVER) {
+        f.over = if p.eat(.LParen) { .Some(.WindowSpec(p.window_spec()?)) } else { .Some(.NamedWindow(p.ident()?)) }
+    }
+}
+
+priv fn Parser.xmlparse_arguments(mut p: Parser) -> FunctionArgumentList fails { Reject } {
+    let name = p.ident()?
+    let arg: FunctionArg = .Named { name, arg: .Expr(p.expr()?), operator: .Space }
+    p.expect(.RParen)?
+    FunctionArgumentList { args: [move arg] }
+}
+
+priv fn Parser.null_treatment(mut p: Parser) -> Option<NullTreatment> fails { Reject } {
+    let k = p.eat_one_of([K_RESPECT, K_IGNORE])
+    if k == NO_KEYWORD { return .None }
+    p.expect_kw(K_NULLS)?
+    if k == K_RESPECT { .Some(.RespectNulls) } else { .Some(.IgnoreNulls) }
+}
+
+// The arguments and clauses of a call, with the `)`.
+fn Parser.argument_list(mut p: Parser) -> FunctionArgumentList fails { Reject } {
+    let clauses: Vec<FunctionArgumentClause> = []
+    if p.kw() != NO_KEYWORD { p.json_clauses(mut clauses)? }
+    if p.eat(.RParen) { return FunctionArgumentList { clauses } }
+    let all = p.eat_kw(K_ALL)
+    let distinct = p.eat_kw(K_DISTINCT)
+    if all && distinct {
+        let at = p.token_at(p.at - 2).pos
+        fail refusal("Cannot specify both ALL and DISTINCT${location(at)}")
+    }
+    let duplicate_treatment: Option<DuplicateTreatment> = if all { .Some(.All) } else if distinct { .Some(.Distinct) } else { .None }
+    let args = p.list(Parser.function_arg)?
+    if p.eat(.RParen) { return FunctionArgumentList { duplicate_treatment, args, clauses } }
+    if p.eat_kw(K_WHERE) { clauses.push(.Where(p.expr()?)) }
+    if p.d.supports_window_function_null_treatment_arg {
+        if p.null_treatment()? is .Some(t) { clauses.push(.IgnoreOrRespectNulls(t)) }
+    }
+    if p.eat_kws([K_ORDER, K_BY]) { clauses.push(.OrderBy(p.list(Parser.order_by_expr)?)) }
+    if p.eat_kw(K_LIMIT) { clauses.push(.Limit(p.expr()?)) }
+    if p.d.kind is .Generic | .BigQuery && p.eat_kw(K_HAVING) {
+        let k = p.expect_one_of([K_MIN, K_MAX])?
+        clauses.push(.Having { is_max: k == K_MAX, expr: p.expr()? })
+    }
+    if p.d.kind is .Generic | .MySql && p.eat_kw(K_SEPARATOR) { clauses.push(.Separator(p.value()?)) }
+    if p.eat_kws([K_ON, K_OVERFLOW]) { clauses.push(p.on_overflow()?) }
+    p.json_clauses(mut clauses)?
+    p.expect(.RParen)?
+    FunctionArgumentList { duplicate_treatment, args, clauses }
+}
+
+priv fn Parser.json_clauses(mut p: Parser, mut clauses: Vec<FunctionArgumentClause>) fails { Reject } {
+    if p.eat_kws([K_ABSENT, K_ON, K_NULL]) {
+        clauses.push(.JsonNullClause { absent: true })
+    } else if p.eat_kws([K_NULL, K_ON, K_NULL]) {
+        clauses.push(.JsonNullClause { absent: false })
+    }
+    if p.eat_kw(K_RETURNING) { clauses.push(.JsonReturning(p.data_type()?)) }
+}
+
+// What follows `ON OVERFLOW` in `LISTAGG`.
+priv fn Parser.on_overflow(mut p: Parser) -> FunctionArgumentClause fails { Reject } {
+    if p.eat_kw(K_ERROR) { return .OnOverflowError }
+    p.expect_kw(K_TRUNCATE)?
+    let filler: Option<Expr> = .None
+    if p.peek() is .SingleQuotedString | .EscapedString | .UnicodeString | .NationalString | .QuoteDelimitedString
+        | .NationalQuoteDelimitedString | .HexString {
+        filler = .Some(p.expr()?)
+    } else if p.kw() != K_WITH && p.kw() != K_WITHOUT {
+        fail p.expected("either filler, WITH, or WITHOUT in LISTAGG")
+    }
+    let with_count = p.eat_kw(K_WITH)
+    if !with_count && !p.eat_kw(K_WITHOUT) { fail p.expected("either WITH or WITHOUT in LISTAGG") }
+    p.expect_kw(K_COUNT)?
+    .OnOverflowTruncate { filler, with_count }
+}
+
+fn Parser.function_arg(mut p: Parser) -> FunctionArg fails { Reject } {
+    if p.d.supports_named_fn_args_with_expr_name {
+        let e = p.wildcard_expr()?
+        if !(e is .Wildcard(_) | .QualifiedWildcard { .. }) {
+            if p.eat_arg_operator() is .Some(operator) {
+                return .ExprNamed { name: move e, arg: arg_of(p.wildcard_expr()?), operator }
+            }
+        }
+        return .Unnamed(p.unnamed_arg(move e)?)
+    }
+    if p.peek() is .Word | .SingleQuotedString | .DoubleQuotedString {
+        let at = p.at
+        let t = p.next()
+        if p.eat_arg_operator() is .Some(operator) {
+            let m = p.mark()
+            match try p.wildcard_expr() {
+                .Ok(e) => return .Named { name: p.ident_of(t), arg: arg_of(move e), operator }
+                .Err(r) => p.rewind(m, move r)?
+            }
+        }
+        p.at = at
+    }
+    .Unnamed(p.unnamed_arg(p.wildcard_expr()?)?)
+}
+
+priv fn arg_of(move e: Expr) -> FunctionArgExpr {
+    match move e {
+        .Wildcard(_) => .Wildcard
+        .QualifiedWildcard { name, .. } => .QualifiedWildcard(name)
+        other => .Expr(other)
+    }
+}
+
+priv fn Parser.unnamed_arg(mut p: Parser, move e: Expr) -> FunctionArgExpr fails { Reject } {
+    if e is .Wildcard(span) {
+        if !p.d.supports_select_wildcard_exclude { return .Wildcard }
+        let from = p.token_at(p.at - 1).start
+        let at = p.at
+        let _ = p.wildcard_options(span)?
+        if p.at == at { return .Wildcard }
+        return .WildcardWithOptions(p.source(from, p.token_at(p.at - 1).end))
+    }
+    if e is .QualifiedWildcard { .. } { return arg_of(move e) }
+    if p.d.supports_aliased_function_args && p.eat_kw(K_AS) { return .Expr(.Named { expr: e, name: p.ident()? }) }
+    .Expr(e)
+}
+
+// The operator between a named argument's name and value, if the parser stands on one.
+priv fn Parser.eat_arg_operator(mut p: Parser) -> Option<FunctionArgOperator> {
+    let op: FunctionArgOperator = match p.peek() {
+        .Word if p.kw() == K_VALUE => .Value
+        .RArrow if p.d.supports_named_fn_args_with_rarrow_operator => .RightArrow
+        .Eq if p.d.supports_named_fn_args_with_eq_operator => .Equals
+        .Assignment if p.d.supports_named_fn_args_with_assignment_operator => .Assignment
+        .Colon if p.d.supports_named_fn_args_with_colon_operator => .Colon
+        _ => return .None
+    }
+    p.advance()
+    .Some(op)
+}
+
+// ---- Windows
+
+// The inside of `OVER (..)`, with the `)`.
+fn Parser.window_spec(mut p: Parser) -> WindowSpec fails { Reject } {
+    let spec = WindowSpec {}
+    if p.peek() == .Word && p.kw() == NO_KEYWORD { spec.window_name = .Some(p.ident()?) }
+    if p.eat_kws([K_PARTITION, K_BY]) { spec.partition_by = p.list(Parser.expr)? }
+    if p.eat_kws([K_ORDER, K_BY]) { spec.order_by = p.list(Parser.order_by_expr)? }
+    if p.eat(.RParen) { return spec }
+    spec.window_frame = .Some(p.window_frame()?)
+    p.expect(.RParen)?
+    spec
+}
+
+priv fn Parser.window_frame(mut p: Parser) -> WindowFrame fails { Reject } {
+    let units: WindowFrameUnits = match p.kw() {
+        K_ROWS => .Rows
+        K_RANGE => .Range
+        K_GROUPS => .Groups
+        _ => fail p.expected("ROWS, RANGE, GROUPS")
+    }
+    p.advance()
+    if !p.eat_kw(K_BETWEEN) { return WindowFrame { units, start_bound: p.window_frame_bound()?, end_bound: .None } }
+    let start_bound = p.window_frame_bound()?
+    p.expect_kw(K_AND)?
+    WindowFrame { units, start_bound, end_bound: .Some(p.window_frame_bound()?) }
+}
+
+priv fn Parser.window_frame_bound(mut p: Parser) -> WindowFrameBound fails { Reject } {
+    if p.eat_kws([K_CURRENT, K_ROW]) { return .CurrentRow }
+    let rows: Option<Expr> = .None
+    if !p.eat_kw(K_UNBOUNDED) {
+        rows = if p.peek() == .SingleQuotedString { .Some(p.interval()?) } else { .Some(p.expr()?) }
+    }
+    if p.eat_kw(K_PRECEDING) { return .Preceding(rows) }
+    if p.eat_kw(K_FOLLOWING) { return .Following(rows) }
+    fail p.expected("PRECEDING or FOLLOWING")
+}
+
+// ---- Functions with a syntax of their own; the name is taken
+
+// `t` is the `CASE`.
+fn Parser.case_expr(mut p: Parser, t: Token) -> Expr fails { Reject } {
+    let operand: Option<Expr> = .None
+    if !p.eat_kw(K_WHEN) {
+        operand = .Some(p.expr()?)
+        p.expect_kw(K_WHEN)?
+    }
+    let conditions: Vec<CaseWhen> = []
+    while true {
+        let condition = p.expr()?
+        p.expect_kw(K_THEN)?
+        conditions.push(CaseWhen { condition, result: p.expr()? })
+        if !p.eat_kw(K_WHEN) { break }
+    }
+    let else_result: Option<Expr> = if p.eat_kw(K_ELSE) { .Some(p.expr()?) } else { .None }
+    let end = p.token()
+    p.expect_kw(K_END)?
+    .Case { operand, conditions, else_result, span: p.span_of(t).union(p.span_of(end)) }
+}
+
+fn Parser.cast(mut p: Parser, kind: CastKind) -> Expr fails { Reject } {
+    p.expect(.LParen)?
+    let e = p.expr()?
+    p.expect_kw(K_AS)?
+    let data_type = p.data_type()?
+    let format: Option<CastFormat> = .None
+    if p.eat_kw(K_FORMAT) {
+        let value = p.value()?
+        let time_zone: Option<ValueWithSpan> = if p.eat_kws([K_AT, K_TIME, K_ZONE]) { .Some(p.value()?) } else { .None }
+        format = .Some(CastFormat { value, time_zone })
+    }
+    p.expect(.RParen)?
+    .Cast { kind, expr: e, data_type, format }
+}
+
+fn Parser.convert(mut p: Parser, is_try: bool) -> Expr fails { Reject } {
+    p.expect(.LParen)?
+    if p.d.convert_type_before_value {
+        let data_type = p.data_type()?
+        p.expect(.Comma)?
+        let e = p.expr()?
+        let styles: Vec<Expr> = if p.eat(.Comma) { p.list(Parser.expr)? } else { [] }
+        p.expect(.RParen)?
+        return .Convert { is_try, expr: e, data_type: .Some(data_type), charset: .None, target_before_value: true, styles }
+    }
+    let e = p.expr()?
+    if p.eat_kw(K_USING) {
+        let charset = p.object_name(false)?
+        p.expect(.RParen)?
+        return .Convert { is_try, expr: e, data_type: .None, charset: .Some(charset), target_before_value: false, styles: [] }
+    }
+    p.expect(.Comma)?
+    let data_type = p.data_type()?
+    let charset: Option<ObjectName> = if p.eat_kws([K_CHARACTER, K_SET]) { .Some(p.object_name(false)?) } else { .None }
+    p.expect(.RParen)?
+    .Convert { is_try, expr: e, data_type: .Some(data_type), charset, target_before_value: false, styles: [] }
+}
+
+fn Parser.not_expr(mut p: Parser) -> Expr fails { Reject } {
+    if p.eat_kw(K_EXISTS) { return p.exists(true)? }
+    .UnaryOp { op: .Not, expr: p.subexpr(p.d.prec(.UnaryNot))? }
+}
+
+fn Parser.exists(mut p: Parser, negated: bool) -> Expr fails { Reject } {
+    p.expect(.LParen)?
+    let subquery = p.query()?
+    p.expect(.RParen)?
+    .Exists { subquery, negated }
+}
+
+fn Parser.extract(mut p: Parser) -> Expr fails { Reject } {
+    p.expect(.LParen)?
+    let field = p.date_time_field()?
+    let syntax: ExtractSyntax = .From
+    if !p.eat_kw(K_FROM) {
+        if !(p.d.supports_extract_comma_syntax && p.eat(.Comma)) { fail refusal("Expected 'FROM' or ','") }
+        syntax = .Comma
+    }
+    let e = p.expr()?
+    p.expect(.RParen)?
+    .Extract { field, syntax, expr: e }
+}
+
+fn Parser.ceil_floor(mut p: Parser, ceil: bool) -> Expr fails { Reject } {
+    p.expect(.LParen)?
+    let e = p.expr()?
+    let field: CeilFloorKind = .DateTimeField(.NoDateTime)
+    if p.eat_kw(K_TO) {
+        field = .DateTimeField(p.date_time_field()?)
+    } else if p.eat(.Comma) {
+        let v = p.value()?
+        if !(v.value is .Number { .. }) { fail refusal("Scale field can only be of number type") }
+        field = .Scale(v)
+    }
+    p.expect(.RParen)?
+    if ceil { .Ceil { expr: e, field } } else { .Floor { expr: e, field } }
+}
+
+// `POSITION(a IN b)`, or a plain call of `position`, whose name is `t`.
+fn Parser.position(mut p: Parser, t: Token) -> Expr fails { Reject } {
+    let m = p.mark()
+    match try p.position_in() {
+        .Ok(e) => e
+        .Err(r) => {
+            p.rewind(m, move r)?
+            .Function(p.function_call(ObjectName { parts: [p.ident_of(t)] })?)
+        }
+    }
+}
+
+priv fn Parser.position_in(mut p: Parser) -> Expr fails { Reject } {
+    p.expect(.LParen)?
+    let e = p.subexpr(p.d.prec(.Between))?
+    p.expect_kw(K_IN)?
+    let within = p.expr()?
+    p.expect(.RParen)?
+    .Position { expr: e, within }
+}
+
+fn Parser.substring(mut p: Parser, shorthand: bool) -> Expr fails { Reject } {
+    p.expect(.LParen)?
+    let e = p.expr()?
+    let special = p.eat(.Comma)
+    let from: Option<Expr> = if special || p.eat_kw(K_FROM) { .Some(p.expr()?) } else { .None }
+    let length: Option<Expr> = if p.eat_kw(K_FOR) || p.eat(.Comma) { .Some(p.expr()?) } else { .None }
+    p.expect(.RParen)?
+    .Substring { expr: e, from, length, special, shorthand }
+}
+
+fn Parser.overlay(mut p: Parser) -> Expr fails { Reject } {
+    p.expect(.LParen)?
+    let e = p.expr()?
+    p.expect_kw(K_PLACING)?
+    let what = p.expr()?
+    p.expect_kw(K_FROM)?
+    let from = p.expr()?
+    let length: Option<Expr> = if p.eat_kw(K_FOR) { .Some(p.expr()?) } else { .None }
+    p.expect(.RParen)?
+    .Overlay { expr: e, what, from, length }
+}
+
+fn Parser.trim(mut p: Parser) -> Expr fails { Reject } {
+    p.expect(.LParen)?
+    let trim_where: Option<TrimWhereField> = match p.eat_one_of([K_BOTH, K_LEADING, K_TRAILING]) {
+        K_BOTH => .Some(.Both)
+        K_LEADING => .Some(.Leading)
+        K_TRAILING => .Some(.Trailing)
+        _ => .None
+    }
+    let e = p.expr()?
+    if p.eat_kw(K_FROM) {
+        let from = p.expr()?
+        p.expect(.RParen)?
+        return .Trim { trim_where, trim_what: .Some(e), expr: from, trim_characters: .None }
+    }
+    if p.d.supports_comma_separated_trim && p.eat(.Comma) {
+        let characters = p.list(Parser.expr)?
+        p.expect(.RParen)?
+        return .Trim { trim_where: .None, trim_what: .None, expr: e, trim_characters: .Some(characters) }
+    }
+    p.expect(.RParen)?
+    .Trim { trim_where, trim_what: .None, expr: e, trim_characters: .None }
+}
+
+fn Parser.interval(mut p: Parser) -> Expr fails { Reject } {
+    p.enter()?
+    let qualified = p.d.require_interval_qualifier
+    let i = Interval { value: if qualified { p.expr()? } else { p.prefix()? } }
+    if p.at_temporal_unit() {
+        i.leading_field = .Some(p.date_time_field()?)
+    } else if qualified {
+        fail p.refusal_here("INTERVAL requires a unit after the literal value")
+    }
+    if i.leading_field is .Some(.Second) {
+        let (precision, fraction) = p.optional_precision_scale()?
+        i.leading_precision = precision
+        i.fractional_seconds_precision = fraction
+    } else {
+        i.leading_precision = p.optional_precision()?
+        if p.eat_kw(K_TO) {
+            let last = p.date_time_field()?
+            if last is .Second { i.fractional_seconds_precision = p.optional_precision()? }
+            i.last_field = .Some(last)
+        }
+    }
+    p.leave()
+    .Interval(i)
+}
+
+priv fn Parser.at_temporal_unit(p: Parser) -> bool {
+    match p.kw() {
+        K_YEAR | K_YEARS | K_MONTH | K_MONTHS | K_WEEK | K_WEEKS | K_DAY | K_DAYS | K_HOUR | K_HOURS | K_MINUTE
+            | K_MINUTES | K_SECOND | K_SECONDS | K_CENTURY | K_DECADE | K_DOW | K_DOY | K_EPOCH | K_ISODOW
+            | K_ISOYEAR | K_JULIAN | K_MICROSECOND | K_MICROSECONDS | K_MILLENIUM | K_MILLENNIUM | K_MILLISECOND
+            | K_MILLISECONDS | K_NANOSECOND | K_NANOSECONDS | K_QUARTER | K_TIMEZONE | K_TIMEZONE_HOUR
+            | K_TIMEZONE_MINUTE => true
+        _ => false
+    }
+}
+
+fn Parser.match_against(mut p: Parser) -> Expr fails { Reject } {
+    let columns = p.qualified_column_list(false, false)?
+    p.expect_kw(K_AGAINST)?
+    p.expect(.LParen)?
+    let match_value = p.value()?
+    let modifier: Option<SearchModifier> = .None
+    if p.eat_kws([K_IN, K_NATURAL, K_LANGUAGE, K_MODE]) {
+        modifier = if p.eat_kws([K_WITH, K_QUERY, K_EXPANSION]) { .Some(.InNaturalLanguageModeWithQueryExpansion) } else { .Some(.InNaturalLanguageMode) }
+    } else if p.eat_kws([K_IN, K_BOOLEAN, K_MODE]) {
+        modifier = .Some(.InBooleanMode)
+    } else if p.eat_kws([K_WITH, K_QUERY, K_EXPANSION]) {
+        modifier = .Some(.WithQueryExpansion)
+    }
+    p.expect(.RParen)?
+    .MatchAgainst { columns, match_value, modifier }
+}
+
+fn Parser.date_time_field(mut p: Parser) -> DateTimeField fails { Reject } {
+    let t = p.token()
+    if t.kind == .SingleQuotedString && p.d.allow_extract_single_quotes { return .Custom(p.ident()?) }
+    if t.kind != .Word { fail p.expected("date/time field") }
+    p.advance()
+    match t.keyword {
+        K_YEAR => .Year
+        K_YEARS => .Years
+        K_MONTH => .Month
+        K_MONTHS => .Months
+        K_WEEK => {
+            if !((p.d.kind is .BigQuery | .Generic) && p.eat(.LParen)) { return .Week(.None) }
+            let day = p.ident()?
+            p.expect(.RParen)?
+            .Week(.Some(day))
+        }
+        K_WEEKS => .Weeks
+        K_DAY => .Day
+        K_DAYOFWEEK => .DayOfWeek
+        K_DAYOFYEAR => .DayOfYear
+        K_DAYS => .Days
+        K_DATE => .Date
+        K_DATETIME => .Datetime
+        K_HOUR => .Hour
+        K_HOURS => .Hours
+        K_MINUTE => .Minute
+        K_MINUTES => .Minutes
+        K_SECOND => .Second
+        K_SECONDS => .Seconds
+        K_CENTURY => .Century
+        K_DECADE => .Decade
+        K_DOY => .Doy
+        K_DOW => .Dow
+        K_EPOCH => .Epoch
+        K_ISODOW => .Isodow
+        K_ISOYEAR => .Isoyear
+        K_ISOWEEK => .IsoWeek
+        K_JULIAN => .Julian
+        K_MICROSECOND => .Microsecond
+        K_MICROSECONDS => .Microseconds
+        K_MILLENIUM => .Millenium
+        K_MILLENNIUM => .Millennium
+        K_MILLISECOND => .Millisecond
+        K_MILLISECONDS => .Milliseconds
+        K_NANOSECOND => .Nanosecond
+        K_NANOSECONDS => .Nanoseconds
+        K_QUARTER => .Quarter
+        K_TIME => .Time
+        K_TIMEZONE => .Timezone
+        K_TIMEZONE_ABBR => .TimezoneAbbr
+        K_TIMEZONE_HOUR => .TimezoneHour
+        K_TIMEZONE_MINUTE => .TimezoneMinute
+        K_TIMEZONE_REGION => .TimezoneRegion
+        _ => {
+            if !p.d.allow_extract_custom { fail p.expected_before("date/time field") }
+            .Custom(p.ident_of(t))
+        }
+    }
+}

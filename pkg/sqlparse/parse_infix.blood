@@ -1,0 +1,330 @@
+// The grammar of infix and postfix operators.
+
+namespace sqlparse
+
+// The operator the parser stands on applied to `left`; `precedence` is its own.
+fn Parser.infix(mut p: Parser, move left: Expr, precedence: u8) -> Expr fails { Reject } {
+    let t = p.token()
+    if t.kind == .Word {
+        let word_op: Option<BinaryOperator> = match p.d.kind {
+            .MySql | .Spark if t.keyword == K_DIV => .Some(.MyIntegerDivide)
+            .Sqlite => match t.keyword {
+                K_REGEXP => .Some(.Regexp)
+                K_MATCH => .Some(.Match)
+                K_GLOB => .Some(.Glob)
+                _ => .None
+            }
+            _ => .None
+        }
+        if move word_op is .Some(op) {
+            p.advance()
+            return .BinaryOp { left, op, right: p.subexpr(precedence)? }
+        }
+    }
+    p.advance()
+    if p.binary_operator(t)? is .Some(op) {
+        let quantifier = if p.peek() == .Word { p.eat_one_of([K_ANY, K_ALL, K_SOME]) } else { NO_KEYWORD }
+        if quantifier == NO_KEYWORD { return .BinaryOp { left, op: op.clone(), right: p.subexpr(precedence)? } }
+        return p.quantified(move left, op.clone(), quantifier, precedence, t)?
+    }
+    if t.kind == .Word { return p.word_infix(move left, t, precedence)? }
+    match t.kind {
+        .DoubleColon => .Cast { kind: .DoubleColon, expr: left, data_type: p.data_type()?, format: .None }
+        .ExclamationMark if p.d.supports_factorial_operator => .UnaryOp { op: .PGPostfixFactorial, expr: left }
+        .LBracket | .Colon if t.kind == .Colon || p.d.supports_partiql => {
+            p.back()
+            .JsonAccess { value: left, path: p.json_path()? }
+        }
+        _ => fail p.no_infix(t)
+    }
+}
+
+priv fn Parser.no_infix(p: Parser, t: Token) -> Reject {
+    refusal("No infix parser for token ${p.debug_token(t)}${location(t.pos)}")
+}
+
+// A token in Rust's `Debug` form.
+fn Parser.debug_token(p: Parser, t: Token) -> str {
+    match t.kind {
+        .Word => {
+            let quote = if t.quote == 0 { "None" } else { "Some('${std.text.from_scalar(t.quote.to_u32())}')" }
+            let keyword = if t.keyword == NO_KEYWORD { "NoKeyword" } else { keyword_text(t.keyword) }
+            "Word(Word { value: ${debug_text(p.text(t))}, quote_style: $quote, keyword: $keyword })"
+        }
+        .LBracket => "LBracket"
+        .ExclamationMark => "ExclamationMark"
+        .DoubleSharp => "DoubleSharp"
+        .Sharp => "Sharp"
+        .AtSign => "AtSign"
+        .CaretAt => "CaretAt"
+        .Overlap => "Overlap"
+        .ShiftLeft => "ShiftLeft"
+        .ShiftRight => "ShiftRight"
+        .DuckIntDiv => "DuckIntDiv"
+        _ => p.shown(t)
+    }
+}
+
+priv fn Parser.quantified(mut p: Parser, move left: Expr, move op: BinaryOperator, quantifier: u16, precedence: u8, t: Token) -> Expr fails { Reject } {
+    p.expect(.LParen)?
+    let right: Expr = if p.at_subquery() {
+        p.back()
+        p.subexpr(precedence)?
+    } else {
+        let e = p.subexpr(precedence)?
+        p.expect(.RParen)?
+        e
+    }
+    let comparison = op is .Gt | .Lt | .GtEq | .LtEq | .Eq | .NotEq | .PGRegexMatch | .PGRegexIMatch | .PGRegexNotMatch
+        | .PGRegexNotIMatch | .PGLikeMatch | .PGILikeMatch | .PGNotLikeMatch | .PGNotILikeMatch
+    if !comparison {
+        fail refusal("Expected one of [=, >, <, =>, =<, !=, ~, ~*, !~, !~*, ~~, ~~*, !~~, !~~*] as comparison operator, found: ${p.shown(t)}${location(t.pos)}")
+    }
+    if quantifier == K_ALL { return .AllOp { left, compare_op: op, right } }
+    .AnyOp { left, compare_op: op, right, is_some: quantifier == K_SOME }
+}
+
+// The binary operator of token `t`, just taken, if it is one in this dialect.
+priv fn Parser.binary_operator(mut p: Parser, t: Token) -> Option<BinaryOperator> fails { Reject } {
+    let geo = p.d.supports_geometric_types
+    let kind = p.d.kind
+    let op: BinaryOperator = match t.kind {
+        .Eq | .DoubleEq => .Eq
+        .Neq => .NotEq
+        .Gt => .Gt
+        .GtEq => .GtEq
+        .Lt => .Lt
+        .LtEq => .LtEq
+        .Plus => .Plus
+        .Minus => .Minus
+        .Mul => .Multiply
+        .Div => .Divide
+        .Mod => .Modulo
+        .Word => match t.keyword {
+            K_AND => .And
+            K_OR => .Or
+            K_XOR => .Xor
+            K_OVERLAPS => .Overlaps
+            K_OPERATOR if kind is .PostgreSql | .Generic => .PGCustomBinaryOperator(p.operator_path()?)
+            _ => return .None
+        }
+        .StringConcat => .StringConcat
+        .Pipe => .BitwiseOr
+        .Ampersand => .BitwiseAnd
+        .Caret => if kind is .PostgreSql { .PGExp } else { .BitwiseXor }
+        .Spaceship => .Spaceship
+        .Assignment => .Assignment
+        .DuckIntDiv if kind is .DuckDb | .Generic => .DuckIntegerDivide
+        .ShiftLeft if p.d.supports_bitwise_shift_operators => .PGBitwiseShiftLeft
+        .ShiftRight if p.d.supports_bitwise_shift_operators => .PGBitwiseShiftRight
+        .Sharp if kind is .PostgreSql | .Redshift => .PGBitwiseXor
+        .Overlap if kind is .PostgreSql | .Redshift | .Generic => .PGOverlap
+        .Overlap if p.d.supports_double_ampersand_operator => .And
+        .CaretAt if kind is .PostgreSql | .Generic => .PGStartsWith
+        .Tilde => .PGRegexMatch
+        .TildeAsterisk => .PGRegexIMatch
+        .ExclamationMarkTilde => .PGRegexNotMatch
+        .ExclamationMarkTildeAsterisk => .PGRegexNotIMatch
+        .DoubleTilde => .PGLikeMatch
+        .DoubleTildeAsterisk => .PGILikeMatch
+        .ExclamationMarkDoubleTilde => .PGNotLikeMatch
+        .ExclamationMarkDoubleTildeAsterisk => .PGNotILikeMatch
+        .Arrow => .Arrow
+        .LongArrow => .LongArrow
+        .HashArrow => .HashArrow
+        .HashLongArrow => .HashLongArrow
+        .AtArrow => .AtArrow
+        .ArrowAt => .ArrowAt
+        .HashMinus => .HashMinus
+        .AtQuestion => .AtQuestion
+        .AtAt => .AtAt
+        .Question => .Question
+        .QuestionAnd => .QuestionAnd
+        .QuestionPipe => .QuestionPipe
+        .CustomBinaryOperator => .Custom(p.shown(t))
+        .DoubleSharp if geo => .DoubleHash
+        .AmpersandLeftAngleBracket if geo => .AndLt
+        .AmpersandRightAngleBracket if geo => .AndGt
+        .QuestionMarkDash if geo => .QuestionDash
+        .AmpersandLeftAngleBracketVerticalBar if geo => .AndLtPipe
+        .VerticalBarAmpersandRightAngleBracket if geo => .PipeAndGt
+        .TwoWayArrow if geo => .LtDashGt
+        .LeftAngleBracketCaret if geo => .LtCaret
+        .RightAngleBracketCaret if geo => .GtCaret
+        .QuestionMarkSharp if geo => .QuestionHash
+        .QuestionMarkDoubleVerticalBar if geo => .QuestionDoublePipe
+        .QuestionMarkDashVerticalBar if geo => .QuestionDashPipe
+        .TildeEqual if geo => .TildeEq
+        .ShiftLeftVerticalBar if geo => .LtLtPipe
+        .VerticalBarShiftRight if geo => .PipeGtGt
+        .AtSign if geo => .At
+        _ => return .None
+    }
+    .Some(op)
+}
+
+// `(schema.+)` after `OPERATOR`
+priv fn Parser.operator_path(mut p: Parser) -> Vec<str> fails { Reject } {
+    p.expect(.LParen)?
+    let parts: Vec<str> = []
+    while true {
+        parts.push(p.shown(p.next()))
+        if !p.eat(.Period) { break }
+    }
+    p.expect(.RParen)?
+    parts
+}
+
+// `IS ..`, `NOT ..`, `IN`, `BETWEEN` and the other word operators. `t` was just taken.
+priv fn Parser.word_infix(mut p: Parser, move left: Expr, t: Token, precedence: u8) -> Expr fails { Reject } {
+    match t.keyword {
+        K_IS => p.is_predicate(move left, precedence)?
+        K_AT => {
+            p.expect_kws([K_TIME, K_ZONE])?
+            .AtTimeZone { timestamp: left, time_zone: p.subexpr(precedence)? }
+        }
+        K_NOT | K_IN | K_BETWEEN | K_LIKE | K_ILIKE | K_SIMILAR | K_REGEXP | K_RLIKE => {
+            p.back()
+            p.match_predicate(move left)?
+        }
+        K_NOTNULL if p.d.supports_notnull_operator => .IsNotNull(left)
+        K_MEMBER => {
+            if !p.eat_kw(K_OF) { fail p.expected("OF after MEMBER") }
+            p.expect(.LParen)?
+            let array = p.expr()?
+            p.expect(.RParen)?
+            .MemberOf { value: left, array }
+        }
+        _ => fail p.no_infix(t)
+    }
+}
+
+priv fn Parser.is_predicate(mut p: Parser, move e: Expr, precedence: u8) -> Expr fails { Reject } {
+    let not = p.is_kw(K_NOT)
+    let word = if not { p.kw_nth(1) } else { p.kw() }
+    let skip: u64 = if not { 2 } else { 1 }
+    match word {
+        K_NULL | K_TRUE | K_FALSE | K_UNKNOWN => {
+            p.at += skip
+            match word {
+                K_NULL => if not { .IsNotNull(e) } else { .IsNull(e) }
+                K_TRUE => if not { .IsNotTrue(e) } else { .IsTrue(e) }
+                K_FALSE => if not { .IsNotFalse(e) } else { .IsFalse(e) }
+                _ => if not { .IsNotUnknown(e) } else { .IsUnknown(e) }
+            }
+        }
+        K_DISTINCT if p.kw_nth(skip) == K_FROM => {
+            p.at += skip + 1
+            let right = p.subexpr(precedence)?
+            if not { .IsNotDistinctFrom { left: e, right } } else { .IsDistinctFrom { left: e, right } }
+        }
+        K_JSON => {
+            p.at += skip
+            p.json_predicate(move e, not)?
+        }
+        _ => {
+            if not { p.advance() }
+            let form: Option<NormalizationForm> = match p.eat_one_of([K_NFC, K_NFD, K_NFKC, K_NFKD]) {
+                K_NFC => .Some(.NFC)
+                K_NFD => .Some(.NFD)
+                K_NFKC => .Some(.NFKC)
+                K_NFKD => .Some(.NFKD)
+                _ => .None
+            }
+            if p.eat_kw(K_NORMALIZED) { return .IsNormalized { expr: e, form, negated: not } }
+            fail p.expected("[NOT] NULL | TRUE | FALSE | DISTINCT | [NOT] JSON [VALUE | SCALAR | ARRAY | OBJECT] [WITH | WITHOUT UNIQUE [KEYS]] | [form] NORMALIZED FROM after IS")
+        }
+    }
+}
+
+priv fn Parser.json_predicate(mut p: Parser, move e: Expr, negated: bool) -> Expr fails { Reject } {
+    let kind: Option<JsonPredicateType> = match p.eat_one_of([K_VALUE, K_SCALAR, K_ARRAY, K_OBJECT]) {
+        K_VALUE => .Some(.Value)
+        K_SCALAR => .Some(.Scalar)
+        K_ARRAY => .Some(.Array)
+        K_OBJECT => .Some(.Object)
+        _ => .None
+    }
+    let unique_keys: Option<bool> = .None
+    let with = p.eat_one_of([K_WITH, K_WITHOUT])
+    if with != NO_KEYWORD {
+        p.expect_kw(K_UNIQUE)?
+        p.eat_kw(K_KEYS)
+        unique_keys = .Some(with == K_WITH)
+    }
+    .IsJson { expr: e, kind, unique_keys, negated }
+}
+
+// `[NOT] IN | BETWEEN | LIKE | ILIKE | SIMILAR TO | REGEXP | RLIKE ..`, or `NOT NULL`
+priv fn Parser.match_predicate(mut p: Parser, move e: Expr) -> Expr fails { Reject } {
+    let negated = p.eat_kw(K_NOT)
+    let like = p.d.prec(.Like)
+    let k = p.kw()
+    match k {
+        K_REGEXP | K_RLIKE => {
+            p.advance()
+            .RLike { negated, expr: e, pattern: p.subexpr(like)?, regexp: k == K_REGEXP }
+        }
+        K_NULL if negated && p.state != .ColumnDefinition => {
+            p.advance()
+            .IsNotNull(e)
+        }
+        K_IN => {
+            p.advance()
+            p.in_predicate(move e, negated)?
+        }
+        K_BETWEEN => {
+            p.advance()
+            let prec = p.d.prec(.Between)
+            let low = p.subexpr(prec)?
+            p.expect_kw(K_AND)?
+            .Between { expr: e, negated, low, high: p.subexpr(prec)? }
+        }
+        K_LIKE | K_ILIKE => {
+            p.advance()
+            let any = p.eat_kw(K_ANY)
+            let pattern = p.subexpr(like)?
+            let escape_char = p.escape_char()?
+            if k == K_LIKE { return .Like { negated, any, expr: e, pattern, escape_char } }
+            .ILike { negated, any, expr: e, pattern, escape_char }
+        }
+        K_SIMILAR if p.kw_nth(1) == K_TO => {
+            p.at += 2
+            let pattern = p.subexpr(like)?
+            .SimilarTo { negated, expr: e, pattern, escape_char: p.escape_char()? }
+        }
+        _ => fail p.expected("IN or BETWEEN after NOT")
+    }
+}
+
+priv fn Parser.escape_char(mut p: Parser) -> Option<Expr> fails { Reject } {
+    if !p.eat_kw(K_ESCAPE) { return .None }
+    .Some(p.subexpr(p.d.prec(.Like))?)
+}
+
+priv fn Parser.in_predicate(mut p: Parser, move e: Expr, negated: bool) -> Expr fails { Reject } {
+    if p.eat_kw(K_UNNEST) {
+        p.expect(.LParen)?
+        let array_expr = p.expr()?
+        p.expect(.RParen)?
+        return .InUnnest { expr: e, array_expr, negated }
+    }
+    if p.d.supports_in_unparenthesized_expr && p.peek() != .LParen {
+        return .InList { expr: e, list: [p.expr()?], negated }
+    }
+    p.expect(.LParen)?
+    // Only a word or a parenthesis can start a query.
+    if p.peek() is .Word | .LParen {
+        let m = p.mark()
+        match try p.query() {
+            .Ok(subquery) => {
+                p.expect(.RParen)?
+                return .InSubquery { expr: e, subquery, negated }
+            }
+            .Err(r) => p.rewind(m, move r)?
+        }
+    }
+    let list = if p.d.supports_in_empty_list { p.list0(.RParen, Parser.expr)? } else { p.list(Parser.expr)? }
+    p.expect(.RParen)?
+    .InList { expr: e, list, negated }
+}
