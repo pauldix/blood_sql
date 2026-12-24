@@ -1,4 +1,4 @@
-/// Joins without keys give the same rows with a memory limit.
+/// Nested-loop and sort-merge joins give the same rows with a memory limit.
 namespace exec
 
 test "nested loops with a memory limit join block by block" {
@@ -56,6 +56,48 @@ priv fn check_blocks() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlErr
             let (calm, none) = run_within(p, t, .Some(10000000), workers)?
             assert row_texts(concat_all(move calm)?) == want
             assert none[0].counts[0].1 == 0
+        }
+    }
+    let left = std.sys.Fs.list("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    assert left.len() == 0
+}
+
+test "sort-merge joins fetch what did not fit from files" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        let said: str = match try check_late() { .Ok(_) => "", .Err(e) => e.message() }
+        assert said == ""
+    }
+}
+
+priv fn check_late() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    // Every tenth key is null, so there are rows without a match on both sides.
+    let t = numbers(1000, 40, 64)
+    let key = phys.PhysExpr.col(t.schema, 0)
+    let sides = schema_of(["k", "w"], .Int64)
+    for jt in [expr.JoinType.Inner, .Left, .Right, .Full, .LeftSemi, .LeftAnti, .RightSemi, .RightAnti] {
+        for filtered in [false, true] {
+            // The filter needs a key only, so that the other column is fetched late.
+            let e = phys.PhysExpr.predicate(phys.PhysExpr.col(sides, 0), .Lt, int(20))
+            let f = phys.JoinFilter { expr: e, columns: [(.Left, 0), (.Right, 0)], schema: sides.clone() }
+            let wide = jt is .Inner | .Left | .Right | .Full
+            let out: Vec<str> = if wide { ["v2", "k", "v"] } else { ["k", "v"] }
+            let projection: Option<Vec<u64>> = if wide { .Some([3, 0, 1]) } else { .None }
+            let filter: Option<phys.JoinFilter> = if filtered { .Some(f) } else { .None }
+            let p = phys.PhysicalPlan.new(.SortMergeJoin(phys.SortMergeJoin {
+                on: [(key.clone(), key.clone())], join_type: jt, filter, projection
+                options: [phys.SortOptions { descending: false, nulls_first: false }]
+            }), [between(t, 0, 400), between(t, 200, 1000)], schema_of(out, .Int64))
+            let want = row_texts(run_test(p, t)?)
+            assert want.len() > 0
+            for workers in [1u64, 4] {
+                let (rows, counts) = run_within(p, t, .Some(2000), workers)?
+                assert row_texts(concat_all(move rows)?) == want
+                assert (counts[0].counts[0].1 > 0) == wide
+                let (calm, none) = run_within(p, t, .Some(10000000), workers)?
+                assert row_texts(concat_all(move calm)?) == want
+                assert none[0].counts[0].1 == 0
+            }
         }
     }
     let left = std.sys.Fs.list("/spill") catch { e => fail expr.SqlError.Io("$e") }

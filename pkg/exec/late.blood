@@ -1,0 +1,228 @@
+/// Sort-merge joins within a memory limit.
+///
+/// The keys of the build side stay in memory, and the columns that the join's filter needs. The other columns of a batch
+/// go to a file of its own if they do not fit, and output rows fetch them from there. What stays in memory is not held
+/// to the limit.
+namespace exec
+
+/// The columns of a build side that only its output needs, batch by batch.
+struct Late {
+    /// The build columns that are here. The build batch has empty ones in their place.
+    columns: [u64]
+    types: Vec<col.DataType>
+    /// Where the rows of each batch begin, and after the last one the number of all rows.
+    starts: Vec<u64>
+    /// The batches in memory, and for the others empty ones.
+    here: [col.Batch]
+    /// The number of each batch's file, or `HERE`.
+    files: Vec<u64>
+    readers: [ipc_io.IpcReader]
+    contents: Vec<[u8]>
+}
+
+/// The late columns of a batch, or the file that has them. The batch has no columns then.
+struct LateBatch { seq: u64, batch: col.Batch, file: Option<SpillFile> }
+
+/// In place of a file: the batch is in memory.
+const HERE: u64 = std.u64.MAX
+
+/// The columns of batch `i`.
+priv fn Late.batch(x: Late, i: u64) -> col.Batch fails { expr.SqlError } {
+    let f: u64 = x.files[i]
+    if f == HERE { return x.here[i].clone() }
+    let which: Vec<u64> = [k for k in 0..x.columns.len()]
+    x.readers[f].read(x.contents[f], 0, which) catch { e => fail arrow_error(e) }
+}
+
+/// The batch that build row `r` is in.
+priv fn Late.batch_of(x: Late, r: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = x.starts.len() - 1
+    while hi - lo > 1 {
+        let half: u64 = (lo + hi) / 2
+        if x.starts[half] <= r { lo = half } else { hi = half }
+    }
+    lo
+}
+
+/// The columns for these build rows, `NULL_ROW` for nulls. Every batch is read once, and only one is in memory at a time.
+fn Late.take(x: Late, rows: [u32]) -> Vec<col.Column> fails { expr.SqlError } {
+    let n: u64 = x.starts.len() - 1
+    // The places of the rows of each batch, those without a row last.
+    let of: Vec<u32> = []
+    let counts: Vec<u64> = Vec.filled(n + 2, 0u64)
+    let last: u64 = 0
+    for r in rows {
+        let b: u64 = n
+        if r != col.NULL_ROW {
+            let at: u64 = r.to_u64()
+            // Neighbours are mostly in the same batch.
+            if n > 0 && !(x.starts[last] <= at && at < x.starts[last + 1]) { last = x.batch_of(at) }
+            b = last
+        }
+        of.push(b.to_u32())
+        counts[b + 1] += 1
+    }
+    for b in 0..n + 1 { counts[b + 1] += counts[b] }
+    let next = counts.clone()
+    let places: Vec<u32> = Vec.filled(rows.len(), 0u32)
+    // Where each output row is among the rows by batch.
+    let back: Vec<u32> = Vec.filled(rows.len(), 0u32)
+    for i in 0..rows.len() {
+        let b: u64 = of[i].to_u64()
+        places[next[b]] = i.to_u32()
+        back[i] = next[b].to_u32()
+        next[b] += 1
+    }
+    let parts: Vec<col.Batch> = []
+    for b in 0..n {
+        if counts[b] == counts[b + 1] { continue }
+        let whole = x.batch(b)?
+        let start: u64 = x.starts[b]
+        let mine: Vec<u32> = [(rows[places[k].to_u64()].to_u64() - start).to_u32() for k in counts[b]..counts[b + 1]]
+        parts.push(whole.take(mine))
+    }
+    let nulls: u64 = counts[n + 1] - counts[n]
+    if nulls > 0 { parts.push(col.Batch { columns: [col.Column.new_null(t.clone(), nulls) for t in x.types], len: nulls }) }
+    if parts.len() == 0 { return [empty_column(t) for t in x.types] }
+    let all = concat_all(move parts)?
+    if is_identity(back, rows.len()) { return all.columns }
+    all.take(back).columns
+}
+
+/// Which of the columns `x` has is build column `c`.
+fn Late.position(x: Late, c: u64) -> Option<u64> {
+    for i in 0..x.columns.len() { if x.columns[i] == c { return .Some(i) } }
+    .None
+}
+
+/// Take the columns out of the worker's new batches that only the output needs, and write them to a file each if they do
+/// not fit. What stays of the batch has the others.
+fn Local.settle_late(mut l: Local, m: MemoryPool, late: [u64]) needs { std.sys.Fs } fails { expr.SqlError } {
+    for i in l.sorting.counted..l.batches.len() {
+        let mine: Vec<col.Column> = []
+        let len: u64 = l.batches[i].batch.len
+        for c in late {
+            let none = empty_column(l.batches[i].batch.columns[c].data_type)
+            mine.push(std.mem.replace(mut l.batches[i].batch.columns[c], none))
+        }
+        let own = col.Batch { columns: mine, len }
+        let need: u64 = sum_bytes(own.columns)
+        if m.try_grow(need) {
+            l.sorting.held += need
+            l.late.push(LateBatch { seq: l.batches[i].seq, batch: own, file: .None })
+            continue
+        }
+        let w = ipc_io.IpcWriter.new(run_schema(own), ipc_io.IpcOptions {})
+        let out = std.bytes.Bytes.new()
+        w.start(mut out)
+        w.write(own, mut out) catch { e => fail arrow_error(e) }
+        w.finish(mut out) catch { e => fail arrow_error(e) }
+        let bytes: u64 = out.len()
+        let path = m.new_path()
+        std.sys.Fs.write_os(std.path.OsPath.from_str(path), out.into_vec()) catch { e => fail spill_error(e) }
+        l.late.push(LateBatch {
+            seq: l.batches[i].seq, batch: col.Batch { columns: [], len }
+            file: .Some(SpillFile { path, parts: [], chunks: 1, bytes, rows: len })
+        })
+    }
+    l.sorting.counted = l.batches.len()
+}
+
+/// `equi_join` for a sort-merge join with a memory limit. `plan` is the join.
+fn merge_limited(
+    plan: phys.PhysicalPlan, build: phys.PhysicalPlan, probe: phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec,
+    m: MemoryPool, env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let needed: Vec<u64> = []
+    for k in left_keys { k.push_columns(mut needed) }
+    if spec.filter is .Some(f) { for (s, c) in f.columns { if s is .Left && !needed.contains(c) { needed.push(c) } } }
+    let late: Vec<u64> = [c for c in 0..build.schema.fields.len() if !needed.contains(c)]
+    // The other types put out no columns of the build side.
+    if late.len() == 0 || !(spec.join_type is .Inner | .Right | .Full) {
+        equi_join(build, probe, left_keys, spec, env, ops, sink, mut run)?
+        return
+    }
+    let paths: Vec<str> = []
+    let counts = SpillCounts {}
+    let held: u64 = 0
+    let done = try merge_late(build, probe, left_keys, spec, late, m, env, ops, sink, mut run, mut paths, mut counts, mut held)
+    remove_files(paths)
+    if env.meter_of(plan) is .Some(at) {
+        at.spilled(counts)
+        at.peak(held)
+    }
+    m.shrink(held)
+    done?
+}
+
+priv fn merge_late(
+    build: phys.PhysicalPlan, probe: phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec, late: [u64], m: MemoryPool,
+    env: Env, ops: [Op], sink: Sink, mut run: Run, mut paths: Vec<str>, mut counts: SpillCounts, mut held: u64,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let rows: Vec<Tagged> = []
+    let own: Vec<LateBatch> = []
+    {
+        let into: Sink = .Late { pool: m, late }
+        let first = Run.new(env, into)?
+        let ran = try drive(build, env, [], into, mut first)
+        for l in mut first.locals {
+            held += l.sorting.held
+            for x in l.late { if x.file is .Some(f) { note_files([f.clone()], mut paths, mut counts) } }
+            rows.append_move(std.mem.replace(mut l.batches, []))
+            own.append_move(std.mem.replace(mut l.late, []))
+        }
+        ran?
+    }
+    // Both lists have the batches in the same order, and sorting is stable.
+    rows.sort_by { a, b => a.seq.cmp(b.seq) }
+    own.sort_by { a, b => a.seq.cmp(b.seq) }
+    let starts: Vec<u64> = [0]
+    let here: Vec<col.Batch> = []
+    let files: Vec<SpillFile> = []
+    let which: Vec<u64> = []
+    let total: u64 = 0
+    for x in own {
+        total += x.batch.len
+        starts.push(total)
+        here.push(x.batch.clone())
+        if x.file is .Some(f) {
+            which.push(files.len())
+            files.push(f.clone())
+        } else { which.push(HERE) }
+    }
+    let kept: Vec<col.Batch> = []
+    for t in move rows {
+        let Tagged { batch, .. } = move t
+        kept.push(batch)
+    }
+    let table = one_batch(build.schema, move kept)?
+    table.len = total
+    let types: Vec<col.DataType> = [build.schema.fields[c].data_type.clone() for c in late]
+    let maps: Vec<std.ReadMap> = []
+    // The maps must be closed whatever happens.
+    let done = try merge_opened(
+        move table, probe, left_keys, spec, late, move types, move starts, here, move which, files, env, ops, sink, mut run, mut maps,
+    )
+    for x in move maps { let _ = try x.close() }
+    done?
+}
+
+priv fn merge_opened(
+    move table: col.Batch, probe: phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec, columns: [u64],
+    move types: Vec<col.DataType>, move starts: Vec<u64>, here: [col.Batch], move which: Vec<u64>, files: [SpillFile], env: Env,
+    ops: [Op], sink: Sink, mut run: Run, mut maps: Vec<std.ReadMap>,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let readers = open_files(files, mut maps)?
+    let contents: Vec<[u8]> = []
+    for i in 0..maps.len() { let c: [u8] = maps[i].view_of(); contents.push(c) }
+    let x = Late { columns, types, starts, here, files: which, readers, contents }
+    let right_keys: Vec<view phys.PhysExpr> = []
+    for i in 0..spec.right_keys.len() { let k: view phys.PhysExpr = spec.right_keys[i]; right_keys.push(k) }
+    let one = JoinSpec {
+        join_type: spec.join_type, right_keys, filter: spec.filter, projection: spec.projection, null_equals_null: spec.null_equals_null
+        null_aware: spec.null_aware, value_keys: spec.value_keys, left_types: spec.left_types.clone()
+        right_types: spec.right_types.clone(), late: .Some(x)
+    }
+    join_rows(move table, probe, left_keys, one, env, ops, sink, mut run)?
+}
