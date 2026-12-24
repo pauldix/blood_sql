@@ -30,6 +30,12 @@ Say so if you did not find the cause.
 - `for x in f(..)` over a temporary fails with `LenderKilled` when the loop body changes something else. Bind the
   result with a typed `let` first.
 - `for part in xs[..].split(",")` fails with `view_escapes`. Bind the slice first.
+- `if xs[1].value is .Str(s) { return f(s) }` can fail with `view_escapes`, also when `f` returns an owned value. Let a
+  helper return the text as an owned `str` first.
+- A list of views keeps its elements borrowed until its last use: `[x.name.clone() for x in views]` in the struct
+  literal that also takes a slice of `views` fails with `live_view`. Collect the owned values before the borrow.
+- An `if` as an index (`xs[if a { 1 } else { 0 }]`) has literals without a type. Bind it to a typed `let` first.
+- A `move` parameter does not take a field of a call's result (`f(make().expr)`). Write `f(make().expr.clone())`.
 - A layer with state needs a typed `let` and a plain call that is not generic, or `layer_step` is unsupported.
 - A closure cannot get a mutable slice of its caller's local (`cannot_mutate_immutable_borrow`). Let it return the value.
 
