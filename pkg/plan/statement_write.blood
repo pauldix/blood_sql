@@ -1,0 +1,262 @@
+/// Statements that change rows: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`.
+namespace plan
+
+fn dml(move r: expr.TableRef, move target: expr.TableSource, move op: expr.WriteOp, move input: expr.LogicalPlan) -> expr.LogicalPlan {
+    expr.LogicalPlan {
+        node: .Dml(expr.DmlStatement { table: move r, target: move target, op: move op }), inputs: [move input]
+        own_schema: count_schema()
+    }
+}
+
+/// Clauses that DataFusion parses and refuses.
+fn refuse_insert(i: sqlparse.Insert) fails { expr.SqlError } {
+    if i.table_function.is_some() { fail expr.SqlError.NotImplemented("INSERT INTO Table functions not supported") }
+    if i.or is .Some(or) && or != "REPLACE" { fail expr.SqlError.Plan("Inserts with $or clause is not supported") }
+    if i.partitioned.is_some() { fail expr.SqlError.Plan("Partitioned inserts not yet supported") }
+    if i.after_columns.len() > 0 { fail expr.SqlError.Plan("After-columns clause not supported") }
+    if i.on.is_some() { fail expr.SqlError.Plan("Insert-on clause not supported") }
+    if i.returning.is_some() { fail expr.SqlError.Plan("Insert-returning clause not supported") }
+    if i.ignore { fail expr.SqlError.Plan("Insert-ignore clause not supported") }
+    if i.source.is_none() { fail expr.SqlError.Plan("Inserts without a source not supported") }
+    if i.table_alias is .Some(a) { fail expr.SqlError.Plan("Inserts with a table alias not supported: ${a.name}") }
+    if i.priority.is_some() { fail expr.SqlError.Plan("Inserts with a `PRIORITY` clause not supported") }
+    if i.insert_alias.is_some() { fail expr.SqlError.Plan("Inserts with an alias not supported") }
+    if i.assignments.len() > 0 { fail expr.SqlError.Plan("Inserts with assignments not supported") }
+}
+
+fn Context.insert(mut cx: Context, env: Env, i: sqlparse.Insert) -> expr.LogicalPlan fails { expr.SqlError } {
+    refuse_insert(i)?
+    let .Some(query) = i.source else { fail expr.SqlError.Internal("INSERT without a source") }
+    let (r, target) = named(i.table, env)?
+    let table = expr.DFSchema.from_schema(target.schema, .None)
+    // Which value each column of the table gets: a position in the query's output, or nothing.
+    let from: Vec<Option<u64>> = []
+    let fields: Vec<col.Field> = []
+    if i.columns.is_empty() {
+        for k in 0..table.len() {
+            from.push(.Some(k))
+            fields.push(table.field(k).to_owned())
+        }
+    } else {
+        for _ in 0..table.len() { from.push(.None) }
+        for k in 0..i.columns.len() {
+            let n: view sqlparse.ObjectName = i.columns[k]
+            if n.parts.len() != 1 { fail expr.SqlError.NotImplemented("Multi-part column names in INSERT not supported: $n") }
+            let name = ident_text(n.parts[0], env.config)
+            let .Some(at) = table.index_of_name(.None, name) else { fail expr.field_not_found(.None, name, table) }
+            if from[at].is_some() { fail expr.SqlError.Schema(.DuplicateUnqualifiedField(name)) }
+            from[at] = .Some(k)
+            fields.push(table.field(at).to_owned())
+        }
+    }
+    if query.body is .Values(v) { cx.insert_params(v, fields)? }
+    cx.table_schema = .Some(expr.DFSchema.from_schema(col.Schema.new(fields.clone()), .None))
+    let source = cx.query(env, query)?
+    cx.table_schema = .None
+    if source.schema().len() != fields.len() { fail expr.SqlError.Plan("Column count doesn't match insert query!") }
+
+    let es: Vec<expr.Expr> = []
+    let none = expr.DFSchema.empty()
+    for k in 0..table.len() {
+        let f = table.field(k).to_owned()
+        let e: expr.Expr = if from[k] is .Some(at) {
+            expr.Expr.column(source.schema().column(at)).cast_to(f.data_type, source.schema(), env.reg)?
+        } else {
+            default_of(target, f.name).cast_to(f.data_type, none, env.reg)?
+        }
+        // Equal storage types need no cast, but the metadata that makes the column an extension type must stay.
+        if is_extension(f) && e.to_field(source.schema(), env.reg)?.metadata != f.metadata { e = cast_field(e, f.clone()) }
+        es.push(e.alias(f.name))
+    }
+    let input = source.project(es, env.reg)?
+    let replace = i.replace_into || i.or.is_some()
+    if i.overwrite && replace {
+        fail expr.SqlError.Plan("Conflicting insert operations: `overwrite` and `replace_into` cannot both be true")
+    }
+    dml(r, target, if i.overwrite { .InsertOverwrite } else if replace { .InsertReplace } else { .InsertAppend }, input)
+}
+
+/// Parameters in `VALUES` have the types of the columns that they go to.
+fn Context.insert_params(mut cx: Context, v: sqlparse.Values, fields: [col.Field]) fails { expr.SqlError } {
+    for i in 0..v.rows.len() {
+        for k in 0..v.rows[i].len() {
+            let .Value(x) = v.rows[i][k] else { continue }
+            let .Placeholder(p) = x.value else { continue }
+            let n = std.num.parse_u64(p[1..]) catch { _ => fail expr.SqlError.Plan("Can't parse placeholder: $p") }
+            if n == 0 { fail expr.SqlError.Plan("Invalid placeholder, zero is not a valid index: $p") }
+            if k >= fields.len() { fail expr.SqlError.Plan("Placeholder $$${k + 1} refers to a non existent column") }
+            while cx.params.len() < n { cx.params.push(.None) }
+            cx.params[n - 1] = .Some(fields[k].clone())
+        }
+    }
+}
+
+fn default_of(t: expr.TableSource, name: str) -> expr.Expr {
+    for d in t.defaults { if d.0 == name { return d.1.clone() } }
+    expr.Expr.literal(col.Scalar.null(.Null))
+}
+
+fn is_extension(f: col.Field) -> bool {
+    for m in f.metadata { if m.key == expr.EXTENSION_NAME { return true } }
+    false
+}
+
+fn Context.delete(mut cx: Context, env: Env, d: sqlparse.Delete) -> expr.LogicalPlan fails { expr.SqlError } {
+    if d.tables.len() > 0 { fail expr.SqlError.Plan("DELETE <TABLE> not supported") }
+    if d.using.is_some() { fail expr.SqlError.Plan("Using clause not supported") }
+    if d.returning.is_some() { fail expr.SqlError.Plan("Delete-returning clause not yet supported") }
+    if d.order_by.len() > 0 { fail expr.SqlError.Plan("Delete-order-by clause not yet supported") }
+    if d.limit.is_some() { fail expr.SqlError.Plan("Delete-limit clause is not supported") }
+    if d.from.len() != 1 { fail expr.SqlError.NotImplemented("DELETE FROM only supports single table, got ${d.from.len()}") }
+    if d.from[0].joins.len() > 0 { fail expr.SqlError.NotImplemented("DELETE FROM only supports single table, got: joins") }
+    let .Table(t) = d.from[0].relation else { fail expr.SqlError.NotImplemented("DELETE FROM only supports single table") }
+    if t.alias is .Some(a) && a.columns.len() > 0 {
+        fail expr.SqlError.NotImplemented("DELETE target alias column lists are not supported")
+    }
+    let (r, target) = named(t.name, env)?
+    let input = expr.scan_table(r, target.clone(), env.reg)?
+    if t.alias is .Some(a) { input = alias_plan(input, a, env)? }
+    if d.selection is .Some(w) { input = cx.row_filter(env, w, input)? }
+    dml(r, target, .Delete, input)
+}
+
+/// `WHERE` of `UPDATE` and `DELETE`.
+fn Context.row_filter(mut cx: Context, env: Env, w: sqlparse.Expr, move p: expr.LogicalPlan) -> expr.LogicalPlan fails { expr.SqlError } {
+    let e = cx.checked_expr(env, w, p.schema())?
+    expr.normalize_over(mut e, p.schema())?
+    expr.new_filter(e, p, env.reg)?
+}
+
+fn Context.update(mut cx: Context, env: Env, u: sqlparse.Update) -> expr.LogicalPlan fails { expr.SqlError } {
+    if u.from.len() > 1 { fail expr.SqlError.NotImplemented("Multiple tables in UPDATE SET FROM not yet supported") }
+    if u.from.len() > 0 { fail expr.SqlError.NotImplemented("UPDATE ... FROM is not supported") }
+    if u.returning.is_some() { fail expr.SqlError.Plan("Update-returning clause not yet supported") }
+    if u.or.is_some() { fail expr.SqlError.Plan("ON conflict not supported") }
+    if u.limit.is_some() { fail expr.SqlError.NotImplemented("Update-limit clause not supported") }
+    if u.order_by.len() > 0 { fail expr.SqlError.Plan("Update ORDER BY not supported") }
+    let .Table(t) = u.table.relation else { fail expr.SqlError.Plan("Cannot update non-table relation!") }
+    let (r, target) = named(t.name, env)?
+    let table = expr.DFSchema.from_schema(target.schema, .Some(r.clone()))
+    // The new value of each column, as a position in the list of assignments. The last one counts.
+    let new: Vec<Option<u64>> = []
+    for _ in 0..table.len() { new.push(.None) }
+    for i in 0..u.assignments.len() {
+        let .ColumnName(n) = u.assignments[i].target else { fail expr.SqlError.Plan("Tuples are not supported") }
+        new[table.resolve(.None, n.parts[n.parts.len() - 1].value)?] = .Some(i)
+    }
+    let input = cx.table_with_joins(env, u.table)?
+    if u.selection is .Some(w) { input = cx.row_filter(env, w, input)? }
+    let es: Vec<expr.Expr> = []
+    for k in 0..table.len() {
+        let f = table.field(k).to_owned()
+        let e: expr.Expr = if new[k] is .Some(i) {
+            let x = cx.checked_expr(env, u.assignments[i].value, input.schema())?
+            if x.kind is .Placeholder { id, field } && field.is_none() { x = placeholder_of(id, .Some(f.clone())) }
+            x.cast_to(f.data_type, input.schema(), env.reg)?
+        } else if t.alias is .Some(a) {
+            expr.Expr.column(expr.Column { relation: .Some(expr.TableRef.bare(ident_text(a.name, env.config))), name: f.name.clone() })
+        } else {
+            expr.Expr.column(table.column(k))
+        }
+        es.push(e.alias(f.name))
+    }
+    let changed = input.project(es, env.reg)?
+    dml(r, target, .Update, changed)
+}
+
+fn truncate(env: Env, t: sqlparse.Truncate) -> expr.LogicalPlan fails { expr.SqlError } {
+    if t.tables.len() != 1 { fail expr.SqlError.NotImplemented("TRUNCATE with multiple tables is not supported") }
+    if t.tables[0].only { fail expr.SqlError.NotImplemented("TRUNCATE with ONLY is not supported") }
+    if t.partitions.is_some() { fail expr.SqlError.NotImplemented("TRUNCATE with PARTITION is not supported") }
+    if t.restart_identity.is_some() { fail expr.SqlError.NotImplemented("TRUNCATE with RESTART/CONTINUE IDENTITY is not supported") }
+    if t.cascade.is_some() { fail expr.SqlError.NotImplemented("TRUNCATE with CASCADE/RESTRICT is not supported") }
+    if t.on_cluster.is_some() { fail expr.SqlError.NotImplemented("TRUNCATE with ON CLUSTER is not supported") }
+    if t.if_exists { fail expr.SqlError.NotImplemented("TRUNCATE .. with IF EXISTS is not supported") }
+    let (r, target) = named(t.tables[0].name, env)?
+    dml(r, target, .Truncate, expr.LogicalPlan.empty(false))
+}
+
+fn Context.merge(mut cx: Context, env: Env, m: sqlparse.Merge) -> expr.LogicalPlan fails { expr.SqlError } {
+    if m.output.is_some() { fail expr.SqlError.NotImplemented("MERGE OUTPUT clause is not supported") }
+    if m.clauses.is_empty() { fail expr.SqlError.Plan("MERGE INTO requires at least one WHEN clause") }
+    let .Table(t) = m.table else { fail expr.SqlError.Plan("Cannot MERGE INTO non-table relation!") }
+    if t.alias is .Some(a) && a.columns.len() > 0 {
+        fail expr.SqlError.NotImplemented("MERGE target alias column lists are not supported")
+    }
+    if t.args.is_some() || t.with_hints.len() > 0 || t.version.is_some() || t.with_ordinality || t.partitions.len() > 0 || t.sample.is_some() {
+        fail expr.SqlError.NotImplemented("MERGE target table modifiers are not supported")
+    }
+    let (r, target) = named(t.name, env)?
+    let name: expr.TableRef = if t.alias is .Some(a) { expr.TableRef.bare(ident_text(a.name, env.config)) } else { r.clone() }
+    let own = expr.DFSchema.from_schema(target.schema, .Some(name.clone()))
+    let source = cx.relation(env, m.source)?
+    let both = own.join(source.schema())?
+    let on = cx.checked_expr(env, m.on, both)?
+    let clauses: Vec<expr.MergeClause> = []
+    for i in 0..m.clauses.len() {
+        let c: view sqlparse.MergeClause = m.clauses[i]
+        let predicate = cx.optional_expr(env, c.predicate, both)?
+        let action = cx.merge_action(env, c.action, both, own, name)?
+        let kind: expr.MergeClauseKind = match c.kind {
+            .Matched => .Matched
+            .NotMatched => .NotMatched
+            .NotMatchedByTarget => .NotMatchedByTarget
+            .NotMatchedBySource => .NotMatchedBySource
+        }
+        clauses.push(expr.MergeClause { kind, predicate, action })
+    }
+    dml(r, target, .MergeInto(expr.MergeInto { on, clauses, target: name }), source)
+}
+
+fn Context.merge_action(
+    mut cx: Context, env: Env, a: sqlparse.MergeAction, both: expr.DFSchema, own: expr.DFSchema, target: expr.TableRef
+) -> expr.MergeAction fails { expr.SqlError } {
+    if a is .Delete { return .Delete }
+    if a is .DoNothing { fail expr.SqlError.NotImplemented("MERGE WHEN ... THEN DO NOTHING action is not supported") }
+    if a is .Update { kind, update_predicate, delete_predicate } {
+        if update_predicate.is_some() { fail expr.SqlError.NotImplemented("MERGE UPDATE WHERE predicates are not supported") }
+        if delete_predicate.is_some() { fail expr.SqlError.NotImplemented("MERGE UPDATE DELETE WHERE predicates are not supported") }
+        let .Set(list) = kind else { fail expr.SqlError.NotImplemented("MERGE UPDATE SET * is not supported") }
+        let out: Vec<(str, expr.Expr)> = []
+        for i in 0..list.len() {
+            let .ColumnName(n) = list[i].target else { fail expr.SqlError.Plan("Tuples are not supported") }
+            let column = merge_column(n, target, env)?
+            let _ = own.resolve(.None, column)?
+            out.push((column, cx.checked_expr(env, list[i].value, both)?))
+        }
+        for i in 0..out.len() {
+            for k in 0..i { if out[k].0 == out[i].0 { fail expr.SqlError.Plan("Duplicate column '${out[i].0}' in MERGE UPDATE") } }
+        }
+        return .Update(out)
+    }
+    let .Insert { columns, kind, predicate } = a else { fail expr.SqlError.Internal("an unknown MERGE action") }
+    if predicate.is_some() { fail expr.SqlError.NotImplemented("MERGE INSERT WHERE predicates are not supported") }
+    let names: Vec<str> = []
+    for i in 0..columns.len() {
+        let column = merge_column(columns[i], target, env)?
+        if names.contains(column) { fail expr.SqlError.Plan("Duplicate column '$column' in MERGE INSERT") }
+        let _ = own.resolve(.None, column)?
+        names.push(column)
+    }
+    if kind is .Row { fail expr.SqlError.NotImplemented("MERGE INSERT ROW is not supported") }
+    let .Values(v) = kind else { fail expr.SqlError.NotImplemented("MERGE INSERT * is not supported") }
+    if v.rows.len() != 1 { fail expr.SqlError.Plan("MERGE INSERT must have exactly one row of values") }
+    let expected = if names.is_empty() { own.len() } else { names.len() }
+    if v.rows[0].len() != expected {
+        fail expr.SqlError.Plan("MERGE INSERT has $expected column(s) but ${v.rows[0].len()} value(s)")
+    }
+    let values: Vec<expr.Expr> = []
+    for k in 0..v.rows[0].len() { values.push(cx.checked_expr(env, v.rows[0][k], both)?) }
+    .Insert { columns: names, values }
+}
+
+/// The column that a name in a `MERGE` action stands for. A qualifier has to be the target's.
+fn merge_column(n: sqlparse.ObjectName, target: expr.TableRef, env: Env) -> str fails { expr.SqlError } {
+    let last = n.parts.len() - 1
+    if last > 0 {
+        let parts: Vec<str> = [ident_text(n.parts[i], env.config) for i in 0..last]
+        let same: bool = if expr.TableRef.from_parts(parts) is .Some(q) { q.resolved_eq(target) } else { false }
+        if !same { fail expr.SqlError.Plan("MERGE assignment target '$n' must reference target table '$target'") }
+    }
+    ident_text(n.parts[last], env.config)
+}

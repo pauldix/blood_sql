@@ -1,0 +1,89 @@
+/// `CREATE FUNCTION` and `DROP FUNCTION`.
+namespace plan
+
+fn index_type(t: sqlparse.IndexType) -> str {
+    match t {
+        .BTree => "btree"
+        .Hash => "hash"
+        .GIN => "gin"
+        .GiST => "gist"
+        .SPGiST => "spgist"
+        .BRIN => "brin"
+        .Bloom => "bloom"
+        .Custom(i) => lower_ident(i)
+    }
+}
+
+/// The name of a function, which has no schema.
+fn function_name(n: sqlparse.ObjectName) -> str fails { expr.SqlError } {
+    if n.parts.len() > 1 { fail missing("Qualified functions are not supported") }
+    if n.parts.is_empty() { fail expr.SqlError.Execution("Function should have name") }
+    n.parts[0].value.clone()
+}
+
+fn Context.create_function(mut cx: Context, env: Env, c: sqlparse.CreateFunction) -> expr.LogicalPlan fails { expr.SqlError } {
+    let return_field: Option<col.Field> = .None
+    if c.return_type is .Some(.SetOf(_)) { fail missing("RETURNS SETOF in CREATE FUNCTION is not supported") }
+    if c.return_type is .Some(.DataType(t)) { return_field = .Some(type_field(t, env.config)?) }
+    let none = expr.DFSchema.empty()
+    let args: Option<Vec<expr.FunctionArgDef>> = .None
+    let params: Vec<Option<col.Field>> = []
+    if c.args is .Some(list) {
+        let out: Vec<expr.FunctionArgDef> = []
+        let unnamed: u64 = 0
+        let defaults: bool = false
+        for i in 0..list.len() {
+            let field = type_field(list[i].data_type, env.config)?
+            field.name = if list[i].name is .Some(n) { n.value.clone() } else { "" }
+            let default = cx.optional_expr(env, list[i].default_expr, none)?
+            if default is .Some(e) { check_parameters(e, list.len())? }
+            if default.is_some() { defaults = true }
+            else if defaults { fail expr.SqlError.Plan("Non-default arguments cannot follow default arguments.") }
+            if field.name.is_empty() { unnamed += 1 }
+            params.push(.Some(field.clone()))
+            let name: Option<str> = if list[i].name is .Some(n) { .Some(n.value.clone()) } else { .None }
+            out.push(expr.FunctionArgDef { name, field, default })
+        }
+        if unnamed != 0 && unnamed != out.len() {
+            fail expr.SqlError.Plan("All function arguments must use either named or positional style.")
+        }
+        args = .Some(out)
+    }
+    let name = function_name(c.name)?
+    // In the body the arguments are `$1` or `$name`.
+    cx.params = params
+    let body: Option<expr.Expr> = .None
+    if c.body is .Some(b) {
+        if b is .AsBeginEnd(_) { fail missing("BEGIN/END enclosed function body syntax is not supported") }
+        if b is .AsReturnExpr(_) | .AsReturnSelect(_) { fail missing("AS RETURN function syntax is not supported") }
+        if b is .AsBeforeOptions { body: e, .. } { body = .Some(cx.checked_expr(env, e, none)?) }
+        if b is .AsAfterOptions(e) { body = .Some(cx.checked_expr(env, e, none)?) }
+        if b is .Return(e) { body = .Some(cx.checked_expr(env, e, none)?) }
+    }
+    if body is .Some(e) { check_parameters(e, cx.params.len())? }
+    let volatility: Option<expr.Volatility> = .None
+    if c.behavior is .Some(x) { volatility = .Some(match x { .Immutable => .Immutable, .Stable => .Stable, .Volatile => .Volatile }) }
+    let language: Option<str> = if c.language is .Some(l) { .Some("$l") } else { .None }
+    no_input(.CreateFunction(expr.CreateFunction {
+        or_replace: c.or_replace, temporary: c.temporary, name, args, return_field, language, volatility, body
+    }))
+}
+
+/// Every parameter of the expression must be one of the function's `n` arguments.
+fn check_parameters(e: expr.Expr, n: u64) fails { expr.SqlError } {
+    let found: Vec<(str, Option<col.Field>)> = []
+    let holder = expr.LogicalPlan {
+        node: .Projection { exprs: [e.clone()] }, inputs: [expr.LogicalPlan.empty(true)], own_schema: expr.DFSchema.empty()
+    }
+    parameters_of(holder, mut found)?
+    for p in found {
+        let position: Option<u64> = try std.num.parse_u64(p.0[1..])
+        if position is .Some(i) { if i > n { fail expr.SqlError.Plan("Invalid placeholder, out of range: ${p.0}") } }
+        else { fail expr.SqlError.Plan("Unknown placeholder: ${p.0}") }
+    }
+}
+
+fn drop_function(d: sqlparse.DropFunction) -> expr.LogicalPlan fails { expr.SqlError } {
+    if d.functions.is_empty() { fail expr.SqlError.Execution("Function name not provided") }
+    no_input(.DropFunction { name: function_name(d.functions[0].name)?, if_exists: d.if_exists })
+}

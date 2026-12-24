@@ -25,11 +25,56 @@ pub fn statement_tables(st: sqlparse.Statement, config: expr.PlanConfig) -> Vec<
 fn in_statement(st: sqlparse.Statement, mut out: Vec<sqlparse.ObjectName>) {
     match st {
         .Query(q) => in_query(q, mut out)
+        .Insert(i) => in_insert(i, mut out)
+        .CreateTable(c) => in_create_table(c, mut out)
+        .CreateView(v) => in_query(v.query, mut out)
         .Explain { statement, .. } => in_statement(statement, mut out)
         .ExplainStatement(e) => in_statement(e.statement, mut out)
         .Prepare { statement, .. } => in_statement(statement, mut out)
+        .CopyTo(c) => in_copy_to(c, mut out)
+        .Update(u) => in_update(u, mut out)
+        .Delete(d) => in_delete(d, mut out)
+        .Merge(m) => in_merge(m, mut out)
+        .Truncate(t) => in_truncate(t, mut out)
+        .CreateIndex(c) => out.push(c.table_name.clone())
         _ => {}
     }
+}
+
+fn in_insert(i: sqlparse.Insert, mut out: Vec<sqlparse.ObjectName>) {
+    out.push(i.table.clone())
+    if i.source is .Some(q) { in_query(q, mut out) }
+}
+
+fn in_create_table(c: sqlparse.CreateTable, mut out: Vec<sqlparse.ObjectName>) {
+    if c.query is .Some(q) { in_query(q, mut out) }
+}
+
+fn in_copy_to(c: sqlparse.CopyTo, mut out: Vec<sqlparse.ObjectName>) {
+    if c.source is .Table { name, .. } { out.push(name.clone()) }
+    if c.source is .Query(q) { in_query(q, mut out) }
+}
+
+fn in_update(u: sqlparse.Update, mut out: Vec<sqlparse.ObjectName>) {
+    in_joins(u.table, mut out)
+    for i in 0..u.assignments.len() { in_expr(u.assignments[i].value, mut out) }
+    in_option(u.selection, mut out)
+}
+
+fn in_delete(d: sqlparse.Delete, mut out: Vec<sqlparse.ObjectName>) {
+    for i in 0..d.from.len() { in_joins(d.from[i], mut out) }
+    in_option(d.selection, mut out)
+}
+
+fn in_merge(m: sqlparse.Merge, mut out: Vec<sqlparse.ObjectName>) {
+    in_factor(m.table, mut out)
+    in_factor(m.source, mut out)
+    in_expr(m.on, mut out)
+    for i in 0..m.clauses.len() { in_option(m.clauses[i].predicate, mut out) }
+}
+
+fn in_truncate(t: sqlparse.Truncate, mut out: Vec<sqlparse.ObjectName>) {
+    for i in 0..t.tables.len() { out.push(t.tables[i].name.clone()) }
 }
 
 /// The logical plan of a query or of a statement that contains one: neither coerced nor optimized.
@@ -44,12 +89,24 @@ fn Context.statement(mut cx: Context, env: Env, st: sqlparse.Statement, info: St
     fails { expr.SqlError } {
     match st {
         .Query(q) => cx.query(env, q)?
+        .Insert(i) => cx.insert(env, i)?
+        .CreateTable(c) => cx.create_table(env, c)?
+        .CreateView(v) => cx.create_view(env, v, info)?
+        .CreateExternalTable(c) => cx.create_external_table(env, c, info)?
+        .CreateExternalCatalog(c) => create_external_catalog(c)?
+        .CopyTo(c) => cx.copy_to(env, c)?
+        .Update(u) => cx.update(env, u)?
+        .Delete(d) => cx.delete(env, d)?
+        .Merge(m) => cx.merge(env, m)?
+        .Truncate(t) => truncate(env, t)?
+        .CreateIndex(c) => cx.create_index(env, c)?
         .Explain { options, statement } => cx.explain(env, options, statement, info)?
         .ExplainStatement(e) => cx.explain_statement(env, e, info)?
         .Prepare { name, data_types, statement } => cx.prepare(env, name, data_types, statement, info)?
         .Execute(e) => cx.execute(env, e)?
-        // The others follow.
-        _ => { fail expr.SqlError.NotImplemented("SQL planning") }
+        .CreateFunction(c) => cx.create_function(env, c)?
+        .DropFunction(d) => drop_function(d)?
+        _ => { fail expr.SqlError.NotImplemented("Unsupported SQL statement: ${info.text}") }
     }
 }
 
@@ -57,6 +114,93 @@ fn Context.statement(mut cx: Context, env: Env, st: sqlparse.Statement, info: St
 fn lower_name(n: sqlparse.ObjectName) -> str { std.text.join([lower_ident(n.parts[i]) for i in 0..n.parts.len()], ".") }
 
 fn lower_ident(i: sqlparse.Ident) -> str { if i.is_quoted() { i.value.clone() } else { std.text.lower(i.value) } }
+
+fn named(n: sqlparse.ObjectName, env: Env) -> (expr.TableRef, expr.TableSource) fails { expr.SqlError } {
+    let r = table_ref(n, env)?
+    let full = r.resolve(env.config.default_catalog, env.config.default_schema)
+    let .Some(s) = env.tables.find(full) else { fail expr.SqlError.Plan("table '$full' not found") }
+    (r, s.to_owned())
+}
+
+/// A constant as the text of an option, `.None` for constants that options cannot have.
+fn option_text(v: sqlparse.Value) -> Option<str> {
+    if v is .SingleQuotedString(s) { return .Some(s.clone()) }
+    if v is .EscapedStringLiteral(s) { return .Some(s.clone()) }
+    if v is .UnicodeStringLiteral(s) { return .Some(s.clone()) }
+    if v is .DollarQuotedString { value, .. } { return .Some(value.clone()) }
+    if v is .QuoteDelimitedStringLiteral { value, .. } { return .Some(value.clone()) }
+    if v is .Number { .. } | .Boolean(_) { return .Some("$v") }
+    .None
+}
+
+/// The options of `COPY` and `CREATE EXTERNAL TABLE`. Names without a namespace are options of the format.
+fn file_options(options: [sqlparse.OptionPair], repeat: bool) -> Vec<(str, str)> fails { expr.SqlError } {
+    let seen: Vec<str> = []
+    let out: Vec<(str, str)> = []
+    for i in 0..options.len() {
+        let o: view sqlparse.OptionPair = options[i]
+        if !repeat && seen.contains(o.key) { fail expr.SqlError.Plan("Option ${o.key} is specified multiple times") }
+        seen.push(o.key.clone())
+        let .Some(text) = option_text(o.value) else { fail expr.SqlError.Plan("Unsupported Value ${o.value}") }
+        let key = std.text.lower(if o.key.contains(".") { o.key.clone() } else { "format.${o.key}" })
+        // The last of several values counts.
+        out.retain { kv => kv.0 != key }
+        out.push((key, text))
+    }
+    out
+}
+
+const NO_FORMAT: str = "Format not explicitly set and unable to get file extension! Use STORED AS to define file format."
+
+fn Context.copy_to(mut cx: Context, env: Env, c: sqlparse.CopyTo) -> expr.LogicalPlan fails { expr.SqlError } {
+    let relation: Option<expr.TableRef> = .None
+    let input: expr.LogicalPlan = expr.LogicalPlan.empty(false)
+    if c.source is .Table { name, .. } {
+        let (r, source) = named(name, env)?
+        input = expr.scan_table(r, source, env.reg)?
+        relation = .Some(r)
+    }
+    if c.source is .Query(q) { input = cx.query(env, q)? }
+    let options = file_options(c.options, true)?
+    let format: str = ""
+    if c.stored_as is .Some(name) { if is_file_format(std.text.lower(name)) { format = std.text.lower(name) } }
+    if format.is_empty() {
+        let .Some(e) = path_extension(c.target) else { fail expr.SqlError.Configuration(NO_FORMAT) }
+        if !is_file_format(e) { fail expr.SqlError.Plan("There is no registered file format with ext $e") }
+        format = e
+    }
+    let partition_by: Vec<str> = []
+    for i in 0..c.partitioned_by.len() {
+        let name = ident_text(c.partitioned_by[i], env.config)
+        let at = input.schema().resolve(relation, name)?
+        partition_by.push(input.schema().field(at).name.clone())
+    }
+    let node = expr.PlanNode.Copy(expr.CopyTo { output_url: c.target.clone(), partition_by, format, options })
+    expr.LogicalPlan { node, inputs: [input], own_schema: count_schema() }
+}
+
+fn is_file_format(name: str) -> bool { name == "parquet" || name == "csv" || name == "json" || name == "arrow" || name == "avro" }
+
+/// `csv` for `a/b.csv`, in lower case.
+fn path_extension(path: str) -> Option<str> {
+    let start: u64 = 0
+    let dot: Option<u64> = .None
+    let end = path.len()
+    if path.ends_with("/") { end -= 1 }
+    for i in 0..end {
+        if path.byte(i) == '/' {
+            start = i + 1
+            dot = .None
+        }
+        // A dot at the start of the name makes a hidden file, not an extension.
+        if path.byte(i) == '.' && i > start { dot = .Some(i) }
+    }
+    let .Some(i) = dot else { return .None }
+    .Some(std.text.lower(path[i + 1..end]))
+}
+
+/// What statements that write rows return.
+fn count_schema() -> expr.DFSchema { expr.DFSchema.from_schema(col.Schema.new([col.Field.new("count", .UInt64, false)]), .None) }
 
 fn explain_schema() -> expr.DFSchema {
     expr.DFSchema.from_schema(col.Schema.new([col.Field.new("plan_type", .Utf8, false), col.Field.new("plan", .Utf8, false)]), .None)
@@ -106,7 +250,7 @@ fn Context.explain_statement(mut cx: Context, env: Env, e: sqlparse.ExplainState
     -> expr.LogicalPlan fails { expr.SqlError } {
     if !(e.alias is .Explain) {
         let p = cx.statement(env, e.statement, info)?
-        if p.node is .Statement(_) | .Explain { .. } | .Analyze { .. } {
+        if p.node is .Ddl(_) | .Dml(_) | .Copy(_) | .Statement(_) | .Explain { .. } | .Analyze { .. } {
             fail expr.SqlError.NotImplemented("Describing statements other than SELECT not supported")
         }
         return expr.LogicalPlan { node: .Show(.Describe(p.schema().schema.clone())), inputs: [], own_schema: expr.DFSchema.empty() }
