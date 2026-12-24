@@ -1,0 +1,150 @@
+/// Joins of the first physical plan.
+namespace phys
+
+fn Lowering.join(mut l: Lowering, p: expr.LogicalPlan, j: expr.Join, move inputs: Vec<PhysicalPlan>) -> PhysicalPlan fails { expr.SqlError } {
+    let ls: view expr.DFSchema = p.inputs[0].schema()
+    let rs: view expr.DFSchema = p.inputs[1].schema()
+    let n_left = ls.len()
+    let n_right = rs.len()
+    let on: Vec<(PhysExpr, PhysExpr)> = []
+    for i in 0..j.on.len() { on.push((l.expr(j.on[i].0, ls)?, l.expr(j.on[i].1, rs)?)) }
+    let filter: Option<JoinFilter> = .None
+    if j.filter is .Some(f) {
+        let fields = ls.qfields()
+        for q in move rs.qfields() { fields.push(q) }
+        let both = expr.DFSchema.new_unchecked(fields, [])
+        filter = .Some(join_filter(l.expr(f, both)?, n_left, both.schema))
+    }
+    // Keys that are not columns are computed below the join and dropped above it.
+    let computed = on.any({ o => o.0.as_column().is_none() || o.1.as_column().is_none() })
+    if computed {
+        let left: Vec<PhysExpr> = [o.0.clone() for o in on]
+        let right: Vec<PhysExpr> = [o.1.clone() for o in on]
+        let left_names: Vec<str> = [key_name(o.0) for o in j.on]
+        let right_names: Vec<str> = [key_name(o.1) for o in j.on]
+        let a = add_keys(mut inputs[0], left, left_names)
+        let b = add_keys(mut inputs[1], right, right_names)
+        on = [(a[i].clone(), b[i].clone()) for i in 0..on.len()]
+    }
+    let wide = inputs[0].schema.fields.len()
+    let joined = join_node_of(j, on, filter, inputs, l.cx)?
+    if !computed { return joined }
+    let kept: Vec<u64> = []
+    let has_left = !(j.join_type is .RightSemi | .RightAnti | .RightMark)
+    let has_right = !(j.join_type is .LeftSemi | .LeftAnti | .LeftMark)
+    if has_left { for i in 0..n_left { kept.push(i) } }
+    if has_right { for i in 0..n_right { kept.push((if has_left { wide } else { 0 }) + i) } }
+    if j.join_type is .LeftMark | .RightMark { kept.push(joined.schema.fields.len() - 1) }
+    PhysicalPlan.over(.Projection { exprs: named_columns(joined.schema, kept) }, joined)
+}
+
+/// The name of a computed key. A cast has the name of what it casts, so its text is used instead.
+priv fn key_name(e: expr.Expr) -> str { if e.kind is .Cast(_) | .TryCast(_) { "$e" } else { e.physical_name() } }
+
+/// Append the keys that are not columns to the plan's output, each once. Gives all keys as columns.
+priv fn add_keys(mut p: PhysicalPlan, keys: [PhysExpr], names: [str]) -> Vec<PhysExpr> {
+    if !keys.any({ k => k.as_column().is_none() }) { return [k.clone() for k in keys] }
+    let n = p.schema.fields.len()
+    let exprs = named_columns(p.schema, all_columns(n))
+    let at: Vec<u64> = []
+    for i in 0..keys.len() {
+        if keys[i].as_column() is .Some(c) {
+            at.push(c)
+            continue
+        }
+        let found: Option<u64> = .None
+        for k in n..exprs.len() { if exprs[k].expr == keys[i] { found = .Some(k) } }
+        match found {
+            .Some(k) => at.push(k)
+            .None => {
+                at.push(exprs.len())
+                exprs.push(NamedExpr { expr: keys[i].clone(), name: names[i].clone() })
+            }
+        }
+    }
+    p.put_above(.Projection { exprs })
+    [PhysExpr.col(p.schema, i) for i in at]
+}
+
+priv fn join_node_of(j: expr.Join, move on: Vec<(PhysExpr, PhysExpr)>, move filter: Option<JoinFilter>, move inputs: Vec<PhysicalPlan>, cx: PlanContext)
+    -> PhysicalPlan fails { expr.SqlError } {
+    let t = j.join_type
+    let schema = join_schema(inputs[0].schema, inputs[1].schema, t)
+    let many = cx.config.target_partitions > 1 && cx.options.repartition_joins
+    if on.len() == 0 {
+        if j.null_aware { fail expr.SqlError.Plan("null_aware $t join requires equi-join keys, but the join has none") }
+        if filter.is_none() && t is .Inner { return PhysicalPlan.new(.CrossJoin, inputs, schema) }
+        if cx.options.enable_piecewise_merge_join { if one_inequality(filter, t) is .Some(node) { return PhysicalPlan.new(node, inputs, schema) } }
+        return PhysicalPlan.new(.NestedLoopJoin { join_type: t, filter, projection: .None }, inputs, schema)
+    }
+    let anti = j.null_aware && t is .LeftAnti && on.len() == 1 && filter.is_none() && !j.null_equals_null
+    if !cx.options.prefer_hash_join && (anti || (many && !j.null_aware)) {
+        // Nulls of a `NOT IN` have to come first.
+        let options: Vec<SortOptions> = [SortOptions { descending: false, nulls_first: true } for _ in on]
+        return PhysicalPlan.new(.SortMergeJoin(SortMergeJoin {
+            on, filter, join_type: t, options, null_equals_null: j.null_equals_null, null_aware: j.null_aware
+        }), inputs, schema)
+    }
+    PhysicalPlan.new(.HashJoin(HashJoin {
+        on, filter, join_type: t, mode: if many && !j.null_aware { .Auto } else { .CollectLeft }, null_equals_null: j.null_equals_null
+        null_aware: j.null_aware, null_aware_value_keys: j.null_aware_value_keys
+    }), inputs, schema)
+}
+
+/// A merge join for a condition that is one inequality between the sides.
+priv fn one_inequality(filter: Option<JoinFilter>, t: expr.JoinType) -> Option<PhysNode> {
+    let f: view JoinFilter = filter?
+    let .Binary { op, .. } = f.expr.kind else { return .None }
+    if !(op is .Lt | .LtEq | .Gt | .GtEq) { return .None }
+    let a = f.side_of(f.expr.args[0])?
+    let b = f.side_of(f.expr.args[1])?
+    if a == b { return .None }
+    let (left, right) = if a is .Left { (f.expr.args[0].clone(), f.expr.args[1].clone()) } else { (f.expr.args[1].clone(), f.expr.args[0].clone()) }
+    f.to_inputs(mut left)
+    f.to_inputs(mut right)
+    let turned = if a is .Left { op } else { mirrored(op) }
+    .Some(.PiecewiseMergeJoin { left, op: turned, right, join_type: t, descending: turned is .Lt | .LtEq })
+}
+
+/// `a op b` as `b op a`.
+pub fn mirrored(op: expr.Operator) -> expr.Operator {
+    match op {
+        .Lt => .Gt
+        .LtEq => .GtEq
+        .Gt => .Lt
+        .GtEq => .LtEq
+        _ => op
+    }
+}
+
+/// The side whose columns an expression of the condition reads, if it is only one.
+pub fn JoinFilter.side_of(f: JoinFilter, e: PhysExpr) -> Option<JoinSide> {
+    let out: Option<JoinSide> = .None
+    for i in e.columns() {
+        let s: JoinSide = f.columns[i].0
+        if out is .Some(o) && o != s { return .None }
+        out = .Some(s)
+    }
+    out
+}
+
+/// Turn an expression of the condition that reads one side into one over that input.
+pub fn JoinFilter.to_inputs(f: JoinFilter, mut e: PhysExpr) {
+    e.rewrite_up { mut x => if x.kind is .Column { index, name } { x.kind = .Column { index: f.columns[index].1, name: name.clone() } } }
+}
+
+/// A join condition over the columns that it reads: the left ones first.
+pub fn join_filter(move e: PhysExpr, n_left: u64, both: col.Schema) -> JoinFilter {
+    let used = e.columns()
+    e.rewrite_up { mut x =>
+        if x.kind is .Column { index, name } {
+            let at: u64 = used.index_of(index) ?? 0
+            x.kind = .Column { index: at, name: name.clone() }
+        }
+    }
+    JoinFilter {
+        expr: e
+        columns: [if i < n_left { (.Left, i) } else { (.Right, i - n_left) } for i in used]
+        schema: col.Schema { fields: [both.fields[i].clone() for i in used] }
+    }
+}

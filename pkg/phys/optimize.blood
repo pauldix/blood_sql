@@ -1,0 +1,122 @@
+/// The optimizer rules, in DataFusion's order, and the check at the end.
+namespace phys
+
+/// Which way a rule that runs more than once does it.
+@derive(Copy, Eq)
+pub enum PhysRule {
+    AddRequirements, AggregateStatistics, EliminateConstantJoin, JoinSelection, LimitedDistinct, FilterPushdown, WindowTopN
+    EnsureRequirements, CombinePartialFinal, AggregateOrder, ProjectionPushdown, RemoveRequirements, LimitAggregation
+    LimitPastWindows, HashJoinBuffering, LimitPushdown, TopKRepartition, SecondProjectionPushdown, PushdownSort, EnsureCooperative
+    DynamicFilters
+}
+
+const ALL_RULES: [PhysRule; 21] = [
+    .AddRequirements, .AggregateStatistics, .EliminateConstantJoin, .JoinSelection, .LimitedDistinct, .FilterPushdown, .WindowTopN
+    .EnsureRequirements, .CombinePartialFinal, .AggregateOrder, .ProjectionPushdown, .RemoveRequirements, .LimitAggregation
+    .LimitPastWindows, .HashJoinBuffering, .LimitPushdown, .TopKRepartition, .SecondProjectionPushdown, .PushdownSort, .EnsureCooperative
+    .DynamicFilters
+]
+
+/// The name that `EXPLAIN VERBOSE` shows.
+pub fn PhysRule.name(r: PhysRule) -> str {
+    match r {
+        .AddRequirements | .RemoveRequirements => "OutputRequirements"
+        .AggregateStatistics => "aggregate_statistics"
+        .EliminateConstantJoin => "EliminateConstantJoin"
+        .JoinSelection => "join_selection"
+        .LimitedDistinct => "LimitedDistinctAggregation"
+        .FilterPushdown => "FilterPushdown"
+        .WindowTopN => "WindowTopN"
+        .EnsureRequirements => "EnsureRequirements"
+        .CombinePartialFinal => "CombinePartialFinalAggregate"
+        .AggregateOrder => "OptimizeAggregateOrder"
+        .ProjectionPushdown | .SecondProjectionPushdown => "ProjectionPushdown"
+        .LimitAggregation => "LimitAggregation"
+        .LimitPastWindows => "LimitPushPastWindows"
+        .HashJoinBuffering => "HashJoinBuffering"
+        .LimitPushdown => "LimitPushdown"
+        .TopKRepartition => "TopKRepartition"
+        .PushdownSort => "PushdownSort"
+        .EnsureCooperative => "EnsureCooperative"
+        .DynamicFilters => "FilterPushdown(Post)"
+    }
+}
+
+priv fn PhysRule.apply(r: PhysRule, mut p: PhysicalPlan, cx: PlanContext) fails { expr.SqlError } {
+    match r {
+        .AddRequirements => add_requirements(mut p)
+        .RemoveRequirements => remove_requirements(mut p)
+        .AggregateStatistics => use_statistics(mut p)
+        .EliminateConstantJoin => eliminate_constant_joins(mut p, cx)
+        .JoinSelection => select_joins(mut p, cx)?
+        .EnsureRequirements => {
+            ensure_distribution(mut p, cx)?
+            ensure_order(mut p, cx)
+        }
+        .LimitPastWindows => if cx.options.enable_window_limits { limit_past_windows(mut p) }
+        .LimitPushdown => push_limits(mut p)
+        .LimitedDistinct => if cx.options.enable_distinct_aggregation_soft_limit { limit_distinct(mut p) }
+        .CombinePartialFinal => combine_aggregates(mut p)
+        .AggregateOrder => turn_aggregates(mut p)
+        .LimitAggregation => if cx.options.enable_topk_aggregation { limit_sorted_groups(mut p) }
+        .HashJoinBuffering => if cx.options.hash_join_buffering_capacity > 0 { buffer_joins(mut p, cx.options.hash_join_buffering_capacity) }
+        .TopKRepartition => if cx.options.enable_topk_repartition { limit_below_repartition(mut p) }
+        .EnsureCooperative => add_cooperative(mut p, false)
+        _ => {}
+    }
+}
+
+/// Optimize a plan. `after` gets each rule and the plan it left.
+pub fn optimize_with(move plan: PhysicalPlan, cx: PlanContext, after: (PhysRule, PhysicalPlan) -> ()) -> PhysicalPlan fails { expr.SqlError } {
+    bind_cte_statistics(mut plan)
+    for r in ALL_RULES {
+        r.apply(mut plan, cx) catch { e => fail e.context(r.name()) }
+        after(r, plan)
+    }
+    check_plan(plan, cx)?
+    plan
+}
+
+/// `optimize_with` without an observer.
+pub fn optimize(move plan: PhysicalPlan, cx: PlanContext) -> PhysicalPlan fails { expr.SqlError } { optimize_with(plan, cx, { _, _ => })? }
+
+// ---- materialized CTEs
+
+/// Give scans of materialized CTEs the statistics of the plan that makes the rows.
+priv fn bind_cte_statistics(mut p: PhysicalPlan) {
+    let known: Vec<(u64, Statistics)> = []
+    let ids: Vec<u64> = []
+    collect_ctes(p, mut ids)
+    if ids.len() == 0 { return }
+    // A CTE may read those before it.
+    for _ in ids {
+        let missing = known.len()
+        find_cte_statistics(p, mut known)
+        if known.len() == missing { break }
+        let _ = p.rewrite_up { mut n =>
+            if n.node is .MaterializedCteScan { id, name, projection, .. } {
+                for k in known {
+                    if k.0 != id { continue }
+                    let (i, s, ix) = (id, name.clone(), projection.clone())
+                    let statistics = k.1.project(ix)
+                    n.node = .MaterializedCteScan { id: i, name: s, projection: ix, statistics: .Some(statistics) }
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn collect_ctes(p: PhysicalPlan, mut out: Vec<u64>) {
+    if p.node is .MaterializedCte { id, .. } { out.push(id) }
+    for i in p.inputs { collect_ctes(i, mut out) }
+}
+
+/// The statistics of the CTEs all of whose own CTE scans are bound.
+priv fn find_cte_statistics(p: PhysicalPlan, mut known: Vec<(u64, Statistics)>) {
+    for i in p.inputs { find_cte_statistics(i, mut known) }
+    let .MaterializedCte { id, .. } = p.node else { return }
+    for k in known { if k.0 == id { return } }
+    if !p.inputs[0].any({ n => n.node is .MaterializedCteScan { statistics: .None, .. } }) { known.push((id, p.inputs[0].statistics())) }
+}

@@ -1,0 +1,347 @@
+/// First half of `EnsureRequirements`: every node gets its input divided as it needs.
+namespace phys
+
+/// Marks on a plan, one per node: whether something below that an optimizer rule may take out again, such as
+/// an exchange, reaches up to this node. It has the shape of the plan.
+struct Marks { on: bool = false, inputs: Vec<Marks> = [] }
+
+/// Marks of a new node above.
+fn Marks.under(move m: Marks, on: bool) -> Marks {
+    let inputs: Vec<Marks> = []
+    inputs.push(m)
+    Marks { on, inputs }
+}
+
+/// The marks of the only input.
+fn Marks.below(mut m: Marks) -> Marks { std.mem.replace(mut m.inputs[0], Marks {}) }
+
+fn PhysicalPlan.is_repartition(p: PhysicalPlan) -> bool { p.node is .Repartition { .. } }
+fn PhysicalPlan.is_coalesce(p: PhysicalPlan) -> bool { p.node is .CoalescePartitions { .. } }
+fn PhysicalPlan.is_merge(p: PhysicalPlan) -> bool { p.node is .SortPreservingMerge { .. } }
+fn PhysicalPlan.is_window(p: PhysicalPlan) -> bool { p.node is .WindowAgg { .. } | .BoundedWindowAgg { .. } }
+
+/// Unions first (interleaving is chosen again), join modes that are still open, then keys, then exchanges.
+fn ensure_distribution(mut p: PhysicalPlan, cx: PlanContext) fails { expr.SqlError } {
+    let _ = p.rewrite_down { mut n =>
+        if n.node is .Interleave {
+            n.set_node(.Union)
+            return true
+        }
+        let .HashJoin(j) = n.node else { return false }
+        if !(j.mode is .Auto) { return false }
+        let split = cx.config.target_partitions > 1 && cx.options.repartition_joins && !j.null_aware
+        n.set_join_mode(if split { .Partitioned } else { .CollectLeft })
+        true
+    }
+    if cx.options.top_down_join_key_reordering { adjust_keys(mut p, []) } else { reorder_keys_to_inputs(mut p) }
+    let _ = distribute(mut p, cx)?
+}
+
+fn PhysicalPlan.set_join_mode(mut p: PhysicalPlan, mode: PartitionMode) {
+    let made: PhysNode = match move p.take_node() {
+        .HashJoin(j) => {
+            j.mode = mode
+            .HashJoin(j)
+        }
+        n => n
+    }
+    p.set_node(made)
+}
+
+/// Bottom up. The marks say where exchanges and merges are.
+priv fn distribute(mut p: PhysicalPlan, cx: PlanContext) -> Marks fails { expr.SqlError } {
+    let marks = Marks {}
+    for i in 0..p.inputs.len() { marks.inputs.push(distribute(mut p.inputs[i], cx)?) }
+    if p.inputs.len() == 0 { return marks }
+    p.refresh()
+    for i in 0..p.inputs.len() { marks.inputs[i].on = has_exchange(p.inputs[i], marks.inputs[i]) }
+    let endless = p.props.boundedness is .Unbounded { .. } && p.props.emission is .Incremental | .Both
+    let keep_order = endless || cx.options.prefer_existing_sort
+    // What an earlier rule put in is decided again.
+    while p.fetch().is_none() && (p.is_repartition() || p.is_coalesce() || p.is_merge()) {
+        p.become_input(0)
+        marks = marks.below()
+    }
+    if p.inputs.len() == 0 { return marks }
+    p.refit_window()
+    reorder_keys_to_ranges(mut p)
+    let needs: Vec<InputNeed> = input_needs(p, cx)
+    for i in 0..p.inputs.len() { divide_input(mut p, i, mut marks, needs[i], cx) }
+    pair_inputs(mut p, mut marks, needs, cx)?
+    for i in 0..p.inputs.len() { settle_input_order(mut p, i, mut marks, needs[i], keep_order) }
+    if p.node is .Union && !cx.config.prefer_existing_union && can_interleave(p.inputs) { p.set_node(.Interleave) } else { p.refresh() }
+    marks
+}
+
+/// Whether an exchange or merge below could be changed for the sake of the node above `p`.
+priv fn has_exchange(p: PhysicalPlan, m: Marks) -> bool {
+    if p.node is .Repartition { partitioning, .. } { return !(partitioning is .Unknown(_)) }
+    if p.is_merge() || p.is_coalesce() || p.inputs.len() == 0 || m.inputs[0].on { return true }
+    for i in 0..p.inputs.len() { if m.inputs[i].on && p.distribution_need(i) is .Unspecified { return true } }
+    false
+}
+
+/// Choose the kind of window node again for the input as it is now.
+fn PhysicalPlan.refit_window(mut p: PhysicalPlan) -> bool {
+    let found: Option<PhysNode> = match p.node {
+        .WindowAgg { exprs, partition_keys } => best_window(exprs, p.inputs[0], partition_keys)
+        .BoundedWindowAgg { exprs, partition_keys, .. } => best_window(exprs, p.inputs[0], partition_keys)
+        _ => .None
+    }
+    let .Some(node) = found else { return false }
+    p.set_node(node)
+    true
+}
+
+priv struct InputNeed {
+    want: Distribution
+    /// Whether the node gains from more partitions, and whether the input has enough rows for that.
+    gains: bool
+    enough_rows: bool
+    /// An exchange by hash is needed if the input is not divided well already.
+    hash: bool
+    order: Option<OrderNeed>
+    keeps_order: bool
+}
+
+priv fn input_needs(p: PhysicalPlan, cx: PlanContext) -> Vec<InputNeed> {
+    let out: Vec<InputNeed> = []
+    let align = false
+    for i in 0..p.inputs.len() {
+        let want = p.distribution_need(i)
+        let gains = p.benefits_from_partitions(i)
+        let enough_rows = match p.inputs[i].statistics().num_rows {
+            .Exact(n) => n > cx.config.batch_size
+            .Inexact(n) => !cx.options.use_row_number_estimates_to_optimize_partitioning || n > cx.config.batch_size
+            .Absent => true
+        }
+        let keyed = want is .KeyPartitioned(_)
+        let many = p.inputs[i].partitions() > 1
+        if keyed && (many || (gains && enough_rows)) { align = true }
+        out.push(InputNeed { want, gains, enough_rows, hash: keyed && many, order: p.order_need(i), keeps_order: p.keeps_order(i) })
+    }
+    // If one side of a join is divided, so must be the others.
+    if align { for i in 0..out.len() { if out[i].want is .KeyPartitioned(_) { out[i].hash = true } } }
+    out
+}
+
+priv fn PhysicalPlan.divides_both_sides(p: PhysicalPlan) -> bool {
+    match p.node {
+        .HashJoin(j) => j.mode is .Partitioned
+        .SortMergeJoin(_) => true
+        _ => false
+    }
+}
+
+/// Whether rows of a group are in one partition already, so that an aggregation can finish groups by itself.
+fn PhysicalPlan.keeps_groups_together(p: PhysicalPlan, input: PhysicalPlan, allow_subset: bool) -> bool {
+    let .Aggregate(a) = p.node else { return false }
+    if !(a.mode is .Partial | .SinglePartitioned | .FinalPartitioned) || a.group.exprs.len() == 0 || a.group.has_grouping_set { return false }
+    let keys: Vec<PhysExpr> = [e.expr.clone() for e in a.group.exprs]
+    if input.props.partitioning.keeps_together(keys, input.props.eq, allow_subset) { return true }
+    if !(a.mode is .FinalPartitioned) { return false }
+    let .Aggregate(b) = input.node else { return false }
+    b.mode is .Partial && a.group.follows(b, input.schema) && input.keeps_groups_together(input.inputs[0], allow_subset)
+}
+
+/// Whether the output of a partial aggregation is divided as the final one needs it.
+priv fn PhysicalPlan.is_divided_by_groups(p: PhysicalPlan, allow_subset: bool) -> bool {
+    let .Aggregate(a) = p.node else { return false }
+    if !(a.mode is .Partial) || a.group.exprs.len() == 0 || a.group.has_grouping_set { return false }
+    let keys: Vec<PhysExpr> = [PhysExpr.col(p.schema, i) for i in 0..a.group.exprs.len()]
+    p.props.partitioning.satisfaction(.KeyPartitioned(keys), p.props.eq, allow_subset) != .No
+}
+
+/// Divide input `i` as the node needs it, or over more partitions if that is worth it.
+priv fn divide_input(mut p: PhysicalPlan, i: u64, mut marks: Marks, need: InputNeed, cx: PlanContext) {
+    let target = cx.config.target_partitions
+    let now = p.inputs[i].partitions()
+    let keep_files = cx.options.preserve_file_partitions > 0 && now >= cx.options.preserve_file_partitions
+    let by_grouping_id = need.want is .KeyPartitioned(keys) && keys.any({ k => k.kind is .Column { name, .. } && name == expr.GROUPING_ID })
+    let grows = now < target
+    let allow_subset = (now >= cx.options.subset_repartition_threshold || (keep_files && grows)) && !p.divides_both_sides() && !by_grouping_id
+    let keep_partial = keep_files && (p.is_divided_by_groups(allow_subset) || p.keeps_groups_together(p.inputs[0], allow_subset))
+    let round_robin = cx.options.enable_round_robin_repartition && need.gains && need.enough_rows && grows && !keep_partial
+    if cx.options.repartition_file_scans && need.enough_rows { let _ = p.inputs[i].spread(target, cx.options.repartition_file_min_size) }
+    match need.want {
+        .SinglePartition => add_merge(mut p.inputs[i], mut marks.inputs[i])
+        .KeyPartitioned(_) => {
+            let input: view PhysicalPlan = p.inputs[i]
+            let n = input.partitions()
+            let fits = input.props.partitioning.satisfaction(need.want, input.props.eq, allow_subset) != .No || p.keeps_groups_together(input, allow_subset)
+            let stays = keep_files && !by_grouping_id && target > n
+            let again = if allow_subset { !fits } else { !fits || (target > n && !stays) }
+            if !need.hash || !again { return }
+            let made = need.want.partitioning(target)
+            if fits && input.props.partitioning is .Range { .. } && input.props.partitioning.scaled(target) is .Some(r) {
+                if r.satisfaction(need.want, input.props.eq, false) != .No { made = r }
+            }
+            add_exchange(mut p.inputs[i], mut marks.inputs[i], made)
+        }
+        .Unspecified => if round_robin && p.inputs[i].partitions() < target { add_exchange(mut p.inputs[i], mut marks.inputs[i], .RoundRobin(target)) }
+    }
+}
+
+/// An exchange that keeps the order. Whether that is worth it is decided once everything is divided.
+priv fn add_exchange(mut p: PhysicalPlan, mut m: Marks, partitioning: Partitioning) {
+    p.put_above(.Repartition { partitioning: partitioning.clone(), preserve_order: p.partitions() > 1 && p.props.eq.output_order().len() > 0 })
+    m = std.mem.replace(mut m, Marks {}).under(true)
+}
+
+/// Merge the partitions, in order if there is one.
+priv fn add_merge(mut p: PhysicalPlan, mut m: Marks) {
+    if p.partitions() <= 1 { return }
+    let keys = p.props.eq.output_order()
+    p.put_above(if keys.len() > 0 { .SortPreservingMerge { keys, fetch: .None } } else { .CoalescePartitions { fetch: .None } })
+    m = std.mem.replace(mut m, Marks {}).under(true)
+}
+
+// ---- joins: partition i of one side meets partition i of the other
+
+/// Whether input `i` alone is divided by its keys.
+priv fn PhysicalPlan.input_is_divided(p: PhysicalPlan, i: u64, want: Distribution) -> bool {
+    p.inputs[i].props.partitioning.satisfaction(want, p.inputs[i].props.eq, false) != .No
+}
+
+/// Divide the inputs in the same way.
+priv fn pair_inputs(mut p: PhysicalPlan, mut marks: Marks, needs: [InputNeed], cx: PlanContext) fails { expr.SqlError } {
+    if !p.pairs_partitions() { return }
+    let done = [false, false]
+    loop {
+        let fits = [p.input_is_divided(0, needs[0].want), p.input_is_divided(1, needs[1].want)]
+        if fits[0] && fits[1] && p.inputs[0].props.partitioning.matches_layout(p.inputs[1].props.partitioning) { return }
+        let model = model_input(p, fits, needs, cx)
+        let changed = false
+        for i in 0..2 {
+            if done[i] || model == .Some(i) { continue }
+            let .KeyPartitioned(keys) = needs[i].want else { continue }
+            let made: Partitioning = .Hash { exprs: keys.clone(), n: cx.config.target_partitions }
+            if model is .Some(k) { if p.inputs[k].props.partitioning.adapted(keys) is .Some(like) { made = like } }
+            let same = match made {
+                .Hash { n, .. } => p.inputs[i].props.partitioning is .Hash { n: m, .. } && n == m && fits[i]
+                .Range { .. } => p.inputs[i].props.partitioning == made
+                _ => false
+            }
+            if same { continue }
+            if p.inputs[i].is_repartition() {
+                p.inputs[i].become_input(0)
+                marks.inputs[i] = marks.inputs[i].below()
+            }
+            add_exchange(mut p.inputs[i], mut marks.inputs[i], made)
+            done[i] = true
+            changed = true
+        }
+        if !changed { fail expr.SqlError.Internal("${p.name()} has distribution relationships that could not be enforced") }
+    }
+}
+
+/// The input whose division the other one should follow.
+priv fn model_input(p: PhysicalPlan, fits: [bool], needs: [InputNeed], cx: PlanContext) -> Option<u64> {
+    let good: Vec<u64> = []
+    let native: Vec<u64> = []
+    for i in 0..2 {
+        if !fits[i] || !(p.inputs[i].props.partitioning is .Hash { .. } | .Range { .. }) { continue }
+        good.push(i)
+        if !p.inputs[i].is_repartition() { native.push(i) }
+    }
+    let best: u64 = if good.len() == 1 { good[0] } else if native.len() == 1 { native[0] } else if good.len() == 0 { return .None } else {
+        let a = p.inputs[0].statistics()
+        let b = p.inputs[1].statistics()
+        if is_larger(a, b) { 0 } else if is_larger(b, a) { 1 } else { return .None }
+    }
+    let other = 1 - best
+    if p.inputs[best].props.partitioning is .Range { .. } {
+        let small = is_small(p.inputs[best].statistics(), cx) == .Some(true)
+        if small && is_small(p.inputs[other].statistics(), cx) == .Some(false) { return .None }
+    }
+    let .KeyPartitioned(keys) = needs[other].want else { return .None }
+    if p.inputs[best].props.partitioning.adapted(keys).is_none() { return .None }
+    .Some(best)
+}
+
+/// By bytes if they are known and differ, else by rows.
+priv fn is_larger(a: Statistics, b: Statistics) -> bool {
+    if a.total_byte_size.get() is .Some(x) && b.total_byte_size.get() is .Some(y) && x != y { return x > y }
+    a.num_rows.get() is .Some(x) && b.num_rows.get() is .Some(y) && x > y
+}
+
+/// Whether it is cheap to give all rows to every partition of a join. `.None` if the size is not known.
+fn is_small(s: Statistics, cx: PlanContext) -> Option<bool> {
+    if s.total_byte_size.get() is .Some(n) { return .Some(n < cx.options.hash_join_single_partition_threshold) }
+    if s.num_rows.get() is .Some(n) { return .Some(n < cx.options.hash_join_single_partition_threshold_rows) }
+    .None
+}
+
+// ---- order
+
+/// Decide whether the exchanges below input `i` keep its order, which costs time, or a sort makes it again.
+priv fn settle_input_order(mut p: PhysicalPlan, i: u64, mut marks: Marks, need: InputNeed, keep_order: bool) {
+    let streams = marks.inputs[i].on && p.inputs.len() == 1 && need.keeps_order && p.streams_only_in_order()
+    if need.order is .Some(o) {
+        let keys: [SortNeed] = o.alternatives[0]
+        let sorted = p.inputs[i].props.eq.satisfies_needs(keys)
+        if (!sorted || !keep_order) && !streams && marks.inputs[i].on {
+            let fetch: Option<u64> = if p.node is .OutputRequirement { fetch: f, .. } { f } else { .None }
+            drop_kept_order(mut p.inputs[i], mut marks.inputs[i])
+            if sorted && !p.inputs[i].props.eq.satisfies_needs(keys) { add_sort_above(mut p.inputs[i], mut marks.inputs[i], keys, fetch) }
+        }
+        marks.inputs[i].on = false
+        return
+    }
+    let drops = if need.want is .Unspecified { !need.keeps_order || p.node is .OutputRequirement { .. } } else { !need.keeps_order && !streams }
+    if drops { drop_kept_order(mut p.inputs[i], mut marks.inputs[i]) }
+}
+
+/// Whether the node gives rows early if its input is sorted, and only at the end if not.
+priv fn PhysicalPlan.streams_only_in_order(p: PhysicalPlan) -> bool {
+    let sorted = p.inputs[0].outline()
+    let mixed = PhysicalPlan.over(.CoalescePartitions { fetch: .None }, p.inputs[0].outline())
+    let a = PhysicalPlan.over(p.node.clone(), sorted)
+    if a.props.emission is .Final { return false }
+    let b = PhysicalPlan.over(p.node.clone(), mixed)
+    b.props.emission is .Final
+}
+
+/// A plan with the properties of this one and nothing below, to try nodes on.
+fn PhysicalPlan.outline(p: PhysicalPlan) -> PhysicalPlan { PhysicalPlan { node: .Empty, schema: p.schema.clone(), props: p.props.clone() } }
+
+/// Use exchanges and merges that do not keep the order, wherever the marks lead.
+priv fn drop_kept_order(mut p: PhysicalPlan, mut m: Marks) {
+    for i in 0..p.inputs.len() { if m.inputs[i].on { drop_kept_order(mut p.inputs[i], mut m.inputs[i]) } }
+    if p.node is .SortPreservingMerge { keys, fetch } {
+        let (order, limit) = (keys.clone(), fetch)
+        p.set_node(.CoalescePartitions { fetch: .None })
+        if limit.is_some() {
+            p.put_above(.Sort(Sort { keys: order, fetch: limit }))
+            m = std.mem.replace(mut m, Marks {}).under(false)
+        }
+        return
+    }
+    if p.node is .Repartition { partitioning, preserve_order: true } {
+        p.set_node(.Repartition { partitioning: partitioning.clone(), preserve_order: false })
+        return
+    }
+    if p.inputs.len() > 0 { p.refresh() }
+}
+
+/// Sort the partitions of a plan. Keys that are constant are left out, and if none is left, so is the sort.
+fn add_sort_above(mut p: PhysicalPlan, mut m: Marks, needs: [SortNeed], fetch: Option<u64>) {
+    let many = p.partitions() > 1
+    let keys = p.keys_that_vary(needs, many && fetch.is_some())
+    if keys.len() == 0 { return }
+    p.put_above(.Sort(Sort { keys, fetch, preserve_partitioning: many }))
+    m = std.mem.replace(mut m, Marks {}).under(false)
+}
+
+/// The keys without those that have one value everywhere, or with `keep_partial` false, in each partition.
+fn PhysicalPlan.keys_that_vary(p: PhysicalPlan, needs: [SortNeed], keep_partial: bool) -> Vec<SortKey> {
+    let left: Vec<SortNeed> = []
+    for n in needs {
+        let drop = match p.props.eq.constant_of(n.expr) {
+            .None => false
+            .Some(k) => k is .Uniform(_) || !keep_partial
+        }
+        if !drop { left.push(n.clone()) }
+    }
+    needs_as_keys(left)
+}

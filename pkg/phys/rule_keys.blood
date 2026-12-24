@@ -1,0 +1,197 @@
+/// Order of join and group keys: keys in the order in which the input is already divided need no new exchange.
+namespace phys
+
+/// Where each of `want` is in `have`, if `have` has them all.
+priv fn positions_of(have: [PhysExpr], want: [PhysExpr]) -> Option<Vec<u64>> {
+    if have.len() == 0 || want.len() == 0 { return .None }
+    let used: Vec<bool> = Vec.filled(have.len(), false)
+    let out: Vec<u64> = []
+    for w in want {
+        let at: Option<u64> = .None
+        for i in 0..have.len() { if at.is_none() && !used[i] && have[i] == w { at = .Some(i) } }
+        let .Some(i) = at else { return .None }
+        used[i] = true
+        out.push(i)
+    }
+    .Some(out)
+}
+
+/// The order of join keys that matches `want` on either side. Empty if they match as they are, `.None` if they cannot.
+priv fn key_positions(on: [(PhysExpr, PhysExpr)], want: [PhysExpr], eq: EqProperties) -> Option<Vec<u64>> {
+    if on.len() != want.len() { return .None }
+    let left: Vec<PhysExpr> = [o.0.clone() for o in on]
+    let right: Vec<PhysExpr> = [o.1.clone() for o in on]
+    if same_exprs(want, left) || same_exprs(want, right) { return .Some([]) }
+    let l: Vec<PhysExpr> = [eq.group.normalize(e) for e in left]
+    let r: Vec<PhysExpr> = [eq.group.normalize(e) for e in right]
+    let w: Vec<PhysExpr> = [eq.group.normalize(e) for e in want]
+    if same_exprs(w, l) || same_exprs(w, r) { return .Some([]) }
+    if positions_of(left, want) is .Some(p) { return .Some(p) }
+    if positions_of(right, want) is .Some(p) { return .Some(p) }
+    if positions_of(l, w) is .Some(p) { return .Some(p) }
+    positions_of(r, w)
+}
+
+/// Put the keys of a hash or sort-merge join in this order.
+fn PhysicalPlan.reorder_join_keys(mut p: PhysicalPlan, at: [u64]) {
+    let made: PhysNode = match move p.take_node() {
+        .HashJoin(j) => {
+            j.on = [(j.on[i].0.clone(), j.on[i].1.clone()) for i in at]
+            .HashJoin(j)
+        }
+        .SortMergeJoin(j) => {
+            j.on = [(j.on[i].0.clone(), j.on[i].1.clone()) for i in at]
+            j.options = [j.options[i] for i in at]
+            .SortMergeJoin(j)
+        }
+        n => n
+    }
+    p.set_node(made)
+}
+
+/// The keys of a join whose sides are both divided by them.
+priv fn PhysicalPlan.partitioned_keys(p: PhysicalPlan) -> Option<Vec<(PhysExpr, PhysExpr)>> {
+    match p.node {
+        .HashJoin(j) => if j.mode is .Partitioned { .Some([(o.0.clone(), o.1.clone()) for o in j.on]) } else { .None }
+        .SortMergeJoin(j) => .Some([(o.0.clone(), o.1.clone()) for o in j.on])
+        _ => .None
+    }
+}
+
+/// Top down: `want` is the order of keys that the node above would like its input to be divided by.
+fn adjust_keys(mut p: PhysicalPlan, want: [PhysExpr]) {
+    if p.partitioned_keys() is .Some(on) {
+        let at = key_positions(on, want, p.props.eq) ?? []
+        if at.len() > 0 { p.reorder_join_keys(at) }
+        let now = p.partitioned_keys() ?? []
+        let left: Vec<PhysExpr> = [o.0.clone() for o in now]
+        let right: Vec<PhysExpr> = [o.1.clone() for o in now]
+        adjust_keys(mut p.inputs[0], left)
+        adjust_keys(mut p.inputs[1], right)
+        p.refresh()
+        return
+    }
+    if want.len() > 0 && p.node is .Aggregate(a) && a.mode is .FinalPartitioned { reorder_groups(mut p, want) }
+    let below: Vec<Vec<PhysExpr>> = []
+    for i in 0..p.inputs.len() { below.push(p.keys_below(i, want)) }
+    for i in 0..p.inputs.len() { adjust_keys(mut p.inputs[i], below[i]) }
+    if p.inputs.len() > 0 { p.refresh() }
+}
+
+/// The wanted keys in terms of input `i`; none if they do not all come from there.
+priv fn PhysicalPlan.keys_below(p: PhysicalPlan, i: u64, want: [PhysExpr]) -> Vec<PhysExpr> {
+    if want.len() == 0 { return [] }
+    match p.node {
+        .HashJoin(j) => {
+            if i == 0 || !(j.mode is .CollectLeft) { return [] }
+            match j.join_type {
+                .Inner | .Right => right_keys(want, p.inputs)
+                .RightSemi | .RightAnti | .RightMark => want.to_vec()
+                _ => []
+            }
+        }
+        .CrossJoin => if i == 0 { [] } else { right_keys(want, p.inputs) }
+        .Projection { exprs } => {
+            let out: Vec<PhysExpr> = []
+            for w in want {
+                let .Some(c) = w.as_column() else { return [] }
+                if !(exprs[c].expr.kind is .Column { .. }) { return [] }
+                out.push(exprs[c].expr.clone())
+            }
+            out
+        }
+        .Aggregate(_) | .Repartition { .. } | .CoalescePartitions { .. } | .WindowAgg { .. } => []
+        _ => want.to_vec()
+    }
+}
+
+priv fn right_keys(want: [PhysExpr], inputs: [PhysicalPlan]) -> Vec<PhysExpr> {
+    let n = inputs[0].schema.fields.len()
+    let out: Vec<PhysExpr> = []
+    for w in want {
+        let .Some(c) = w.as_column() else { return [] }
+        if c < n { return [] }
+        out.push(PhysExpr.col(inputs[1].schema, c - n))
+    }
+    out
+}
+
+/// Group by the same keys in another order, in both steps, and put the columns back with a projection.
+priv fn reorder_groups(mut p: PhysicalPlan, want: [PhysExpr]) {
+    let .Aggregate(last) = p.node else { return }
+    let .Aggregate(first) = p.inputs[0].node else { return }
+    let n = last.group.exprs.len()
+    if !(first.mode is .Partial) || want.len() != n || last.group.null_exprs.len() > 0 { return }
+    let columns: Vec<PhysExpr> = [PhysExpr.col(p.schema, i) for i in 0..n]
+    if same_exprs(columns, want) { return }
+    let .Some(at) = positions_of(columns, want) else { return }
+    let old = p.schema.clone()
+    let group = GroupBy { exprs: [first.group.exprs[i].clone() for i in at], sets: [Vec.filled(n, false)] }
+    let part = Aggregate { mode: .Partial, group, aggs: [a.clone() for a in first.aggs], input_schema: first.input_schema.clone() }
+    let aggs: Vec<AggExpr> = [a.clone() for a in first.aggs]
+    let input_schema = first.input_schema.clone()
+    let below = p.inputs[0].take_input(0)
+    let partial = PhysicalPlan.over(.Aggregate(part), below)
+    let groups = match partial.node { .Aggregate(a) => a.group.as_final(partial.schema), _ => GroupBy { exprs: [], sets: [] } }
+    let whole = PhysicalPlan.over(.Aggregate(Aggregate { mode: .FinalPartitioned, group: groups, aggs, input_schema }), partial)
+    let back: Vec<NamedExpr> = []
+    for i in 0..old.fields.len() {
+        let from = i
+        for k in 0..at.len() { if at[k] == i { from = k } }
+        back.push(NamedExpr { expr: PhysExpr.col(whole.schema, from), name: old.fields[i].name.clone() })
+    }
+    p = PhysicalPlan.over(.Projection { exprs: back }, whole)
+}
+
+/// Bottom up: keys in the order in which either side is divided by hash.
+fn reorder_keys_to_inputs(mut p: PhysicalPlan) {
+    let _ = p.rewrite_up { mut n =>
+        let .Some(on) = n.partitioned_keys() else { return false }
+        for i in 0..2 {
+            let .Hash { exprs, .. } = n.inputs[i].props.partitioning else { continue }
+            let .Some(at) = key_positions(on, exprs, n.inputs[i].props.eq) else { continue }
+            if at.len() == 0 { return false }
+            n.reorder_join_keys(at)
+            return true
+        }
+        false
+    }
+}
+
+/// Keys in the order in which either side is divided into ranges.
+fn reorder_keys_to_ranges(mut p: PhysicalPlan) {
+    let .Some(on) = p.partitioned_keys() else { return }
+    for i in 0..2 {
+        let input: view PhysicalPlan = p.inputs[i]
+        let .Range { order, splits, .. } = input.props.partitioning else { continue }
+        if splits.len() == 0 || order.len() != on.len() { continue }
+        let have: Vec<PhysExpr> = [if i == 0 { o.0.clone() } else { o.1.clone() } for o in on]
+        let want: Vec<PhysExpr> = [k.expr.clone() for k in order]
+        let found = positions_of(have, want)
+        if found.is_none() {
+            let h: Vec<PhysExpr> = [input.props.eq.group.normalize(e) for e in have]
+            let w: Vec<PhysExpr> = [input.props.eq.group.normalize(e) for e in want]
+            found = positions_of(h, w)
+        }
+        let .Some(at) = found else { continue }
+        let same = true
+        for k in 0..at.len() { if at[k] != k { same = false } }
+        if same || p.sorts_without_end(on, at) { return }
+        p.reorder_join_keys(at)
+        return
+    }
+}
+
+/// Whether a merge join with its keys in this order would have to sort an input that never ends.
+priv fn PhysicalPlan.sorts_without_end(p: PhysicalPlan, on: [(PhysExpr, PhysExpr)], at: [u64]) -> bool {
+    let .SortMergeJoin(j) = p.node else { return false }
+    for i in 0..2 {
+        let input: view PhysicalPlan = p.inputs[i]
+        if !(input.props.boundedness is .Unbounded { .. }) { continue }
+        let eq = input.props.eq.clone()
+        if input.partitions() > 1 { eq.clear_per_partition() }
+        let keys: Vec<SortKey> = [SortKey { expr: if i == 0 { on[k].0.clone() } else { on[k].1.clone() }, options: j.options[k] } for k in at]
+        if !eq.satisfies(keys) { return true }
+    }
+    false
+}

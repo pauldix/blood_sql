@@ -1,0 +1,273 @@
+/// Dividing what a scan reads over more partitions, without an exchange.
+namespace phys
+
+/// Make the scan, or the exchange, have `n` partitions. `false` if that is not possible or not worth it.
+pub fn PhysicalPlan.spread(mut p: PhysicalPlan, n: u64, min_file_bytes: u64) -> bool {
+    match p.node {
+        .Repartition { partitioning, preserve_order } => {
+            let made: Partitioning = match partitioning {
+                .RoundRobin(_) => .RoundRobin(n)
+                .Hash { exprs, .. } => .Hash { exprs: exprs.clone(), n }
+                .Range { .. } => {
+                    let .Some(r) = partitioning.scaled(n) else { return false }
+                    r
+                }
+                .Unknown(_) => .Unknown(n)
+            }
+            let keep = preserve_order
+            p.set_node(.Repartition { partitioning: made, preserve_order: keep })
+            true
+        }
+        .Scan(s) => {
+            let made: ScanSource = match s {
+                .Memory(m) => {
+                    let ordered = p.props.eq.output_order().len() > 0
+                    let .Some(parts) = spread_batches(m.partitions, n, ordered) else { return false }
+                    .Memory(MemoryScan {
+                        table: m.table, partitions: parts, projection: m.projection.clone(), fetch: m.fetch
+                        orderings: [o.clone() for o in m.orderings], constraints: m.constraints.clone(), statistics: m.statistics.clone()
+                    })
+                }
+                .Files(f) => {
+                    let .Some(groups) = f.spread_files(n, min_file_bytes, p.props.eq.output_order().len() > 0) else { return false }
+                    let g = f.clone()
+                    g.groups = groups
+                    .Files(g)
+                }
+                _ => return false
+            }
+            p.set_node(.Scan(made))
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn FileFormat.can_split(f: FileFormat) -> bool {
+    match f {
+        .Parquet(_) => true
+        .Csv(c) => c.compression is .None && !c.newlines_in_values
+        .Json(j) => j.compression is .None && j.newline_delimited
+        .Arrow { stream } => !stream
+    }
+}
+
+/// Which files each of `n` partitions reads.
+priv fn FileScan.spread_files(f: FileScan, n: u64, min_bytes: u64, ordered: bool) -> Option<Vec<Vec<FilePart>>> {
+    if f.output_partitioning.is_some() || !f.format.can_split() || f.groups.len() == 0 { return .None }
+    if !ordered { return split_evenly(f.groups, n, min_bytes) }
+    // Splitting by size is fine if the orders still hold.
+    if split_evenly(f.groups, n, min_bytes) is .Some(g) {
+        let same = true
+        for o in f.orderings { if order_holds(g, o, f.table_schema) != order_holds(f.groups, o, f.table_schema) { same = false } }
+        if same { return .Some(g) }
+    }
+    split_in_order(f.groups, n, min_bytes)
+}
+
+priv fn FilePart.bytes(x: FilePart) -> ByteRange { x.range ?? ByteRange { start: 0, end: x.size } }
+
+priv fn FilePart.within(x: FilePart, start: u64, end: u64) -> FilePart {
+    let y = x.clone()
+    y.range = .Some(ByteRange { start, end })
+    y
+}
+
+/// Cut all files into `n` parts of about the same size.
+priv fn split_evenly(groups: [Vec<FilePart>], n: u64, min_bytes: u64) -> Option<Vec<Vec<FilePart>>> {
+    let total: u64 = 0
+    for g in groups { for x in g { total += x.bytes().end - x.bytes().start } }
+    if total < min_bytes || total == 0 { return .None }
+    let target = (total + n - 1) / n
+    let out: Vec<Vec<FilePart>> = []
+    let current: Vec<FilePart> = []
+    let size: u64 = 0
+    for g in groups {
+        for x in g {
+            let b = x.bytes()
+            let start = b.start
+            while start < b.end {
+                let end = std.num.min(start + (target - size), b.end)
+                current.push(x.within(start, end))
+                size += end - start
+                if size >= target {
+                    out.push(std.mem.replace(mut current, []))
+                    size = 0
+                }
+                start = end
+            }
+        }
+    }
+    if current.len() > 0 { out.push(current) }
+    .Some(out)
+}
+
+/// Cut the files that are alone in their group, the largest parts first, until there are `n` groups.
+priv fn split_in_order(groups: [Vec<FilePart>], n: u64, min_bytes: u64) -> Option<Vec<Vec<FilePart>>> {
+    if groups.len() >= n { return .None }
+    if groups.len() == 1 && groups[0].len() == 1 { return split_evenly(groups, n, min_bytes) }
+    // For each group that can be cut, the groups that get its parts.
+    let shares: Vec<Vec<u64>> = Vec.filled(groups.len(), [])
+    let first: Vec<(u64, u64)> = []
+    for i in 0..groups.len() {
+        if groups[i].len() != 1 { continue }
+        let b = groups[i][0].bytes()
+        shares[i].push(i)
+        first.push((b.end - b.start, i))
+    }
+    if first.len() == 0 { return .None }
+    let heap = MaxHeap.of(first)
+    for slot in groups.len()..n {
+        let (_, i) = heap.pop() ?? break
+        let b = groups[i][0].bytes()
+        shares[i].push(slot)
+        heap.push((b.end - b.start) / shares[i].len(), i)
+    }
+    let out: Vec<Vec<FilePart>> = [g.clone() for g in groups]
+    while out.len() < n { out.push([]) }
+    for i in 0..groups.len() {
+        if shares[i].len() == 0 { continue }
+        let x: view FilePart = groups[i][0]
+        let b = x.bytes()
+        let step = (b.end - b.start) / shares[i].len()
+        for k in 0..shares[i].len() {
+            let start = b.start + k * step
+            let end = if k + 1 == shares[i].len() { b.end } else { start + step }
+            out[shares[i][k]] = [x.within(start, end)]
+        }
+    }
+    .Some(out)
+}
+
+// ---- memory
+
+priv struct BatchRun { at: u64, rows: u64, batches: Vec<BatchRef> }
+
+priv fn spread_batches(parts: [Vec<BatchRef>], n: u64, ordered: bool) -> Option<Vec<Vec<BatchRef>>> {
+    if parts.len() == 0 || parts.len() >= n { return .None }
+    let all: u64 = 0
+    for p in parts { all += p.len() }
+    if all < n { return .None }
+    if ordered { return .Some(split_runs(parts, n)) }
+    let flat: Vec<BatchRef> = Vec.with_capacity(all)
+    let left: u64 = 0
+    for p in parts { for b in p { flat.push(b); left += b.size.rows } }
+    // Largest first.
+    flat.sort_by { a, b => b.size.rows.cmp(a.size.rows) }
+    let out: Vec<Vec<BatchRef>> = Vec.filled(n, [])
+    let target = (left + n - 1) / n
+    let (at, rows) = (0u64, 0u64)
+    for b in flat {
+        at = std.num.min(at, n - 1)
+        out[at].push(b)
+        rows += b.size.rows
+        left -= b.size.rows
+        if rows >= target {
+            at += 1
+            rows = 0
+            if left > 0 && at < n { target = (left + (n - at) - 1) / (n - at) }
+        }
+    }
+    .Some(out)
+}
+
+/// Halve the partition with the most rows until there are `n`, so that each keeps its order.
+priv fn split_runs(parts: [Vec<BatchRef>], n: u64) -> Vec<Vec<BatchRef>> {
+    let extra = n - parts.len()
+    let runs: Vec<BatchRun> = []
+    let heap = MaxHeap.of([])
+    for i in 0..parts.len() {
+        let rows: u64 = 0
+        for b in parts[i] { rows += b.size.rows }
+        runs.push(BatchRun { at: i + extra * i, rows, batches: parts[i].clone() })
+        heap.push(rows, i)
+    }
+    let whole: Vec<u64> = []
+    for _ in 0..extra {
+        while heap.pop() is .Some(top) {
+            let i = top.1
+            if runs[i].batches.len() == 1 {
+                whole.push(i)
+                continue
+            }
+            let half = runs[i].rows / 2
+            let a = BatchRun { at: runs[i].at, rows: 0, batches: [] }
+            let b = BatchRun { at: runs[i].at + 1, rows: 0, batches: [] }
+            for x in runs[i].batches {
+                if a.rows < half { a.rows += x.size.rows; a.batches.push(x) } else { b.rows += x.size.rows; b.batches.push(x) }
+            }
+            heap.push(a.rows, i)
+            heap.push(b.rows, runs.len())
+            runs[i] = a
+            runs.push(b)
+            break
+        }
+    }
+    let order: Vec<u64> = [x.1 for x in heap.items]
+    for i in whole { order.push(i) }
+    order.sort_by { a, b => runs[a].at.cmp(runs[b].at) }
+    [runs[i].batches.clone() for i in order]
+}
+
+// ---- heap
+
+/// Keys with ids, the greatest first. Equal keys come in the order that Rust's `BinaryHeap` has, so that
+/// plans show the same division of files as DataFusion's.
+priv struct MaxHeap { items: Vec<(u64, u64)> }
+
+priv fn MaxHeap.of(items: [(u64, u64)]) -> MaxHeap {
+    let h = MaxHeap { items: items.to_vec() }
+    let i = items.len() / 2
+    while i > 0 {
+        i -= 1
+        h.sink(i)
+    }
+    h
+}
+
+priv fn MaxHeap.push(mut h: MaxHeap, key: u64, id: u64) {
+    h.items.push((key, id))
+    h.rise(h.items.len() - 1)
+}
+
+priv fn MaxHeap.rise(mut h: MaxHeap, from: u64) {
+    let i = from
+    while i > 0 {
+        let up = (i - 1) / 2
+        if h.items[i].0 <= h.items[up].0 { return }
+        h.items.swap(i, up)
+        i = up
+    }
+}
+
+/// The greater child, the right one if they are equal.
+priv fn MaxHeap.child(h: MaxHeap, i: u64) -> Option<u64> {
+    let c = 2 * i + 1
+    if c >= h.items.len() { return .None }
+    if c + 1 < h.items.len() && h.items[c].0 <= h.items[c + 1].0 { .Some(c + 1) } else { .Some(c) }
+}
+
+priv fn MaxHeap.sink(mut h: MaxHeap, from: u64) {
+    let i = from
+    while h.child(i) is .Some(c) {
+        if h.items[i].0 >= h.items[c].0 { return }
+        h.items.swap(i, c)
+        i = c
+    }
+}
+
+priv fn MaxHeap.pop(mut h: MaxHeap) -> Option<(u64, u64)> {
+    if h.items.len() == 0 { return .None }
+    let last = h.items.pop() ?? (0, 0)
+    if h.items.len() == 0 { return .Some(last) }
+    let top = h.items[0]
+    h.items[0] = last
+    // To the bottom first, then up again.
+    let i: u64 = 0
+    while h.child(i) is .Some(c) {
+        h.items.swap(i, c)
+        i = c
+    }
+    h.rise(i)
+    .Some(top)
+}

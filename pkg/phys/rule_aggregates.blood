@@ -1,0 +1,294 @@
+/// Rules about aggregations.
+namespace phys
+
+// ---- aggregate_statistics
+
+/// Answer `count`, `min`, `max` and `sum` of a whole input from exact statistics.
+fn use_statistics(mut p: PhysicalPlan) {
+    if whole_input(p) is .Some(raw) && raw.node is .Aggregate(a) {
+        let s = raw.inputs[0].statistics()
+        let exprs: Vec<NamedExpr> = []
+        for x in a.aggs {
+            let .Some(v) = x.from_statistics(s) else { break }
+            exprs.push(NamedExpr { expr: PhysExpr.lit(v), name: x.name.clone() })
+        }
+        if exprs.len() == a.aggs.len() && exprs.len() > 0 {
+            let row = PhysicalPlan.new(.PlaceholderRow { partitions: 1 }, [], p.schema.clone())
+            p = PhysicalPlan.over(.Projection { exprs }, row)
+            return
+        }
+    }
+    for i in 0..p.inputs.len() { use_statistics(mut p.inputs[i]) }
+    p.refresh()
+}
+
+/// The aggregation of raw rows that gives the only row of `p`, if `p` is an aggregation without groups.
+priv fn whole_input(p: view PhysicalPlan) -> Option<view PhysicalPlan> from { p } {
+    let .Aggregate(a) = p.node else { return .None }
+    if a.group.exprs.len() > 0 { return .None }
+    if a.mode is .Single | .SinglePartitioned { return if a.has_filter() { .None } else { .Some(p) } }
+    if !a.mode.reads_state() { return .None }
+    first_aggregate(p.inputs[0])
+}
+
+priv fn first_aggregate(p: view PhysicalPlan) -> Option<view PhysicalPlan> from { p } {
+    if p.node is .Aggregate(a) {
+        return if !a.mode.reads_state() && a.group.exprs.len() == 0 && !a.has_filter() { .Some(p) } else { .None }
+    }
+    if p.inputs.len() != 1 { return .None }
+    first_aggregate(p.inputs[0])
+}
+
+fn Aggregate.has_filter(a: Aggregate) -> bool { a.aggs.any({ x => x.filter.is_some() }) }
+
+/// The result over an input with these statistics.
+priv fn AggExpr.from_statistics(a: AggExpr, s: Statistics) -> Option<col.Scalar> {
+    if a.args.len() != 1 { return .None }
+    let e: view PhysExpr = a.args[0]
+    match a.func.name {
+        "count" => {
+            if a.distinct {
+                let .Exact(n) = s.columns[e.as_column()?].distinct_count else { return .None }
+                return .Some(col.Scalar.new(.Int64, .Int(n.to_i64())))
+            }
+            let .Exact(n) = s.num_rows else { return .None }
+            if e.as_column() is .Some(i) {
+                let .Exact(k) = s.columns[i].null_count else { return .None }
+                return .Some(col.Scalar.new(.Int64, .Int((n - k).to_i64())))
+            }
+            let v = e.as_literal()?
+            .Some(col.Scalar.new(.Int64, .Int(if v.is_null() { 0 } else { n.to_i64() })))
+        }
+        "min" | "max" => {
+            let .Exact(n) = s.num_rows else { return .None }
+            if n == 0 { return .Some(col.Scalar.null(a.return_field.data_type.clone())) }
+            let c: view ColumnStatistics = s.columns[e.as_column()?]
+            let .Exact(v) = (if a.func.name == "min" { c.min_value.clone() } else { c.max_value.clone() }) else { return .None }
+            if v.value.is_null() { .None } else { .Some(v.value.clone()) }
+        }
+        "sum" => {
+            if a.distinct { return .None }
+            let casts = e.kind is .Cast
+            let at = if casts { e.args[0].as_column()? } else { e.as_column()? }
+            let .Exact(v) = as_sum(s.columns[at].sum_value) else { return .None }
+            if v.value.is_null() || v.value.data_type != a.return_field.data_type { return .None }
+            if casts && e.data_type != a.return_field.data_type { return .None }
+            .Some(v.value.clone())
+        }
+        _ => .None
+    }
+}
+
+// ---- LimitedDistinctAggregation
+
+/// `SELECT DISTINCT .. LIMIT n` can stop after `n` groups.
+fn limit_distinct(mut p: PhysicalPlan) {
+    let _ = p.rewrite_down { mut n =>
+        let limit: u64 = match n.node {
+            .LocalLimit { fetch } => fetch
+            .GlobalLimit { skip, fetch: .Some(f) } => skip.saturating_add(f)
+            _ => return false
+        }
+        if n.props.eq.output_order().len() > 0 { return false }
+        let last: view PhysicalPlan = n.inputs[0]
+        let .Aggregate(a) = last.node else { return false }
+        if !(a.mode is .Final | .FinalPartitioned) || last.inputs.len() != 1 { return false }
+        let .Aggregate(b) = last.inputs[0].node else { return false }
+        if !(b.mode is .Partial) || !a.group.follows(b, last.inputs[0].schema) { return false }
+        if !last.is_plain_distinct() || !last.inputs[0].is_plain_distinct() { return false }
+        let done = a.limit is .Some(x) && x <= limit && b.limit is .Some(y) && y <= limit
+        if done { return false }
+        set_group_limit(mut n.inputs[0].inputs[0], limit, .None)
+        set_group_limit(mut n.inputs[0], limit, .None)
+        n.refresh()
+        true
+    }
+}
+
+/// Whether these are the groups that a partial aggregation gives.
+fn GroupBy.follows(g: GroupBy, part: Aggregate, partial: col.Schema) -> bool {
+    let want = part.group.as_final(partial)
+    if g.exprs.len() != want.exprs.len() { return false }
+    for i in 0..g.exprs.len() { if g.exprs[i].expr != want.exprs[i].expr { return false } }
+    true
+}
+
+/// Whether the node only finds distinct groups, in no order.
+priv fn PhysicalPlan.is_plain_distinct(p: PhysicalPlan) -> bool {
+    let .Aggregate(a) = p.node else { return false }
+    if a.limit_descending.is_some() || a.group.exprs.len() == 0 || a.aggs.len() > 0 { return false }
+    p.props.eq.output_order().len() == 0 && a.wanted_order.len() == 0
+}
+
+priv fn set_group_limit(mut p: PhysicalPlan, limit: u64, descending: Option<bool>) {
+    let node = p.take_node()
+    let made: PhysNode = match move node {
+        .Aggregate(a) => {
+            if !(a.limit is .Some(old) && old <= limit) || descending.is_some() { a.limit = .Some(limit) }
+            a.limit_descending = descending
+            .Aggregate(a)
+        }
+        n => n
+    }
+    p.set_node(made)
+}
+
+// ---- CombinePartialFinalAggregate
+
+/// Make one step of two where nothing is between them.
+fn combine_aggregates(mut p: PhysicalPlan) {
+    let _ = p.rewrite_down { mut n =>
+        let .Aggregate(a) = n.node else { return false }
+        let mode: AggregateMode = match a.mode {
+            .Final => .Single
+            .FinalPartitioned => .SinglePartitioned
+            _ => return false
+        }
+        let .Aggregate(b) = n.inputs[0].node else { return false }
+        if !(b.mode is .Partial) || b.group.has_grouping_set || !a.group.follows(b, n.inputs[0].schema) || !same_calls(a.aggs, b.aggs) { return false }
+        if a.limit != b.limit || a.limit_descending != b.limit_descending { return false }
+        let one = Aggregate { mode, group: b.group.clone(), aggs: [x.clone() for x in b.aggs], limit: b.limit, limit_descending: b.limit_descending, input_schema: b.input_schema.clone() }
+        let below = n.inputs[0].take_input(0)
+        n = PhysicalPlan.over(.Aggregate(one), below)
+        true
+    }
+}
+
+priv fn same_calls(a: [AggExpr], b: [AggExpr]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].func != b[i].func || a[i].name != b[i].name || a[i].reversed != b[i].reversed { return false } }
+    true
+}
+
+// ---- OptimizeAggregateOrder
+
+/// Turn calls such as `last_value` into their reverse if that reads the input in the order it has.
+fn turn_aggregates(mut p: PhysicalPlan) {
+    let _ = p.rewrite_up { mut n =>
+        let .Aggregate(a) = n.node else { return false }
+        if a.mode.reads_state() { return false }
+        let eq: view EqProperties = n.inputs[0].props.eq
+        let before: Vec<SortNeed> = []
+        if !a.group.has_grouping_set {
+            let exprs: Vec<PhysExpr> = [e.expr.clone() for e in a.group.exprs]
+            let (_, at) = eq.longest_order(exprs)
+            for i in at { before.push(SortNeed { expr: exprs[i].clone() }) }
+        }
+        let turned: Vec<(u64, AggExpr)> = []
+        for i in 0..a.aggs.len() {
+            let x: view AggExpr = a.aggs[i]
+            if !(x.order_sensitivity() is .Beneficial) || x.order_by.len() == 0 { continue }
+            if holds_after(eq, before, x.order_by) { continue }
+            if holds_after(eq, before, reversed_keys(x.order_by)) { if x.reverse(false) is .Some(r) { turned.push((i, r)) } }
+        }
+        if turned.len() == 0 { return false }
+        let node = n.take_node()
+        let made: PhysNode = match move node {
+            .Aggregate(b) => {
+                for t in move turned { b.aggs[t.0] = t.1 }
+                .Aggregate(b)
+            }
+            x => x
+        }
+        n.set_node(made)
+        true
+    }
+}
+
+priv fn holds_after(eq: EqProperties, before: [SortNeed], keys: Vec<SortKey>) -> bool {
+    let needs: Vec<SortNeed> = before.to_vec()
+    for k in move exact_needs(keys) { needs.push(k) }
+    eq.satisfies_needs(needs)
+}
+
+// ---- LimitAggregation
+
+/// A top-k sort by the only `min` or `max`, or by the only group column, needs only the best `k` groups.
+fn limit_sorted_groups(mut p: PhysicalPlan) {
+    let _ = p.rewrite_down { mut n =>
+        let .Sort(s) = n.node else { return false }
+        let .Some(limit) = s.fetch else { return false }
+        let order = n.props.eq.output_order()
+        if order.len() != 1 { return false }
+        let .Some(at) = order[0].expr.as_column() else { return false }
+        let options: SortOptions = order[0].options
+        let name = n.schema.fields[at].name.clone()
+        if !limit_groups_below(mut n.inputs[0], limit, at, name, options) { return false }
+        n.refresh()
+        true
+    }
+}
+
+priv fn limit_groups_below(mut p: PhysicalPlan, limit: u64, at: u64, name: str, options: SortOptions) -> bool {
+    match p.node {
+        .Aggregate(a) => {
+            if !a.can_keep_best(p, name, options, limit) { return false }
+            let known = a.limit is .Some(old) && old <= limit && a.limit_descending == .Some(options.descending)
+            if !known { set_group_limit(mut p, limit, .Some(options.descending)) }
+            // The partial step below it, if there is one.
+            if p.inputs.len() == 1 { let _ = limit_groups_below(mut p.inputs[0], limit, at, name, options) }
+            p.refresh()
+            return true
+        }
+        .Projection { exprs } => {
+            let .Some(i) = exprs[at].expr.as_column() else { return false }
+            let from = p.inputs[0].schema.fields[i].name.clone()
+            if !limit_groups_below(mut p.inputs[0], limit, i, from, options) { return false }
+        }
+        .MaterializedCte { .. } => return false
+        _ => {
+            if !(p.row_effect() is .Same | .More) { return false }
+            let any = false
+            for i in 0..p.inputs.len() { if limit_groups_below(mut p.inputs[i], limit, at, name, options) { any = true } }
+            if !any { return false }
+        }
+    }
+    p.refresh()
+    true
+}
+
+/// Whether the best `limit` groups by column `name` can be found without the others.
+priv fn Aggregate.can_keep_best(a: Aggregate, p: PhysicalPlan, name: str, options: SortOptions, limit: u64) -> bool {
+    if limit == 0 || a.group.has_grouping_set || a.has_filter() || a.group.exprs.len() != 1 { return false }
+    if a.limit.is_some() && a.limit_descending.is_none() { return false }
+    if a.limit_descending is .Some(d) && d != options.descending { return false }
+    if p.schema.fields.len() != 1 + a.aggs.len() { return false }
+    let input: view col.Schema = p.inputs[0].schema
+    let key: view col.DataType = a.group.exprs[0].expr.data_type
+    if !can_heap(key) { return false }
+    if a.aggs.len() == 0 { return a.group.exprs[0].name == name }
+    if a.aggs.len() != 1 { return false }
+    let x: view AggExpr = a.aggs[0]
+    let .Some(greatest) = x.facts.keeps_greatest else { return false }
+    if x.return_field.name != name || greatest != options.descending || x.order_by.len() > 0 || x.args.len() != 1 { return false }
+    if options.nulls_first && x.args[0].nullable_in(a.input_schema) { return false }
+    can_heap(x.return_field.data_type) && x.args[0].data_type == x.return_field.data_type
+}
+
+/// Whether the top-k aggregation can keep keys or values of this type.
+priv fn can_heap(t: col.DataType) -> bool {
+    match t {
+        .Null | .Boolean | .Binary | .LargeBinary | .BinaryView | .FixedSizeBinary { .. } | .List { .. } | .LargeList { .. } | .ListView { .. }
+            | .LargeListView { .. } | .FixedSizeList { .. } | .Struct { .. } | .Map { .. } | .Union { .. } | .Dictionary { .. } | .RunEndEncoded { .. } => false
+        _ => true
+    }
+}
+
+// ---- TopKRepartition
+
+/// A top-k sort above a hash exchange by its leading keys: also sort below, so that fewer rows are exchanged.
+fn limit_below_repartition(mut p: PhysicalPlan) {
+    let _ = p.rewrite_down { mut n =>
+        let .Sort(s) = n.node else { return false }
+        if s.fetch.is_none() { return false }
+        let .Repartition { partitioning: .Hash { exprs, n: count }, .. } = n.inputs[0].node else { return false }
+        if exprs.len() > s.keys.len() || n.inputs[0].inputs[0].node is .Sort(_) { return false }
+        for i in 0..exprs.len() { if exprs[i] != s.keys[i].expr { return false } }
+        let below: PhysNode = .Sort(Sort { keys: s.keys.clone(), fetch: s.fetch, preserve_partitioning: s.preserve_partitioning })
+        let _ = count
+        n.inputs[0].inputs[0].put_above(below)
+        n.inputs[0].refresh()
+        n.refresh()
+        true
+    }
+}

@@ -1,0 +1,325 @@
+/// Last step of `EnsureRequirements`: move sorts down to where they sort less, or merge with another sort.
+namespace phys
+
+/// What the nodes above ask of a node: an order, how many rows they read, and how the rows are divided.
+priv struct Want { order: Option<OrderNeed> = .None, fetch: Option<u64> = .None, dist: Distribution = .Unspecified }
+
+fn push_sorts(mut p: PhysicalPlan) {
+    let below = p.first_wants()
+    push_sort(mut p, Want {}, below)
+}
+
+/// What a node itself asks of its inputs.
+priv fn PhysicalPlan.first_wants(p: PhysicalPlan) -> Vec<Want> {
+    [Want { order: p.order_need(i), fetch: p.inputs[i].fetch(), dist: p.distribution_need(i) } for i in 0..p.inputs.len()]
+}
+
+priv fn no_wants(n: u64) -> Vec<Want> { [Want {} for _ in 0..n] }
+
+priv fn push_sort(mut p: PhysicalPlan, move want: Want, move below: Vec<Want>) {
+    let next = sort_step(mut p, want, below)
+    if p.inputs.len() == 0 { return }
+    let i: u64 = 0
+    for w in move next {
+        if i < p.inputs.len() {
+            let none = no_wants(p.inputs[i].inputs.len())
+            push_sort(mut p.inputs[i], w, none)
+        }
+        i += 1
+    }
+    p.refresh()
+}
+
+/// Handle one node. The result is what its inputs, as they are now, should give.
+priv fn sort_step(mut p: PhysicalPlan, move want: Want, move below: Vec<Want>) -> Vec<Want> {
+    let needs: Vec<Distribution> = [p.distribution_need(i) for i in 0..p.inputs.len()]
+    let .Some(asked) = want.order else {
+        if p.node is .Sort(s) {
+            let fetch = least_fetch(s.fetch, want.fetch)
+            let order = OrderNeed.of_keys(p.props.eq.output_order())
+            let dist = if below.len() > 0 { below[0].dist.clone() } else { Distribution.Unspecified }
+            p.become_input(0)
+            let none = no_wants(p.inputs.len())
+            return sort_step(mut p, Want { order, fetch, dist }, none)
+        }
+        let out: Vec<Want> = []
+        for i in 0..below.len() { out.push(Want { order: below[i].order.clone(), fetch: below[i].fetch, dist: needs[i].clone() }) }
+        return out
+    }
+    let first: Vec<SortNeed> = asked.alternatives[0].clone()
+    let fits = p.props.eq.satisfies_needs(first)
+    if p.node is .Sort(s) {
+        let own = exact_needs(p.props.eq.output_order())
+        let own_fetch = s.fetch
+        let stricter = p.props.eq.needs_compatible(first, own)
+        let own_stricter = p.props.eq.needs_compatible(own, first)
+        p.become_input(0)
+        if !fits && !stricter {
+            if !p.add_divided_sort(first, want.fetch, want.dist) { return no_wants(p.inputs.len()) }
+            return [Want { order: .Some(OrderNeed { alternatives: [own] }), fetch: own_fetch }]
+        }
+        let order = if own_stricter || (own_fetch.is_some() && fits) { OrderNeed { alternatives: [own] } } else { asked.clone() }
+        let none = no_wants(p.inputs.len())
+        return sort_step(mut p, Want { order: .Some(order), fetch: least_fetch(own_fetch, want.fetch) }, none)
+    }
+    let passes = p.passes_fetch()
+    // One partition is as good as any division.
+    let dist = if p.partitions() == 1 { Distribution.Unspecified } else { want.dist.clone() }
+    if fits && p.accept_fetch(want.fetch) {
+        let out: Vec<Want> = []
+        for i in 0..p.inputs.len() {
+            let had: Option<u64> = if i < below.len() { below[i].fetch } else { .None }
+            let fetch = least_fetch(if passes { want.fetch } else { Option.None }, had)
+            out.push(Want { order: p.order_need(i), fetch, dist: stronger(dist, needs[i]) })
+        }
+        return out
+    }
+    if p.order_below(asked, want.fetch) is .Some(made) {
+        let (orders, fetch) = made
+        let out: Vec<Want> = []
+        for i in 0..orders.len() { out.push(Want { order: orders[i].clone(), fetch, dist: stronger(dist, needs[i]) }) }
+        return out
+    }
+    if fits && want.fetch is .Some(n) {
+        let keys = p.props.eq.output_order()
+        if keys.len() == 0 { keys = needs_as_keys(first) }
+        let merges = p.partitions() > 1 && want.dist is .SinglePartition
+        p.put_limit(RowBound { fetch: .Some(n) })
+        if merges { p.put_above(.SortPreservingMerge { keys, fetch: .Some(n) }) }
+    } else {
+        let _ = p.add_divided_sort(first, want.fetch, want.dist)
+    }
+    p.first_wants()
+}
+
+priv fn stronger(a: Distribution, b: Distribution) -> Distribution {
+    if a is .SinglePartition || b is .SinglePartition { return .SinglePartition }
+    if a is .KeyPartitioned(_) { a.clone() } else { b.clone() }
+}
+
+/// Whether the node can stop after this many rows, or does already.
+priv fn PhysicalPlan.accept_fetch(mut p: PhysicalPlan, fetch: Option<u64>) -> bool {
+    if fetch.is_none() { return true }
+    let least = least_fetch(p.fetch(), fetch)
+    p.fetch() == least || p.set_fetch(least)
+}
+
+/// Sort each partition, and merge them if one is wanted. `false` if all keys are constant.
+priv fn PhysicalPlan.add_divided_sort(mut p: PhysicalPlan, needs: [SortNeed], fetch: Option<u64>, dist: Distribution) -> bool {
+    let many = p.partitions() > 1
+    let merges = many && dist is .SinglePartition
+    let keys = p.keys_that_vary(needs, many && (fetch.is_some() || merges))
+    if keys.len() == 0 { return false }
+    p.put_above(.Sort(Sort { keys: keys.clone(), fetch, preserve_partitioning: many }))
+    if merges { p.put_above(.SortPreservingMerge { keys, fetch }) }
+    true
+}
+
+/// The orders that the inputs need for the output to have this one, and how many of their rows are enough.
+priv fn PhysicalPlan.order_below(p: PhysicalPlan, want: OrderNeed, fetch: Option<u64>) -> Option<(Vec<Option<OrderNeed>>, Option<u64>)> {
+    if fetch.is_some() && !p.passes_fetch() { return .None }
+    let first: [SortNeed] = want.alternatives[0]
+    let rows: Option<u64> = {
+        let skip: u64 = if p.node is .GlobalLimit { skip: s, .. } { s } else { 0 }
+        RowBound { skip, fetch: least_fetch(p.fetch(), fetch) }.input_rows()
+    }
+    match p.node {
+        .WindowAgg { .. } | .BoundedWindowAgg { .. } => {
+            let own = p.order_need(0)?
+            let eq: view EqProperties = p.inputs[0].props.eq
+            let keeps = eq.needs_compatible(own.alternatives[0], first)
+            if !keeps && !eq.needs_compatible(first, own.alternatives[0]) { return .None }
+            if !p.props.eq.satisfies_needs(first) { return .None }
+            .Some(([.Some(if keeps { own } else { want.clone() })], rows))
+        }
+        .GlobalLimit { .. } | .LocalLimit { .. } => {
+            let order = p.props.eq.output_order()
+            if !(p.inputs[0].node is .Sort(_)) || order.len() == 0 || !p.props.eq.needs_compatible(first, exact_needs(order)) { return .None }
+            .Some(([.Some(want.clone())], rows))
+        }
+        .SortPreservingMerge { .. } => .None
+        .Union => .Some(([.Some(want.clone()) for _ in p.inputs], rows))
+        .SortMergeJoin(j) => .Some((p.order_below_merge_join(j, first)?, rows))
+        .Aggregate(a) => .Some(([.Some(p.order_below_aggregate(a, first)?)], rows))
+        .Projection { exprs } => .Some(([.Some(p.order_below_projection(exprs, want)?)], rows))
+        _ => {
+            let keeps = false
+            for i in 0..p.inputs.len() { if p.keeps_order(i) { keeps = true } }
+            if !keeps || p.is_repartition() || p.node is .Filter { .. } || p.conflicts_with(first) { return .None }
+            if p.node is .HashJoin(j) { return .Some((p.order_below_hash_join(j, first)?, rows)) }
+            .Some((p.order_below_other(first)?, fetch))
+        }
+    }
+}
+
+/// Whether some input has to be sorted by keys that have nothing in common with these.
+priv fn PhysicalPlan.conflicts_with(p: PhysicalPlan, needs: [SortNeed]) -> bool {
+    for i in 0..p.inputs.len() {
+        let .Some(own) = p.order_need(i) else { continue }
+        let any = false
+        for k in 0..std.num.min(own.alternatives[0].len(), needs.len()) {
+            let a: view SortNeed = own.alternatives[0][k]
+            if a.expr == needs[k].expr && (needs[k].options.is_none() || a.options == needs[k].options) { any = true }
+        }
+        if !any { return true }
+    }
+    false
+}
+
+/// The keys as columns of the input, if the projection only passes them on.
+priv fn through_projection(exprs: [NamedExpr], needs: [SortNeed]) -> Option<Vec<SortNeed>> {
+    let out: Vec<SortNeed> = []
+    for n in needs {
+        let i = n.expr.as_column()?
+        if !(exprs[i].expr.kind is .Column { .. }) { return .None }
+        out.push(SortNeed { expr: exprs[i].expr.clone(), options: n.options })
+    }
+    .Some(out)
+}
+
+priv fn PhysicalPlan.order_below_projection(p: PhysicalPlan, exprs: [NamedExpr], want: OrderNeed) -> Option<OrderNeed> {
+    if exprs.any({ e => !(e.expr.kind is .Column { .. }) }) { return .None }
+    let out: Vec<Vec<SortNeed>> = []
+    for a in want.alternatives {
+        let .Some(moved) = through_projection(exprs, a) else { continue }
+        // The input is sorted, but the projection cannot tell.
+        if out.len() == 0 && p.inputs[0].props.eq.satisfies_needs(moved) && !p.props.eq.satisfies_needs(a) { return .None }
+        out.push(moved)
+    }
+    if out.len() == 0 { .None } else { .Some(OrderNeed { alternatives: out, soft: want.soft }) }
+}
+
+priv fn PhysicalPlan.order_below_aggregate(p: PhysicalPlan, a: Aggregate, needs: [SortNeed]) -> Option<OrderNeed> {
+    if !p.keeps_order(0) || a.group.has_grouping_set { return .None }
+    let out: Vec<SortNeed> = []
+    for n in needs {
+        let i = n.expr.as_column()?
+        if i >= a.group.exprs.len() { return .None }
+        out.push(SortNeed { expr: a.group.exprs[i].expr.clone(), options: n.options })
+    }
+    if out.len() == 0 || !p.inputs[0].props.eq.satisfies_needs(out) { return .None }
+    .Some(OrderNeed { alternatives: [out] })
+}
+
+/// The column of the right side that output column `i` is, if it is one. The left side has `n` columns before it.
+priv fn HashJoin.right_column(j: HashJoin, i: u64, n: u64, right: col.Schema) -> Option<u64> {
+    let at = match j.projection { .Some(ix) => ix[i], .None => i }
+    if at < n || at - n >= right.fields.len() { .None } else { .Some(at - n) }
+}
+
+priv fn PhysicalPlan.order_below_hash_join(p: PhysicalPlan, j: HashJoin, needs: [SortNeed]) -> Option<Vec<Option<OrderNeed>>> {
+    if !p.keeps_order(1) { return .None }
+    let n = if j.join_type is .Inner | .Right { p.inputs[0].schema.fields.len() } else { 0u64 }
+    let out: Vec<SortNeed> = []
+    for k in needs {
+        for c in k.expr.columns() { if j.right_column(c, n, p.inputs[1].schema).is_none() { return .None } }
+        let e = k.expr.clone()
+        e.rewrite_up { mut x => if x.as_column() is .Some(c) { x = PhysExpr.col(p.inputs[1].schema, j.right_column(c, n, p.inputs[1].schema) ?? 0) } }
+        out.push(SortNeed { expr: e, options: k.options })
+    }
+    .Some([.None, .Some(OrderNeed { alternatives: [out] })])
+}
+
+/// The side of a merge join that the keys come from, and the keys in terms of the join's output, replaced by
+/// equal columns of that side.
+priv fn PhysicalPlan.side_of_keys(p: PhysicalPlan, t: expr.JoinType, needs: [SortNeed]) -> Option<(u64, Vec<SortNeed>)> {
+    if t is .LeftSemi | .LeftAnti | .RightSemi | .RightAnti {
+        for k in needs { let _ = k.expr.as_column()? }
+        return .Some((if t is .LeftSemi | .LeftAnti { 0 } else { 1 }, needs.to_vec()))
+    }
+    let n: u64 = p.inputs[0].schema.fields.len()
+    let sides: Vec<Vec<SortNeed>> = [[], []]
+    let good = [true, true]
+    for k in needs {
+        let c = k.expr.as_column()?
+        let own: u64 = if c < n { 0 } else { 1 }
+        let other = 1 - own
+        sides[own].push(k.clone())
+        if good[other] {
+            let found: Option<PhysExpr> = .None
+            if p.props.eq.group.find(k.expr) is .Some(at) {
+                for e in p.props.eq.group.classes[at].exprs {
+                    if e.as_column() is .Some(x) && (x < n) == (other == 0) && found.is_none() { found = .Some(e.clone()) }
+                }
+            }
+            if found is .Some(e) { sides[other].push(SortNeed { expr: e.clone(), options: k.options }) } else { good[other] = false }
+        }
+        if !good[0] && !good[1] { return .None }
+    }
+    if good[0] { .Some((0, sides[0].clone())) } else { .Some((1, sides[1].clone())) }
+}
+
+priv fn PhysicalPlan.order_below_merge_join(p: PhysicalPlan, j: SortMergeJoin, needs: [SortNeed]) -> Option<Vec<Option<OrderNeed>>> {
+    let (side, found) = p.side_of_keys(j.join_type, needs)?
+    let offset: u64 = if side == 0 { 0 } else { p.schema.fields.len() - p.inputs[1].schema.fields.len() }
+    let keys: Vec<SortKey> = []
+    for k in needs_as_keys(found) {
+        let c = k.expr.as_column()?
+        if c < offset || c - offset >= p.inputs[side].schema.fields.len() { return .None }
+        keys.push(SortKey { expr: PhysExpr.col(p.inputs[side].schema, c - offset), options: k.options })
+    }
+    // Does the join itself still get its order?
+    let eq = p.inputs[side].props.eq.clone()
+    let _ = eq.reorder(keys)
+    if !eq.satisfies_needs(p.order_need(side)?.alternatives[0]) { return .None }
+    // And the output the one that is wanted?
+    let kept: u64 = if p.keeps_order(0) { 0 } else if p.keeps_order(1) { 1 } else { 2 }
+    let result: Vec<SortKey> = if kept == 2 { [] } else if kept == side { keys.clone() } else { p.inputs[kept].props.eq.output_order() }
+    if kept == 1 && j.join_type is .Inner | .Left | .Right | .Full { result = shifted_keys(result, p.inputs[0].schema.fields.len()) }
+    let after = p.props.eq.clone()
+    if result.len() > 0 { let _ = after.reorder(result) }
+    if !after.satisfies_needs(needs) { return .None }
+    let out: Vec<Option<OrderNeed>> = [p.order_need(0), p.order_need(1)]
+    out[side] = .Some(OrderNeed { alternatives: [exact_needs(keys)] })
+    .Some(out)
+}
+
+/// Nodes that keep the order of an input and pass its columns on.
+priv fn PhysicalPlan.order_below_other(p: PhysicalPlan, needs: [SortNeed]) -> Option<Vec<Option<OrderNeed>>> {
+    let kept: u64 = 0
+    while kept < p.inputs.len() && !p.keeps_order(kept) { kept += 1 }
+    if kept == p.inputs.len() { return .None }
+    let start: u64 = 0
+    for i in 0..kept { start += p.inputs[i].schema.fields.len() }
+    let width: u64 = p.inputs[kept].schema.fields.len()
+    let moved: Vec<SortNeed> = []
+    for n in needs {
+        let c = n.expr.as_column()?
+        if c < start || c >= start + width { return .None }
+        moved.push(SortNeed { expr: PhysExpr.col(p.inputs[kept].schema, c - start), options: n.options })
+    }
+    let out: Vec<Option<OrderNeed>> = [if p.keeps_order(i) { .Some(OrderNeed { alternatives: [moved.clone()] }) } else { .None } for i in 0..p.inputs.len()]
+    if p.works_if_sorted(moved, out, needs) { .Some(out) } else { .None }
+}
+
+/// Try the node over sorted inputs.
+priv fn PhysicalPlan.works_if_sorted(p: PhysicalPlan, moved: [SortNeed], orders: [Option<OrderNeed>], needs: [SortNeed]) -> bool {
+    let keys = needs_as_keys(moved)
+    if p.fetch().is_some() {
+        // The sort below chooses the rows, so the new order must imply its own.
+        if p.inputs.len() != 1 || orders[0].is_none() { return false }
+        let .Sort(s) = p.inputs[0].node else { return false }
+        let eq = p.inputs[0].props.eq.clone()
+        eq.clear_orders()
+        eq.add_order(keys.clone())
+        if !eq.satisfies(s.keys) { return false }
+    }
+    let inputs: Vec<PhysicalPlan> = []
+    for i in 0..p.inputs.len() {
+        let x = p.inputs[i].outline()
+        if orders[i].is_some() {
+            for k in keys { for c in k.expr.columns() { if c >= x.schema.fields.len() { return false } } }
+            if x.props.boundedness is .Unbounded { .. } && !x.props.eq.satisfies_needs(moved) { return false }
+            x.put_above(.Sort(Sort { keys: keys.clone(), preserve_partitioning: true }))
+        }
+        if p.order_need(i) is .Some(o) && !x.props.eq.satisfies_needs(o.alternatives[0]) { return false }
+        inputs.push(x)
+    }
+    let probe = PhysicalPlan.new(p.node.clone(), inputs, p.schema.clone())
+    for i in 0..probe.inputs.len() {
+        let x: view PhysicalPlan = probe.inputs[i]
+        if x.props.partitioning.satisfaction(probe.distribution_need(i), x.props.eq, true) is .No { return false }
+    }
+    if probe.pairs_partitions() && !probe.inputs[0].props.partitioning.matches_layout(probe.inputs[1].props.partitioning) { return false }
+    probe.props.eq.satisfies_needs(needs)
+}

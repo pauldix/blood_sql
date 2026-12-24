@@ -1,0 +1,62 @@
+/// Checks of the finished plan, and `EnsureCooperative`.
+namespace phys
+
+/// What an input does not give that the node needs, if anything.
+fn PhysicalPlan.unmet_need(p: PhysicalPlan) -> Option<str> {
+    for i in 0..p.inputs.len() {
+        let x: view PhysicalPlan = p.inputs[i]
+        if p.order_need(i) is .Some(o) && !x.props.eq.satisfies_needs(o.alternatives[0]) { return .Some("order") }
+        if x.props.partitioning.satisfaction(p.distribution_need(i), x.props.eq, true) is .No && !p.keeps_groups_together(x, true) {
+            return .Some("distribution")
+        }
+    }
+    if p.pairs_partitions() && !p.inputs[0].props.partitioning.matches_layout(p.inputs[1].props.partitioning) { return .Some("distribution") }
+    .None
+}
+
+/// Refuse plans that would never end, or that would give wrong rows.
+fn check_plan(p: PhysicalPlan, cx: PlanContext) fails { expr.SqlError } {
+    for i in p.inputs { check_plan(i, cx)? }
+    if p.node is .SymmetricHashJoin { left_order, right_order, filter, .. } && !cx.options.allow_symmetric_joins_without_pruning {
+        if filter.is_none() || (left_order.len() == 0 && right_order.len() == 0) {
+            fail expr.SqlError.Plan("Join operation cannot operate on a non-prunable stream without enabling the 'allow_symmetric_joins_without_pruning' configuration flag")
+        }
+    }
+    let endless = match p.props.boundedness {
+        .Unbounded { needs_infinite_memory } => needs_infinite_memory || p.props.emission is .Final
+        .Bounded => false
+    }
+    if endless { fail expr.SqlError.Plan("Cannot execute pipeline breaking queries, operator: ${p.line(ShowPlan {})}") }
+    if p.unmet_need() is .Some(what) { fail expr.SqlError.Plan("Plan: ${p.line(ShowPlan {})} does not satisfy $what requirements") }
+}
+
+// ---- EnsureCooperative
+
+/// Whether the node lets others run by itself now and then.
+priv fn PhysicalPlan.is_cooperative(p: PhysicalPlan) -> bool {
+    match p.node {
+        .Scan(_) | .Empty | .PlaceholderRow { .. } | .WorkTable { .. } | .MaterializedCteScan { .. } | .Repartition { .. } | .Buffer { .. }
+            | .DataSink { .. } | .Cooperative => true
+        .CoalescePartitions { .. } | .SortPreservingMerge { .. } => p.inputs[0].partitions() > 1
+        _ => false
+    }
+}
+
+/// Whether the node reads its input in tasks of its own.
+priv fn PhysicalPlan.reads_eagerly(p: PhysicalPlan) -> bool {
+    match p.node {
+        .Repartition { .. } | .Buffer { .. } | .DataSink { .. } | .Analyze { .. } => true
+        .CoalescePartitions { .. } | .SortPreservingMerge { .. } => p.inputs[0].partitions() > 1
+        _ => false
+    }
+}
+
+/// Put `CooperativeExec` above sources and exchanges that would not let others run. `covered`: a node above does.
+fn add_cooperative(mut p: PhysicalPlan, covered: bool) {
+    let own = p.is_cooperative()
+    let eager = p.reads_eagerly()
+    let below = own || (covered && !eager)
+    for i in 0..p.inputs.len() { add_cooperative(mut p.inputs[i], below) }
+    if p.inputs.len() > 0 { p.refresh() }
+    if (p.inputs.len() == 0 || eager) && !own && !covered { p.put_above(.Cooperative) }
+}

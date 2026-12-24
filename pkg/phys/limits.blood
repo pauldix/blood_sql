@@ -1,0 +1,338 @@
+/// Row limits: which nodes can stop early, and how a limit moves through a plan.
+namespace phys
+
+/// `OFFSET skip LIMIT fetch`.
+@derive(Copy, Eq)
+pub struct RowBound { pub skip: u64 = 0, pub fetch: Option<u64> = .None }
+
+/// This limit applied to what `inner` leaves.
+pub fn RowBound.over(b: RowBound, inner: RowBound) -> RowBound {
+    let fetch: Option<u64> = match inner.fetch {
+        .Some(f) => {
+            let left = f.saturating_sub(b.skip)
+            .Some(std.num.min(b.fetch ?? left, left))
+        }
+        .None => b.fetch
+    }
+    RowBound { skip: inner.skip.saturating_add(b.skip), fetch }
+}
+
+/// How many input rows are enough.
+pub fn RowBound.input_rows(b: RowBound) -> Option<u64> {
+    match b.fetch { .Some(f) => .Some(f.saturating_add(b.skip)), .None => .None }
+}
+
+/// The smaller of two limits.
+pub fn least_fetch(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}
+
+/// The number of rows after which a node stops by itself.
+pub fn PhysicalPlan.fetch(p: PhysicalPlan) -> Option<u64> {
+    match p.node {
+        .Scan(s) => match s {
+            .Memory(m) => m.fetch
+            .Files(f) => f.limit
+            .Streaming(s) => s.fetch
+            _ => .None
+        }
+        .Filter { fetch, .. } | .SortPreservingMerge { fetch, .. } | .CoalescePartitions { fetch } | .GlobalLimit { fetch, .. }
+            | .PartialSort { fetch, .. } => fetch
+        .Sort(s) => s.fetch
+        .LocalLimit { fetch } => .Some(fetch)
+        .HashJoin(j) => j.fetch
+        .OutputRequirement { fetch, .. } => fetch
+        _ => .None
+    }
+}
+
+/// Whether the node can be told to stop after some rows.
+priv fn PhysicalPlan.takes_fetch(p: PhysicalPlan) -> bool {
+    match p.node {
+        .Scan(s) => s is .Memory(_) | .Files(_) | .Streaming(_)
+        .Filter { .. } | .SortPreservingMerge { .. } | .CoalescePartitions { .. } | .Sort(_) | .HashJoin(_) => true
+        _ => false
+    }
+}
+
+/// Tell the node to stop after some rows, if it can.
+pub fn PhysicalPlan.set_fetch(mut p: PhysicalPlan, fetch: Option<u64>) -> bool {
+    if !p.takes_fetch() { return false }
+    if p.fetch() == fetch { return true }
+    let made: PhysNode = match move p.take_node() {
+        .Scan(s) => .Scan(s.with_fetch(fetch))
+        .Filter { predicate, projection, selectivity, .. } => .Filter { predicate, projection, fetch, selectivity }
+        .SortPreservingMerge { keys, .. } => .SortPreservingMerge { keys, fetch }
+        .CoalescePartitions { .. } => .CoalescePartitions { fetch }
+        .Sort(s) => {
+            s.fetch = fetch
+            .Sort(s)
+        }
+        .HashJoin(j) => {
+            j.fetch = fetch
+            .HashJoin(j)
+        }
+        n => n
+    }
+    p.set_node(made)
+    true
+}
+
+priv fn ScanSource.with_fetch(move s: ScanSource, fetch: Option<u64>) -> ScanSource {
+    match move s {
+        .Memory(m) => {
+            m.fetch = fetch
+            .Memory(m)
+        }
+        .Files(f) => {
+            f.limit = fetch
+            .Files(f)
+        }
+        .Streaming(x) => {
+            x.fetch = fetch
+            .Streaming(x)
+        }
+        x => x
+    }
+}
+
+/// What a limit above a node means for its input.
+pub enum LimitMove {
+    /// Nothing.
+    Stop
+    /// The node is a limit.
+    Limit(RowBound)
+    /// Each input needs no more rows than the output, but the limit has to stay.
+    Copy
+    /// The output has the rows of the input.
+    Move
+    /// The same, but the node combines partitions.
+    Merge
+    /// A window: how far it looks ahead, if that is known.
+    Window(Option<Lookahead>)
+}
+
+/// How many rows after the last one wanted a window needs.
+@derive(Copy)
+pub struct Lookahead { pub min_rows: Option<u64> = .None, pub frame_end: u64 = 0, pub relative: u64 = 0 }
+
+pub fn PhysicalPlan.limit_move(p: PhysicalPlan) -> LimitMove {
+    match p.node {
+        .Projection { .. } | .Cooperative => .Move
+        .GlobalLimit { skip, fetch } => .Limit(RowBound { skip, fetch })
+        .LocalLimit { fetch } => .Limit(RowBound { fetch: .Some(fetch) })
+        .CoalescePartitions { .. } | .SortPreservingMerge { .. } => .Merge
+        .Buffer { .. } => if p.inputs[0].limit_move() is .Stop | .Window(_) { .Stop } else { .Move }
+        .Union => .Copy
+        .BoundedWindowAgg { exprs, mode, .. } => .Window(if mode is .Sorted { lookahead(exprs) } else { Option.None })
+        _ => .Stop
+    }
+}
+
+priv fn lookahead(exprs: [WindowExpr]) -> Option<Lookahead> {
+    let out = Lookahead {}
+    for w in exprs {
+        if w.call is .Function { facts, .. } {
+            match facts.limit_effect {
+                .None => {}
+                .Unknown => return .None
+                .Relative(n) => out.relative = std.num.max(out.relative, n)
+                .Absolute(n) => out.min_rows = .Some(std.num.max(out.min_rows ?? 0, n))
+            }
+        }
+        if !(w.frame.units is .Rows) { return .None }
+        if w.frame.end is .Following(l) {
+            let .UInt(n) = l.value.value else { return .None }
+            out.frame_end = std.num.max(out.frame_end, n)
+        }
+    }
+    .Some(out)
+}
+
+/// Put a limit above: per partition if it skips nothing.
+pub fn PhysicalPlan.put_limit(mut p: PhysicalPlan, b: RowBound) {
+    if b.skip == 0 && p.partitions() > 1 && b.fetch is .Some(fetch) { p.put_above(.LocalLimit { fetch }) } else {
+        p.put_above(.GlobalLimit { skip: b.skip, fetch: b.fetch })
+    }
+}
+
+/// Make the node itself stop if it can, and add a limit for the rest.
+priv fn PhysicalPlan.place_limit(mut p: PhysicalPlan, b: RowBound) {
+    if !p.set_fetch(b.input_rows()) { p.put_limit(b) } else if b.skip > 0 { p.put_above(.GlobalLimit { skip: b.skip, fetch: b.fetch }) }
+}
+
+// ---- LimitPushdown
+
+/// The limits above a node.
+@derive(Copy, Eq)
+priv enum Above {
+    Nothing
+    /// Not applied yet.
+    Open(RowBound)
+    /// Something above applies it, so the node may stop early but does not have to.
+    Enforced(Option<u64>)
+}
+
+priv fn Above.bound(a: Above) -> RowBound {
+    match a {
+        .Nothing => RowBound {}
+        .Open(b) => b
+        .Enforced(fetch) => RowBound { fetch }
+    }
+}
+
+priv fn open(b: RowBound) -> Above { if b == (RowBound {}) { .Nothing } else { .Open(b) } }
+
+/// Move limits as far down as they go, and merge those that meet.
+fn push_limits(mut p: PhysicalPlan) {
+    push_limit(mut p, .Nothing)
+}
+
+priv fn push_limit(mut p: PhysicalPlan, start: Above) {
+    let above: Above = start
+    while p.limit_move() is .Limit(b) {
+        let all = above.bound().over(b)
+        p.become_input(0)
+        above = if p.has_at_most(all) { .Enforced(all.fetch) } else { open(all) }
+    }
+    if p.fetch() is .Some(own) && above != .Nothing {
+        let b = above.bound().over(RowBound { fetch: .Some(own) })
+        above = if b.skip > 0 { .Open(b) } else { .Enforced(b.fetch) }
+    } else if p.fetch() is .Some(own) { above = .Enforced(.Some(own)) }
+    let move_kind = p.limit_move()
+    let merges = move_kind is .Merge || (move_kind is .Copy | .Move && p.combines_partitions())
+    let passes = move_kind is .Copy | .Move && p.inputs.len() > 0
+    let below: Above = .Nothing
+    match above {
+        .Nothing => {}
+        .Open(b) => {
+            if b.fetch.is_none() {
+                p.push_inputs(.Nothing)
+                p.put_limit(b)
+                return
+            }
+            if passes && !merges { below = above } else {
+                // Inputs first: `place_limit` can put a node above.
+                p.push_inputs(if merges { Above.Enforced(b.input_rows()) } else { Above.Nothing })
+                p.place_limit(b)
+                return
+            }
+        }
+        .Enforced(.None) => {}
+        .Enforced(fetch) => if passes && !merges { below = above } else {
+            let _ = p.set_fetch(fetch)
+            if merges { below = above }
+        }
+    }
+    p.push_inputs(below)
+}
+
+priv fn PhysicalPlan.push_inputs(mut p: PhysicalPlan, above: Above) {
+    if p.inputs.len() == 0 { return }
+    for i in 0..p.inputs.len() { push_limit(mut p.inputs[i], above) }
+    p.refresh()
+}
+
+priv fn PhysicalPlan.combines_partitions(p: PhysicalPlan) -> bool {
+    let n: u64 = 0
+    for i in p.inputs { n += i.partitions() }
+    n > p.partitions()
+}
+
+/// Whether the plan is known to give no more rows than the limit lets through.
+priv fn PhysicalPlan.has_at_most(p: PhysicalPlan, b: RowBound) -> bool {
+    let .Some(fetch) = b.fetch else { return false }
+    if b.skip != 0 || p.partitions() != 1 { return false }
+    p.tiny_row_count() is .Some(n) && n <= fetch
+}
+
+priv fn PhysicalPlan.tiny_row_count(p: PhysicalPlan) -> Option<u64> {
+    match p.node {
+        .Projection { .. } => p.inputs[0].tiny_row_count()
+        .Empty => .Some(0)
+        .PlaceholderRow { .. } => .Some(1)
+        _ => if p.statistics().num_rows is .Exact(n) && n == 0 { .Some(0) } else { .None }
+    }
+}
+
+// ---- LimitPushPastWindows
+
+/// What is known above a node while going down.
+@derive(Copy)
+priv struct PastWindows {
+    limit: Option<u64> = .None
+    ahead: u64 = 0
+    /// A window was passed.
+    apply: bool = false
+    /// All rows that a merge above finds equal come from the same partition.
+    ties_together: bool = false
+}
+
+/// Limit the sort below a window: the window needs only as many rows as are wanted, and those it looks ahead at.
+fn limit_past_windows(mut p: PhysicalPlan) {
+    let state = PastWindows {}
+    past_windows(mut p, mut state)
+}
+
+priv fn past_windows(mut p: PhysicalPlan, mut s: PastWindows) {
+    past_window(mut p, mut s)
+    if p.inputs.len() == 0 { return }
+    for i in 0..p.inputs.len() { past_windows(mut p.inputs[i], mut s) }
+    p.refresh()
+}
+
+priv fn past_window(mut p: PhysicalPlan, mut s: PastWindows) {
+    if p.inputs.len() > 1 {
+        s = PastWindows {}
+        return
+    }
+    let is_merge = p.node is .SortPreservingMerge { .. }
+    match p.limit_move() {
+        .Limit(b) => {
+            s = PastWindows { limit: b.input_rows() }
+            return
+        }
+        .Window(ahead) => {
+            let .Some(a) = ahead else {
+                s = PastWindows {}
+                return
+            }
+            s.apply = true
+            if s.limit is .Some(l) && a.min_rows is .Some(m) { s.limit = .Some(std.num.max(l, m)) }
+            s.ahead = s.ahead.saturating_add(a.frame_end).saturating_add(a.relative)
+            return
+        }
+        _ => {}
+    }
+    if is_merge && !s.apply {
+        s = PastWindows { limit: p.fetch(), ties_together: p.keeps_ties_together() }
+        return
+    }
+    if s.apply && (is_merge || p.node is .Sort(_)) {
+        let old: PastWindows = s
+        s = PastWindows {}
+        let fetch: Option<u64> = match old.limit { .Some(l) => least_fetch(.Some(l.saturating_add(old.ahead)), p.fetch()), .None => .None }
+        if is_merge { s = PastWindows { limit: if fetch.is_some() { fetch } else { p.fetch() }, ties_together: p.keeps_ties_together() } }
+        if fetch.is_none() || (p.partitions() > 1 && !old.ties_together) { return }
+        let _ = p.set_fetch(fetch)
+        return
+    }
+    if p.limit_move() is .Copy | .Move { return }
+    if is_merge && p.fetch().is_none() || p.node is .CoalescePartitions { fetch: .None } { return }
+    s = PastWindows {}
+}
+
+/// Whether rows with equal keys of this merge are all in the same partition of its input.
+priv fn PhysicalPlan.keeps_ties_together(p: PhysicalPlan) -> bool {
+    let .SortPreservingMerge { keys, .. } = p.node else { return false }
+    let input: view Properties = p.inputs[0].props
+    let .Hash { exprs, .. } = input.partitioning else { return false }
+    let order: Vec<PhysExpr> = [input.eq.group.normalize(k.expr) for k in keys]
+    for e in exprs {
+        let n = input.eq.group.normalize(e)
+        if !has_expr(order, n) && !(input.eq.constant_of(e) is .Some(k) && k is .Uniform(_)) { return false }
+    }
+    true
+}

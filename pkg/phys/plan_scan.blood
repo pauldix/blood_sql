@@ -1,0 +1,346 @@
+/// Table scans: which files and columns to read, and what is known about them.
+namespace phys
+
+priv fn all_columns(n: u64) -> Vec<u64> { [i for i in 0..n] }
+
+/// Plan the scan of a table. `out` has the columns that the query wants.
+fn Lowering.table_scan(mut l: Lowering, t: expr.TableScan, out: expr.DFSchema) -> PhysicalPlan fails { expr.SqlError } {
+    let n = t.source.schema.fields.len()
+    let wanted: Vec<u64> = match t.projection {
+        .Some(p) => p.clone()
+        .None => all_columns(n)
+    }
+    let full = expr.DFSchema.from_schema(t.source.schema, .Some(t.name.clone()))
+    let filters: Vec<PhysExpr> = []
+    for i in 0..t.filters.len() { filters.push(l.expr(t.filters[i], full)?) }
+    let .Some(info) = l.cx.tables.find(t.source.id) else {
+        // The rows of the last iteration of a recursive query.
+        return PhysicalPlan.new(.WorkTable { name: t.name.table.clone(), projection: t.projection.clone() }, [], out.schema.clone())
+    }
+    // Filters that nobody else applies: they may read columns that the query does not want.
+    let own: Vec<PhysExpr> = []
+    let on_path: Vec<PhysExpr> = []
+    let others: Vec<PhysExpr> = []
+    for e in move filters {
+        if info.reads_only_path(e) { on_path.push(e) } else if t.source.filter_pushdown is .Exact { own.push(e) } else { others.push(e) }
+    }
+    if own.len() > 0 {
+        let plan = scan_node(info, all_columns(n), [], [], .None, l.cx)?
+        plan = filter(plan, PhysExpr.join_and(own), l.cx)
+        plan.pick(wanted)
+        if t.fetch.is_some() || t.skip.is_some() { plan.put_above(.GlobalLimit { skip: t.skip ?? 0, fetch: t.fetch }) }
+        return plan
+    }
+    let rows: Option<u64> = match t.fetch {
+        .Some(f) => .Some(f.saturating_add(t.skip ?? 0))
+        .None => .None
+    }
+    let plan = scan_node(info, wanted, on_path, others, rows, l.cx)?
+    if t.skip is .Some(skip) { plan.put_above(.GlobalLimit { skip, fetch: t.fetch }) }
+    plan
+}
+
+/// Whether a filter reads nothing but the partition columns of files, which are the same for all rows of a file.
+priv fn TableInfo.reads_only_path(t: TableInfo, e: PhysExpr) -> bool {
+    let .Files(f) = t.kind else { return false }
+    let first = t.schema.fields.len() - f.n_partition_cols
+    let used = e.columns()
+    used.len() > 0 && used[0] >= first && !e.is_volatile() && !e.any({ x => x.kind is .ScalarSubquery { .. } })
+}
+
+/// Choose columns, unless they are all there in order.
+fn PhysicalPlan.pick(mut p: PhysicalPlan, columns: [u64]) {
+    let same = columns.len() == p.schema.fields.len()
+    for i in 0..columns.len() { if columns[i] != i { same = false } }
+    if same { return }
+    p.put_above(.Projection { exprs: named_columns(p.schema, columns) })
+}
+
+/// Columns of the schema under their own names.
+pub fn named_columns(s: col.Schema, columns: [u64]) -> Vec<NamedExpr> {
+    [NamedExpr { expr: PhysExpr.col(s, i), name: s.fields[i].name.clone() } for i in columns]
+}
+
+priv fn chosen_schema(s: col.Schema, columns: [u64]) -> col.Schema {
+    col.Schema { fields: [s.fields[i].clone() for i in columns], metadata: s.metadata.clone() }
+}
+
+/// The orders as far as the chosen columns show them.
+priv fn projected_orders(orders: [Vec<SortKey>], s: col.Schema, columns: [u64], out: col.Schema) -> Vec<Vec<SortKey>> {
+    let all: Vec<Vec<SortKey>> = []
+    for o in orders {
+        let mine: Vec<SortKey> = []
+        for k in o {
+            let e = k.expr.clone()
+            let lost = false
+            e.rewrite_up { mut x =>
+                if x.kind is .Column { index, .. } {
+                    match place_of(columns, index) {
+                        .Some(at) => { x.kind = .Column { index: at, name: out.fields[at].name.clone() } }
+                        .None => { lost = true }
+                    }
+                }
+            }
+            if lost { break }
+            mine.push(SortKey { expr: e, options: k.options })
+        }
+        if mine.len() > 0 { all.push(mine) }
+    }
+    all
+}
+
+/// The source node that reads these columns. `limit`: how many rows are enough.
+priv fn scan_node(info: TableInfo, columns: Vec<u64>, on_path: [PhysExpr], others: [PhysExpr], limit: Option<u64>, cx: PlanContext)
+    -> PhysicalPlan fails { expr.SqlError } {
+    let schema = chosen_schema(info.schema, columns)
+    let source: ScanSource = match info.kind {
+        .Memory { partitions } => {
+            let refs: Vec<Vec<BatchRef>> = []
+            for i in 0..partitions.len() {
+                let mine: Vec<BatchRef> = []
+                for b in 0..partitions[i].len() { mine.push(BatchRef { partition: i, batch: b, size: partitions[i][b] }) }
+                refs.push(mine)
+            }
+            .Memory(MemoryScan {
+                table: info.id, partitions: refs, projection: columns.clone()
+                orderings: projected_orders(info.orderings, info.schema, columns, schema)
+                constraints: projected_constraints(info.constraints, columns)
+                statistics: info.statistics.project(.Some(columns.clone()))
+            })
+        }
+        .Streaming { partitions, infinite, partitioning } => {
+            let kept: Option<Partitioning> = match partitioning {
+                .Some(p) => .Some(p.project(ProjectionMapping.of_columns(columns, info.schema), EqProperties.new(info.schema)))
+                .None => .None
+            }
+            .Streaming(StreamingScan {
+                table: info.id, partitions, projection: columns.clone(), infinite, fetch: limit
+                orderings: projected_orders(info.orderings, info.schema, columns, schema), partitioning: kept
+            })
+        }
+        .Function { func: f, args } =>
+            .Function { func: f.clone(), args: args.clone(), projection: .Some(columns.clone()), fetch: .None, batch_size: cx.config.batch_size }
+        .Files(f) => match file_scan(info, f, columns, on_path, others, limit, cx)? {
+            .Some(s) => .Files(s)
+            .None => { return PhysicalPlan.new(.Empty, [], schema) }
+        }
+    }
+    PhysicalPlan.new(.Scan(source), [], schema)
+}
+
+/// Constraints whose columns are all chosen.
+fn projected_constraints(all: [expr.Constraint], columns: [u64]) -> Vec<expr.Constraint> {
+    let out: Vec<expr.Constraint> = []
+    for c in all {
+        let old: Vec<u64> = match c {
+            .PrimaryKey(ix) => ix.clone()
+            .Unique(ix) => ix.clone()
+        }
+        let at: Vec<u64> = []
+        for i in old { if place_of(columns, i) is .Some(k) { at.push(k) } }
+        if at.len() == old.len() { out.push(if c is .PrimaryKey(_) { .PrimaryKey(at) } else { .Unique(at) }) }
+    }
+    out
+}
+
+priv fn place_of(columns: [u64], c: u64) -> Option<u64> {
+    for i in 0..columns.len() { if columns[i] == c { return .Some(i) } }
+    .None
+}
+
+// ---- files
+
+/// The scan of a table of files, or nothing if no file is left.
+priv fn file_scan(info: TableInfo, f: FileTable, columns: [u64], on_path: [PhysExpr], others: [PhysExpr], limit: Option<u64>, cx: PlanContext)
+    -> Option<FileScan> fails { expr.SqlError } {
+    let known = cx.options.collect_statistics
+    let stopping: Option<u64> = if others.len() == 0 { limit } else { .None }
+    let files: Vec<FilePart> = []
+    let rows: Precision<u64> = .Absent
+    // Files were left out because the limit is reached.
+    let cut = false
+    for g in f.groups {
+        for x in g {
+            if !path_matches(info, f, x, on_path, cx)? { continue }
+            if stopping is .Some(most) && rows is .Exact(have) && have > most {
+                cut = true
+                break
+            }
+            let mine: Precision<u64> = match x.statistics { .Some(s) => s.num_rows, .None => .Absent }
+            rows = if files.len() == 0 { mine } else { rows.add(mine) }
+            files.push(x.clone())
+        }
+        if cut { break }
+    }
+    if known && others.len() > 0 { files = files_that_may_match(files, others, info.schema) }
+    if files.len() == 0 { return .None }
+    let statistics = if known {
+        let all: Vec<Statistics> = [table_statistics(x, info.schema) for x in files]
+        merge_statistics(all, info.schema, false)
+    } else { Statistics.unknown(info.schema.fields.len()) }
+    if cut { statistics = statistics.inexact() }
+    let target = std.num.max(cx.config.target_partitions, 1)
+    let first = info.schema.fields.len() - f.n_partition_cols
+    let partitioning: Option<Partitioning> = .None
+    let groups: Vec<Vec<FilePart>> = []
+    if cx.options.preserve_file_partitions > 0 && f.n_partition_cols > 0 {
+        let (by_value, splits) = group_by_path(files, target)
+        if by_value.len() >= cx.options.preserve_file_partitions {
+            groups = by_value
+            partitioning = path_partitioning(info.schema, first, splits, groups.len())
+        }
+    }
+    if groups.len() == 0 { groups = split_files(files, target) }
+    let orderings: Vec<Vec<SortKey>> = [o.clone() for o in info.orderings]
+    if orderings.len() == 0 { if common_file_order(files) is .Some(o) { orderings.push(o) } }
+    if cx.options.split_file_groups_by_statistics && orderings.len() > 0 {
+        if split_by_order(groups, orderings[0], info.schema, target) is .Some(better) {
+            if better.len() <= target {
+                groups = better
+                partitioning = .None
+            }
+        }
+    }
+    .Some(FileScan {
+        table: info.id, format: f.format.clone(), groups, table_schema: info.schema.clone(), n_partition_cols: f.n_partition_cols
+        projection: named_columns(info.schema, columns), limit, orderings, output_partitioning: partitioning
+        constraints: info.constraints.clone(), statistics
+    })
+}
+
+/// The statistics of a file with those of its partition columns, whose value is the same in all rows.
+priv fn table_statistics(f: FilePart, schema: col.Schema) -> Statistics {
+    let n = schema.fields.len()
+    let out = match f.statistics { .Some(s) => s.clone(), .None => Statistics.unknown(n) }
+    let first = n - f.partition_values.len()
+    let rows: Precision<u64> = out.num_rows.clone()
+    for i in 0..f.partition_values.len() {
+        let v: col.Scalar = f.partition_values[i].clone()
+        if first + i >= out.columns.len() { break }
+        out.columns[first + i] = if v.is_null() {
+            ColumnStatistics { null_count: rows.clone(), distinct_count: .Exact(0) }
+        } else {
+            ColumnStatistics {
+                null_count: .Exact(0), distinct_count: .Exact(1)
+                min_value: .Exact(ScalarBox { value: v.clone() }), max_value: .Exact(ScalarBox { value: v.clone() })
+                byte_size: match (value_width(v.data_type), rows) {
+                    (.Some(w), .Exact(r)) => .Exact(w * r)
+                    (.Some(w), .Inexact(r)) => .Inexact(w * r)
+                    _ => .Absent
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a file's partition values pass all filters.
+priv fn path_matches(info: TableInfo, f: FileTable, x: FilePart, filters: [PhysExpr], cx: PlanContext) -> bool fails { expr.SqlError } {
+    if filters.len() == 0 { return true }
+    let .Some(evaluate) = cx.evaluate else { fail expr.SqlError.Internal("the planner cannot evaluate filters on partition columns") }
+    let first = info.schema.fields.len() - f.n_partition_cols
+    let row: Vec<col.Scalar> = []
+    for i in 0..first { row.push(col.Scalar.null(info.schema.fields[i].data_type.clone())) }
+    for v in x.partition_values { row.push(v.clone()) }
+    for e in filters {
+        match evaluate(e, row, cx.config) {
+            .Ok(v) => if !(v.value is .Bool(b) && b) { return false }
+            .Err(m) => fail m.clone()
+        }
+    }
+    true
+}
+
+/// Leave out files whose statistics rule out that a row passes all filters.
+priv fn files_that_may_match(files: [FilePart], filters: [PhysExpr], schema: col.Schema) -> Vec<FilePart> {
+    let out: Vec<FilePart> = []
+    let usable: Vec<PhysExpr> = [e.clone() for e in filters if !e.is_volatile() && can_solve(e, false)]
+    for x in files {
+        let keep = true
+        if x.statistics.is_some() && usable.len() > 0 {
+            let s = table_statistics(x, schema)
+            let ranges: Vec<Interval> = [column_range(s.columns[i], schema.fields[i].data_type) for i in 0..schema.fields.len()]
+            for e in usable { if solve(e, ranges) is .Never { keep = false } }
+        }
+        if keep { out.push(x.clone()) }
+    }
+    out
+}
+
+/// Divide the files into at most `n` groups of equal length; only the last may be shorter.
+priv fn split_files(files: [FilePart], n: u64) -> Vec<Vec<FilePart>> {
+    let sorted: Vec<FilePart> = [f.clone() for f in files]
+    sorted.sort_by { a, b => a.location.cmp(b.location) }
+    let size = (files.len() + n - 1) / n
+    let out: Vec<Vec<FilePart>> = []
+    for f in move sorted {
+        if out.len() == 0 || out[out.len() - 1].len() == size { out.push([]) }
+        let last = out.len() - 1
+        out[last].push(f)
+    }
+    out
+}
+
+/// One group per distinct set of partition values, in their order; merged into at most `n` groups of
+/// neighbours. Also the first values of each group but the first.
+priv fn group_by_path(files: [FilePart], n: u64) -> (Vec<Vec<FilePart>>, Vec<Vec<col.Scalar>>) {
+    let sorted: Vec<FilePart> = [f.clone() for f in files]
+    let keys: Vec<SortKey> = []
+    for i in 0..files[0].partition_values.len() {
+        let t = files[0].partition_values[i].data_type.clone()
+        keys.push(SortKey { expr: PhysExpr.lit(col.Scalar.null(t)), options: SortOptions {} })
+    }
+    sorted.sort_by { a, b => compare_rows(a.partition_values, b.partition_values, keys).then(a.location.cmp(b.location)) }
+    let sets: Vec<Vec<FilePart>> = []
+    for f in move sorted {
+        let last = sets.len()
+        let same = last > 0 && compare_rows(sets[last - 1][0].partition_values, f.partition_values, keys) is .Equal
+        if !same { sets.push([]) }
+        let at = sets.len() - 1
+        sets[at].push(f)
+    }
+    let total = sets.len()
+    let count = std.num.min(n, total)
+    let out: Vec<Vec<FilePart>> = []
+    let splits: Vec<Vec<col.Scalar>> = []
+    let i: u64 = 0
+    for s in move sets {
+        if i == out.len() * total / count {
+            if out.len() > 0 { splits.push(s[0].partition_values.clone()) }
+            out.push([])
+        }
+        let at = out.len() - 1
+        for f in move s { out[at].push(f) }
+        i += 1
+    }
+    (out, splits)
+}
+
+/// Files that were grouped by the values in their path are divided by ranges of those values.
+priv fn path_partitioning(schema: col.Schema, first: u64, splits: [Vec<col.Scalar>], n: u64) -> Option<Partitioning> {
+    if splits.len() + 1 != n { return .None }
+    let order: Vec<SortKey> = [SortKey { expr: PhysExpr.col(schema, i), options: SortOptions {} } for i in first..schema.fields.len()]
+    let at: Vec<Vec<expr.Literal>> = []
+    for s in splits { at.push([expr.Literal { value: v.clone() } for v in s]) }
+    .Some(.Range { order, splits: at.clone(), samples: at })
+}
+
+/// The order that all files that have rows say they have.
+priv fn common_file_order(files: [FilePart]) -> Option<Vec<SortKey>> {
+    let out: Option<Vec<SortKey>> = .None
+    for f in files {
+        if f.is_empty() { continue }
+        if f.ordering.len() == 0 { return .None }
+        let shared: Vec<SortKey> = []
+        match out {
+            .None => shared = f.ordering.clone()
+            .Some(have) => for i in 0..std.num.min(have.len(), f.ordering.len()) {
+                if have[i] != f.ordering[i] { break }
+                shared.push(have[i].clone())
+            }
+        }
+        if shared.len() == 0 { return .None }
+        out = .Some(shared)
+    }
+    out
+}

@@ -1,0 +1,147 @@
+/// Changing plans in place. Optimizer rules move nodes only through these functions; see the notes on compile
+/// time in `docs/blood-notes.md`.
+namespace phys
+
+/// Rewrite the tree bottom up. `f` says whether it changed the node it got. Whatever is above a change is
+/// derived again before `f` sees it.
+pub fn PhysicalPlan.rewrite_up(mut p: PhysicalPlan, f: (mut PhysicalPlan) -> bool) -> bool {
+    let changed = false
+    for i in 0..p.inputs.len() { if p.inputs[i].rewrite_up(f) { changed = true } }
+    if changed { p.refresh() }
+    if f(mut p) { changed = true }
+    changed
+}
+
+/// Rewrite the tree top down: the inputs that `f` left in the node come next.
+pub fn PhysicalPlan.rewrite_down(mut p: PhysicalPlan, f: (mut PhysicalPlan) -> bool) -> bool {
+    let changed = f(mut p)
+    let below = false
+    for i in 0..p.inputs.len() { if p.inputs[i].rewrite_down(f) { below = true } }
+    if below { p.refresh() }
+    changed || below
+}
+
+/// Whether `f` holds for some node.
+pub fn PhysicalPlan.any(p: PhysicalPlan, f: PhysicalPlan -> bool) -> bool {
+    if f(p) { return true }
+    for i in p.inputs { if i.any(f) { return true } }
+    false
+}
+
+/// Derive everything again after the node or its inputs changed.
+pub fn PhysicalPlan.refresh(mut p: PhysicalPlan) {
+    let old = p.take()
+    let schema = output_schema(old.node, old.inputs, old.schema)
+    p = PhysicalPlan.new(old.node, old.inputs, schema)
+}
+
+/// Make this the node, over the same inputs.
+pub fn PhysicalPlan.set_node(mut p: PhysicalPlan, move node: PhysNode) {
+    p.node = move node
+    p.refresh()
+}
+
+/// Put a node with one input on top.
+pub fn PhysicalPlan.put_above(mut p: PhysicalPlan, move node: PhysNode) {
+    let below = p.take()
+    p = PhysicalPlan.over(node, below)
+}
+
+/// A node with one input.
+pub fn PhysicalPlan.over(move node: PhysNode, move input: PhysicalPlan) -> PhysicalPlan {
+    let old = input.schema.clone()
+    let inputs: Vec<PhysicalPlan> = Vec.with_capacity(1)
+    inputs.push(input)
+    let schema = output_schema(node, inputs, old)
+    PhysicalPlan.new(node, inputs, schema)
+}
+
+/// A plan that gives nothing.
+pub fn PhysicalPlan.nothing() -> PhysicalPlan { PhysicalPlan.new(.Empty, [], col.Schema { fields: [] }) }
+
+/// Take input `i` out. The plan is not usable until it gets another.
+pub fn PhysicalPlan.take_input(mut p: PhysicalPlan, i: u64) -> PhysicalPlan { p.inputs[i].take() }
+
+/// Replace the plan by its input `i`.
+pub fn PhysicalPlan.become_input(mut p: PhysicalPlan, i: u64) {
+    let inner = p.inputs[i].take()
+    p = inner
+}
+
+/// Take the node out, to change it and give it back with `set_node`.
+pub fn PhysicalPlan.take_node(mut p: PhysicalPlan) -> PhysNode { std.mem.replace(mut p.node, .Empty) }
+
+/// The field of an expression over rows of this schema.
+pub fn NamedExpr.field(e: NamedExpr, s: col.Schema) -> col.Field {
+    if e.expr.kind is .Column { index, .. } {
+        let f = s.fields[index].clone()
+        f.name = e.name.clone()
+        return f
+    }
+    let f: col.Field = match e.expr.kind {
+        .ScalarFn { field, .. } | .HigherOrderFn { field, .. } => field.view().to_owned()
+        _ => col.Field.new("", e.expr.data_type.clone(), e.expr.nullable_in(s))
+    }
+    f.name = e.name.clone()
+    f
+}
+
+/// Column `ix` of the schema.
+priv fn picked_schema(s: col.Schema, ix: Option<Vec<u64>>) -> col.Schema {
+    match ix {
+        .Some(p) => col.Schema { fields: [s.fields[i].clone() for i in p], metadata: s.metadata.clone() }
+        .None => s.clone()
+    }
+}
+
+/// The column that tells the grouping sets apart.
+priv fn grouping_id_field(g: GroupBy) -> col.Field {
+    let most: u64 = 0
+    for i in 0..g.sets.len() {
+        let earlier: u64 = 0
+        for j in 0..i { if g.sets[j] == g.sets[i] { earlier += 1 } }
+        most = std.num.max(most, earlier)
+    }
+    col.Field.new(expr.GROUPING_ID, expr.grouping_id_type(g.exprs.len(), most), false)
+}
+
+/// The columns that an aggregation gives.
+pub fn Aggregate.schema(a: Aggregate, input: col.Schema) -> col.Schema {
+    let out: Vec<col.Field> = []
+    for i in 0..a.group.exprs.len() {
+        let f = a.group.exprs[i].field(input)
+        if a.group.has_grouping_set && a.group.sets.any({ s => s[i] }) { f.nullable = true }
+        out.push(f)
+    }
+    if a.group.has_grouping_set && !a.mode.reads_state() { out.push(grouping_id_field(a.group)) }
+    for x in a.aggs {
+        if a.mode.gives_state() { for f in x.facts.state_fields { out.push(f.clone()) } } else { out.push(x.return_field.clone()) }
+    }
+    col.Schema { fields: out, metadata: input.metadata.clone() }
+}
+
+/// The columns of a node's output. For nodes that do not say, as they were.
+fn output_schema(node: PhysNode, inputs: [PhysicalPlan], old: col.Schema) -> col.Schema {
+    match node {
+        .Projection { exprs } => col.Schema { fields: [e.field(inputs[0].schema) for e in exprs], metadata: old.metadata.clone() }
+        .Filter { projection, .. } => picked_schema(inputs[0].schema, projection)
+        .HashJoin(j) => picked_schema(join_schema(inputs[0].schema, inputs[1].schema, j.join_type), j.projection)
+        .SortMergeJoin(j) => picked_schema(join_schema(inputs[0].schema, inputs[1].schema, j.join_type), j.projection)
+        .NestedLoopJoin { join_type, projection, .. } =>
+            picked_schema(join_schema(inputs[0].schema, inputs[1].schema, join_type), projection)
+        .AsOfJoin { projection, .. } => picked_schema(join_schema(inputs[0].schema, inputs[1].schema, .Left), projection)
+        .SymmetricHashJoin { join_type, .. } | .PiecewiseMergeJoin { join_type, .. } =>
+            join_schema(inputs[0].schema, inputs[1].schema, join_type)
+        .CrossJoin => join_schema(inputs[0].schema, inputs[1].schema, .Inner)
+        .Aggregate(a) => a.schema(inputs[0].schema)
+        .WindowAgg { exprs, .. } | .BoundedWindowAgg { exprs, .. } => {
+            let s = inputs[0].schema.clone()
+            for e in exprs { s.fields.push(e.field.clone()) }
+            s
+        }
+        .Sort(_) | .PartialSort { .. } | .SortPreservingMerge { .. } | .CoalescePartitions { .. } | .Repartition { .. } | .GlobalLimit { .. }
+            | .LocalLimit { .. } | .ScalarSubquery | .Buffer { .. } | .Cooperative | .OutputRequirement { .. } => inputs[0].schema.clone()
+        .MaterializedCte { .. } => inputs[1].schema.clone()
+        _ => old.clone()
+    }
+}

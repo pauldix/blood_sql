@@ -1,0 +1,301 @@
+/// Rules about joins: which side to collect, joins of endless inputs, and joins with one constant row.
+namespace phys
+
+// ---- EliminateConstantJoin
+
+/// A cross or inner nested loop join with one constant row is a filter and a projection.
+fn eliminate_constant_joins(mut p: PhysicalPlan, cx: PlanContext) {
+    let _ = p.rewrite_up { mut n =>
+        match n.node {
+            .CrossJoin => {}
+            .NestedLoopJoin { join_type, filter, .. } => {
+                if !(join_type is .Inner) { return false }
+                if filter is .Some(f) && f.expr.any({ e => e.kind is .Lambda { .. } }) { return false }
+            }
+            _ => return false
+        }
+        for side in 0..2 {
+            let .Some(row) = n.inputs[side].constant_row(cx) else { continue }
+            n.replace_constant_side(side, row, cx)
+            return true
+        }
+        false
+    }
+}
+
+/// The only row of a projection of constants.
+priv fn PhysicalPlan.constant_row(p: PhysicalPlan, cx: PlanContext) -> Option<Vec<PhysExpr>> {
+    let .Projection { exprs } = p.node else { return .None }
+    let below: Vec<PhysExpr> = []
+    if p.inputs[0].node is .PlaceholderRow { partitions } {
+        if partitions != 1 { return .None }
+    } else { below = p.inputs[0].constant_row(cx)? }
+    let out: Vec<PhysExpr> = []
+    for x in exprs {
+        let e = x.expr.clone()
+        e.rewrite_up { mut n => if n.as_column() is .Some(i) && i < below.len() { n = below[i].clone() } }
+        out.push(constant_value(e, cx)?)
+    }
+    .Some(out)
+}
+
+/// The expression as a literal, if it is always the same.
+priv fn constant_value(e: PhysExpr, cx: PlanContext) -> Option<PhysExpr> {
+    if e.kind is .Literal(_) { return .Some(e.clone()) }
+    if e.is_volatile() || e.columns().len() > 0 || e.any({ x => x.kind is .ScalarSubquery { .. } }) { return .None }
+    let evaluate = cx.evaluate?
+    let none: Vec<col.Scalar> = []
+    match evaluate(e, none, cx.config) {
+        .Ok(v) => .Some(PhysExpr.lit(v.clone()))
+        .Err(_) => .None
+    }
+}
+
+/// The filter of a nested loop join over the rows of input `1 - side`, when the other one is `row`.
+priv fn JoinFilter.with_constants(f: JoinFilter, side: u64, row: [PhysExpr], input: col.Schema) -> PhysExpr {
+    let out = f.expr.clone()
+    out.rewrite_up { mut n =>
+        if n.as_column() is .Some(i) {
+            let (from, at) = f.columns[i]
+            n = if (from is .Left) == (side == 0) { row[at].clone() } else { PhysExpr.col(input, at) }
+        }
+    }
+    out
+}
+
+priv fn PhysicalPlan.replace_constant_side(mut p: PhysicalPlan, side: u64, row: [PhysExpr], cx: PlanContext) {
+    let kept: view col.Schema = p.inputs[1 - side].schema
+    let all: Vec<PhysExpr> = []
+    if side == 0 { for x in row { all.push(x.clone()) } }
+    for i in 0..kept.fields.len() { all.push(PhysExpr.col(kept, i)) }
+    if side == 1 { for x in row { all.push(x.clone()) } }
+    let picked: Option<Vec<u64>> = match p.node { .NestedLoopJoin { projection, .. } => projection.clone(), _ => .None }
+    let exprs: Vec<NamedExpr> = []
+    for i in 0..p.schema.fields.len() {
+        let at = match picked { .Some(ix) => ix[i], .None => i }
+        exprs.push(NamedExpr { expr: all[at].clone(), name: p.schema.fields[i].name.clone() })
+    }
+    let condition: Vec<PhysExpr> = []
+    if p.node is .NestedLoopJoin { filter: .Some(f), .. } { condition.push(f.with_constants(side, row, kept)) }
+    p.become_input(1 - side)
+    if condition.len() > 0 { p.put_above(filter_node(PhysExpr.join_and(condition), cx)) }
+    p.put_above(.Projection { exprs })
+}
+
+// ---- JoinSelection
+
+fn select_joins(mut p: PhysicalPlan, cx: PlanContext) fails { expr.SqlError } {
+    let endless_null_aware = false
+    let _ = p.rewrite_up { mut n =>
+        let .HashJoin(j) = n.node else { return false }
+        let (l, r) = (n.inputs[0].props.boundedness is .Unbounded { .. }, n.inputs[1].props.boundedness is .Unbounded { .. })
+        if l && r && !(n.inputs[0].props.emission is .Final) && !(n.inputs[1].props.emission is .Final) {
+            if j.null_aware {
+                endless_null_aware = true
+                return false
+            }
+            n.make_symmetric(cx.options.repartition_joins)
+            return true
+        }
+        // The side that ends is the one to collect.
+        if !l || r || j.null_aware || j.dynamic_filter.is_some() || !(j.join_type is .Inner | .Left | .LeftSemi | .LeftAnti) { return false }
+        n.swap_join(if j.mode is .CollectLeft { .CollectLeft } else { .Partitioned })
+        true
+    }
+    if endless_null_aware {
+        fail expr.SqlError.Plan("Cannot execute a null-aware join with two unbounded inputs: SymmetricHashJoinExec does not support null-aware semantics.")
+    }
+    let _ = p.rewrite_up { mut n => n.choose_sides(cx) }
+}
+
+priv fn PhysicalPlan.make_symmetric(mut p: PhysicalPlan, partitioned: bool) {
+    let left_order = p.pruning_order(0)
+    let right_order = p.pruning_order(1)
+    let made: PhysNode = match move p.take_node() {
+        .HashJoin(j) => .SymmetricHashJoin {
+            on: j.on, filter: j.filter, join_type: j.join_type, null_equals_null: j.null_equals_null, partitioned, left_order, right_order
+        }
+        n => n
+    }
+    p.set_node(made)
+}
+
+/// The order of an input if the join's filter reads a sorted column of it.
+priv fn PhysicalPlan.pruning_order(p: PhysicalPlan, side: u64) -> Vec<SortKey> {
+    let .HashJoin(j) = p.node else { return [] }
+    let .Some(f) = j.filter else { return [] }
+    let x: view PhysicalPlan = p.inputs[side]
+    for c in f.columns {
+        if (c.0 is .Left) != (side == 0) { continue }
+        let props = x.props.eq.expr_props(PhysExpr.col(x.schema, c.1))
+        if !(props.sort is .Unordered) { return x.props.eq.output_order() }
+    }
+    []
+}
+
+/// Exchange the inputs of a join. The columns stay where they were.
+priv fn PhysicalPlan.swap_join(mut p: PhysicalPlan, mode: PartitionMode) {
+    let right = p.take_input(1)
+    let left = p.take_input(0)
+    let (n_left, n_right) = (left.schema.fields.len(), right.schema.fields.len())
+    let old = p.schema.clone()
+    // The output has the columns of one side, or they are picked by position anyway.
+    let fixed = true
+    let made: PhysNode = match move p.take_node() {
+        .HashJoin(j) => {
+            fixed = gives_one_side(j.join_type) || j.projection.is_some()
+            j.projection = swapped_projection(j.projection, j.join_type, n_left, n_right)
+            j.join_type = j.join_type.swap()
+            j.on = [(o.1.clone(), o.0.clone()) for o in j.on]
+            j.filter = swapped_filter(j.filter)
+            j.mode = mode
+            .HashJoin(j)
+        }
+        .NestedLoopJoin { join_type, filter, projection } => {
+            fixed = gives_one_side(join_type) || projection.is_some()
+            .NestedLoopJoin {
+                join_type: join_type.swap(), filter: swapped_filter(filter), projection: swapped_projection(projection, join_type, n_left, n_right)
+            }
+        }
+        n => {
+            fixed = false
+            n
+        }
+    }
+    let inputs: Vec<PhysicalPlan> = [right, left]
+    let schema = output_schema(made, inputs, old)
+    p = PhysicalPlan.new(made, inputs, schema)
+    if fixed { return }
+    let back: Vec<NamedExpr> = []
+    for i in 0..n_left + n_right {
+        let at = if i < n_left { i + n_right } else { i - n_left }
+        back.push(NamedExpr { expr: PhysExpr.col(p.schema, at), name: old.fields[i].name.clone() })
+    }
+    p.put_above(.Projection { exprs: back })
+}
+
+/// Whether the output has the columns of only one input.
+priv fn gives_one_side(t: expr.JoinType) -> bool {
+    t is .LeftSemi | .LeftAnti | .LeftMark | .RightSemi | .RightAnti | .RightMark
+}
+
+priv fn swapped_projection(projection: Option<Vec<u64>>, t: expr.JoinType, n_left: u64, n_right: u64) -> Option<Vec<u64>> {
+    let ix = projection?
+    if gives_one_side(t) { return .Some(ix.clone()) }
+    .Some([if i < n_left { i + n_right } else { i - n_left } for i in ix])
+}
+
+priv fn swapped_filter(filter: Option<JoinFilter>) -> Option<JoinFilter> {
+    let .Some(f) = filter else { return .None }
+    let columns: Vec<(JoinSide, u64)> = []
+    for c in f.columns { columns.push((if c.0 is .Left { .Right } else { .Left }, c.1)) }
+    .Some(JoinFilter { expr: f.expr.clone(), columns, schema: f.schema.clone() })
+}
+
+/// Whether the left side is known to be the larger one, so that it is better to collect the other.
+priv fn PhysicalPlan.wants_swap(p: PhysicalPlan, cx: PlanContext) -> bool {
+    if !cx.options.join_reordering { return false }
+    let l = p.inputs[0].statistics()
+    let r = p.inputs[1].statistics()
+    if l.total_byte_size.get() is .Some(a) && r.total_byte_size.get() is .Some(b) { return a > b }
+    l.num_rows.get() is .Some(a) && r.num_rows.get() is .Some(b) && a > b
+}
+
+/// Choose the side to collect, and whether to divide both sides instead.
+priv fn PhysicalPlan.choose_sides(mut p: PhysicalPlan, cx: PlanContext) -> bool {
+    let mode: PartitionMode = .Auto
+    let swap = false
+    let decided = true
+    match p.node {
+        .CrossJoin | .NestedLoopJoin { .. } => {
+            if !p.wants_swap(cx) { return false }
+            swap = true
+        }
+        .HashJoin(j) => {
+            if j.dynamic_filter.is_some() { return false }
+            decided = !(j.mode is .Auto)
+            let can_swap = !j.null_aware || j.join_type is .LeftAnti
+            if j.mode is .Partitioned {
+                if !can_swap || !p.wants_swap(cx) { return false }
+                mode = .Partitioned
+                swap = true
+            } else {
+                let any = j.mode is .CollectLeft
+                let l = any || is_small(p.inputs[0].statistics(), cx) == .Some(true)
+                let r = any || is_small(p.inputs[1].statistics(), cx) == .Some(true)
+                mode = .CollectLeft
+                if l { swap = r && can_swap && p.wants_swap(cx) } else if r && cx.options.join_reordering && can_swap { swap = true } else {
+                    if !j.null_aware { mode = .Partitioned }
+                    swap = can_swap && p.wants_swap(cx)
+                }
+                if !swap && mode == j.mode { return false }
+            }
+        }
+        _ => return false
+    }
+    if !decided || p.unmet_need().is_some() {
+        p.apply_sides(swap, mode)
+        return true
+    }
+    // Try it on outlines first: the new join must not need more than the inputs give.
+    let old: view Partitioning = p.props.partitioning
+    let no_key = p.partitions() > 1 && old is .RoundRobin(_) | .Unknown(_)
+    let probe = PhysicalPlan.new(p.node.clone(), [p.inputs[0].merge_outline(), p.inputs[1].merge_outline()], p.schema.clone())
+    probe.apply_sides(swap, mode)
+    let ok = probe.adjust_merges(no_key) && probe.keeps_key_of(old)
+    if !ok { return false }
+    p.apply_sides(swap, mode)
+    let _ = p.adjust_merges(no_key)
+    true
+}
+
+priv fn PhysicalPlan.apply_sides(mut p: PhysicalPlan, swap: bool, mode: PartitionMode) {
+    if swap { p.swap_join(mode) } else { p.set_join_mode(mode) }
+}
+
+/// An outline that still shows a merge of partitions on top.
+priv fn PhysicalPlan.merge_outline(p: PhysicalPlan) -> PhysicalPlan {
+    if !p.is_coalesce() { return p.outline() }
+    PhysicalPlan.over(p.node.clone(), p.inputs[0].outline())
+}
+
+/// After a swap: merge the partitions of the side that is collected now, and not of the other. `false` if the
+/// inputs do not serve the join even so.
+priv fn PhysicalPlan.adjust_merges(mut p: PhysicalPlan, no_key: bool) -> bool {
+    if p.node is .Projection { .. } {
+        let ok = p.inputs[0].adjust_merges(no_key)
+        p.refresh()
+        return ok
+    }
+    for i in 0..2 {
+        match p.distribution_need(i) {
+            .SinglePartition => if p.inputs[i].partitions() > 1 { p.inputs[i].put_above(.CoalescePartitions { fetch: .None }) }
+            .Unspecified => if no_key && p.inputs[i].node is .CoalescePartitions { fetch: .None } { p.inputs[i].become_input(0) }
+            .KeyPartitioned(_) => {}
+        }
+    }
+    p.refresh()
+    p.unmet_need().is_none()
+}
+
+/// Whether the output is still divided by the keys that nodes above rely on.
+priv fn PhysicalPlan.keeps_key_of(p: PhysicalPlan, old: Partitioning) -> bool {
+    let key: Vec<PhysExpr> = match old {
+        .Hash { exprs, .. } => exprs.clone()
+        .Range { order, .. } => [k.expr.clone() for k in order]
+        _ => return true
+    }
+    p.partitions() == old.count() && p.props.partitioning.satisfaction(.KeyPartitioned(key), p.props.eq, false) != .No
+}
+
+// ---- HashJoinBuffering
+
+/// Read ahead on the probe side while the other one is collected.
+fn buffer_joins(mut p: PhysicalPlan, capacity: u64) {
+    let _ = p.rewrite_down { mut n =>
+        if !(n.node is .HashJoin(_)) || n.inputs[1].node is .Buffer { .. } { return false }
+        n.inputs[1].put_above(.Buffer { capacity })
+        n.refresh()
+        true
+    }
+}

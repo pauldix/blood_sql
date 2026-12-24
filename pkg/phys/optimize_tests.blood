@@ -1,0 +1,128 @@
+/// Whole plans through all rules. The expected plans are DataFusion's, from its `.slt` files, or shorter
+/// versions of them that need fewer rules.
+namespace phys
+
+/// A table in memory: one partition, batches with this many rows, columns `names` of type Int32.
+priv fn memory(names: str, rows: [u64]) -> PhysicalPlan {
+    let schema = col.Schema.new([col.Field.new(n.clone(), .Int32, true) for n in names.split(" ")])
+    let part: Vec<BatchRef> = []
+    let total: u64 = 0
+    for i in 0..rows.len() {
+        part.push(BatchRef { partition: 0, batch: i, size: BatchSize { rows: rows[i], bytes: rows[i] * 4 } })
+        total += rows[i]
+    }
+    let n: u64 = schema.fields.len()
+    let known = Statistics { num_rows: .Exact(total), total_byte_size: .Exact(total * 4 * n), columns: Statistics.unknown(n).columns }
+    let scan = MemoryScan { table: 1, partitions: [part], projection: [i for i in 0..n], statistics: known }
+    PhysicalPlan.new(.Scan(.Memory(scan)), [], schema)
+}
+
+priv fn PhysicalPlan.key(p: PhysicalPlan, i: u64) -> SortKey { SortKey { expr: PhysExpr.col(p.schema, i), options: SortOptions { nulls_first: false } } }
+
+priv fn PhysicalPlan.sorted(move p: PhysicalPlan, columns: [u64], fetch: Option<u64> = .None) -> PhysicalPlan {
+    let keys: Vec<SortKey> = [p.key(i) for i in columns]
+    PhysicalPlan.over(.Sort(Sort { keys, fetch }), p)
+}
+
+/// `SELECT value AS c0, id AS c1 FROM t`.
+priv fn tagged(value: i64) -> PhysicalPlan {
+    let t = memory("id", [3])
+    let id = PhysExpr.col(t.schema, 0)
+    let c = PhysExpr.lit(col.Scalar.new(.Int64, .Int(value)))
+    PhysicalPlan.over(.Projection { exprs: [NamedExpr { expr: c, name: "c0" }, NamedExpr { expr: id, name: "c1" }] }, t)
+}
+
+priv fn optimized(p: PhysicalPlan) -> str fails { expr.SqlError } {
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = PhysOptions {}
+    let tables = Tables { items: [] }
+    optimize(p.clone(), PlanContext { registry, config, options, tables })?.text(ShowPlan {}).trim_end().clone()
+}
+
+test "a sort of a union moves into its inputs and leaves out constant keys" {
+    let p = union_of([tagged(5), tagged(1)]).sorted([0, 1])
+    let want = "SortPreservingMergeExec: [c0@0 ASC NULLS LAST, c1@1 ASC NULLS LAST]
+  UnionExec
+    SortExec: expr=[c1@1 ASC NULLS LAST], preserve_partitioning=[false]
+      ProjectionExec: expr=[5 as c0, id@0 as c1]
+        DataSourceExec: partitions=1, partition_sizes=[1]
+    SortExec: expr=[c1@1 ASC NULLS LAST], preserve_partitioning=[false]
+      ProjectionExec: expr=[1 as c0, id@0 as c1]
+        DataSourceExec: partitions=1, partition_sizes=[1]"
+    assert optimized(p)? == want
+}
+
+test "a sort with a limit stays above a union" {
+    let p = PhysicalPlan.over(.GlobalLimit { skip: 1, fetch: .Some(2) }, union_of([tagged(5), tagged(1)]).sorted([1, 0], .Some(3)))
+    let want = "GlobalLimitExec: skip=1, fetch=2
+  SortPreservingMergeExec: [c1@1 ASC NULLS LAST, c0@0 ASC NULLS LAST], fetch=3
+    SortExec: TopK(fetch=3), expr=[c1@1 ASC NULLS LAST, c0@0 ASC NULLS LAST], preserve_partitioning=[true]
+      UnionExec
+        ProjectionExec: expr=[5 as c0, id@0 as c1]
+          DataSourceExec: partitions=1, partition_sizes=[1]
+        ProjectionExec: expr=[1 as c0, id@0 as c1]
+          DataSourceExec: partitions=1, partition_sizes=[1]"
+    assert optimized(p)? == want
+}
+
+test "sorted input is not sorted again" {
+    let p = memory("a b", [3]).sorted([0, 1]).sorted([0])
+    let want = "SortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], preserve_partitioning=[false]
+  DataSourceExec: partitions=1, partition_sizes=[1]"
+    assert optimized(p)? == want
+}
+
+priv fn joined(left: [u64], right: [u64], t: expr.JoinType) -> PhysicalPlan {
+    let l = memory("a b", left)
+    let r = memory("c d", right)
+    let on: Vec<(PhysExpr, PhysExpr)> = [(PhysExpr.col(l.schema, 0), PhysExpr.col(r.schema, 0))]
+    let node: PhysNode = .HashJoin(HashJoin { on, join_type: t, mode: .Auto })
+    let schema = join_schema(l.schema, r.schema, t)
+    PhysicalPlan.new(node, [l, r], schema)
+}
+
+test "a join collects its smaller side" {
+    let small = "HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(a@0, c@0)]
+  DataSourceExec: partitions=1, partition_sizes=[1]
+  DataSourceExec: partitions=1, partition_sizes=[1]"
+    assert optimized(joined([3], [10], .Inner))? == small
+    let swapped = "ProjectionExec: expr=[a@2 as a, b@3 as b, c@0 as c, d@1 as d]
+  HashJoinExec: mode=CollectLeft, join_type=Right, on=[(c@0, a@0)]
+    DataSourceExec: partitions=1, partition_sizes=[1]
+    DataSourceExec: partitions=1, partition_sizes=[1]"
+    assert optimized(joined([10], [3], .Left))? == swapped
+}
+
+test "a join of two large inputs divides both" {
+    let want = "HashJoinExec: mode=Partitioned, join_type=Inner, on=[(a@0, c@0)]
+  RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1
+    DataSourceExec: partitions=1, partition_sizes=[1]
+  RepartitionExec: partitioning=Hash([c@0], 4), input_partitions=1
+    DataSourceExec: partitions=1, partition_sizes=[1]"
+    assert optimized(joined([1000000], [2000000], .Inner))? == want
+}
+
+priv fn distinct(move input: PhysicalPlan) -> PhysicalPlan {
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = PhysOptions {}
+    let tables = Tables { items: [] }
+    let group = GroupBy { exprs: named_columns(input.schema, [0]), sets: [[false]] }
+    two_phases(group, [], input, PlanContext { registry, config, options, tables })
+}
+
+test "groups are found in every partition, then exchanged" {
+    let want = "AggregateExec: mode=FinalPartitioned, gby=[a@0 as a], aggr=[]
+  RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=4
+    AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+        DataSourceExec: partitions=1, partition_sizes=[1]"
+    assert optimized(distinct(memory("a", [100000])))? == want
+    // Too few rows for a round robin, but groups are exchanged whatever the size.
+    let few = "AggregateExec: mode=FinalPartitioned, gby=[a@0 as a], aggr=[]
+  RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1
+    AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[]
+      DataSourceExec: partitions=1, partition_sizes=[1]"
+    assert optimized(distinct(memory("a", [3])))? == few
+}
