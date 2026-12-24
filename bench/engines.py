@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import resource
 import subprocess
 import sys
 import tempfile
@@ -50,18 +51,18 @@ def spawn(cmd, stdin, env, limit_mb, seconds):
                 return
             time.sleep(0.02)
 
-    before = os.times()
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
     t = threading.Thread(target=watch)
     t.start()
     out, err = p.communicate(stdin)
     state["done"] = True
     t.join()
-    after = os.times()
-    cpu = after.children_user - before.children_user + after.children_system - before.children_system
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = after.ru_utime - before.ru_utime + after.ru_stime - before.ru_stime
     return p.returncode, out, err, state["peak"], cpu, state["why"]
 
 
-def run(engine, setup, sql, threads=8, repeat=1, out=None, limit_mb=4000, seconds=60, pool_mb=2000):
+def run(engine, setup, sql, threads=8, repeat=1, out=None, limit_mb=4000, seconds=100, pool_mb=2000):
     """Runs `sql` `repeat` times after the statements `setup`. The first result goes to the file `out`."""
     os.makedirs(TEMP, exist_ok=True)
     f = {"datafusion": datafusion, "blood": blood, "duckdb": duckdb}[engine]
@@ -77,10 +78,21 @@ def datafusion(setup, sql, threads, repeat, out, limit_mb, seconds, pool_mb):
     r = json.loads(o)
     if "error" in r:
         return Run(r["error"], peak_mb=peak)
-    return Run(None, r["ms"], min(r["cpu_ms"]), r["rows"], peak)
+    # The first run finds everything cold, so that the others count, as in `blood`.
+    cpu = r["cpu_ms"][1:] or r["cpu_ms"]
+    return Run(None, r["ms"], sum(cpu) / len(cpu), r["rows"], peak)
 
 
 def blood(setup, sql, threads, repeat, out, limit_mb, seconds, pool_mb):
+    r = blood_script(setup, sql, threads, repeat, out, limit_mb, seconds)
+    if not r.error and repeat > 1:
+        # Only the whole process can be measured. What it needs beyond one with a single run belongs to the later runs.
+        one = blood_script(setup, sql, threads, 1, None, limit_mb, seconds)
+        r.cpu_ms = max(r.cpu_ms * repeat - (one.cpu_ms or 0), 0.0) / (repeat - 1)
+    return r
+
+
+def blood_script(setup, sql, threads, repeat, out, limit_mb, seconds):
     text = "".join(s + ";\n" for s in setup) + sql + ";\n"
     fd, script = tempfile.mkstemp(suffix=".sql", dir=TEMP)
     with os.fdopen(fd, "w") as f:

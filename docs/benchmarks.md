@@ -30,12 +30,19 @@ bench/run.py tpch --check-only                  # only the results
 | `h2o_window` | DataFusion's window variant of them; the results are large, so name single queries |
 | `micro` | one operation a query on 10 million rows: filters, groups, LIKE, sorts, top-k, windows, joins |
 
-- An invocation stops starting queries after 55 seconds (`--seconds`) and lists those it did not run.
-  Time that is left goes to more rounds.
-- The engines take turns, query by query, and each number is the best of all runs, because the machine is shared.
-  The saved results contain the load average.
-- `ratio` is our time divided by DataFusion's, so below 1 we are faster.
-  `cpu ratio` is the same for CPU time, which suffers less from other work.
+- An invocation stops starting pairs after 55 seconds (`--seconds`) and lists the queries that need more.
+  With `--save NAME` it goes on where the last one stopped, so repeat it until it says `complete`.
+- A **pair** is one process of each engine right after each other, for one query and number of threads, with three runs in
+  each process.
+  Which engine goes first changes from pair to pair, because the machine is shared and its load changes within seconds.
+  The time is the best of the runs, the CPU time the mean of all runs but the first.
+- `ratio` is our time divided by DataFusion's, so below 1 we are faster, and `cpu ratio` is the same for CPU time.
+  Both are the **median of the ratios of all pairs** of the query.
+- Every query gets 3 pairs, and 7 if the result looks doubtful: a time ratio above 1.4 or below 0.3, or on one thread a
+  time ratio that differs from the CPU ratio by more than a factor of 1.5.
+  This holds for results in our favour as well.
+  Queries of `h2o_window` get 3 pairs in any case, because one pair can take minutes.
+- All pairs stay in `bench/results/NAME.json`, each with the load average at its start.
 - With N threads, DataFusion gets N partitions and N runtime threads, and at most 2 GB for its operators.
 - Either engine can be replaced by DuckDB with `--engines datafusion,duckdb`.
 
@@ -43,7 +50,9 @@ Results are compared as bags of rows (`bench/results_cmp.py`), with a relative t
 The keys of the outermost `ORDER BY` must also agree row by row, as far as they are in the output.
 Where a `LIMIT` cuts through ties, the rows may differ but must come from the result without the limit.
 
-`bench/report.py NAME` sums up what `--save NAME` kept: queries per suite, geometric means, and which queries are missing.
+`bench/report.py NAME` sums up what `--save NAME` kept: queries per suite, geometric means, in how many queries we are
+slower, which queries are missing or still doubtful, and at which load the pairs ran.
+`--queries` adds a table of all queries.
 
 ### The shell keeps freed memory
 
@@ -128,6 +137,10 @@ Each query below was run in DataFusion 56.0.0 by itself.
    `SELECT a AS x, f AS y FROM u UNION ALL SELECT f * -1.0::DOUBLE, f FROM u ORDER BY 1, 2 LIMIT 2`
 5. Comparing two decimals of different precision can be refused, here `Decimal128(20, 0) >= Decimal128(38, 0)`:
    `SELECT row_number() OVER (ORDER BY a) * 0 >= 1 AS c FROM (VALUES (1)) AS t(a)`
+
+6. `ORDER BY a, b` sorts by `a` alone after a join with a side in which `a` is unique, although the join repeats its rows.
+   With `t` as `SELECT * FROM (VALUES (1, 3), (1, 2)) AS t(a, b)`, this returns `b` as 3, 2:
+   `SELECT x.a, t.b FROM t RIGHT JOIN (SELECT a FROM t GROUP BY a) AS x ON t.a = x.a GROUP BY x.a, t.b ORDER BY x.a, t.b`
 
 One difference is a matter of rounding, and we follow 57.0.0-dev, as the tests do.
 The median of two decimals is -4245.93 in 56 and -4245.92 here, for an exact value of -4245.925:

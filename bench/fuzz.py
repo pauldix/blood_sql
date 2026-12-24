@@ -159,7 +159,7 @@ class Case:
                 found.append(("error", b))
             elif a is not None:
                 # Not all errors of DataFusion are intended.
-                internal = re.search(r"crashed|panic|internal error|not implemented|not supported|invalid comparison operation", a, re.I)
+                internal = re.search(r"crashed|panic|internal error|sanitycheckplan|not implemented|not supported|invalid comparison operation", a, re.I)
                 self.fuzz.unchecked += internal is not None
                 found.append(None if internal else ("no error", "the reference says: " + a))
             else:

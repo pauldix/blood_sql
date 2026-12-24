@@ -1,67 +1,83 @@
 #!/usr/bin/env python3
-"""Sums up saved measurements by suite:  bench/report.py NAME
+"""Sums up saved measurements by suite:  bench/report.py NAME [--queries]
 
-For each suite and number of threads: how many queries were measured in both engines, and the geometric mean of our time
-divided by DataFusion's. CPU ratios leave out queries below 20 ms of CPU, which the clocks cannot tell apart. If a query
-was measured more than once, the best time of each engine counts. Queries of the suite that are missing are named.
+For each suite and number of threads: how many queries were measured in both engines, and the geometric means of our time
+and CPU time divided by DataFusion's, by the rule in pairs.py. CPU ratios leave out queries below 5 ms of CPU. With
+--queries, there is also a table of all queries. Queries of the suite that are missing are named, and so are those whose
+result is still doubtful after all pairs.
 """
-import json
 import math
 import os
+import statistics
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engines  # noqa: E402
+import pairs  # noqa: E402
 
 SUITES = ["tpch", "clickbench", "h2o_groupby", "h2o_join", "h2o_window", "micro"]
 
 
 def query_names(suite):
     names = os.listdir(os.path.join(engines.HERE, "queries", suite))
-    return sorted(n[:-4] for n in names if n.endswith(".sql") and n[0] != "_")
+    return sorted("%s/%s" % (suite, n[:-4]) for n in names if n.endswith(".sql") and n[0] != "_")
 
 
 def mean(xs):
     return "%.2f" % math.exp(sum(map(math.log, xs)) / len(xs)) if xs else "-"
 
 
+def number(x):
+    return "-" if x is None else "%.1f" % x if x < 100 else "%.0f" % x
+
+
 def main():
-    if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
+    names = [a for a in sys.argv[1:] if a != "--queries"]
+    if len(names) != 1 or names[0].startswith("-"):
         print(__doc__.strip())
         return 2
-    path = os.path.join(engines.HERE, "results", sys.argv[1] + ".json")
-    times, loads = {}, []
-    with open(path) as h:
-        for line in filter(str.strip, h):
-            run = json.loads(line)
-            loads += run["load"]
-            for t in run["times"]:
-                key = t["query"], t["threads"], t["engine"]
-                old = times.get(key, t)
-                times[key] = dict(t, ms=min(t["ms"], old["ms"]), cpu_ms=min(t["cpu_ms"], old["cpu_ms"]))
-    print("| suite | threads | queries | time ratio | worst | CPU ratio | of queries |")
-    print("| ----- | ------- | ------- | ---------- | ----- | --------- | ---------- |")
-    missing = {}
+    s = pairs.Saved(names[0])
+    if not s.pairs:
+        print("bench/results/%s.json has no pairs" % names[0])
+        return 1
+    threads = sorted({k[1] for k in s.pairs})
+    print("| Suite | Threads | Queries | Time ratio | Worst | CPU ratio | Slower in |")
+    print("| ----- | ------- | ------- | ---------- | ----- | --------- | --------- |")
+    missing, doubtful, wrong = [], [], [q for q, c in s.checks.items() if c == "WRONG"]
     for suite in SUITES:
-        names = ["%s/%s" % (suite, q) for q in query_names(suite)]
-        for threads in sorted({k[1] for k in times}):
+        for t in threads:
             ratios, cpu = {}, []
-            for q in names:
-                a, b = times.get((q, threads, "datafusion")), times.get((q, threads, "blood"))
-                if not a or not b:
-                    missing.setdefault(q, []).append(threads)
+            for q in query_names(suite):
+                r = s.ratio(q, t)
+                if r is None:
+                    missing.append(q)
                     continue
-                ratios[q] = b["ms"] / a["ms"]
-                if a["cpu_ms"] >= 20 and b["cpu_ms"] > 0:
-                    cpu.append(b["cpu_ms"] / a["cpu_ms"])
+                ratios[q] = r
+                if s.doubtful(q, t):
+                    rs = sorted(p["ms"][1] / max(p["ms"][0], 0.1) for p in s.valid(q, t))
+                    doubtful.append("%s on %d: %.2f, CPU %.2f, pairs %.2f to %.2f" % (q, t, r, s.ratio(q, t, "cpu_ms"), rs[0], rs[-1]))
+                if min(s.median(q, t, "cpu_ms", i) for i in (0, 1)) >= 5:
+                    cpu.append(s.ratio(q, t, "cpu_ms"))
             if ratios:
                 worst = sorted(ratios, key=ratios.get)[-3:][::-1]
-                print("| %s | %d | %d of %d | %s | %s | %s | %d |" % (suite, threads, len(ratios), len(names), mean(ratios.values()),
-                      ", ".join("%s %.1f" % (q.split("/")[1], ratios[q]) for q in worst), mean(cpu), len(cpu)))
+                print("| %s | %d | %d of %d | %s | %s | %s | %d |" % (suite, t, len(ratios), len(query_names(suite)), mean(ratios.values()),
+                      ", ".join("%s %.1f" % (q.split("/")[1], ratios[q]) for q in worst), mean(cpu), sum(r > 1 for r in ratios.values())))
+    if "--queries" in sys.argv:
+        print("\n| Query | Pairs |" + "".join(" DataFusion %dT | blood_sql %dT | Ratio | CPU ratio |" % (t, t) for t in threads))
+        print("| ----- | ----- |" + " ---: | ---: | ---: | ---: |" * len(threads))
+        for q in (q for suite in SUITES for q in query_names(suite) if any(s.valid(q, t) for t in threads)):
+            row = [q, "%d" % min(len(s.valid(q, t)) for t in threads)]
+            for t in threads:
+                row += [number(s.median(q, t, "ms", i)) for i in (0, 1)] + ["-" if x is None else "%.2f" % x for x in (s.ratio(q, t), s.ratio(q, t, "cpu_ms"))]
+            print("| " + " | ".join(row) + " |")
+    print("\nWrong results: %s." % (" ".join(wrong) or "none"))
     if missing:
-        print("\nNot measured: " + " ".join(sorted(missing)))
-    if loads:
-        print("\nLoad average %.0f to %.0f." % (min(loads), max(loads)))
+        print("\nNot measured in both engines: " + ", ".join(sorted(set(missing))))
+    if doubtful:
+        print("\nOutside the limits of pairs.py even so:\n" + "\n".join(doubtful))
+    pairs_each = [len(v) for v in s.pairs.values()]
+    print("\nCommits: %s. %d pairs, %d to %d for a query and number of threads. Load average when they began: median %.0f, from %.0f to %.0f." % (
+        " ".join(sorted(s.commits)), sum(pairs_each), min(pairs_each), max(pairs_each), statistics.median(s.loads), min(s.loads), max(s.loads)))
     return 0
 
 

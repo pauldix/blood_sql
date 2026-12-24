@@ -7,17 +7,18 @@ A query is given by the start of its name. Suites: tpch clickbench h2o_groupby h
 
   --threads 1,8      thread counts
   --engines A,B      the reference first (default datafusion,blood); duckdb can take either place
-  --seconds N        stop starting new runs after this time (default 55) and say what is left
-  --repeat N         runs in one process (default 3); each process counts with its best run
+  --seconds N        stop starting new pairs after this time (default 55) and say what is left
+  --repeat N         runs in one process (default 3)
   --no-check         do not compare results
   --check-only       compare results, and measure nothing
   --limit MB         stop a process that uses more memory than this (default 4000)
-  --save NAME        add the numbers to bench/results/NAME.json, with the commit that BLOOD_SQL_REV names, else HEAD
+  --save NAME        add the numbers to bench/results/NAME.json, with the commit that BLOOD_SQL_REV names, else HEAD.
+                     What the file already has counts, so repeat the same command until it says "complete".
 
-Engines take turns, so that other work on the machine disturbs them alike. As long as time is left, all is measured
-again, and the best counts. "ratio" is our time divided by DataFusion's: below 1 we are faster. CPU time suffers
-less from other load than time does. Memory is what a process holds itself, without mapped files; DataFusion's
-includes about 40 MB of Python.
+Both engines run right after each other, and which goes first changes. Such a pair gives one ratio, and a query's ratio
+is the median of its pairs: 3, or 7 if the result looks doubtful (the rule is in pairs.py). "ratio" is our time divided
+by DataFusion's: below 1 we are faster. CPU time suffers less from other load than time does; neither includes the start
+of the program. Memory is what a process holds itself, without mapped files; DataFusion's includes about 40 MB of Python.
 """
 import argparse
 import json
@@ -35,6 +36,7 @@ if "BENCH_IN_SLOT" not in os.environ:
 sys.dont_write_bytecode = True
 sys.path[:0] = [HERE, os.environ.get("BLOOD_SQL_REF", os.path.expanduser("~/blood_sql_ref")) + "/df_site"]
 import engines  # noqa: E402
+import pairs  # noqa: E402
 import results_cmp  # noqa: E402
 
 
@@ -92,59 +94,62 @@ def main():
     ap.add_argument("--limit", type=int, default=4000)
     ap.add_argument("--save")
     opts = ap.parse_args()
-    pair, start, load_before = opts.engines, time.time(), os.getloadavg()
+    both, start, load_before = opts.engines, time.time(), os.getloadavg()
     todo = queries(opts.what)
-    best, checks, errors, left = {}, {}, {}, []
+    old, new = pairs.Saved(opts.save), []
+    checks, errors = {}, {}
 
     def measure(q):
         setup, sql = engines.load(*q)
+        name = "/".join(q)
         for t in opts.threads:
-            for e in pair:
-                if (q, e) in errors:
-                    continue
-                r = engines.run(e, setup, sql, t, opts.repeat, None, opts.limit)
+            before = len(old.pairs.get((name, t), []))
+            p = {"query": name, "threads": t, "load": round(os.getloadavg()[0], 1), "ms": [None, None], "cpu_ms": [None, None], "mb": [None, None]}
+            for i in (0, 1) if before % 2 == 0 else (1, 0):
+                r = engines.run(both[i], setup, sql, t, opts.repeat, None, opts.limit)
                 if r.error:
-                    errors[q, e] = r.error
+                    errors[name, both[i]] = r.error
                     continue
-                b = best.setdefault((q, e, t), {"ms": 1e18, "cpu_ms": 1e18, "mb": 0, "runs": 0})
-                b["ms"], b["cpu_ms"] = min([b["ms"]] + r.ms), min(b["cpu_ms"], r.cpu_ms)
-                b["mb"], b["runs"] = max(b["mb"], r.peak_mb), b["runs"] + len(r.ms)
+                p["ms"][i], p["cpu_ms"][i], p["mb"][i] = round(min(r.ms), 2), round(r.cpu_ms, 2), round(r.peak_mb)
+            old.pairs.setdefault((name, t), []).append(p)
+            new.append(p)
 
-    for round_ in range(100):
-        for q in todo:
-            if time.time() - start > opts.seconds:
-                if round_ == 0:
-                    left.append("/".join(q))
-                continue
-            if round_ == 0 and not opts.no_check:
-                checks[q] = check(pair, *q, opts)
-            # A query that does not run has nothing to compare.
-            if not opts.check_only and checks.get(q, ("ok",))[0] in ("ok", "WRONG"):
-                measure(q)
-        if opts.check_only or time.time() - start > opts.seconds:
+    # The queries with the fewest pairs come first, so that the pairs of one lie apart.
+    given_up = {q for q in todo if old.checks.get("/".join(q)) in ("no reference", "error")}
+    while time.time() - start < opts.seconds:
+        open_ = [q for q in todo if q not in given_up and ("/".join(q) not in checks if opts.check_only else old.missing("/".join(q), opts.threads))]
+        if not open_:
             break
+        q = min(open_, key=lambda q: len(old.pairs.get(("/".join(q), opts.threads[0]), [])))
+        name = "/".join(q)
+        if not opts.no_check and name not in checks and old.checks.get(name) != "ok":
+            checks[name] = check(both, *q, opts)
+        if not opts.check_only:
+            # A query that does not run has nothing to compare.
+            if checks.get(name, ("ok",))[0] in ("ok", "WRONG"):
+                measure(q)
+            else:
+                given_up.add(q)
 
     head = ["query"]
     for t in opts.threads if not opts.check_only else []:
-        head += ["%s %dT" % (e, t) for e in pair[:2]] + ["ratio", "cpu ratio"]
-    head += ["MB " + e for e in pair] * (not opts.check_only) + ["check"]
+        head += ["%s %dT" % (e, t) for e in both] + ["ratio", "cpu ratio"]
+    head += ["MB " + e for e in both] * (not opts.check_only) + ["pairs"] * (not opts.check_only) + ["check"]
     rows, ratios = [], {}
     for q in todo:
-        if "/".join(q) in left:
+        name = "/".join(q)
+        if name not in checks and not any(old.pairs.get((name, t)) for t in opts.threads):
             continue
-        row = ["/".join(q)]
+        row = [name]
         for t in opts.threads if not opts.check_only else []:
-            a, b = (best.get((q, e, t)) for e in pair)
-            row += [fmt(a and a["ms"]), fmt(b and b["ms"])]
-            if a and b:
-                r = tuple(max(b[k], 0.1) / max(a[k], 0.1) for k in ("ms", "cpu_ms"))
+            r = old.ratio(name, t), old.ratio(name, t, "cpu_ms")
+            row += [fmt(old.median(name, t, "ms", i)) for i in (0, 1)] + ["-" if x is None else "%.2f" % x for x in r]
+            if r[0]:
                 ratios.setdefault(t, []).append(r)
-                row += ["%.2f" % r[0], "%.2f" % r[1]]
-            else:
-                row += ["-", "-"]
         if not opts.check_only:
-            row += [fmt(max([best[q, e, t]["mb"] for t in opts.threads if (q, e, t) in best] or [0])) for e in pair]
-        state = checks.get(q, ("", ""))
+            row += [fmt(max([old.median(name, t, "mb", i) or 0 for t in opts.threads])) for i in (0, 1)]
+            row.append(str(min(len(old.pairs.get((name, t), [])) for t in opts.threads)))
+        state = checks.get(name, (old.checks.get(name, ""), ""))
         row.append(state[0] + (" (%s)" % state[1][:60] if state[0] == "ok" and state[1] else ""))
         rows.append(row)
     if ratios:
@@ -156,31 +161,31 @@ def main():
     width = [max(len(r[i]) for r in rows + [head]) for i in range(len(head))]
     for r in [head, ["-" * w for w in width]] + rows:
         print("| " + " | ".join(c.ljust(w) if i in (0, len(head) - 1) else c.rjust(w) for i, (c, w) in enumerate(zip(r, width))) + " |")
-    for q, (state, why) in checks.items():
+    for name, (state, why) in checks.items():
         if state != "ok":
-            print("%s: %s: %s" % ("/".join(q), state, why[:1500]))
-    for (q, e), why in errors.items():
-        if checks.get(q, ("ok",))[0] == "ok":
-            print("%s: %s: %s" % ("/".join(q), e, why[:500]))
-    if left:
-        print("not run, for lack of time: " + " ".join(left))
+            print("%s: %s: %s" % (name, state, why[:1500]))
+    for (name, e), why in errors.items():
+        print("%s: %s: %s" % (name, e, why[:500]))
+    if not opts.check_only:
+        left = [(n, old.missing(n, opts.threads)) for n in map("/".join, (q for q in todo if q not in given_up))]
+        left = ["%s (%d)" % x for x in left if x[1]]
+        print("pairs still needed, repeat the command: " + " ".join(left) if left else "complete")
     load_after = os.getloadavg()
     print("load average %.0f before, %.0f after, on %d cores; %.0f s" % (load_before[0], load_after[0], os.cpu_count(), time.time() - start))
-    if opts.save:
-        save(opts, pair, best, checks, load_before, load_after)
+    if opts.save and (new or checks):
+        save(opts, both, new, checks, errors)
     sys.exit(1 if any(s == "WRONG" for s, _ in checks.values()) else 0)
 
 
-def save(opts, pair, best, checks, load_before, load_after):
+def save(opts, both, new, checks, errors):
     """Adds a record to a JSON file of one record per line."""
     rev = os.environ.get("BLOOD_SQL_REV") or subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
-    rec = {"when": time.strftime("%Y-%m-%d %H:%M", time.gmtime()), "commit": rev, "engines": pair, "cores": os.cpu_count(),
-           "load": [round(load_before[0], 1), round(load_after[0], 1)],
-           "times": [{"query": "/".join(q), "engine": e, "threads": t, "ms": round(b["ms"], 2), "cpu_ms": round(b["cpu_ms"], 1),
-                      "mb": round(b["mb"]), "runs": b["runs"]} for (q, e, t), b in best.items()],
-           "checks": {"/".join(q): s for q, (s, _) in checks.items()}}
+    rec = {"when": time.strftime("%Y-%m-%d %H:%M", time.gmtime()), "commit": rev, "engines": both, "cores": os.cpu_count(), "pairs": new,
+           "checks": {name: s for name, (s, _) in checks.items()},
+           "errors": [{"query": n, "engine": e, "why": w[:300]} for (n, e), w in errors.items()]
+           + [{"query": n, "engine": both[s != "no reference"], "why": w[:300]} for n, (s, w) in checks.items() if s != "ok"]}
     os.makedirs(HERE + "/results", exist_ok=True)
-    with open("%s/results/%s.json" % (HERE, opts.save), "a") as f:
+    with open(pairs.path(opts.save), "a") as f:
         f.write(json.dumps(rec) + "\n")
 
 
