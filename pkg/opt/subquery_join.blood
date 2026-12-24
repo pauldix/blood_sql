@@ -180,29 +180,30 @@ priv struct InValue {
     may_be_null: bool
 }
 
-/// Run the pull up on a copy of the subquery.
-priv fn pulled_up(subquery: expr.LogicalPlan, predicate: Option<expr.Expr>, count_bug: bool, env: Env) -> (expr.LogicalPlan, PullUp, Pulled) fails { expr.SqlError } {
-    let s = PullUp { in_predicate: predicate.clone(), exists: predicate.is_none(), count_bug }
+/// Run the pull up on a copy of the subquery. The last result is the values for an empty input.
+priv fn pulled_up(subquery: expr.LogicalPlan, predicate: Option<expr.Expr>, count_bug: bool, env: Env) -> (expr.LogicalPlan, PullUp, Map<str, expr.Expr>) fails { expr.SqlError } {
+    let s = PullUp.new(predicate, predicate.is_none(), count_bug)
     let q = subquery.clone()
-    let out = s.run(mut q, env)?
-    (q, s, out)
+    s.run(mut q, env)?
+    let empty = s.values_on_empty(q)
+    (q, s, empty)
 }
 
 /// Join `left` with the subquery. `.None` when the subquery must stay correlated.
 priv fn build_join(left: expr.LogicalPlan, subquery: expr.LogicalPlan, value: Option<expr.Expr>, kind: expr.JoinType, alias: str, exact: bool, env: Env) -> Option<SubqueryJoin> fails { expr.SqlError } {
     let predicate: Option<expr.Expr> = if value is .Some(v) { .Some(expr.Expr.equals(v.clone(), head_output(subquery)?)) } else { .None }
     let exists = value.is_none()
-    let (plan, s, out) = pulled_up(subquery, predicate, exists, env)?
-    let compensate = out.on_empty.len() > 0
+    let (plan, s, on_empty) = pulled_up(subquery, predicate, exists, env)?
+    let compensate = on_empty.len() > 0
     if exists {
         let reads_aggregate = false
-        if compensate { for f in s.join_filters { for c in f.column_refs() { if out.on_empty.contains(c.name) { reads_aggregate = true } } } }
-        let usable = s.possible && !reads_aggregate && (!compensate || reads_bare_columns(s.join_filters, s.columns)) && (compensate || s.having.is_none())
+        if compensate { for f in s.join_filters { for c in f.column_refs() { if on_empty.contains(c.name) { reads_aggregate = true } } } }
+        let usable = s.possible && !reads_aggregate && (!compensate || reads_bare_columns(s.join_filters, s.all_columns())) && (compensate || s.having.is_none())
         if !usable {
             let (p2, s2, o2) = pulled_up(subquery, predicate, false, env)?
             plan = p2
             s = s2
-            out = o2
+            on_empty = o2
             compensate = false
         }
     }
@@ -211,7 +212,7 @@ priv fn build_join(left: expr.LogicalPlan, subquery: expr.LogicalPlan, value: Op
     let condition = s.join_condition(plan.schema(), alias)?
     let right = plan.aliased(expr.TableRef.bare(alias), env.reg)?
     if compensate {
-        let joined = join_with_defaults(left, right, condition, kind, alias, out.on_empty, s.having, env)?
+        let joined = join_with_defaults(left, right, condition, kind, alias, on_empty, s.having, env)?
         return .Some(SubqueryJoin { plan: joined, exact_mark: false })
     }
     let values: Vec<InValue> = []
@@ -260,10 +261,10 @@ priv fn build_join(left: expr.LogicalPlan, subquery: expr.LogicalPlan, value: Op
 /// Whether an aggregation without groups in an `IN` subquery may lose its row for an empty input: only if that
 /// row is null and null counts as false.
 priv fn empty_is_harmless(subquery: expr.LogicalPlan, predicate: Option<expr.Expr>, null_is_false: bool, env: Env) -> bool fails { expr.SqlError } {
-    let .Ok((_, _, out)) = (try pulled_up(subquery, predicate, true, env)) else { return false }
-    if out.on_empty.len() == 0 { return true }
+    let .Ok((_, _, on_empty)) = (try pulled_up(subquery, predicate, true, env)) else { return false }
+    if on_empty.len() == 0 { return true }
     if !null_is_false { return false }
-    if (try out.on_empty.get(subquery.schema().field(0).name)) is .Ok(v) { return v.is_null_literal() }
+    if (try on_empty.get(subquery.schema().field(0).name)) is .Ok(v) { return v.is_null_literal() }
     false
 }
 
@@ -351,7 +352,7 @@ priv fn name_constants(move left: expr.LogicalPlan, mut values: Vec<InValue>, al
     let any = false
     for x in values { if x.value.column_refs().len() == 0 { any = true } }
     if !any { return left }
-    let names = left.schema().field_names()
+    let names: Vec<str> = [left.schema().field(i).name.clone() for i in 0..left.schema().len()]
     let es: Vec<expr.Expr> = [expr.Expr.column(c.clone()) for c in left.schema().columns()]
     let tuple = values.len() > 1
     for i in 0..values.len() {

@@ -4,8 +4,11 @@
 /// group by them. When that would change the result, `possible` becomes false and the subquery stays as it is.
 ///
 /// An aggregation without groups gives a row even for no input (`count(*)` is 0), but grouped by the pulled
-/// up columns it does not. `Pulled.on_empty` has the value of each output column for that case, and the column
+/// up columns it does not. `on_empty` has the value of each output column for that case, and the column
 /// `MATCHED` tells the join's unmatched rows apart.
+///
+/// As in DataFusion, what is known about a plan is kept under the plan itself, so two equal plans in a subquery
+/// share it. DataFusion refuses some subqueries for this reason, and its tests expect that.
 namespace opt
 
 /// The column that is null where the join found no row.
@@ -35,23 +38,48 @@ struct PullUp {
     regrouped: bool = false
     /// All correlated conditions that hold for every row of the subquery.
     row_filters: Vec<expr.Expr> = []
-    /// All columns of the subquery that some pulled up filter reads.
-    columns: Vec<expr.Column> = []
+    /// For a plan, by its hash, the columns that the pulled up filters read, sorted. Those of the plans below
+    /// a node are not repeated, except above an alias.
+    columns: Map<u64, Vec<expr.Column>>
+    /// For a plan, by its hash, the values of the output columns when the input is empty, by name.
+    on_empty: Map<u64, Map<str, expr.Expr>>
     /// For the nodes above the current one: the columns that they read, and whether they give rows exactly
     /// when their input has some.
     reads_above: Vec<Vec<expr.Column>> = []
     counts_only_above: Vec<bool> = []
+    /// The hashes of the aliased plans done so far, and whether something was known about them.
+    aliases: Vec<(u64, bool)> = []
 }
 
-/// What a pulled up node gives to the one above it.
-struct Pulled {
-    /// The columns that the pulled up filters read, sorted.
-    columns: Vec<expr.Column> = []
-    /// The value of the output columns when the input is empty, by name.
-    on_empty: Map<str, expr.Expr>
+fn PullUp.new(in_predicate: Option<expr.Expr>, exists: bool, count_bug: bool) -> PullUp {
+    PullUp { in_predicate: in_predicate.clone(), exists, count_bug, columns: Map.new(), on_empty: Map.new() }
 }
 
-priv fn Pulled.none() -> Pulled { Pulled { on_empty: Map.new() } }
+/// The values of the plan's output columns when the input is empty; nothing if they need no care.
+fn PullUp.values_on_empty(s: PullUp, p: expr.LogicalPlan) -> Map<str, expr.Expr> { s.on_empty.get_cloned(p.hash()) ?? Map.new() }
+
+/// The columns that the pulled up filters below the node read. An alias hides those below it.
+priv fn PullUp.push_columns_below(s: PullUp, p: expr.LogicalPlan, mut out: Vec<expr.Column>) {
+    for q in p.inputs {
+        if (try s.columns.get(q.hash())) is .Ok(cols) { for c in cols { add_column(mut out, c) } }
+        if !(q.node is .SubqueryAlias { .. }) { s.push_columns_below(q, mut out) }
+    }
+}
+
+/// Add columns to those of the plan.
+priv fn PullUp.note_columns(mut s: PullUp, p: expr.LogicalPlan, cols: [expr.Column]) {
+    let key = p.hash()
+    let all: Vec<expr.Column> = s.columns.get_cloned(key) ?? []
+    for c in cols { add_column(mut all, c) }
+    let _ = s.columns.insert(key, all)
+}
+
+/// All columns that pulled up filters read.
+fn PullUp.all_columns(s: PullUp) -> Vec<expr.Column> {
+    let out: Vec<expr.Column> = []
+    for cols in s.columns.values_view() { for c in cols { add_column(mut out, c) } }
+    out
+}
 
 fn add_column(mut cols: Vec<expr.Column>, c: expr.Column) {
     let at: u64 = 0
@@ -64,41 +92,56 @@ fn add_column(mut cols: Vec<expr.Column>, c: expr.Column) {
 }
 
 /// Rewrite the subquery. The caller checks `s.possible` before it uses the result.
-fn PullUp.run(mut s: PullUp, mut p: expr.LogicalPlan, env: Env) -> Pulled fails { expr.SqlError } {
+fn PullUp.run(mut s: PullUp, mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
     if s.exists && p.node is .Limit { .. } && holds_outer(p) {
         // Whether there are rows does not depend on a limit, unless something above looks at the rows.
-        let .Limit { skip, fetch } = p.node else { return Pulled.none() }
+        let .Limit { skip, fetch } = p.node else { return }
         let no_skip = skip is .None || skip is .Some(x) && is_int(x, 0)
         let none = fetch is .Some(x) && is_int(x, 0)
         let constant = fetch is .None || fetch is .Some(x) && is_literal(x)
         if none {
             p = expr.LogicalPlan { node: .EmptyRelation { one_row: false }, own_schema: p.schema().to_owned() }
-            return Pulled.none()
+            return
         }
         for only in s.counts_only_above { if !only { s.possible = false } }
         if !no_skip || !constant { s.possible = false }
-        if !s.possible { return Pulled.none() }
+        if !s.possible { return }
         p = p.take_input(0)
         return s.run(mut p, env)?
     }
     if !can_descend(p) {
         s.possible = false
-        return Pulled.none()
+        return
     }
-    if p.node is .Subquery { .. } { return Pulled.none() }
+    if p.node is .Subquery { .. } { return }
     s.reads_above.push(columns_read(p))
     s.counts_only_above.push(p.node is .Projection { .. } | .SubqueryAlias { .. } | .Sort { .. } | .Window { .. } | .Repartition(_) | .Distinct | .Aggregate { .. } | .MaterializedCte { .. })
-    let below: Vec<Pulled> = []
+    let n_aliases = s.aliases.len()
     // The body of a CTE is shared by all its scans, so only the plan that reads it can change.
     let first: u64 = if p.node is .MaterializedCte { .. } { 1 } else { 0 }
     for i in first..p.inputs.len() {
         if !s.possible { break }
-        let q = s.run(mut p.inputs[i], env)?
-        below.push(q)
+        s.run(mut p.inputs[i], env)?
     }
     s.reads_above.truncate(s.reads_above.len() - 1)
     s.counts_only_above.truncate(s.counts_only_above.len() - 1)
-    if s.possible { s.node(mut p, below, env)? } else { Pulled.none() }
+    if !s.possible { return }
+    s.node(mut p, env)?
+    if p.node is .SubqueryAlias { .. } { s.note_alias(p, n_aliases) }
+}
+
+/// Refuse a subquery that has the same aliased plan twice when something is known about one of them: one would
+/// replace what is known about the other. `before` is the number of aliased plans that are not below this one.
+priv fn PullUp.note_alias(mut s: PullUp, p: expr.LogicalPlan, before: u64) {
+    let key = p.hash()
+    let known = s.on_empty.contains(key) || (s.columns.get_cloned(key) ?? []).len() > 0
+    for i in 0..s.aliases.len() {
+        if s.aliases[i].0 != key { continue }
+        if i < before && (s.aliases[i].1 || known) { s.possible = false }
+        if known { s.aliases[i].1 = true }
+        return
+    }
+    s.aliases.push((key, known))
 }
 
 /// The columns in the expressions of the node.
@@ -175,42 +218,35 @@ fn preserved_sides(t: expr.JoinType) -> (bool, bool) {
 }
 
 /// Rebuild one node whose inputs are done.
-priv fn PullUp.node(mut s: PullUp, mut p: expr.LogicalPlan, move below: Vec<Pulled>, env: Env) -> Pulled fails { expr.SqlError } {
-    let out = Pulled.none()
-    for b in below { for c in b.columns { add_column(mut out.columns, c) } }
+priv fn PullUp.node(mut s: PullUp, mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
     if adds_nulls(p) { s.row_filters = [] }
     let active = s.in_predicate.is_some() || s.join_filters.len() > 0
+    let columns: Vec<expr.Column> = []
+    s.push_columns_below(p, mut columns)
+    let empty: Map<str, expr.Expr> = if p.inputs.len() > 0 { s.values_on_empty(p.inputs[0]) } else { Map.new() }
     match shape(p.node) {
-        .Filter => {
-            let empty: Map<str, expr.Expr> = if below.len() > 0 { below[0].on_empty.clone() } else { Map.new() }
-            s.filter(mut p, mut out, empty, env)?
-        }
-        .Projection => if active {
-            let empty: Map<str, expr.Expr> = below[0].on_empty.clone()
-            s.projection(mut p, mut out, empty, env)?
-        }
-        .Aggregate => if active { s.aggregate(mut p, mut out, env)? }
+        .Filter => s.filter(mut p, empty, env)?
+        .Projection => if active { s.projection(mut p, columns, empty, env)? }
+        .Aggregate => if active { s.aggregate(mut p, columns, env)? }
         .Alias(name) => {
             let renamed: Vec<expr.Column> = []
-            for c in out.columns {
+            for c in columns {
                 check_alias_keeps(p.inputs[0].schema(), c)?
                 add_column(mut renamed, expr.Column { relation: .Some(name.clone()), name: c.name.clone() })
             }
             if p.inputs[0].schema().len() != p.schema().len() { p = p.take_input(0).aliased(name, env.reg)? }
-            for c in renamed { add_column(mut s.columns, c) }
-            out.columns = renamed
-            out.on_empty = below[0].on_empty.clone()
+            let _ = s.columns.insert(p.hash(), renamed)
+            if empty.len() > 0 { let _ = s.on_empty.insert(p.hash(), empty) }
         }
-        .Limit => out.on_empty = below[0].on_empty.clone()
-        .Window => s.window(mut p, out, below[0], env)?
-        .Unnest => s.pass_through(mut p, below, env)?
+        .Limit => if empty.len() > 0 { let _ = s.on_empty.insert(p.hash(), empty) }
+        .Window => s.window(mut p, columns, env)?
+        .Unnest => s.pass_through(mut p, env)?
         .Join => {
             if s.regrouped { s.possible = false }
-            s.pass_through(mut p, below, env)?
+            s.pass_through(mut p, env)?
         }
         .Other => {}
     }
-    out
 }
 
 priv enum PullShape { Filter, Projection, Aggregate, Alias(expr.TableRef), Limit, Window, Unnest, Join, Other }
@@ -240,8 +276,8 @@ priv fn adds_nulls(p: expr.LogicalPlan) -> bool {
 }
 
 /// A node that has all columns of its input. The values for an empty input no longer hold above it.
-priv fn PullUp.pass_through(mut s: PullUp, mut p: expr.LogicalPlan, below: [Pulled], env: Env) fails { expr.SqlError } {
-    for b in below { if b.on_empty.len() > 0 { s.possible = false } }
+priv fn PullUp.pass_through(mut s: PullUp, mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    for q in p.inputs { if s.on_empty.contains(q.hash()) { s.possible = false } }
     if s.possible { p.recompute_schema(env.reg)? }
 }
 
@@ -259,7 +295,7 @@ fn split_correlated(es: [expr.Expr]) -> (Vec<expr.Expr>, Vec<expr.Expr>) {
     (joins, others)
 }
 
-priv fn PullUp.filter(mut s: PullUp, mut p: expr.LogicalPlan, mut out: Pulled, empty: Map<str, expr.Expr>, env: Env) fails { expr.SqlError } {
+priv fn PullUp.filter(mut s: PullUp, mut p: expr.LogicalPlan, empty: Map<str, expr.Expr>, env: Env) fails { expr.SqlError } {
     let .Filter { predicate } = p.node else { return }
     let all = expr.split_and(predicate)
     for e in all {
@@ -276,13 +312,9 @@ priv fn PullUp.filter(mut s: PullUp, mut p: expr.LogicalPlan, mut out: Pulled, e
     }
     let schema = p.schema().to_owned()
     if empty.len() > 0 { for e in joins { s.having_filters.push(e.clone()) } }
+    let read: Vec<expr.Column> = []
     for e in joins {
-        for c in e.column_refs() {
-            if schema.has_column(c) {
-                add_column(mut out.columns, c)
-                add_column(mut s.columns, c)
-            }
-        }
+        for c in e.column_refs() { if schema.has_column(c) { add_column(mut read, c) } }
         if !s.join_filters.contains(e) { s.join_filters.push(e.clone()) }
     }
     let kept: Vec<expr.Expr> = [e.clone() for e in others]
@@ -295,16 +327,19 @@ priv fn PullUp.filter(mut s: PullUp, mut p: expr.LogicalPlan, mut out: Pulled, e
         let more = e.clone()
         more.unqualify()
         if std.mem.replace(mut s.having, .None) is .Some(old) { s.having = .Some(expr.Expr.and(old, more)) }
-        out.on_empty = if evaluated.len() > 0 { evaluated } else { empty.clone() }
+        s.note_columns(p, read)
+        let values = if evaluated.len() > 0 { evaluated } else { empty.clone() }
+        if values.len() > 0 { let _ = s.on_empty.insert(p.hash(), values) }
         return
     }
     if after_join is .Some(e) {
         if s.having.is_some() { fail expr.SqlError.Plan("Unsupported Subquery plan") }
         s.having = .Some(e.clone())
-        out.on_empty = empty.clone()
+        s.note_columns(p, read)
         return
     }
-    if expr.join_and(kept) is .Some(e) { p = p.take().filter(e, env.reg)? } else { out.on_empty = empty.clone() }
+    if expr.join_and(kept) is .Some(e) { p = p.take().filter(e, env.reg)? }
+    s.note_columns(p, read)
 }
 
 /// Whether the filter is the `IN` predicate, in either order of its operands.
@@ -316,17 +351,19 @@ priv fn says_the_same(filter: expr.Expr, predicate: expr.Expr) -> bool {
     e.args[0] == predicate.args[1] && e.args[1] == predicate.args[0]
 }
 
-priv fn PullUp.projection(mut s: PullUp, mut p: expr.LogicalPlan, mut out: Pulled, empty: Map<str, expr.Expr>, env: Env) fails { expr.SqlError } {
+priv fn PullUp.projection(mut s: PullUp, mut p: expr.LogicalPlan, columns: [expr.Column], empty: Map<str, expr.Expr>, env: Env) fails { expr.SqlError } {
     let .Projection { exprs } = p.node else { return }
-    let es = s.with_missing(exprs, out.columns)
+    let es = s.with_missing(exprs, columns)
+    let values: Map<str, expr.Expr> = Map.new()
     if empty.len() > 0 {
-        projection_on_empty(es, p.inputs[0].schema(), empty, mut out.on_empty, env)?
-        if out.on_empty.len() > 0 { es.push(expr.Expr.column(expr.Column.bare(MATCHED))) }
+        projection_on_empty(es, p.inputs[0].schema(), empty, mut values, env)?
+        if values.len() > 0 { es.push(expr.Expr.column(expr.Column.bare(MATCHED))) }
     }
     p = p.take_input(0).project(es, env.reg)?
+    if values.len() > 0 { let _ = s.on_empty.insert(p.hash(), values) }
 }
 
-priv fn PullUp.aggregate(mut s: PullUp, mut p: expr.LogicalPlan, mut out: Pulled, env: Env) fails { expr.SqlError } {
+priv fn PullUp.aggregate(mut s: PullUp, mut p: expr.LogicalPlan, columns: [expr.Column], env: Env) fails { expr.SqlError } {
     let .Aggregate { group: g, aggr: a } = p.node else { return }
     // The aggregation below has no row for an outer row without match, so this one would miss it.
     if s.ungrouped_aggregate { s.possible = false }
@@ -334,25 +371,27 @@ priv fn PullUp.aggregate(mut s: PullUp, mut p: expr.LogicalPlan, mut out: Pulled
     if a.len() > 0 && !s.over_aggregation { s.possible = false }
     let covered = false
     if expr.is_grouping_set(g) {
-        match s.grouping_sets(g, out.columns) {
+        match s.grouping_sets(g, columns) {
             .Covered => covered = true
             .Extend => {}
             .Unsafe => s.possible = false
         }
     }
     if !s.possible { return }
-    let group: Vec<expr.Expr> = if covered { [e.clone() for e in g] } else { s.with_missing(g, out.columns) }
+    let group: Vec<expr.Expr> = if covered { [e.clone() for e in g] } else { s.with_missing(g, columns) }
     let aggr: Vec<expr.Expr> = [e.clone() for e in a]
     let ungrouped = g.len() == 0
+    let values: Map<str, expr.Expr> = Map.new()
     if s.count_bug && ungrouped && group.len() > 0 {
-        aggregates_on_empty(aggr, p.inputs[0].schema(), mut out.on_empty, env)?
-        if out.on_empty.len() > 0 { group.push(expr.Expr.alias(expr.Expr.bool(true), MATCHED)) }
+        aggregates_on_empty(aggr, p.inputs[0].schema(), mut values, env)?
+        if values.len() > 0 { group.push(expr.Expr.alias(expr.Expr.bool(true), MATCHED)) }
     }
     if ungrouped {
         s.ungrouped_aggregate = true
-        if out.columns.len() > 0 { s.regrouped = true }
+        if columns.len() > 0 { s.regrouped = true }
     }
     p = p.take_input(0).aggregate(group, aggr, false, env.reg)?
+    if values.len() > 0 { let _ = s.on_empty.insert(p.hash(), values) }
 }
 
 priv enum SetsAnswer {
@@ -381,18 +420,18 @@ priv fn PullUp.grouping_sets(s: PullUp, group: [expr.Expr], columns: [expr.Colum
     if has_empty { .Unsafe } else { .Extend }
 }
 
-priv fn PullUp.window(mut s: PullUp, mut p: expr.LogicalPlan, out: Pulled, below: Pulled, env: Env) fails { expr.SqlError } {
+priv fn PullUp.window(mut s: PullUp, mut p: expr.LogicalPlan, columns: [expr.Column], env: Env) fails { expr.SqlError } {
     let .Window { exprs } = p.node else { return }
     let whole = true
-    for e in exprs { if !partitions_by(e, out.columns) { whole = false } }
-    if below.on_empty.len() > 0 { s.possible = false }
+    for e in exprs { if !partitions_by(e, columns) { whole = false } }
+    if s.on_empty.contains(p.inputs[0].hash()) { s.possible = false }
     if !whole && (!s.partitionable || s.ungrouped_aggregate) { s.possible = false }
     if !s.possible { return }
     if whole { return p.recompute_schema(env.reg)? }
     let es: Vec<expr.Expr> = []
     for e in exprs {
         let x = e.clone()
-        add_partition_by(mut x, out.columns)
+        add_partition_by(mut x, columns)
         let name = e.schema_name()
         es.push(if x.schema_name() == name { x } else { expr.Expr.alias(x, name) })
     }
@@ -480,10 +519,8 @@ priv fn keeps_apart(from: col.DataType, to: col.DataType) -> bool {
 /// Fail if an alias over the schema would rename the column, because an earlier one has its name.
 fn check_alias_keeps(s: expr.DFSchema, c: expr.Column) fails { expr.SqlError } {
     let .Some(at) = s.maybe_index_of(c) else { return }
-    for i in 0..at {
-        if s.field(i).name == c.name {
-            fail expr.SqlError.Plan("Unsupported correlated subquery: correlated column $c has the same name as an earlier column of the subquery output")
-        }
+    if expr.unique_field_aliases(s.fields())[at].is_some() {
+        fail expr.SqlError.Plan("Unsupported correlated subquery: correlated column $c has the same name as an earlier column of the subquery output")
     }
 }
 
@@ -491,7 +528,7 @@ fn check_alias_keeps(s: expr.DFSchema, c: expr.Column) fails { expr.SqlError } {
 /// plain columns.
 fn PullUp.join_condition(s: PullUp, schema: expr.DFSchema, alias: str) -> Option<expr.Expr> fails { expr.SqlError } {
     let renamed: Map<expr.Column, expr.Expr> = Map.new()
-    for c in s.columns {
+    for c in s.all_columns() {
         check_alias_keeps(schema, c)?
         let _ = renamed.insert(c.clone(), expr.Expr.column(expr.Column { relation: .Some(expr.TableRef.bare(alias)), name: c.name.clone() }))
     }

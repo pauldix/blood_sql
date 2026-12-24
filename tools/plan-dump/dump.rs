@@ -23,20 +23,28 @@ fn ty(t: &DataType) -> String {
         t => quoted(&t.to_string()),
     }
 }
-fn field(f: &arrow::datatypes::Field) -> String { format!("{}:{}{}", word(f.name()), ty(f.data_type()), if f.is_nullable() { "?" } else { "" }) }
+fn field(f: &arrow::datatypes::Field) -> String { format!("{}:{}{}", if f.name().contains('.') { quoted(f.name()) } else { word(f.name()) }, ty(f.data_type()), if f.is_nullable() { "?" } else { "" }) }
 fn list(es: &[Expr]) -> String { format!("[{}]", es.iter().map(expr).collect::<Vec<_>>().join(" ")) }
 fn column(c: &Column) -> String {
     match &c.relation {
         None if word(&c.name) == c.name && !c.name.contains('.') => c.name.clone(),
-        Some(r) if word(&r.to_string()) == r.to_string() && word(&c.name) == c.name && !c.name.contains('.') => format!("{r}.{}", c.name),
+        Some(r) if table(r) == r.to_string() && word(&c.name) == c.name && !c.name.contains('.') => format!("{r}.{}", c.name),
         None => format!("(col - {})", word(&c.name)),
-        Some(r) => format!("(col {} {})", word(&r.to_string()), word(&c.name)),
+        Some(r) => format!("(col {} {})", table(r), word(&c.name)),
     }
 }
 fn sort(s: &SortExpr) -> String {
     format!("({} {}{})", if s.asc { "asc" } else { "desc" }, expr(&s.expr), if s.nulls_first == s.asc { if s.nulls_first { " first" } else { " last" } } else { "" })
 }
 fn sorts(s: &[SortExpr]) -> String { format!("[{}]", s.iter().map(sort).collect::<Vec<_>>().join(" ")) }
+fn items(name: &str, t: &DataType, a: &arrow::array::ArrayRef) -> String {
+    format!("({name} {} [{}])", ty(t), (0..a.len()).map(|i| lit(&ScalarValue::try_from_array(a, i).unwrap())).collect::<Vec<_>>().join(" "))
+}
+/// A table's name; its parts are split by bars when one has a dot inside.
+fn table(r: &TableReference) -> String {
+    let parts: Vec<&str> = r.catalog().into_iter().chain(r.schema()).chain([r.table()]).collect();
+    if parts.iter().any(|p| p.contains('.')) { quoted(&format!("|{}", parts.join("|"))) } else { word(&parts.join(".")) }
+}
 fn number(t: &DataType, n: impl std::fmt::Display) -> String { format!("(lit {} {n})", ty(t)) }
 fn lit(v: &ScalarValue) -> String {
     let t = v.data_type();
@@ -56,6 +64,11 @@ fn lit(v: &ScalarValue) -> String {
         ScalarValue::Decimal128(Some(n), ..) => number(&t, n),
         ScalarValue::IntervalMonthDayNano(Some(n)) => format!("(lit {} {} {} {})", ty(&t), n.months, n.days, n.nanoseconds),
         ScalarValue::IntervalDayTime(Some(n)) => format!("(lit {} {} {})", ty(&t), n.days, n.milliseconds),
+        ScalarValue::List(a) => items("list", &t, &a.value(0)),
+        ScalarValue::LargeList(a) => items("list", &t, &a.value(0)),
+        ScalarValue::FixedSizeList(a) => items("list", &t, &a.value(0)),
+        ScalarValue::Struct(a) => format!("(struct {} [{}])", ty(&t), a.columns().iter().map(|c| lit(&ScalarValue::try_from_array(c, 0).unwrap())).collect::<Vec<_>>().join(" ")),
+        ScalarValue::Dictionary(_, v) => format!("(dict {} {})", ty(&t), lit(v)),
         _ => format!("(UNSUPPORTED {})", ty(&t)),
     }
 }
@@ -70,12 +83,12 @@ pub fn expr(e: &Expr) -> String {
     match e {
         Expr::Alias(a) => match &a.relation {
             None => format!("(as {} {})", expr(&a.expr), word(&a.name)),
-            Some(r) => format!("(as {} {} {})", expr(&a.expr), word(&r.to_string()), word(&a.name)),
+            Some(r) => format!("(as {} {} {})", expr(&a.expr), table(r), word(&a.name)),
         },
         Expr::Column(c) => column(c),
         Expr::Literal(v, _) => lit(v),
         Expr::BinaryExpr(b) => format!("({} {} {})", b.op.to_string().replace(' ', "_"), expr(&b.left), expr(&b.right)),
-        Expr::Like(l) => format!("({}{} {} {})", if l.negated { "not" } else { "" }, if l.case_insensitive { "ilike" } else { "like" }, expr(&l.expr), expr(&l.pattern)),
+        Expr::Like(l) => format!("({}{} {} {}{})", if l.negated { "not" } else { "" }, if l.case_insensitive { "ilike" } else { "like" }, expr(&l.expr), expr(&l.pattern), l.escape_char.map(|c| format!(" {}", quoted(&c.to_string()))).unwrap_or_default()),
         Expr::Not(e) => one("not", e), Expr::IsNotNull(e) => one("isnotnull", e), Expr::IsNull(e) => one("isnull", e),
         Expr::IsTrue(e) => one("istrue", e), Expr::IsFalse(e) => one("isfalse", e), Expr::IsUnknown(e) => one("isunknown", e),
         Expr::IsNotTrue(e) => one("isnottrue", e), Expr::IsNotFalse(e) => one("isnotfalse", e), Expr::IsNotUnknown(e) => one("isnotunknown", e),
@@ -137,12 +150,16 @@ fn pushdown(t: &TableScan) -> String {
 }
 fn indent(s: &str) -> String { s.lines().map(|l| format!("\n  {l}")).collect() }
 fn schema(s: &DFSchema) -> String {
-    s.iter().map(|(q, f)| match q { None => field(f), Some(q) => format!("{}.{}", word(&q.to_string()), field(f)) }).collect::<Vec<_>>().join(" ")
+    s.iter().map(|(q, f)| match q { None => field(f), Some(q) => format!("{}.{}", table(q), field(f)) }).collect::<Vec<_>>().join(" ")
 }
 fn opt(e: &Option<Box<Expr>>) -> String { e.as_ref().map(|e| expr(e)).unwrap_or("-".into()) }
 pub fn plan(p: &LogicalPlan) -> String {
     let head = match p {
-        LogicalPlan::Projection(p) => format!("project {}", list(&p.expr)),
+        // Rules may give a projection another schema than its expressions have.
+        LogicalPlan::Projection(p) => match Projection::try_new(p.expr.clone(), p.input.clone()) {
+            Ok(q) if schema(&q.schema) != schema(&p.schema) => format!("projectas ({}) {}", schema(&p.schema), list(&p.expr)),
+            _ => format!("project {}", list(&p.expr)),
+        },
         LogicalPlan::Filter(p) => format!("filter {}", expr(&p.predicate)),
         LogicalPlan::Window(p) => format!("window {}", list(&p.window_expr)),
         LogicalPlan::Aggregate(p) => format!("aggregate {} {}", list(&p.group_expr), list(&p.aggr_expr)),
@@ -162,7 +179,7 @@ pub fn plan(p: &LogicalPlan) -> String {
         }
         LogicalPlan::TableScan(t) => {
             let f: Vec<String> = t.source.schema().fields().iter().map(|f| field(f)).collect();
-            let mut s = format!("scan {} ({})", word(&t.table_name.to_string()), f.join(" "));
+            let mut s = format!("scan {} ({})", table(&t.table_name), f.join(" "));
             if let Some(p) = &t.projection { write!(s, " (columns {})", p.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" ")).unwrap() }
             if !t.filters.is_empty() { write!(s, " (filters {})", list(&t.filters)).unwrap() }
             if let Some(n) = t.fetch { write!(s, " (fetch {n})").unwrap() }
@@ -179,17 +196,19 @@ pub fn plan(p: &LogicalPlan) -> String {
             let refs = q.subquery.all_out_ref_exprs();
             if refs == q.outer_ref_columns { "subquery".into() } else { format!("subquery {}", list(&q.outer_ref_columns)) }
         }
-        LogicalPlan::SubqueryAlias(a) => format!("alias {}", word(&a.alias.to_string())),
+        LogicalPlan::SubqueryAlias(a) => format!("alias {}", table(&a.alias)),
         LogicalPlan::Limit(l) => format!("limit {} {}", opt(&l.skip), opt(&l.fetch)),
-        LogicalPlan::Values(v) => format!("values {}", v.values.iter().map(|r| list(r)).collect::<Vec<_>>().join(" ")),
+        LogicalPlan::Values(v) => format!("values ({}) {}", schema(&v.schema), v.values.iter().map(|r| list(r)).collect::<Vec<_>>().join(" ")),
         LogicalPlan::Distinct(Distinct::All(_)) => "distinct".into(),
         LogicalPlan::Distinct(Distinct::On(d)) => format!("distincton {} {} {}", list(&d.on_expr), list(&d.select_expr), d.sort_expr.as_ref().map(|s| sorts(s)).unwrap_or("-".into())),
         LogicalPlan::RecursiveQuery(r) => format!("recursive {} {}", word(&r.name), r.is_distinct as u8),
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(c)) => format!("cte {} {}", c.id().as_u64(), word(c.name())),
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(c)) => format!("ctescan {} {} {} ({})", c.id().as_u64(), word(c.name()),
             c.projection().map(|p| format!("[{}]", p.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "))).unwrap_or("-".into()), schema(c.schema())),
-        LogicalPlan::Unnest(u) if u.options != UnnestOptions::default() => format!("UNSUPPORTED {}", quoted("unnest")),
-        LogicalPlan::Unnest(u) => format!("unnest [{}]", u.exec_columns.iter().map(column).collect::<Vec<_>>().join(" ")),
+        LogicalPlan::Unnest(u) => format!(
+            "unnest [{}]{}{}", u.exec_columns.iter().map(column).collect::<Vec<_>>().join(" "), if u.options.null_handling == NullHandling::Drop { " dropnulls" } else { "" },
+            u.options.recursions.iter().map(|r| format!(" ({} {} {})", column(&r.input_column), column(&r.output_column), r.depth)).collect::<String>()
+        ),
         p => format!("UNSUPPORTED {}", quoted(&p.display().to_string())),
     };
     let inputs: String = p.inputs().into_iter().map(|q| indent(&plan(q))).collect();
@@ -282,7 +301,10 @@ pub fn after_rule(rule: &str, input: Option<String>, p: &LogicalPlan) {
         Mutex::new((HashSet::new(), std::io::BufWriter::new(file)))
     });
     let Some(input) = input else { return };
-    if input.contains("UNSUPPORTED") { return }
+    if let Some(i) = input.find("UNSUPPORTED") {
+        eprintln!("DUMP {}", input[i..].chars().take(60).collect::<String>().replace('\n', " "));
+        return;
+    }
     let mut h = DefaultHasher::new();
     (rule, &input).hash(&mut h);
     let mut out = OUT.lock().unwrap();

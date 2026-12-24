@@ -72,8 +72,11 @@ priv fn colon(raw: str) -> Option<u64> {
     found
 }
 
+/// `a.b.c`, or `|a|b|c` when a part has a dot.
 priv fn table_ref(name: str) -> expr.TableRef {
-    let parts: Vec<str> = name.split(".")
+    let bars = name.starts_with("|")
+    let rest: str = if bars { name[1..].clone() } else { name.clone() }
+    let parts: Vec<str> = rest.split(if bars { "|" } else { "." })
     match parts.len() {
         1 => expr.TableRef.bare(parts[0])
         2 => expr.TableRef.partial(parts[0], parts[1])
@@ -104,7 +107,7 @@ priv fn read_word(raw: str) -> expr.Expr fails { expr.SqlError } {
     let k = colon(raw)
     if raw.starts_with("null:") { return .null(read_type(raw[5..].clone())?) }
     if b == '"' { return .text(unquote(raw)) }
-    if b == '-' || (b >= '0' && b <= '9') {
+    if b == '-' || (b >= '0' && b <= '9') || raw.starts_with("NaN:") || raw.starts_with("inf:") {
         let digits = if k is .Some(i) { raw[..i] } else { raw }
         let t: col.DataType = if k is .Some(i) { read_type(raw[i + 1..].clone())? } else { .Int64 }
         if expr.is_float(t) { return constant(t, .Float(std.num.parse_f64(digits) catch { _ => fail bad(raw) })) }
@@ -197,7 +200,7 @@ priv fn read_expr(x: Item, reg: expr.Registry) -> expr.Expr fails { expr.SqlErro
         "cast" => read_expr(x.items[2], reg)?.cast(read_type(x.items[1].raw.clone())?)
         "trycast" => read_expr(x.items[2], reg)?.try_cast(read_type(x.items[1].raw.clone())?)
         "like" | "notlike" | "ilike" | "notilike" => expr.Expr {
-            kind: .Like { negated: name.starts_with("not"), case_insensitive: name.ends_with("ilike"), escape: "" }
+            kind: .Like { negated: name.starts_with("not"), case_insensitive: name.ends_with("ilike"), escape: if x.items.len() > 3 { unquote(x.items[3].raw) } else { "" } }
             args: [read_expr(x.items[1], reg)?, read_expr(x.items[2], reg)?]
         }
         "between" | "notbetween" => expr.Expr {
@@ -237,6 +240,26 @@ priv fn read_expr(x: Item, reg: expr.Registry) -> expr.Expr fails { expr.SqlErro
         "scalar" => expr.Expr.leaf(.ScalarSubquery(read_subquery(x.items[1], reg)?))
         "agg" => read_aggregate(x, reg)?
         "win" | "winagg" => read_window(x, reg)?
+        "list" => {
+            let t = read_type(x.items[1].raw.clone())?
+            let .Some(item) = expr.list_item(t) else { fail bad("list type") }
+            let b = col.Builder.new(item.data_type.clone(), x.items[2].items.len())
+            for e in x.items[2].items {
+                let v = constant_of(e, reg)?
+                b.push_scalar(v) catch { e => fail expr.SqlError.from_col(e) }
+            }
+            constant(t, .List(Box.new(b.finish())))
+        }
+        "struct" => {
+            let t = read_type(x.items[1].raw.clone())?
+            let fields: Vec<col.Scalar> = []
+            for e in x.items[2].items { fields.push(constant_of(e, reg)?) }
+            constant(t, .Struct(fields))
+        }
+        "dict" => {
+            let t = read_type(x.items[1].raw.clone())?
+            constant(t, constant_of(x.items[2], reg)?.value.clone())
+        }
         "lit" => {
             let t = read_type(x.items[1].raw.clone())?
             let value = read_value(t, x.items[2..])?
@@ -244,6 +267,18 @@ priv fn read_expr(x: Item, reg: expr.Registry) -> expr.Expr fails { expr.SqlErro
         }
         _ => fail bad("expression $name")
     }
+}
+
+priv fn column_of(x: Item, reg: expr.Registry) -> expr.Column fails { expr.SqlError } {
+    let e = read_expr(x, reg)?
+    let .Some(c) = e.as_column() else { fail bad("column") }
+    c.to_owned()
+}
+
+priv fn constant_of(x: Item, reg: expr.Registry) -> col.Scalar fails { expr.SqlError } {
+    let e = read_expr(x, reg)?
+    let .Some(v) = e.as_literal() else { fail bad("constant") }
+    v.to_owned()
 }
 
 /// `(agg name [args] distinct (filter e) (order [..]))`
@@ -292,6 +327,8 @@ priv fn read_window(x: Item, reg: expr.Registry) -> expr.Expr fails { expr.SqlEr
     for i in 5..x.items.len() {
         let y = x.items[i]
         if y.raw == "distinct" { p.distinct = true }
+        else if y.raw == "ignorenulls" { p.null_treatment = .Some(.IgnoreNulls) }
+        else if y.raw == "respectnulls" { p.null_treatment = .Some(.RespectNulls) }
         else if y.items.len() > 0 && y.items[0].raw == "filter" { p.filter = .Some(read_expr(y.items[1], reg)?) }
         else if y.items.len() > 0 && y.items[0].raw == "frame" { p.frame = read_frame(unquote(y.items[1].raw))? }
         else { fail bad("window option") }
@@ -364,10 +401,12 @@ priv fn read_scan(x: Item, reg: expr.Registry) -> expr.LogicalPlan fails { expr.
 priv fn read_schema(x: Item) -> expr.DFSchema fails { expr.SqlError } {
     let out: Vec<expr.QField> = []
     for i in x.items {
-        let field = read_field(i.raw)?
-        let named = read_column(field.name)
-        field.name = named.name.clone()
-        out.push(expr.QField { qualifier: named.relation.clone(), field })
+        let b: [u8] = i.raw
+        let from: u64 = 0
+        let inside = false
+        for k in 0..colon(i.raw) ?? 0 { if b[k] == '"' { inside = !inside } else if b[k] == '.' && !inside { from = k + 1 } }
+        let field = read_field(i.raw[from..].clone())?
+        out.push(expr.QField { qualifier: if from > 0 { .Some(table_ref(unquote(i.raw[..from - 1].clone()))) } else { .None }, field })
     }
     expr.DFSchema.new(out, [])?
 }
@@ -382,8 +421,8 @@ priv fn read_node(x: Item, reg: expr.Registry) -> expr.LogicalPlan fails { expr.
         "empty" => return expr.LogicalPlan { node: .EmptyRelation { one_row: x.items[1].raw == "1" }, own_schema: read_schema(x.items[2])? }
         "values" => {
             let rows: Vec<Vec<expr.Expr>> = []
-            for i in 1..n { rows.push(read_exprs(x.items[i], reg)?) }
-            return expr.new_values(rows, reg)?
+            for i in 2..n { rows.push(read_exprs(x.items[i], reg)?) }
+            return expr.LogicalPlan { node: .Values { rows }, own_schema: read_schema(x.items[1])? }
         }
         "union" => {
             let inputs: Vec<expr.LogicalPlan> = []
@@ -418,6 +457,7 @@ priv fn read_node(x: Item, reg: expr.Registry) -> expr.LogicalPlan fails { expr.
     let input = read_node(x.items[n - 1], reg)?
     match name {
         "project" => expr.new_projection(read_exprs(x.items[1], reg)?, input, reg)?
+        "projectas" => expr.LogicalPlan { node: .Projection { exprs: read_exprs(x.items[2], reg)? }, inputs: [input], own_schema: read_schema(x.items[1])? }
         "filter" => expr.new_filter(read_expr(x.items[1], reg)?, input, reg)?
         "window" => expr.new_window(read_exprs(x.items[1], reg)?, input, reg)?
         "aggregate" => expr.new_aggregate(read_exprs(x.items[1], reg)?, read_exprs(x.items[2], reg)?, input, reg)?
@@ -439,7 +479,16 @@ priv fn read_node(x: Item, reg: expr.Registry) -> expr.LogicalPlan fails { expr.
         "unnest" => {
             let columns: Vec<expr.Column> = []
             for e in read_exprs(x.items[1], reg)? { if e.kind is .Column(k) { columns.push(k.clone()) } }
-            expr.new_unnest(columns, expr.UnnestOptions {}, input)?
+            let options = expr.UnnestOptions {}
+            for i in 2..n - 1 {
+                if x.items[i].raw == "dropnulls" {
+                    options.preserve_nulls = false
+                } else {
+                    let r = x.items[i].items
+                    options.recursions.push(expr.RecursionUnnest { input: column_of(r[0], reg)?, output: column_of(r[1], reg)?, depth: read_number(r[2].raw)? })
+                }
+            }
+            expr.new_unnest(columns, options, input)?
         }
         _ => fail bad("plan $name")
     }
