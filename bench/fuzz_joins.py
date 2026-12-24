@@ -37,7 +37,7 @@ def random_layout(r):
     if r.random() < 0.4:
         s += ["SET datafusion.optimizer.hash_join_single_partition_threshold%s = 0" % x for x in ("", "_rows")]
     if r.random() < 0.3:
-        s.append("SET datafusion.runtime.memory_limit = '%s'" % r.choice(["1M", "4M", "20M"]))
+        s.append("SET datafusion.runtime.memory_limit = '%s'" % r.choice(["50K", "150K", "500K", "2M"]))
     layout["settings"] = s
     return layout
 
