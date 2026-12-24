@@ -2,6 +2,10 @@
 """Peak memory and time of queries under a memory limit, for docs/execution.md.
 
     scripts/heavy.sh python3 bench/memory.py [--threads 8] [--limits none,500M,100M] [--rounds 3] [--shell PATH] [NAME...]
+    scripts/heavy.sh python3 bench/memory.py --check [--shell PATH]
+
+`--check` needs no benchmark data: it makes a file, runs all queries under 50 MB with four threads, and fails if one takes
+more than twice the limit and 20 MB for each thread, or gives another result than without a limit.
 
 Memory is the peak of RssAnon in /proc/PID/status, sampled: what the process allocated itself, without mapped files, which
 the system can drop at any time. For DataFusion, which runs inside Python, the memory before the query is subtracted.
@@ -16,11 +20,15 @@ import sys
 import time
 
 DATA = os.path.expanduser(os.environ.get("BLOOD_SQL_BENCH_DATA", "~/blood_sql_ref/bench_data")) + "/h2o"
-TABLES = [
-    f"CREATE EXTERNAL TABLE large STORED AS PARQUET LOCATION '{DATA}/join_large.parquet'",
-    f"CREATE EXTERNAL TABLE x STORED AS PARQUET LOCATION '{DATA}/join_x.parquet'",
-    f"CREATE EXTERNAL TABLE g STORED AS PARQUET LOCATION '{DATA}/groupby.parquet'",
-]
+
+
+def tables(large, x):
+    return [f"CREATE EXTERNAL TABLE {n} STORED AS PARQUET LOCATION '{p}'" for n, p in [("large", large), ("x", x)]]
+
+
+TABLES = tables(DATA + "/join_large.parquet", DATA + "/join_x.parquet")
+CHECK_ROWS = 6000000
+CHECK_LIMIT, CHECK_THREADS, PER_THREAD = 50, 4, 20
 # Name, statements before the query, the query. All give one row, so that no result takes memory.
 QUERIES = {
     "scan": ([], "SELECT sum(id2), sum(id3), sum(v2) FROM large"),
@@ -100,6 +108,32 @@ def theirs(site, threads, limit, setup, sql):
     return out[0] == "ok", float(out[1]), most, out[2].strip()
 
 
+def same(a, b):
+    """Sums of floats differ in the last digits, as the rows come in another order."""
+    return all(x == y or abs(float(x) - float(y)) <= 1e-9 * abs(float(y)) for x, y in zip(a.split(","), b.split(",")))
+
+
+def check(shell, scratch):
+    path = os.path.join(scratch, "memory_check.parquet")
+    make = (f"COPY (SELECT (value * 7919) % {CHECK_ROWS} AS id3, value % 10007 AS id2, value * 0.5 AS v1, value * 0.25 AS v2 "
+            f"FROM generate_series(1, {CHECK_ROWS})) TO '{path}' STORED AS PARQUET;")
+    subprocess.run([shell, make], check=True, stdout=subprocess.DEVNULL)
+    TABLES[:] = tables(path, path)
+    allowed = 2 * CHECK_LIMIT + PER_THREAD * CHECK_THREADS
+    bad = 0
+    for name, (setup, sql) in QUERIES.items():
+        ok, _, free, want = ours(shell, CHECK_THREADS, "none", setup, sql, scratch)
+        fits, _, most, got = ours(shell, CHECK_THREADS, f"{CHECK_LIMIT}M", setup, sql, scratch)
+        # A sort-merge join keeps its keys, and says so if they do not fit.
+        refused = not fits and "Resources exhausted" in got and name == "sort-merge join"
+        fine = ok and most <= allowed and (refused or (fits and same(got, want)))
+        bad += not fine
+        print(f"{'ok  ' if fine else 'FAIL'} {name}: {most:.0f} MB of {allowed} MB, without a limit {free:.0f} MB"
+              + (", refused" if refused else "" if fine else f": {got} instead of {want}"), flush=True)
+    os.remove(path)
+    sys.exit(1 if bad else 0)
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--threads", type=int, default=8)
@@ -110,7 +144,10 @@ def main():
     a.add_argument("--scratch", default="target")
     a.add_argument("--ours-only", action="store_true")
     a.add_argument("names", nargs="*")
+    a.add_argument("--check", action="store_true")
     o = a.parse_args()
+    if o.check:
+        check(o.shell, o.scratch)
     print("| Query | Limit | Memory | Time | DataFusion memory | Time |\n|---|---|---|---|---|---|")
     for name, (setup, sql) in QUERIES.items():
         if o.names and name not in o.names:
