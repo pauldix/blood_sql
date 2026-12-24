@@ -36,6 +36,15 @@ Say so if you did not find the cause.
 - A mutable subslice exists only as an argument: `f(mut out[a..b])`.
 - A comprehension gives a `Vec`. For a `[T]` parameter bind it to a `Vec` first.
 - Generic code that writes into a `[T]` needs `T: std.Copy + std.Storable`, and `Vec.filled(n, zero.clone())`.
+- There is no `char` type. Use `std.text.Char`, `std.text.chars(s)` and `std.text.push_char(mut s, c)`.
+- A closure cannot be stored in a local. In a condition, a trailing closure needs parentheses: `if xs.any({ x => .. })`.
+- `?` works on an `Option` in a function that returns an `Option`. `x ?? default` also handles failures.
+- `Vec.swap_remove`, `remove`, `insert`, `replace` and `pop` can fail with `NotFound`. Add `??` where they cannot.
+- `.to_owned()` turns a view into an owned value; for `str` and slices use `.clone()`.
+- A method on a `priv struct` is "no method" in other files. Leave out `priv`.
+- Looping over a field while calling a `mut` method on its owner is refused (`LenderKilled`). Clone the list, or loop over
+  indexes.
+- `Precision<u64>.add` is not a legal name for a function. Write `Precision.add` and give the type in the parameters.
 
 ## Library
 
@@ -65,3 +74,10 @@ version of our syntax tree: `Expr` 0.07, `Query` 0.7, `Update` 6.1, `CreateFunct
 - Move them in few places: small helper functions that wrap, take or replace a node, used everywhere.
 - Avoid edges from small types back to big ones. One edge from a query back to all statements tied every DDL type
   into the cycle. Hold rarely used parts as text, or as an index into a list, instead.
+
+The types of `pkg/phys` are cheap, measured with probe functions that push a value or take it apart: at most about
+0.1 CPU seconds per function for `PhysExpr`, `PhysNode` and `PhysicalPlan`. The whole package takes about 10.5.
+Their cycles are short: a plan holds plans, an expression holds expressions, and no expression holds a plan.
+Keep it so: no `PhysicalPlan` inside an expression, `Aggregate`, `Statistics` or `Properties`. Use an id or an input.
+
+`blood check` on an unchanged package costs the same again (`0 hit` in the profile), so check once per batch of edits.
