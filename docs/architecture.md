@@ -23,7 +23,8 @@ lowering where parallelism and ordering change; they need not become operators o
 | `sqlparse` | `sqlparse` | lexer, AST, parser, dialects, AST to SQL text | std |
 | `expr` | `expr` | logical `Expr`, `LogicalPlan`, `SqlError`, function signatures, coercion rules, display | `col`, `sqlparse` |
 | `func` | `func` | scalar, aggregate, window and table functions; cast and arithmetic kernels | `col`, `expr` |
-| `plan` | `plan` | AST to LogicalPlan, analyzer, optimizer rules | `expr`, `func` |
+| `plan` | `plan` | AST to LogicalPlan | `expr`, `func` |
+| `opt` | `opt` | analyzer and logical optimizer: LogicalPlan to LogicalPlan, one file per rule | `expr`, `func` |
 | `phys` | `phys` | PhysicalPlan, physical planner and rules, display | `plan` |
 | `exec` | `exec` | pipelines, operators, sorts, joins, aggregation, windows | `phys`, `func` |
 | `parquet_io`, `ipc_io`, `text_io` | same | Parquet, Arrow IPC, CSV/JSON readers and writers | `col` |
