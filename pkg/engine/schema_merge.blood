@@ -1,56 +1,126 @@
-/// One schema for several files.
+/// One schema for the files of a table that has none declared.
 namespace engine
 
-/// The union of the schemas, fields in the order in which they first appear. A field is nullable if it is in
-/// any file or missing from one. Metadata is dropped unless `keep_metadata`.
+/// The fields of all schemas in the order in which they first appear. A field is nullable if it is so in
+/// any file or missing from one; for fields of structs only the files that have the struct count. Without
+/// `keep_metadata` the schemas' metadata is dropped, and that of columns but for their extension types.
 pub fn merge_schemas(schemas: [col.Schema], keep_metadata: bool) -> col.Schema fails { expr.SqlError } {
     let fields: Vec<col.Field> = []
-    let counts: Vec<u64> = []
     let metadata: Vec<col.Meta> = []
+    let differ = false
     for s in schemas {
-        for f in s.fields {
-            let at: Option<u64> = .None
-            for i in 0..fields.len() { if fields[i].name == f.name { at = .Some(i) } }
-            if at is .Some(i) {
-                merge_field(mut fields[i], f)?
-                counts[i] += 1
-            } else {
-                fields.push(f.clone())
-                counts.push(1)
+        if s.fields != schemas[0].fields { differ = true }
+        for i in 0..s.fields.len() {
+            let f = s.fields[i].clone()
+            if !keep_metadata { f.metadata.retain { m => m.key == expr.EXTENSION_NAME || m.key == expr.EXTENSION_METADATA } }
+            match find_field(fields, f.name, i) {
+                .Some(at) => merge_field(mut fields[at], f)?
+                .None => fields.push(f)
             }
         }
         if keep_metadata { metadata = expr.merge_metadata(metadata, s.metadata) }
     }
-    for i in 0..fields.len() {
-        if counts[i] < schemas.len() { fields[i].nullable = true }
-        if !keep_metadata { fields[i].metadata = [] }
-    }
+    if differ { widen_fields(mut fields, [s.fields.clone() for s in schemas]) }
     col.Schema { fields, metadata }
 }
 
+/// The place of a field, which is `likely` in most files.
+priv fn find_field(fields: [col.Field], name: str, likely: u64) -> Option<u64> {
+    if likely < fields.len() && fields[likely].name == name { return .Some(likely) }
+    for i in 0..fields.len() { if fields[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn cannot_merge(name: str, why: str) -> expr.SqlError {
+    expr.SqlError.Arrow("Schema error: Fail to merge schema field '$name' because the from data_type = $why")
+}
+
+/// arrow-rs's `Field::try_merge`.
 priv fn merge_field(mut into: col.Field, from: col.Field) fails { expr.SqlError } {
+    for m in from.metadata {
+        for n in into.metadata {
+            if n.key == m.key && n.value != m.value {
+                fail expr.SqlError.Arrow("Schema error: Fail to merge field '${into.name}' due to conflicting metadata data value for key ${m.key}.\n                                    From value = ${m.value} does not match ${n.value}")
+            }
+        }
+    }
+    into.metadata = expr.merge_metadata(into.metadata, from.metadata)
     if from.nullable { into.nullable = true }
     if into.data_type == from.data_type { return }
     if from.data_type is .Null {
         into.nullable = true
         return
     }
-    if into.data_type is .Null {
-        into.nullable = true
-        into.data_type = from.data_type.clone()
-        return
-    }
-    if into.data_type is .Struct { fields: a } && from.data_type is .Struct { fields: b } {
-        let merged = a.clone()
-        for f in b {
-            let at: Option<u64> = .None
-            for i in 0..merged.len() { if merged[i].name == f.name { at = .Some(i) } }
-            if at is .Some(i) { merge_field(mut merged[i], f)? } else { merged.push(f.clone()) }
+    let merged: col.DataType = match into.data_type {
+        .Null => {
+            into.nullable = true
+            from.data_type.clone()
         }
-        into.data_type = .Struct { fields: merged }
-        return
+        .Struct { fields: a } => {
+            let .Struct { fields: b } = from.data_type else { fail cannot_merge(into.name, "${from.data_type} is not DataType::Struct") }
+            let all = a.clone()
+            for i in 0..b.len() {
+                match find_field(all, b[i].name, i) {
+                    .Some(at) => merge_field(mut all[at], b[i])?
+                    .None => all.push(b[i].clone())
+                }
+            }
+            .Struct { fields: all }
+        }
+        .List { item } => {
+            let .List { item: other } = from.data_type else { fail cannot_merge(into.name, "${from.data_type} is not DataType::List") }
+            let one: col.Field = item.view().to_owned()
+            merge_field(mut one, other.view())?
+            .List { item: Box.new(one) }
+        }
+        .LargeList { item } => {
+            let .LargeList { item: other } = from.data_type else { fail cannot_merge(into.name, "${from.data_type} is not DataType::LargeList") }
+            let one: col.Field = item.view().to_owned()
+            merge_field(mut one, other.view())?
+            .LargeList { item: Box.new(one) }
+        }
+        _ => fail cannot_merge(into.name, "${from.data_type} does not equal ${into.data_type}")
     }
-    fail expr.SqlError.Arrow(
-        "Schema error: Fail to merge schema field '${into.name}' because the from data_type = ${from.data_type} does not equal ${into.data_type}"
-    )
+    into.data_type = merged
+}
+
+/// Fields that some of `sources` do not have can be null.
+priv fn widen_fields(mut fields: Vec<col.Field>, sources: [Vec<col.Field>]) {
+    for i in 0..fields.len() {
+        let types: Vec<col.DataType> = []
+        for s in sources {
+            if find_field(s, fields[i].name, i) is .Some(at) { types.push(s[at].data_type.clone()) }
+        }
+        if types.len() < sources.len() { fields[i].nullable = true }
+        fields[i].data_type = widen_type(fields[i].data_type, types)
+    }
+}
+
+priv fn widen_type(t: col.DataType, sources: [col.DataType]) -> col.DataType {
+    match t {
+        .Struct { fields } => {
+            let all = fields.clone()
+            let parts: Vec<Vec<col.Field>> = []
+            for s in sources { if s is .Struct { fields: f } { parts.push(f.clone()) } }
+            widen_fields(mut all, parts)
+            .Struct { fields: all }
+        }
+        .List { item } => .List { item: Box.new(widen_item(item.view(), sources)) }
+        .LargeList { item } => .LargeList { item: Box.new(widen_item(item.view(), sources)) }
+        _ => t.clone()
+    }
+}
+
+priv fn widen_item(item: col.Field, sources: [col.DataType]) -> col.Field {
+    let types: Vec<col.DataType> = []
+    for s in sources {
+        match s {
+            .List { item: x } => types.push(x.view().data_type.clone())
+            .LargeList { item: x } => types.push(x.view().data_type.clone())
+            _ => {}
+        }
+    }
+    let out = item.clone()
+    out.data_type = widen_type(item.data_type, types)
+    out
 }
