@@ -2,7 +2,7 @@
 """Runs random queries on random small tables in blood_sql and DataFusion, and makes what differs small.
 
   bench/fuzz.py [--seed N] [--seconds N] [--queries N] [--out DIR] [--keep-going]
-  bench/fuzz.py --replay FILE.json
+  bench/fuzz.py --replay FILE.json...
 
 Every seed makes the same tables and queries. Tables have NULLs, repeated values, and 0 to 8000 rows; queries have
 filters, joins, subqueries, aggregates, windows, set operations and sorts. The files differ in the size of row groups and
@@ -290,7 +290,7 @@ def main():
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--most", type=int, default=10)
     ap.add_argument("--out")
-    ap.add_argument("--replay")
+    ap.add_argument("--replay", nargs="+")
     ap.add_argument("--mutate")
     ap.add_argument("--types", action="store_true")
     ap.add_argument("--scans", action="store_true", help="only scans with filters, whose rows pruning may lose")
@@ -307,14 +307,17 @@ def main():
     seen = {}
     try:
         if opts.replay:
-            with open(opts.replay) as h:
-                j = json.load(h)
-            tables = {k: ([tuple(c) for c in cols], [[decode(c[1], v) for c, v in zip(cols, r)] for r in rows]) for k, (cols, rows) in j["tables"].items()}
-            c = Case(f, tables, j.get("layout") or gen.LAYOUT)
-            d = c.differences([j["sql"]])[0]
-            c.close()
-            print("%s: %s" % d if d else "no difference")
-            return 1 if d else 0
+            bad = 0
+            for path in opts.replay:
+                with open(path) as h:
+                    j = json.load(h)
+                tables = {k: ([tuple(c) for c in cols], [[decode(c[1], v) for c, v in zip(cols, r)] for r in rows]) for k, (cols, rows) in j["tables"].items()}
+                c = Case(f, tables, j.get("layout") or gen.LAYOUT)
+                d = c.differences([j["sql"]])[0]
+                c.close()
+                bad += d is not None
+                print("%s: %s" % (os.path.basename(path), "%s: %s" % d if d else "no difference"))
+            return 1 if bad else 0
         while time.time() - start < opts.seconds and len(seen) < opts.most:
             r = random.Random(seed)
             scans = opts.scans or seed % 2 == 1  # Every other seed looks for rows that a scan loses.

@@ -47,12 +47,24 @@ Where a `LIMIT` cuts through ties, the rows may differ but must come from the re
 
 ```sh
 bench/fuzz.py --seed 1 --seconds 50
-bench/fuzz.py --replay CASE.json
+bench/fuzz.py --replay CASE.json...
+bench/fuzz.py --replay bench/fuzz_cases/*.json
 ```
 
 The fuzzer runs random queries on random small tables in both engines, and makes every difference small, by query and
 by rows, until it is a few lines of SQL.
 It covers filters, joins, subqueries, aggregates, windows, set operations and sorts over integers, floats, decimals,
-text, booleans, dates and timestamps with NULLs.
+text, booleans, dates and timestamps with and without time zones, with NULLs.
+Every other seed, and with `--scans` every seed, has only scans with filters, aggregates and `LIMIT`, over files that are
+sorted or nearly so and have small row groups and pages, a page index and bloom filters.
+Those look for rows that are lost because a part of a file was ruled out wrongly.
+DataFusion runs without pruning, so that its results come from all rows.
+
+A seed always makes the same tables and queries, and the output names the seeds that ran.
+The binary is `target/bench_cli`, or the one that `BLOOD_SQL_CLI` names.
+Each difference is kept as `SEED_N.sql`, which needs no files, and as `SEED_N.json`, which also says how the files were
+written and can be replayed.
+Once an error is fixed, its `.json` goes to `bench/fuzz_cases`, under a name that says what was wrong.
+All of those must replay without a difference.
 To test the fuzzer itself, `--mutate "LEFT JOIN=INNER JOIN"` puts a bug into DataFusion and compares that with the
 original; `--mutate X=X` must find nothing.
