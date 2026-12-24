@@ -77,17 +77,18 @@ def random_kind(r, depth):
     return ("list", random_kind(r, depth - 1)) if how < 0.85 else ("map", "text", random_kind(r, depth - 1))
 
 
-def random_value(r, kind, nulls, top=True):
+def random_value(r, kind, nulls, long, top=True):
+    """`long`: the texts to use now and then."""
     if not top and r.random() < nulls:
         return None
     if not nested(kind):
-        return r.choice(LONG) if kind == "text" and r.random() < 0.05 else gen.random_value(r, kind)
+        return r.choice(long) if kind == "text" and r.random() < 0.05 else gen.random_value(r, kind)
     if kind[0] == "struct":
-        return {n: random_value(r, k, nulls, False) for n, k in kind[1]}
+        return {n: random_value(r, k, nulls, long, False) for n, k in kind[1]}
     n = r.choice([0, 0, 1, 1, 2, 3, r.randrange(12)])
     if kind[0] == "list":
-        return [random_value(r, kind[1], nulls, False) for _ in range(n)]
-    return [(k, random_value(r, kind[2], nulls, False)) for k in r.sample(KEYS, min(n, len(KEYS)))]
+        return [random_value(r, kind[1], nulls, long, False) for _ in range(n)]
+    return [(k, random_value(r, kind[2], nulls, long, False)) for k in r.sample(KEYS, min(n, len(KEYS)))]
 
 
 def random_layout(r, tables):
@@ -131,7 +132,7 @@ def random_tables(r):
             if count:
                 cols[at] = name, ("struct", k[1] + (("n", "int"),))
             nulls, repeat = r.choice([0, 0.1, 0.1, 0.4]), r.choice([1, 1, 1, 20, 200])
-            few = [random_value(r, k, nulls) for _ in range(r.choice([3, 50, 3000]))]
+            few = [random_value(r, k, nulls, LONG if n <= 300 else LONG[:2] if n <= SCAN_BATCH else LONG[:1]) for _ in range(r.choice([3, 50, 3000]))]
             v = None
             for i in range(n):
                 # With `repeat` there are runs of equal values, and of nulls.

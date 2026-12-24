@@ -174,6 +174,13 @@ class Case:
             return [self.broken] * len(sqls)
         outs = ["%s/%d" % (self.dir, i) for i in range(len(sqls))]
         ref = self.fuzz.ref.run(self.ref_setup, sqls, [o + ".ref" for o in outs])
+        large = [i for i, a in enumerate(ref) if a == "too large to compare"]
+        if large:
+            # The others are compared without them.
+            rest = [i for i in range(len(sqls)) if i not in large]
+            some = dict(zip(rest, self.differences([sqls[i] for i in rest]))) if rest else {}
+            self.fuzz.unchecked += len(large)
+            return [some.get(i) for i in range(len(sqls))]
         got = self.fuzz.ours.run(self.setup, sqls, [o + ".ours" for o in outs])
         mem = self.fuzz.ours.run(self.memory, sqls, [o + ".memory" for o in outs]) if self.memory else None
         found = []

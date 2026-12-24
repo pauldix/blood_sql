@@ -204,15 +204,17 @@ Each difference is kept as `SEED_N.sql`, which needs no files, and as `SEED_N.js
 written and can be replayed.
 Once an error is fixed, its `.json` goes to `bench/fuzz_cases`, under a name that says what was wrong.
 All of those must replay without a difference.
+A query whose result in DataFusion is larger than 1 GB is not compared.
 A case that needs many rows can say `"repeat": {"t0": 45000}`: its rows come again and again up to that number, with the
 number of the row in `id` and in fields called `n`.
 To test the fuzzer itself, `--mutate "LEFT JOIN=INNER JOIN"` puts a bug into DataFusion and compares that with the
 original; `--mutate X=X` must find nothing.
 `--nested` was tested with an error that had really been there: a scan lost its place in a page of a struct when it passed
 over rows after it had read some.
-With that error put back, runs from the seeds 1, 5000, 6000, 7000, 8000 and 9000 found it after 325, 150, 1300, 2300, 1600
-and 1200 queries, about a minute each.
-A run of 2275 queries from seed 1000 did not.
+With that error put back, four of seven runs of a minute found it: from the seeds 5000, 6000, 8000 and 9000, after 150, 75,
+1600 and 1625 queries.
+Those from 1, 7000 and 10000 did not, in 1875, 2150 and 2400 queries.
+So it takes about 2500 queries, or two minutes, to find an error of this kind.
 
 ### Differences where DataFusion 56 is wrong
 
