@@ -51,12 +51,12 @@ fn sort_all(o: sqlparse.OrderByOptions, s: expr.DFSchema, config: expr.PlanConfi
     [expr.SortExpr.new(expr.Expr.column(s.column(i)), asc, nulls_first) for i in 0..s.len()]
 }
 
-/// A window specification with the named windows it builds on applied.
-struct WindowView {
-    partition_by: [sqlparse.Expr]
-    order_by: [sqlparse.OrderByExpr]
-    /// Its frame counts; its other parts may come from a window it builds on.
-    spec: view sqlparse.WindowSpec
+/// Where the parts of a window are written: `.None` is the `OVER` clause itself, otherwise it is a position in
+/// the `WINDOW` clause. Views of the parts would be nicer, but checking a function that returns them takes a minute.
+struct WindowSource {
+    partition_by: Option<u64>
+    order_by: Option<u64>
+    frame: Option<u64>
 }
 
 /// Fail if two windows of a `WINDOW` clause have the same name.
@@ -71,33 +71,75 @@ fn check_window_names(ws: [sqlparse.NamedWindowDefinition]) fails { expr.SqlErro
 }
 
 /// The window that `OVER` describes. A window can refer to those before it.
-fn window_view(w: view sqlparse.WindowType, named: [sqlparse.NamedWindowDefinition], config: expr.PlanConfig) -> WindowView from { w, named } fails { expr.SqlError } {
-    if w is .NamedWindow(n) { return named_window(n, named, config)? }
-    let .WindowSpec(s) = w else { fail expr.SqlError.Internal("neither a window nor its name") }
-    let .Some(n) = s.window_name else { return WindowView { partition_by: s.partition_by, order_by: s.order_by, spec: s } }
-    let base = named_window(n, named, config)?
-    if s.partition_by.len() > 0 { fail expr.SqlError.Plan("Cannot override PARTITION BY clause of window $n") }
-    if s.order_by.len() > 0 && base.order_by.len() > 0 { fail expr.SqlError.Plan("Cannot override ORDER BY clause of window $n") }
-    if base.spec.window_frame.is_some() { fail expr.SqlError.Plan("Cannot copy window $n because it has a frame clause") }
-    WindowView { partition_by: base.partition_by, order_by: if s.order_by.is_empty() { base.order_by } else { s.order_by }, spec: s }
+fn window_source(w: sqlparse.WindowType, named: [sqlparse.NamedWindowDefinition], config: expr.PlanConfig) -> WindowSource fails { expr.SqlError } {
+    if w is .NamedWindow(n) { return named_window(n, named, named.len(), config)? }
+    if w is .WindowSpec(s) { return spec_source(s, .None, named, named.len(), config)? }
+    fail expr.SqlError.Internal("neither a window nor its name")
 }
 
-fn named_window(n: sqlparse.Ident, named: [sqlparse.NamedWindowDefinition], config: expr.PlanConfig) -> WindowView from { named } fails { expr.SqlError } {
+/// The window with this name among the first `count` of the `WINDOW` clause.
+fn named_window(n: sqlparse.Ident, named: [sqlparse.NamedWindowDefinition], count: u64, config: expr.PlanConfig) -> WindowSource fails { expr.SqlError } {
     let name = ident_text(n, config)
-    for i in 0..named.len() { if ident_text(named[i].name, config) == name { return window_view(named[i].window, named[0..i], config)? } }
+    for i in 0..count {
+        if ident_text(named[i].name, config) == name {
+            if named[i].window is .NamedWindow(other) { return named_window(other, named, i, config)? }
+            if named[i].window is .WindowSpec(s) { return spec_source(s, .Some(i), named, i, config)? }
+        }
+    }
     fail expr.SqlError.Plan("The window $n is not defined!")
+}
+
+/// The parts of the specification at `at`, which may build on one of the first `count` windows.
+fn spec_source(s: sqlparse.WindowSpec, at: Option<u64>, named: [sqlparse.NamedWindowDefinition], count: u64, config: expr.PlanConfig) -> WindowSource fails { expr.SqlError } {
+    let .Some(n) = s.window_name else { return WindowSource { partition_by: at, order_by: at, frame: at } }
+    let base = named_window(n, named, count, config)?
+    if s.partition_by.len() > 0 { fail expr.SqlError.Plan("Cannot override PARTITION BY clause of window $n") }
+    if s.order_by.len() > 0 && has_order(named, base.order_by) { fail expr.SqlError.Plan("Cannot override ORDER BY clause of window $n") }
+    if has_frame(named, base.frame) { fail expr.SqlError.Plan("Cannot copy window $n because it has a frame clause") }
+    WindowSource { partition_by: base.partition_by, order_by: if s.order_by.is_empty() { base.order_by } else { at }, frame: at }
+}
+
+priv fn has_order(named: [sqlparse.NamedWindowDefinition], at: Option<u64>) -> bool {
+    if at is .Some(i) { if named[i].window is .WindowSpec(s) { return s.order_by.len() > 0 } }
+    false
+}
+
+priv fn has_frame(named: [sqlparse.NamedWindowDefinition], at: Option<u64>) -> bool {
+    if at is .Some(i) { if named[i].window is .WindowSpec(s) { return s.window_frame.is_some() } }
+    false
+}
+
+/// `PARTITION BY` of a window. Constants do not partition anything.
+fn Context.partition_keys(mut cx: Context, env: Env, w: sqlparse.WindowType, s: expr.DFSchema) -> Vec<expr.Expr> fails { expr.SqlError } {
+    let out: Vec<expr.Expr> = []
+    if w is .WindowSpec(x) {
+        for i in 0..x.partition_by.len() { if !(x.partition_by[i] is .Value(_)) { out.push(cx.sql_expr(env, x.partition_by[i], s)?) } }
+    }
+    out
+}
+
+/// `ORDER BY` of a window.
+fn Context.window_order(mut cx: Context, env: Env, w: sqlparse.WindowType, s: expr.DFSchema) -> Vec<expr.SortExpr> fails { expr.SqlError } {
+    if w is .WindowSpec(x) { return cx.sorts(env, x.order_by, s, .None, false)? }
+    []
+}
+
+/// The frame of a window, if it is written.
+fn written_frame(w: sqlparse.WindowType) -> Option<expr.WindowFrame> fails { expr.SqlError } {
+    if w is .WindowSpec(x) { if x.window_frame is .Some(f) { return .Some(window_frame(f)?) } }
+    .None
 }
 
 fn Context.window_call(
     mut cx: Context, env: Env, f: sqlparse.Function, parts: CallParts, fun: WindowFunction, name: str
     over: sqlparse.WindowType, s: expr.DFSchema
 ) -> expr.Expr fails { expr.SqlError } {
-    let w = window_view(over, env.windows, env.config)?
-    let partition_by: Vec<expr.Expr> = []
-    for i in 0..w.partition_by.len() { if !(w.partition_by[i] is .Value(_)) { partition_by.push(cx.sql_expr(env, w.partition_by[i], s)?) } }
-    let order_by = cx.sorts(env, w.order_by, s, .None, false)?
-    let frame: expr.WindowFrame = if w.spec.window_frame is .Some(x) {
-        let given = window_frame(x)?
+    let from = window_source(over, env.windows, env.config)?
+    let partition_by = if from.partition_by is .Some(i) { cx.partition_keys(env, env.windows[i].window, s)? } else { cx.partition_keys(env, over, s)? }
+    let order_by = if from.order_by is .Some(i) { cx.window_order(env, env.windows[i].window, s)? } else { cx.window_order(env, over, s)? }
+    let written = if from.frame is .Some(i) { written_frame(env.windows[i].window)? } else { written_frame(over)? }
+    let frame: expr.WindowFrame = if written is .Some(x) {
+        let given = x.clone()
         given.regularize_order_by(mut order_by)?
         given
     } else { expr.WindowFrame.default_for(is_strict(order_by, s)) }
@@ -116,10 +158,10 @@ fn Context.window_call(
         null_treatment: parts.nulls, distinct: parts.distinct
     })
     if counts_rows {
-        let written = e.schema_name()
+        let plain = e.schema_name()
         let .Some(p) = (move e).into_window() else { fail expr.SqlError.Internal("not a window function") }
         p.args.push(expr.Expr.int(1))
-        return expr.Expr.window(p).alias(starred(written, star))
+        return expr.Expr.window(p).alias(starred(plain, star))
     }
     alias_if_renamed(e, shown, name, real)
 }
