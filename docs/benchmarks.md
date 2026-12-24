@@ -239,6 +239,20 @@ Settings choose merge joins, small batches, divided build sides and a memory lim
 A query that we refuse because of that limit is counted, but it is no difference.
 On 557ddd1 this mode found within 750 queries that a join writes down all its pairs at once; dfe1abb changed that.
 
+With `--spill`, the tables have up to 60,000 rows with a wide text, and one key can have most of the rows of a table.
+Each join runs once without a limit, and then with a third to two thirds of the memory that it took.
+So about nine of ten write rows to files, which the fuzzer sees from what the process writes, because hash joins do not
+report it.
+DataFusion has no limit.
+Files that stay in the temporary directory are a finding too.
+Refused queries are written to `refused.txt` with their limit; in a sample of them, either one key alone did not fit, or the
+limit was the least that the fuzzer sets, 64 KB.
+With an error put into the reading of the files, which left out rows of one part of 64, the first seed found it.
+
+With `--groups`, the tables have 270,000 to 700,000 rows, most of them with keys that hardly ever repeat
+(`bench/fuzz_groups.py`), and we use 4 or 8 threads.
+Half of the queries have more than 262,144 groups and come to the point where our workers stop looking up keys.
+
 A seed always makes the same tables and queries, and the output names the seeds that ran.
 The binary is `target/bench_cli`, or the one that `BLOOD_SQL_CLI` names.
 Each difference is kept as `SEED_N.sql`, which needs no files, and as `SEED_N.json`, which also says how the files were

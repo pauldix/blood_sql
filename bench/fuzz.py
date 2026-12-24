@@ -22,6 +22,7 @@ one. Exit status 1 if there were any.
                    the memory of blood_sql, so that it is checked even where DataFusion refuses it
   --joins          only joins with many matches for a key, see fuzz_joins.py. Settings choose the kind of join and limit memory
   --spill          only joins with less memory than they want, so that most write their rows to files. DataFusion has no limit
+  --groups         only groupings with many different keys over 270,000 rows and more, on 4 or 8 threads, see fuzz_groups.py
   --scans          only scans with filters, the kind of query that loses rows if a file is pruned wrongly
 """
 import argparse
@@ -45,6 +46,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [HERE, os.environ.get("BLOOD_SQL_REF", os.path.expanduser("~/blood_sql_ref")) + "/df_site"]
 import engines  # noqa: E402
 import fuzz_gen as gen  # noqa: E402
+import fuzz_groups  # noqa: E402
 import fuzz_joins  # noqa: E402
 import fuzz_nested as nest  # noqa: E402
 import pyarrow as pa  # noqa: E402
@@ -425,6 +427,11 @@ def random_case(opts, seed):
         layout["split"] = split
         g = nest.Gen(r, tables)
         return tables, layout, [g.nested_query()[0] for _ in range(opts.queries)]
+    if opts.groups:
+        tables, layout = fuzz_groups.random_tables(r), fuzz_groups.random_layout(r)
+        layout["split"] = split
+        g = fuzz_groups.Gen(r, tables)
+        return tables, layout, [g.group_query() for _ in range(opts.queries)]
     if opts.spill:
         tables, layout = fuzz_joins.large_tables(r), fuzz_joins.spill_layout(r)
         layout["split"] = split
@@ -457,6 +464,7 @@ def main():
     ap.add_argument("--nested", action="store_true", help="only tables with nested columns")
     ap.add_argument("--joins", action="store_true", help="only joins with many matches for a key")
     ap.add_argument("--spill", action="store_true", help="only joins with less memory than they want")
+    ap.add_argument("--groups", action="store_true", help="only groupings of many rows with many different keys")
     ap.add_argument("--show", action="store_true", help="only print the queries of the seed")
     opts = ap.parse_args()
     if opts.show:
@@ -483,7 +491,7 @@ def main():
             return 1 if bad else 0
         while time.time() - start < opts.seconds and len(seen) < opts.most:
             tables, layout, qs = random_case(opts, seed)
-            f.ours.threads = opts.threads or (1 if seed // 2 % 2 else 4)
+            f.ours.threads = opts.threads or ((4 if seed // 2 % 2 else 8) if opts.groups else 1 if seed // 2 % 2 else 4)
             case = Case(f, tables, layout)
             ds = case.differences([q.sql() for q in qs])
             case.close()
