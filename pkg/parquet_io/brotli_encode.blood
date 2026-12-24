@@ -1,12 +1,17 @@
 /// A brotli encoder (RFC 7932). Blood's brotli package only decodes.
+///
+/// It finds matches with one hash table and writes one Huffman code of each kind for a block, without context
+/// modelling or the static dictionary: about the ratio of a fast gzip level.
 namespace parquet_io
 
 /// Writes bits, least significant first.
+@derive(Copy)
 struct BitWriter {
     acc: u64 = 0
     have: u64 = 0
 }
 
+/// Appends the low `n` bits of `x`, at most 32.
 @overflow(wrap)
 fn BitWriter.put(mut w: BitWriter, x: u64, n: u64, mut out: Vec<u8>) {
     w.acc |= x << w.have
@@ -19,21 +24,51 @@ fn BitWriter.put(mut w: BitWriter, x: u64, n: u64, mut out: Vec<u8>) {
 }
 
 /// Pads with zeros to a whole byte.
-fn BitWriter.flush(mut w: BitWriter, mut out: Vec<u8>) {
-    if w.have > 0 { w.put(0, 8 - w.have, mut out) }
-}
+fn BitWriter.flush(mut w: BitWriter, mut out: Vec<u8>) { if w.have > 0 { w.put(0, 8 - w.have, mut out) } }
 
-priv const META_MAX: u64 = 0x100_0000
+/// Input of one meta-block.
+priv const META_BLOCK: u64 = 0x4_0000
+/// The farthest a match can be: the window of 4 MiB less 16.
+priv const MAX_DISTANCE: u64 = 0x40_0000 - 16
+
+priv const HASH_BITS: u64 = 16
+
+/// Insert length codes: extra bits and base.
+priv const INSERT_BITS: [u64; 24] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+priv const INSERT_BASE: [u64; 24] =
+    [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+/// Copy length codes.
+priv const COPY_BITS: [u64; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+priv const COPY_BASE: [u64; 24] =
+    [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+/// First symbol for each pair of insert and copy code ranges, three by three.
+priv const COMMAND_CELL: [u64; 9] = [128, 192, 384, 256, 320, 512, 448, 576, 640]
+
+/// `insert` literals, then `copy` bytes from `distance` back. The last command of a block may copy nothing.
+@derive(Copy)
+priv struct Command { insert: u64, copy: u64, distance: u64 }
 
 /// Appends `src` as a brotli stream.
 fn brotli_encode(src: [u8], mut out: Vec<u8>) {
     let w: BitWriter = BitWriter {}
-    // A window of 64 KiB.
-    w.put(0, 1, mut out)
+    // The code of a 4 MiB window.
+    w.put(0b1011, 4, mut out)
+    let table: Vec<u32> = Vec.filled(1u64 << HASH_BITS, 0u32)
+    let last: u64 = 4
     let at: u64 = 0
     while at < src.len() {
-        let n: u64 = std.num.min(src.len() - at, META_MAX)
-        store_block(mut w, src[at..at + n], mut out)
+        let n: u64 = std.num.min(src.len() - at, META_BLOCK)
+        let before: BitWriter = w
+        let size: u64 = out.len()
+        let kept: u64 = last
+        let commands: Vec<Command> = find_matches(src, at, at + n, mut table)
+        write_block(mut w, src, at, n, commands, mut last, mut out)
+        if out.len() - size > n + 8 {
+            out.truncate(size)
+            w = before
+            last = kept
+            store_block(mut w, src[at..at + n], mut out)
+        }
         at += n
     }
     // The last block, empty.
@@ -41,14 +76,290 @@ fn brotli_encode(src: [u8], mut out: Vec<u8>) {
     w.flush(mut out)
 }
 
-/// An uncompressed meta-block.
-priv fn store_block(mut w: BitWriter, src: [u8], mut out: Vec<u8>) {
-    let n: u64 = src.len() - 1
+/// Starts a meta-block of `len` bytes that is not the last.
+priv fn block_head(mut w: BitWriter, len: u64, stored: bool, mut out: Vec<u8>) {
+    let n: u64 = len - 1
     let nibbles: u64 = if n < 0x1_0000 { 4 } else if n < 0x10_0000 { 5 } else { 6 }
     w.put(0, 1, mut out)
     w.put(nibbles - 4, 2, mut out)
     w.put(n, nibbles * 4, mut out)
-    w.put(1, 1, mut out)
+    w.put(if stored { 1 } else { 0 }, 1, mut out)
+}
+
+priv fn store_block(mut w: BitWriter, src: [u8], mut out: Vec<u8>) {
+    block_head(mut w, src.len(), true, mut out)
     w.flush(mut out)
     out.push_bytes(src)
+}
+
+/// Splits `src[from..to]` into commands. `table` maps a hash of 4 bytes to a position, plus one.
+@overflow(wrap)
+priv fn find_matches(src: [u8], from: u64, to: u64, mut table: Vec<u32>) -> Vec<Command> {
+    let out: Vec<Command> = []
+    let start: u64 = from
+    let i: u64 = from
+    let misses: u64 = 0
+    while i + 8 <= to {
+        let x: u32 = std.bytes.load_u32_le(src, i)
+        let h: u64 = ((x * 0x9e37_79b1) >> (32 - HASH_BITS).to_u32()).to_u64()
+        let seen: u64 = table[h].to_u64()
+        table[h] = (i + 1).to_u32()
+        if seen > 0 && i + 1 - seen <= MAX_DISTANCE && std.bytes.load_u32_le(src, seen - 1) == x {
+            let d: u64 = i + 1 - seen
+            let k: u64 = 4
+            while i + k + 8 <= to && std.bytes.load_u64_le(src, i + k) == std.bytes.load_u64_le(src, i + k - d) { k += 8 }
+            while i + k < to && src[i + k] == src[i + k - d] { k += 1 }
+            // A short match from far away costs more than its literals, taken as 4 bits each here.
+            if k >= 8 || d >> (k * 4 - 8) == 0 {
+                out.push(Command { insert: i - start, copy: k, distance: d })
+                i += k
+                start = i
+                misses = 0
+                continue
+            }
+        }
+        misses += 1
+        i += 1 + misses / 64
+    }
+    if start < to || out.len() == 0 { out.push(Command { insert: to - start, copy: 0, distance: 0 }) }
+    out
+}
+
+/// The code whose range holds `x`.
+priv fn code_for(base: [u64; 24], x: u64) -> u64 {
+    let c: u64 = 23
+    while base[c] > x { c -= 1 }
+    c
+}
+
+priv fn command_symbol(insert: u64, copy: u64) -> u64 {
+    COMMAND_CELL[(insert >> 3) * 3 + (copy >> 3)] + (insert & 7) * 8 + (copy & 7)
+}
+
+/// The symbol, extra bits and their value for a distance that is not the last one.
+@overflow(wrap)
+priv fn distance_code(d: u64) -> (u64, u64, u64) {
+    let x: u64 = d + 3
+    let bits: u64 = 62 - x.leading_zeros()
+    let high: u64 = (x >> bits) & 1
+    (16 + (bits - 1) * 2 + high, bits, x - ((2 + high) << bits))
+}
+
+priv fn write_block(
+    mut w: BitWriter, src: [u8], from: u64, n: u64, commands: [Command], mut last: u64, mut out: Vec<u8>,
+) {
+    let literals: Vec<u64> = Vec.filled(256, 0u64)
+    let symbols: Vec<u64> = Vec.filled(704, 0u64)
+    let distances: Vec<u64> = Vec.filled(64, 0u64)
+    let at: u64 = from
+    let near: u64 = last
+    for c in commands {
+        for i in at..at + c.insert { literals[src[i].to_u64()] += 1 }
+        at += c.insert + c.copy
+        let copy: u64 = if c.copy == 0 { 0 } else { code_for(COPY_BASE, c.copy) }
+        symbols[command_symbol(code_for(INSERT_BASE, c.insert), copy)] += 1
+        if c.copy > 0 {
+            distances[if c.distance == near { 0 } else { distance_code(c.distance).0 }] += 1
+            near = c.distance
+        }
+    }
+    block_head(mut w, n, false, mut out)
+    // One block type of each kind (3 bits), no postfix or direct distances (6), literal context mode 0 (2),
+    // and one tree each for literals and distances (2).
+    w.put(0, 13, mut out)
+    let lit: Code15 = Code15.write(literals, 8, mut w, mut out)
+    let cmd: Code15 = Code15.write(symbols, 10, mut w, mut out)
+    let dist: Code15 = Code15.write(distances, 6, mut w, mut out)
+    at = from
+    for c in commands {
+        let a: u64 = code_for(INSERT_BASE, c.insert)
+        let b: u64 = if c.copy == 0 { 0 } else { code_for(COPY_BASE, c.copy) }
+        cmd.put(command_symbol(a, b), mut w, mut out)
+        w.put(c.insert - INSERT_BASE[a], INSERT_BITS[a], mut out)
+        if c.copy > 0 { w.put(c.copy - COPY_BASE[b], COPY_BITS[b], mut out) }
+        for i in at..at + c.insert { lit.put(src[i].to_u64(), mut w, mut out) }
+        at += c.insert + c.copy
+        if c.copy > 0 {
+            if c.distance == last { dist.put(0, mut w, mut out) } else {
+                let (symbol, bits, extra): (u64, u64, u64) = distance_code(c.distance)
+                dist.put(symbol, mut w, mut out)
+                w.put(extra, bits, mut out)
+                last = c.distance
+            }
+        }
+    }
+}
+
+// --- Huffman codes ----------------------------------------------------------------------------------------------------
+
+/// A Huffman code with lengths of at most 15 bits. The bits are stored reversed, ready to write.
+priv struct Code15 { lengths: Vec<u8>, bits: Vec<u16> }
+
+@inline
+priv fn Code15.put(c: Code15, symbol: u64, mut w: BitWriter, mut out: Vec<u8>) {
+    w.put(c.bits[symbol].to_u64(), c.lengths[symbol].to_u64(), mut out)
+}
+
+/// Makes a code for symbols with these counts and writes its description. `symbol_bits` is the width of a
+/// symbol in the short form.
+priv fn Code15.write(counts: [u64], symbol_bits: u64, mut w: BitWriter, mut out: Vec<u8>) -> Code15 {
+    let used: u64 = 0
+    let one: u64 = 0
+    for i in 0..counts.len() {
+        if counts[i] > 0 {
+            used += 1
+            one = i
+        }
+    }
+    if used <= 1 {
+        // The short form with one symbol, which then takes no bits.
+        w.put(1, 2, mut out)
+        w.put(0, 2, mut out)
+        w.put(one, symbol_bits, mut out)
+        return Code15 { lengths: Vec.filled(counts.len(), 0u8), bits: Vec.filled(counts.len(), 0u16) }
+    }
+    let c: Code15 = Code15.of(code_lengths(counts, 15))
+    write_lengths(c.lengths, mut w, mut out)
+    c
+}
+
+/// Assigns canonical codes to lengths.
+@overflow(wrap)
+priv fn Code15.of(move lengths: Vec<u8>) -> Code15 {
+    let bits: Vec<u16> = Vec.filled(lengths.len(), 0u16)
+    let code: u64 = 0
+    for n: u64 in 1..16 {
+        for i in 0..lengths.len() {
+            if lengths[i].to_u64() == n {
+                let r: u64 = 0
+                for b in 0..n { r |= ((code >> b) & 1) << (n - 1 - b) }
+                bits[i] = r.to_u16()
+                code += 1
+            }
+        }
+        code <<= 1
+    }
+    Code15 { lengths: move lengths, bits: move bits }
+}
+
+/// Lengths of an optimal code, or a nearly optimal one when that needs more than `most` bits. At least two
+/// counts must be above zero.
+priv fn code_lengths(counts: [u64], most: u64) -> Vec<u8> {
+    let floor: u64 = 1
+    loop {
+        // Leaves by rising count, then inner nodes, which come out by rising count too.
+        let order: Vec<(u64, u64)> = []
+        for i in 0..counts.len() { if counts[i] > 0 { order.push((std.num.max(counts[i], floor), i)) } }
+        order.sort()
+        let leaves: u64 = order.len()
+        let weight: Vec<u64> = [x.0 for x in order]
+        let parent: Vec<u64> = Vec.filled(leaves * 2 - 1, 0u64)
+        let a: u64 = 0
+        let b: u64 = leaves
+        while weight.len() < leaves * 2 - 1 {
+            let sum: u64 = 0
+            for _ in 0..2 {
+                let leaf: bool = a < leaves && (b >= weight.len() || weight[a] <= weight[b])
+                let pick: u64 = if leaf { a } else { b }
+                if leaf { a += 1 } else { b += 1 }
+                sum += weight[pick]
+                parent[pick] = weight.len()
+            }
+            weight.push(sum)
+        }
+        let depth: Vec<u64> = Vec.filled(weight.len(), 0u64)
+        let deepest: u64 = 0
+        let i: u64 = weight.len() - 1
+        while i > 0 {
+            i -= 1
+            depth[i] = depth[parent[i]] + 1
+            deepest = std.num.max(deepest, depth[i])
+        }
+        if deepest <= most {
+            let out: Vec<u8> = Vec.filled(counts.len(), 0u8)
+            for k in 0..leaves { out[order[k].1] = depth[k].to_u8() }
+            return out
+        }
+        // Raising the small counts makes the tree flatter.
+        floor *= 2
+    }
+}
+
+/// The order in which the lengths of the code for lengths are written, and how each is.
+priv const LENGTH_ORDER: [u64; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const LENGTH_CODE: [(u64, u64); 6] = [(0, 2), (0b0111, 4), (0b011, 3), (0b10, 2), (0b01, 2), (0b1111, 4)]
+
+/// Writes the long form of a code description.
+priv fn write_lengths(lengths: [u8], mut w: BitWriter, mut out: Vec<u8>) {
+    // Symbols 0 to 15 are lengths, 16 repeats the previous length 3 to 6 times, 17 gives 3 to 10 zeros.
+    let items: Vec<(u64, u64)> = []
+    let end: u64 = lengths.len()
+    while lengths[end - 1] == 0 { end -= 1 }
+    let i: u64 = 0
+    while i < end {
+        let x: u8 = lengths[i]
+        let j: u64 = i + 1
+        while j < end && lengths[j] == x { j += 1 }
+        let run: u64 = j - i
+        i = j
+        if x == 0 {
+            push_zeros(run, mut items)
+            continue
+        }
+        while run > 0 {
+            items.push((x.to_u64(), 0))
+            run -= 1
+            // The length is spelled out before each repeat, because repeats in a row multiply.
+            if run >= 3 {
+                let k: u64 = std.num.min(run, 6)
+                items.push((16, k - 3))
+                run -= k
+            }
+        }
+    }
+    let counts: Vec<u64> = Vec.filled(18, 0u64)
+    let kinds: u64 = 0
+    for x in items {
+        if counts[x.0] == 0 { kinds += 1 }
+        counts[x.0] += 1
+    }
+    let code: Code15 = if kinds == 1 {
+        // One kind of length takes no bits; its own length only has to be written as not zero.
+        let ls: Vec<u8> = Vec.filled(18, 0u8)
+        ls[items[0].0] = 4
+        Code15 { lengths: move ls, bits: Vec.filled(18, 0u16) }
+    } else { Code15.of(code_lengths(counts, 5)) }
+    w.put(0, 2, mut out)
+    let space: u64 = 32
+    for k in LENGTH_ORDER {
+        let n: u64 = code.lengths[k].to_u64()
+        w.put(LENGTH_CODE[n].0, LENGTH_CODE[n].1, mut out)
+        if n > 0 { space -= 32 >> n }
+        if space == 0 { break }
+    }
+    for x in items {
+        if kinds > 1 { code.put(x.0, mut w, mut out) }
+        if x.0 == 16 { w.put(x.1, 2, mut out) } else if x.0 == 17 { w.put(x.1, 3, mut out) }
+    }
+}
+
+/// Repeats of zeros in a row are digits of one number in base 8, the highest first.
+priv fn push_zeros(run: u64, mut items: Vec<(u64, u64)>) {
+    if run < 3 {
+        for _ in 0..run { items.push((0, 0)) }
+        return
+    }
+    let digits: Vec<u64> = []
+    let left: u64 = run - 3
+    loop {
+        digits.push(left & 7)
+        left >>= 3
+        if left == 0 { break }
+        left -= 1
+    }
+    let i: u64 = digits.len()
+    while i > 0 {
+        i -= 1
+        items.push((17, digits[i]))
+    }
 }
