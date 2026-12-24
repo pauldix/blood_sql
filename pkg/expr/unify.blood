@@ -1,0 +1,160 @@
+/// The common type of several values, with the names, metadata and nullability of nested fields: what
+/// `coalesce` and similar functions cast their arguments to.
+namespace expr
+
+/// `resolve_types`, but the fields inside the result carry the metadata of the inputs.
+pub fn unify_types(ts: [col.DataType]) -> col.DataType fails { SqlError } {
+    let known: Vec<col.DataType> = []
+    for t in ts { if !(t is .Null) { known.push(t.clone()) } }
+    if common_struct(ts, known)? is .Some(t) { return t.clone() }
+    let .Some(t) = resolve_types(ts) else {
+        let shown: Vec<str> = [type_debug(t) for t in ts]
+        fail SqlError.Execution("Fail to find the coerced type for [${std.text.join(shown, ", ")}]")
+    }
+    reconcile(known, t)?
+}
+
+/// The common type if all types are structs with the same field names, in any order.
+priv fn common_struct(ts: [col.DataType], known: Vec<col.DataType>) -> Option<col.DataType> fails { SqlError } {
+    if known.len() == 0 { return .None }
+    let structs: Vec<Vec<col.Field>> = []
+    for t in known { if t is .Struct { fields } { structs.push(fields.clone()) } else { return .None } }
+    if ordered_struct(structs) is .Some(fields) { return .Some(.Struct { fields: merge_fields(structs, fields)? }) }
+    let resolved: Option<col.DataType> = resolve_types(ts)
+    if resolved is .Some(.Struct { fields }) { return .Some(.Struct { fields: merge_fields(structs, fields)? }) }
+    .None
+}
+
+/// Structs with the same names in the same order keep the order at every level.
+priv fn ordered_struct(structs: [Vec<col.Field>]) -> Option<Vec<col.Field>> {
+    let n: u64 = structs[0].len()
+    let out: Vec<col.Field> = []
+    for s in structs {
+        if s.len() != n { return .None }
+        for i in 0..n { if s[i].name != structs[0][i].name { return .None } }
+    }
+    for i in 0..n {
+        let t: col.DataType = structs[0][i].data_type.clone()
+        for k in 1..structs.len() {
+            let next: Option<col.DataType> = common(t, structs[k][i].data_type, .Resolve, .None)
+            if next is .Some(x) { t = x.clone() } else { return .None }
+        }
+        out.push(retyped(structs[0][i], move t))
+    }
+    .Some(out)
+}
+
+/// `target` with the metadata and nullability of the fields inside `inputs`.
+priv fn reconcile(inputs: [col.DataType], target: col.DataType) -> col.DataType fails { SqlError } {
+    if target is .Struct { fields } {
+        let structs: Vec<Vec<col.Field>> = []
+        for t in inputs { if t is .Struct { fields: f } { structs.push(f.clone()) } else { return target.clone() } }
+        return .Struct { fields: merge_fields(structs, fields)? }
+    }
+    if target is .Map { entries, sorted } {
+        let .Some(want) = map_pair(target) else { return target.clone() }
+        let pairs: Vec<Vec<col.Field>> = []
+        for t in inputs { if map_pair(t) is .Some(p) { pairs.push(p.clone()) } else { return target.clone() } }
+        let fields: Vec<col.Field> = []
+        for i in 0..2 {
+            let these: Vec<col.Field> = [p[i].clone() for p in pairs]
+            let f: col.Field = merge_field(these, want[i])?
+            f.name = want[i].name.clone()
+            fields.push(f)
+        }
+        return .Map { entries: Box.new(retyped(entries.view(), .Struct { fields: move fields })), sorted }
+    }
+    if target is .List { .. } | .LargeList { .. } | .FixedSizeList { .. } && list_item(target) is .Some(item) {
+        let items: Vec<col.Field> = []
+        for t in inputs { if list_item(t) is .Some(f) { items.push(f.to_owned()) } else { return target.clone() } }
+        let merged: Box<col.Field> = Box.new(merge_field(items, item)?)
+        return match target {
+            .LargeList { .. } => .LargeList { item: move merged }
+            .FixedSizeList { size, .. } => .FixedSizeList { item: move merged, size }
+            _ => .List { item: move merged }
+        }
+    }
+    target.clone()
+}
+
+/// The fields for the key and the value of a map type.
+priv fn map_pair(t: col.DataType) -> Option<Vec<col.Field>> {
+    if t is .Map { entries, .. } {
+        let e: view col.Field = entries.view()
+        if e.data_type is .Struct { fields } { if fields.len() == 2 && !e.nullable && !fields[0].nullable { return .Some(fields.clone()) } }
+    }
+    .None
+}
+
+priv fn merge_fields(structs: [Vec<col.Field>], want: [col.Field]) -> Vec<col.Field> fails { SqlError } {
+    let out: Vec<col.Field> = []
+    for w in want {
+        let these: Vec<col.Field> = []
+        for s in structs {
+            let hit: Option<u64> = .None
+            for i in 0..s.len() { if hit.is_none() && s[i].name == w.name { hit = .Some(i) } }
+            let .Some(i) = hit else { fail SqlError.Internal("Struct coercion lost field '${w.name}'") }
+            these.push(s[i].clone())
+        }
+        out.push(merge_field(these, w)?)
+    }
+    out
+}
+
+priv fn merge_field(inputs: [col.Field], target: col.Field) -> col.Field fails { SqlError } {
+    let known: Vec<col.DataType> = []
+    for f in inputs { if !(f.data_type is .Null) { known.push(f.data_type.clone()) } }
+    let t: col.DataType = reconcile(known, target.data_type)?
+    let nullable: bool = inputs.len() == 0 && target.nullable
+    let out: Option<col.Field> = .None
+    let cast: Vec<col.Field> = []
+    for f in inputs {
+        if f.nullable { nullable = true }
+        if f.data_type is .Null { continue }
+        if out.is_none() { out = .Some(f.clone()) }
+        let g: col.Field = retyped(f, t.clone())
+        // Another storage type ends an extension type.
+        if !same_storage_type(f.data_type, t) { g.metadata = [m.clone() for m in f.metadata if m.key != EXTENSION_NAME] }
+        cast.push(move g)
+    }
+    let metadata: Vec<col.Meta> = coerced_metadata(cast)?
+    let first: col.Field = out ?? target.clone()
+    col.Field { name: first.name.clone(), data_type: move t, nullable, metadata: move metadata }
+}
+
+/// A type as Rust's `{:?}` prints it, which some error messages contain.
+pub fn type_debug(t: col.DataType) -> str {
+    if list_item(t) is .Some(f) {
+        let d: str = nested_field_debug(f)
+        return match t {
+            .List { .. } => "List($d)"
+            .LargeList { .. } => "LargeList($d)"
+            .ListView { .. } => "ListView($d)"
+            .LargeListView { .. } => "LargeListView($d)"
+            .FixedSizeList { size, .. } => "FixedSizeList($d, $size)"
+            _ => "$t"
+        }
+    }
+    match t {
+        .Struct { fields } => {
+            let parts: Vec<str> = [nested_field_debug(f) for f in fields]
+            "Struct([${std.text.join(parts, ", ")}])"
+        }
+        .Map { entries, sorted } => "Map(${nested_field_debug(entries.view())}, $sorted)"
+        .Dictionary { key, value } => "Dictionary(${type_debug(key.view())}, ${type_debug(value.view())})"
+        .Timestamp { unit, tz } => "Timestamp(${unit_debug(unit)}, ${if tz is .Some(z) { "Some(\"$z\")" } else { "None" }})"
+        .Time32 { unit } => "Time32(${unit_debug(unit)})"
+        .Time64 { unit } => "Time64(${unit_debug(unit)})"
+        .Duration { unit } => "Duration(${unit_debug(unit)})"
+        _ => "$t"
+    }
+}
+
+priv fn nested_field_debug(f: col.Field) -> str {
+    let name: str = if f.name == "item" { "" } else { "name: \"${f.name}\", " }
+    let more: str = if f.nullable { ", nullable: true" } else { "" }
+    if f.metadata.len() > 0 { more.push(", metadata: ${metadata_debug(f.metadata)}") }
+    "Field { ${name}data_type: ${type_debug(f.data_type)}$more }"
+}
+
+priv fn unit_debug(u: col.TimeUnit) -> str { match u { .Second => "Second", .Millisecond => "Millisecond", .Microsecond => "Microsecond", .Nanosecond => "Nanosecond" } }

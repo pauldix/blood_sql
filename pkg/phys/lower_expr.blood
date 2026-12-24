@@ -32,7 +32,7 @@ pub fn Lowering.expr(mut l: Lowering, e: expr.Expr, s: expr.DFSchema) -> PhysExp
         .SimilarTo { negated, escape } => {
             if escape.len() > 0 { fail expr.SqlError.Execution("SIMILAR TO does not support escape_char yet") }
             let a = l.expr(e.args[0], s)?
-            let b = l.expr(e.args[1], s)?
+            let b = similar_pattern(l.expr(e.args[1], s)?)
             binary(move a, if negated { .RegexNotMatch } else { .RegexMatch }, move b, false)?
         }
         .Not => l.over(e, .Not, .Boolean, s)?
@@ -89,7 +89,8 @@ pub fn Lowering.expr(mut l: Lowering, e: expr.Expr, s: expr.DFSchema) -> PhysExp
         .InList { negated } => l.over(e, .InList { negated }, .Boolean, s)?
         .ScalarFn(f) => {
             let args = l.exprs(e.args, s)?
-            l.call(f, move args)?
+            let metadata: Vec<Vec<col.Meta>> = [metadata_of(a, s, l.cx.registry) for a in e.args]
+            l.call(f, move args, metadata)?
         }
         .ScalarSubquery(q) => {
             for i in 0..l.queries.len() {
@@ -153,6 +154,23 @@ priv fn Lowering.null_test(mut l: Lowering, e: expr.Expr, want_null: bool, s: ex
     PhysExpr { kind: if want_null { .IsNull } else { .IsNotNull }, args: [a], data_type: .Boolean, nullable: false }
 }
 
+/// The regular expression of a `SIMILAR TO` pattern: a constant if the pattern is one.
+priv fn similar_pattern(move p: PhysExpr) -> PhysExpr {
+    if p.as_literal() is .Some(v) { return PhysExpr.lit(func.similar_to_constant(v.to_owned())) }
+    let t = p.data_type.clone()
+    let nullable = p.nullable
+    let field = arg_field(p)
+    PhysExpr {
+        kind: .ScalarFn {
+            func: expr.FuncRef { id: std.u32.MAX, name: "sql_similar_to_regex" }
+            code: FnCode { family: expr.FAMILY_CORE, code: func.CORE_SIMILAR_PATTERN }
+            field: Box.new(field.clone())
+            arg_fields: [field]
+        }
+        args: [p], data_type: t, nullable
+    }
+}
+
 /// `a op b` with the type that the operands give.
 pub fn binary(move a: PhysExpr, op: expr.Operator, move b: PhysExpr, fail_on_overflow: bool) -> PhysExpr fails { expr.SqlError } {
     if op.is_comparison() || op.is_logic() { return PhysExpr.predicate(move a, op, move b) }
@@ -162,18 +180,59 @@ pub fn binary(move a: PhysExpr, op: expr.Operator, move b: PhysExpr, fail_on_ove
 }
 
 /// The field of an expression that is an argument.
-pub fn arg_field(e: PhysExpr) -> col.Field {
-    let name: str = match e.kind {
+pub fn arg_field(e: PhysExpr) -> col.Field { col.Field.new(field_name(e), e.data_type.clone(), e.nullable) }
+
+/// The name that DataFusion's physical expressions give their field. `arrow_field` shows it.
+priv fn field_name(e: PhysExpr) -> str {
+    match e.kind {
         .Column { name: n, .. } => n.clone()
-        _ => ""
+        .Literal(_) => "lit"
+        .Cast | .TryCast => field_name(e.args[0])
+        .ScalarFn { field, .. } => field.view().name.clone()
+        _ => "$e"
     }
-    col.Field.new(name, e.data_type.clone(), e.nullable)
 }
 
-/// A scalar function call.
-pub fn Lowering.call(l: Lowering, f: expr.FuncRef, move args: Vec<PhysExpr>) -> PhysExpr fails { expr.SqlError } {
+/// The metadata of the field of `e`.
+priv fn metadata_of(e: expr.Expr, s: expr.DFSchema, reg: expr.Registry) -> Vec<col.Meta> {
+    if !may_have_metadata(e, s, reg) { return [] }
+    match try e.to_field(s, reg) {
+        .Ok(f) => f.metadata.clone()
+        .Err(_) => []
+    }
+}
+
+/// False if `e` surely has none, which is cheaper to find out than its field.
+priv fn may_have_metadata(e: expr.Expr, s: expr.DFSchema, reg: expr.Registry) -> bool {
+    match e.kind {
+        .Literal(l) => return l.metadata.len() > 0
+        .Column(c) => {
+            match try s.field_from_column(c) {
+                .Ok(f) => return f.metadata.len() > 0
+                .Err(_) => return false
+            }
+        }
+        .Cast(t) => if t.view().metadata.len() > 0 { return true }
+        .TryCast(t) => if t.view().metadata.len() > 0 { return true }
+        .Binary(_) => return false
+        // Only a function with its own hook for the field can pass metadata on or add some.
+        .ScalarFn(f) => return reg.scalar_def(f).return_field.is_some()
+        .Alias(_) | .Negative | .Case { .. } => {}
+        _ => return true
+    }
+    for a in e.args { if may_have_metadata(a, s, reg) { return true } }
+    false
+}
+
+/// A scalar function call. `metadata` is that of the arguments' fields.
+pub fn Lowering.call(l: Lowering, f: expr.FuncRef, move args: Vec<PhysExpr>, metadata: [Vec<col.Meta>]) -> PhysExpr fails { expr.SqlError } {
     let d: view expr.ScalarDef = l.cx.registry.scalar_def(f)
-    let arg_fields: Vec<col.Field> = [arg_field(a) for a in args]
+    let arg_fields: Vec<col.Field> = []
+    for i in 0..args.len() {
+        let g: col.Field = arg_field(args[i])
+        g.metadata = metadata[i].clone()
+        arg_fields.push(g)
+    }
     let scalars: Vec<Option<col.Scalar>> = []
     for a in args { if a.as_literal() is .Some(v) { scalars.push(.Some(v.to_owned())) } else { scalars.push(.None) } }
     let field: col.Field = if d.return_field is .Some(h) {
