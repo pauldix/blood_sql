@@ -46,8 +46,8 @@ Things that a planner should know:
 - A `fetch` or `limit` of a node with several partitions is a hint: the executor may leave it out, as the limit that
   counts is above. That of a node with one partition is exact. A scan of files applies its limit to each group.
 - `HashJoin.dynamic_filter` works for scans of files on the probe side. The dynamic filters of aggregates and of sorts
-  with a limit are ignored, and so is `Aggregate.limit`: a limit must still be above. (A top-k right above a scan
-  finds its own way, see Files.)
+  with a limit are ignored, and so is `Aggregate.limit`: a limit must still be above. (A top-k above a scan, and `min`
+  and `max` of all rows, find their own way, see Files and "Dynamic filters".)
 - `FileScan.reverse_rows` turns the rows of each Parquet file around. `reverse_row_groups` alone, and `reorder_by`, only
   change which row groups are read first.
 - Workers cannot read the registry, whose function pointers are not `Shareable`. What evaluation needs is in the
@@ -117,6 +117,7 @@ least key is a position in an array (`dense.blood`).
 Otherwise there is a hash table, and above 100,000 rows 16 of them by hash, built in parallel. Keys that fit into
 64 bits are looked up in all 16 in one loop, others by first dividing the probe rows.
 Rows with equal keys are a range in one array; with unique keys the array is left out.
+An inner join puts out a text key that is a column on both sides once for both, taken from the probe side.
 Matches of build rows are marked in a bitmap per worker, and the rows that depend on them come after the last probe
 row. A sort-merge join runs as a hash join that probes with the side whose order it keeps.
 
@@ -142,6 +143,17 @@ The planner says which scans take a filter, as `EXPLAIN` must show the same plan
 The executor finds more of them (`find_scans`): a join key that is only passed on by the nodes in between, an equal key of
 another join, or a key that is grouped by. It finds a scan by the number of its node, so a plan must be numbered
 (`PhysicalPlan.number_nodes`, which `phys.optimize` calls).
+
+An aggregation without groups that has only `min` and `max` of plain columns tells the scan the best values so far
+(`extremes.blood`).
+The scan begins with the row groups that have the best bounds, and leaves out row groups and pages that have a better
+value for none of the aggregates.
+Bounds of floats are not used, as they leave NaN out.
+If the file is sorted by the column, a few pages are enough: `SELECT min(ts) FROM t WHERE host = 7` over 20 million rows
+took 39 ms on eight threads before, and 1.8 ms now (DataFusion 75 ms).
+If the values lie anywhere, it costs up to 4 ms of waiting for the first rows, which one worker reads alone.
+No benchmark query gains: the statistics of the files answer the two with such an aggregation, clickbench q06 and micro
+minmax_text, without a scan.
 
 #### Semi joins that begin on the right
 
@@ -337,7 +349,6 @@ Among them are sums and averages of floats, which carry rounding errors along th
 
 ### Not done yet
 
-Dynamic filters from aggregates.
 `DISTINCT ON` needs no operator: the optimizer turns it into `first_value` with an order.
 
 ### Known differences
