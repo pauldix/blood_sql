@@ -159,7 +159,8 @@ To find the slow functions, copy the package, replace all bodies but one by a ca
 `fn stub<T>() -> T { stub<T>() }`, and time `blood check pkg.function` on that.
 
 The types of `pkg/phys` are cheap, measured with probe functions that push a value or take it apart: at most about
-0.1 CPU seconds per function for `PhysExpr`, `PhysNode` and `PhysicalPlan`. The whole package takes about 10.5.
+0.1 CPU seconds per function for `PhysExpr`, `PhysNode` and `PhysicalPlan`. The whole package takes about
+37 with 1,224 definitions, measured while other builds kept the machine busy.
 Their cycles are short: a plan holds plans, an expression holds expressions, and no expression holds a plan.
 Keep it so: no `PhysicalPlan` inside an expression, `Aggregate`, `Statistics` or `Properties`. Use an id or an input.
 
