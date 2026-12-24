@@ -32,9 +32,9 @@ The contract between `phys` and `exec`. Keep it current: ask before planning a n
 
 | Node | State |
 |---|---|
-| `Scan` of `Memory`, `Values` and `Files` (Parquet, CSV, JSON, Arrow), `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with modes `Single`, `Partial` and `Final`, `PlaceholderRow`, `CrossJoin`, `Union`, `RecursiveQuery`, `WorkTable`, `AsOfJoin`, `PartitionedTopK`, `Aggregate` with grouping sets | runs, tested |
+| `Scan` of `Memory`, `Values` and `Files` (Parquet, CSV, JSON, Arrow), `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with modes `Single`, `Partial` and `Final`, `PlaceholderRow`, `CrossJoin`, `Union`, `RecursiveQuery`, `WorkTable`, `AsOfJoin`, `PartitionedTopK`, `MaterializedCte`, `MaterializedCteScan`, `ScalarSubquery`, `SortPreservingMerge`, `Aggregate` with grouping sets | runs, tested |
 | `HashJoin`, `NestedLoopJoin`, `SortMergeJoin` | run; tested for all join types (mark joins only as `HashJoin`); `null_aware` tested for `HashJoin` with one key |
-| `Empty`, `Scan` of `Streaming`, `CoalescePartitions`, `SortPreservingMerge`, `Repartition`, `LocalLimit`, `OutputRequirement`, `Buffer`, `Cooperative`, `PartialSort`, `SymmetricHashJoin`, `PiecewiseMergeJoin`, `Interleave`, `Unnest`, `MaterializedCte`, `MaterializedCteScan`, `ScalarSubquery`, `AsyncFunc`, `Explain`, `WindowAgg`, `BoundedWindowAgg` | written, no test yet |
+| `Empty`, `Scan` of `Streaming`, `CoalescePartitions`, `Repartition`, `LocalLimit`, `OutputRequirement`, `Buffer`, `Cooperative`, `PartialSort`, `SymmetricHashJoin`, `PiecewiseMergeJoin`, `Interleave`, `Unnest`, `AsyncFunc`, `Explain`, `WindowAgg`, `BoundedWindowAgg` | written, no test yet |
 | `Scan` of `Function` | integers only, no test yet |
 | `DataSink`, `MemDelete`, `MemUpdate`, `Analyze` | the engine's |
 
@@ -43,7 +43,11 @@ Things that a planner should know:
 - The executor has one ordered stream of rows and divides the work itself. Partition counts in a plan change
   what `EXPLAIN` shows, not how it runs.
 - A `Final` aggregation above a `Partial` one, with only exchanges or sorts between them, runs as one.
-- `Aggregate.limit`, `dynamic_filter` and `DynamicFilter` expressions are ignored: a limit must still be above.
+- A `fetch` or `limit` of a node with several partitions is a hint: the executor may leave it out, as the limit that
+  counts is above. That of a node with one partition is exact. A scan of files applies its limit to each group.
+- `HashJoin.dynamic_filter` works for scans of files on the probe side. The dynamic filters of aggregates and of sorts
+  with a limit are ignored, and so is `Aggregate.limit`: a limit must still be above.
+- `FileScan.reverse_rows` turns the rows of each Parquet file around. `reverse_row_groups` alone changes nothing.
 - Workers cannot read the registry, whose function pointers are not `Shareable`. What evaluation needs is in the
   expression: `PhysKind.ScalarFn.code`.
 
@@ -95,6 +99,27 @@ row. A sort-merge join runs as a hash join that probes with the side whose order
 An `ASOF JOIN` indexes the right side by its keys and streams the left side. The planner sorts both sides so that the
 right rows a left row may match come first in their group; the last of them, found by binary search, is the nearest.
 
+#### Dynamic filters
+
+The build side is complete before the probe side opens its files. So a scan there can leave out rows without a match
+(`dynamic.blood`), in three steps that each cost more and drop more:
+
+1. The least and the greatest key, or a list of all keys if there are at most 20, become ordinary conditions of the
+   scan. They also rule out row groups by their bounds.
+2. Rows that pass are looked up in the join's own index, before any other column is decoded.
+   If that keeps more than three quarters of the first 16,384 rows of a piece, the rest of the piece goes without.
+3. The join looks at all rows that are left as if there were no filter, so a filter never decides a result.
+
+Only keys that are plain columns of the same type on both sides are used: another expression could fail for a row that
+the plan drops before the join. Joins for `NOT IN` pass on nothing, because there a null in the probe side counts.
+
+### Scalar subqueries and materialized CTEs
+
+A `ScalarSubquery` node runs its subqueries once, before the plan that uses their values.
+They may read materialized CTEs that are defined inside that plan, and such a CTE may use the value of a subquery.
+So `subquery.blood` first runs the subqueries that read no CTE, then each CTE that a subquery needs, in the order of
+definition, followed by the subqueries that have all they read. The plan itself finds those CTEs done.
+
 ### Sorting
 
 Rows are sorted by a 64-bit prefix of the first key; columns are compared only between equal prefixes.
@@ -112,7 +137,7 @@ Float bounds leave out NaN, which is the greatest value in SQL, so they do not r
 
 ### Not done yet
 
-Spilling, dynamic filters, pruning by page index and bloom filter, filtering on dictionary codes.
+Spilling, dynamic filters from sorts and aggregates, pruning by page index and bloom filter, filtering on dictionary codes.
 `DISTINCT ON` needs no operator: the optimizer turns it into `first_value` with an order.
 
 ### Speed
