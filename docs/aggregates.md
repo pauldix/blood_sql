@@ -74,8 +74,7 @@ passes the flags and the extra key columns:
   `DistinctHandling.Unsupported`.
 
 The estimates of `approx_percentile_cont` and `approx_median` change a little when a digest is merged, even into an
-empty one. Where the plan has a partial and a final aggregation, set `two_phase`: `evaluate` then makes up for a merge
-that did not take place, so that the last digits agree with DataFusion's.
+empty one, and with the way in which rows are divided into batches and partitions.
 
 ## Inside
 
