@@ -1,0 +1,159 @@
+/// Group numbers of whole numbers without hashing, for keys that lie close together only in places.
+///
+/// A worker that sees every eighth part of a sorted column has such keys, and so has a partition by blocks. The array
+/// then has a page for each block of 4096 keys that occurs, and a list of blocks says where the page begins.
+namespace exec
+
+/// Keys in a page.
+const PAGE_BITS: i64 = 12
+const PAGE: u64 = 4096
+/// Blocks from the first to the last one. With more, the list would not fit in a core's cache.
+const MOST_BLOCKS: u64 = 0x4_0000
+
+/// Keys in the same block have the same number.
+@inline(always)
+fn block_of(key: u64) -> i64 { key.to_i64() >> PAGE_BITS }
+
+/// Make pages for these keys, whose least and greatest are `lo` and `hi`. False if that takes too much memory for the
+/// number of groups.
+fn GroupTable.cover_pages(mut t: GroupTable, words: [u64], keys: [view col.Column], lo: i64, hi: i64, most: u64) -> bool {
+    let first: i64 = block_of(lo.to_u64())
+    let last: i64 = block_of(hi.to_u64())
+    let turning = t.pages.len() == 0
+    if turning {
+        // The groups so far are in one array without pages.
+        for i in 0..t.int_keys.len() {
+            if i.to_u32() == t.null_group { continue }
+            let b: i64 = block_of(t.int_keys[i])
+            first = std.num.min(first, b)
+            last = std.num.max(last, b)
+        }
+    }
+    // Reading a list that is long for so few groups would take longer than hashing.
+    if !t.cover_blocks(first, last, std.num.min(MOST_BLOCKS, most / 4)) { return false }
+    if turning {
+        t.direct = []
+        let old = t.int_keys.clone()
+        if !t.add_pages(old, .None, t.null_group, most) { return false }
+        for i in 0..old.len() {
+            if i.to_u32() != t.null_group { t.put_paged(old[i], i.to_u32()) }
+        }
+    }
+    let valid: Option<view col.Bits> = if keys.len() == 1 { nulls_of(keys[0]) } else { .None }
+    t.add_pages(words, valid, NO_GROUP, most)
+}
+
+priv fn nulls_of(c: view col.Column) -> Option<view col.Bits> from { c } {
+    match c.nulls {
+        .Some(b) => .Some(b)
+        .None => .None
+    }
+}
+
+/// Make the list go from block `first` to `last` at least.
+priv fn GroupTable.cover_blocks(mut t: GroupTable, first: i64, last: i64, blocks: u64) -> bool {
+    let old: u64 = t.pages.len()
+    let end: i64 = t.block + old.to_i64()
+    let lo: i64 = if old > 0 { std.num.min(first, t.block) } else { first }
+    let hi: i64 = if old > 0 { std.num.max(last, end - 1) } else { last }
+    let need: u64 = (hi - lo).to_u64() + 1
+    if old > 0 && need == old { return true }
+    if need > blocks { return false }
+    // Room for more in the direction in which the keys go.
+    let size: u64 = std.num.max(need, std.num.min(blocks, old * 2))
+    let from: i64 = if old > 0 && lo < t.block { hi + 1 - size.to_i64() } else { lo }
+    let made: Vec<u32> = Vec.filled(size, NO_GROUP)
+    if old > 0 {
+        let at: u64 = (t.block - from).to_u64()
+        for i in 0..old { made[at + i] = t.pages[i] }
+    }
+    t.pages = move made
+    t.block = from
+    true
+}
+
+/// Make a page for each block of these keys, except for the key number `skip` and those that are null.
+priv fn GroupTable.add_pages(mut t: GroupTable, words: [u64], valid: Option<view col.Bits>, skip: u32, most: u64) -> bool {
+    // Keys often stay in a block for a while.
+    let last: i64 = std.i64.MIN
+    for i in 0..words.len() {
+        let b: i64 = block_of(words[i])
+        if b == last { continue }
+        if i.to_u32() == skip { continue }
+        if valid is .Some(ok) && !ok.get(i) { continue }
+        last = b
+        let at: u64 = (b - t.block).to_u64()
+        if t.pages[at] != NO_GROUP { continue }
+        let size: u64 = t.direct.len()
+        if size + PAGE > most { return false }
+        t.pages[at] = size.to_u32()
+        for _ in 0..PAGE { t.direct.push(NO_GROUP) }
+    }
+    true
+}
+
+/// Note the group of a key that has a page.
+priv fn GroupTable.put_paged(mut t: GroupTable, key: u64, group: u32) {
+    let page: u32 = t.pages[(block_of(key) - t.block).to_u64()]
+    t.direct[page.to_u64() + (key & (PAGE - 1))] = group
+}
+
+/// Number keys that all have a page.
+@overflow(wrap)
+fn GroupTable.assign_paged(mut t: GroupTable, words: [u64], keys: [view col.Column], mut groups: [u32]) {
+    let n: u64 = groups.len()
+    let xs: [u64] = words[0..n]
+    let start: i64 = t.block
+    let pages: [u32] = t.pages.view_of()
+    let size: u64 = t.direct.len()
+    let direct: [u32] = t.direct.slice_mut(0, size)
+    if keys.len() == 1 && keys[0].nulls is .Some(b) {
+        for i in 0..n {
+            if b.get(i) {
+                groups[i] = paged_group(pages, mut direct, start, mut t.int_keys, xs[i])
+                continue
+            }
+            if t.null_group == NO_GROUP {
+                t.null_group = t.int_keys.len().to_u32()
+                t.int_keys.push(0)
+            }
+            groups[i] = t.null_group
+        }
+    } else {
+        for i in 0..n { groups[i] = paged_group(pages, mut direct, start, mut t.int_keys, xs[i]) }
+    }
+    t.len = t.int_keys.len()
+}
+
+/// Find or add one key.
+@inline(always) @overflow(wrap)
+priv fn paged_group(pages: [u32], mut direct: [u32], start: i64, mut keys: Vec<u64>, key: u64) -> u32 {
+    let page: u32 = pages[(block_of(key) - start).to_u64()]
+    let at: u64 = page.to_u64() + (key & (PAGE - 1))
+    let g: u32 = direct[at]
+    if g != NO_GROUP { return g }
+    let made: u32 = keys.len().to_u32()
+    keys.push(key)
+    direct[at] = made
+    made
+}
+
+/// The hashes that divide groups into partitions, or `.None` if their keys are not a single column of whole numbers.
+/// All keys of a block come into the same partition, so that a table for one partition needs no hashing if the keys
+/// lie close together. It depends only on the type and the value of a key, for all workers do this on their own.
+fn block_hashes(keys: [col.Column]) -> Option<Vec<u64>> {
+    if keys.len() != 1 { return .None }
+    let c: view col.Column = keys[0]
+    let out: Vec<u64> = Vec.filled(c.len, 0u64)
+    match c.data {
+        .I32(v) => for i in 0..c.len { out[i] = v[i].to_i64().to_u64() }
+        .I64(v) => for i in 0..c.len { out[i] = v[i].to_u64() }
+        .U32(v) => for i in 0..c.len { out[i] = v[i].to_u64() }
+        .U64(v) => for i in 0..c.len { out[i] = v[i] }
+        _ => { return .None }
+    }
+    for h in mut out { h = col.hash_mix(col.HASH_SEED, block_of(h).to_u64()) }
+    // What a column has in the place of a null is arbitrary.
+    if c.nulls is .Some(b) { for i in 0..c.len { if !b.get(i) { out[i] = 0 } } }
+    .Some(out)
+}

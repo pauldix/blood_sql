@@ -76,6 +76,7 @@ It works a batch at a time on a flat open-addressing table.
 Integer keys, and several fixed-width keys that pack into 64 bits, sit in the slot itself.
 In a table for grouping such keys are not hashed while their range is at most 8 times the number of groups: the key minus
 the least key is then a position in an array, as in the joins.
+Keys that lie close together only in places get a page of the array for each block of 4096 keys (`pages.blood`).
 Columns of 64 bits that do not fit together get fewer bits each, because whole numbers are rarely large.
 A join measures its build side for that, and probe rows with larger values match nothing.
 Grouping guesses equal shares, and goes over to unpacked keys at the first value that does not fit.
@@ -88,6 +89,7 @@ Every worker groups its rows in a table of at most 262,144 groups (`ExecContext.
 If that is enough, the tables are merged into one.
 If not, the worker moves its partial states to 64 partitions by hash and starts again, and the partitions are
 merged in parallel.
+Partitions by a single whole number go by the hash of its block, so that a partition's keys stay close together.
 A worker that finds hardly any repeated keys stops looking them up and only partitions.
 A lone worker does not partition as long as its table needs no hashing.
 The groups of several grouping sets come set by set for each chunk of rows.
