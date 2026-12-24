@@ -1,0 +1,309 @@
+// The grammar of ALTER, GRANT and REVOKE.
+
+namespace sqlparse
+
+// What follows `ALTER`.
+fn Parser.alter(mut p: Parser) -> Statement fails { Reject } {
+    match p.expect_one_of([
+        K_VIEW, K_TYPE, K_COLLATION, K_TABLE, K_INDEX, K_FUNCTION, K_AGGREGATE, K_ROLE, K_POLICY, K_CONNECTOR, K_ICEBERG
+        K_SCHEMA, K_USER, K_OPERATOR
+    ])? {
+        K_TABLE => .AlterTable(p.alter_table()?)
+        K_VIEW => {
+            let name = p.object_name(false)?
+            let columns = p.column_list(true, false)?
+            let with_options = p.options(K_WITH)?
+            p.expect_kw(K_AS)?
+            .AlterView { name, columns, query: p.query()?, with_options }
+        }
+        K_INDEX => {
+            let name = p.object_name(false)?
+            if !p.eat_kw(K_RENAME) { fail p.expected("RENAME after ALTER INDEX") }
+            if !p.eat_kw(K_TO) { fail p.expected("TO after RENAME") }
+            .AlterIndex { name, new_name: p.object_name(false)? }
+        }
+        K_SCHEMA => {
+            let if_exists = p.eat_kws([K_IF, K_EXISTS])
+            let name = p.object_name(false)?
+            .AlterSchema { name, if_exists, operations: [p.alter_schema()?] }
+        }
+        k => fail p.unsupported("ALTER ${keyword_text(k)}")
+    }
+}
+
+// A statement sqlparser-rs reads and DataFusion refuses, which this parser refuses already.
+fn Parser.unsupported(p: Parser, what: str) -> Reject {
+    Reject { kind: .NotImplemented, text: "Unsupported SQL statement: $what", at: p.at }
+}
+
+priv fn Parser.alter_schema(mut p: Parser) -> AlterSchemaOperation fails { Reject } {
+    if p.are_kws([K_SET, K_OPTIONS]) {
+        p.advance()
+        return .SetOptions(p.options(K_OPTIONS)?)
+    }
+    if p.eat_kws([K_SET, K_DEFAULT, K_COLLATE]) { return .SetDefaultCollate(p.expr()?) }
+    if p.eat_kws([K_RENAME, K_TO]) { return .Rename(p.object_name(false)?) }
+    if p.eat_kws([K_OWNER, K_TO]) { return .OwnerTo(p.owner()?) }
+    fail p.expected("ALTER SCHEMA operation")
+}
+
+priv fn Parser.owner(mut p: Parser) -> Owner fails { Reject } {
+    match p.eat_one_of([K_CURRENT_USER, K_CURRENT_ROLE, K_SESSION_USER]) {
+        K_CURRENT_USER => .CurrentUser
+        K_CURRENT_ROLE => .CurrentRole
+        K_SESSION_USER => .SessionUser
+        _ => .Ident(p.ident()?)
+    }
+}
+
+// What follows `ALTER TABLE`.
+priv fn Parser.alter_table(mut p: Parser) -> AlterTable fails { Reject } {
+    let if_exists = p.eat_kws([K_IF, K_EXISTS])
+    let only = p.eat_kw(K_ONLY)
+    let name = p.object_name(false)?
+    let on_cluster = p.on_cluster()?
+    AlterTable { name, if_exists, only, on_cluster, operations: p.list(Parser.alter_table_operation)? }
+}
+
+priv fn Parser.alter_table_operation(mut p: Parser) -> AlterTableOperation fails { Reject } {
+    let postgres = p.d.kind is .PostgreSql
+    if p.eat_kw(K_ADD) { return p.alter_add()? }
+    if p.eat_kw(K_DROP) { return p.alter_drop()? }
+    if p.eat_kw(K_RENAME) {
+        if postgres && p.eat_kw(K_CONSTRAINT) {
+            let old_name = p.ident()?
+            p.expect_kw(K_TO)?
+            return .RenameConstraint { old_name, new_name: p.ident()? }
+        }
+        if p.is_one_of([K_TO, K_AS]) {
+            let as_keyword = p.next().keyword == K_AS
+            return .RenameTable { name: p.object_name(false)?, as_keyword }
+        }
+        p.eat_kw(K_COLUMN)
+        let old_name = p.ident()?
+        p.expect_kw(K_TO)?
+        return .RenameColumn { old_name, new_name: p.ident()? }
+    }
+    if p.eat_kw(K_ALTER) {
+        p.eat_kw(K_COLUMN)
+        let name = p.ident()?
+        return .AlterColumn { name, op: p.alter_column()? }
+    }
+    if p.is_one_of([K_ENABLE, K_DISABLE]) { return p.enable_disable()? }
+    if p.eat_kws([K_FORCE, K_ROW, K_LEVEL, K_SECURITY]) {
+        return .EnableDisable { what: "FORCE ROW LEVEL SECURITY", name: .None }
+    }
+    if p.eat_kws([K_NO, K_FORCE, K_ROW, K_LEVEL, K_SECURITY]) {
+        return .EnableDisable { what: "NO FORCE ROW LEVEL SECURITY", name: .None }
+    }
+    if p.eat_kw(K_PARTITION) {
+        let old_partitions = p.paren_list(Parser.expr)?
+        p.expect_kws([K_RENAME, K_TO, K_PARTITION])?
+        return .RenamePartitions { old_partitions, new_partitions: p.paren_list(Parser.expr)? }
+    }
+    if p.is_one_of([K_CHANGE, K_MODIFY]) {
+        let change = p.next().keyword == K_CHANGE
+        p.eat_kw(K_COLUMN)
+        let name = p.ident()?
+        let new_name: Option<Ident> = if change { .Some(p.ident()?) } else { .None }
+        let data_type = p.data_type()?
+        let options: Vec<ColumnOption> = []
+        while p.column_option()? is .Some(o) { options.push(o) }
+        let position = p.column_position()?
+        if move new_name is .Some(n) { return .ChangeColumn { old_name: name, new_name: n, data_type, options, position } }
+        return .ModifyColumn { name, data_type, options, position }
+    }
+    if p.eat_kw(K_SWAP) {
+        p.expect_kw(K_WITH)?
+        return .SwapWith(p.object_name(false)?)
+    }
+    if (postgres || p.d.kind is .Generic) && p.eat_kws([K_OWNER, K_TO]) { return .OwnerTo(p.owner()?) }
+    if p.eat_kws([K_CLUSTER, K_BY]) { return .ClusterBy(p.paren_list(Parser.expr)?) }
+    if p.eat_kws([K_VALIDATE, K_CONSTRAINT]) { return .ValidateConstraint(p.ident()?) }
+    if p.are_kws([K_SET, K_TBLPROPERTIES]) {
+        p.advance()
+        let options = p.options(K_TBLPROPERTIES)?
+        if !options.is_empty() { return .SetTblProperties(options) }
+    }
+    let options = p.options(K_SET)?
+    if !options.is_empty() { return .SetOptions(options) }
+    fail p.expected("ADD, RENAME, PARTITION, SWAP, DROP, REPLICA IDENTITY, SET, or SET TBLPROPERTIES after ALTER TABLE")
+}
+
+priv fn Parser.alter_add(mut p: Parser) -> AlterTableOperation fails { Reject } {
+    if p.at_table_constraint() {
+        let constraint = p.table_constraint()?
+        return .AddConstraint { constraint, not_valid: p.eat_kws([K_NOT, K_VALID]) }
+    }
+    let if_not_exists = p.if_not_exists()
+    let partitions: Vec<Vec<Expr>> = []
+    while p.eat_kw(K_PARTITION) { partitions.push(p.paren_list(Parser.expr)?) }
+    if !partitions.is_empty() { return .AddPartitions { if_not_exists, partitions } }
+    let column_keyword = p.eat_kw(K_COLUMN)
+    if p.d.kind is .PostgreSql | .BigQuery | .DuckDb | .Generic {
+        if p.if_not_exists() { if_not_exists = true }
+    } else {
+        if_not_exists = false
+    }
+    let column_def = p.column_def()?
+    .AddColumn { column_keyword, if_not_exists, column_def, position: p.column_position()? }
+}
+
+priv fn Parser.alter_drop(mut p: Parser) -> AlterTableOperation fails { Reject } {
+    let all_partitions = p.eat_kws([K_IF, K_EXISTS, K_PARTITION])
+    if all_partitions || p.eat_kw(K_PARTITION) {
+        return .DropPartitions { if_exists: all_partitions, partitions: p.paren_list(Parser.expr)? }
+    }
+    if p.eat_kw(K_CONSTRAINT) {
+        let if_exists = p.eat_kws([K_IF, K_EXISTS])
+        let name = p.ident()?
+        return .DropConstraint { if_exists, name, drop_behavior: p.drop_behavior() }
+    }
+    if p.eat_kws([K_PRIMARY, K_KEY]) { return .DropPrimaryKey { drop_behavior: p.drop_behavior() } }
+    if p.eat_kws([K_FOREIGN, K_KEY]) {
+        let name = p.ident()?
+        return .DropForeignKey { name, drop_behavior: p.drop_behavior() }
+    }
+    if p.eat_kw(K_INDEX) { return .DropIndex { name: p.ident()? } }
+    if p.eat_kws([K_CLUSTERING, K_KEY]) { return .DropClusteringKey }
+    let column_keyword = p.eat_kw(K_COLUMN)
+    let if_exists = p.eat_kws([K_IF, K_EXISTS])
+    let column_names: Vec<Ident> = if p.d.supports_comma_separated_drop_column_list { p.list(Parser.ident)? } else { [p.ident()?] }
+    .DropColumn { column_keyword, column_names, if_exists, drop_behavior: p.drop_behavior() }
+}
+
+// The change of `ALTER COLUMN name`.
+priv fn Parser.alter_column(mut p: Parser) -> AlterColumnOperation fails { Reject } {
+    if p.eat_kws([K_SET, K_NOT, K_NULL]) { return .SetNotNull }
+    if p.eat_kws([K_DROP, K_NOT, K_NULL]) { return .DropNotNull }
+    if p.eat_kws([K_SET, K_DEFAULT]) { return .SetDefault(p.expr()?) }
+    if p.eat_kws([K_DROP, K_DEFAULT]) { return .DropDefault }
+    let had_set = p.eat_kws([K_SET, K_DATA, K_TYPE])
+    if had_set || p.eat_kw(K_TYPE) {
+        let data_type = p.data_type()?
+        let using: Option<Expr> = if p.d.supports_alter_column_type_using && p.eat_kw(K_USING) { .Some(p.expr()?) } else { .None }
+        return .SetDataType { data_type, using, had_set }
+    }
+    if p.eat_kws([K_ADD, K_GENERATED]) {
+        let generated_as: Option<GeneratedAs> = if p.eat_kw(K_ALWAYS) { .Some(.Always) }
+            else if p.eat_kws([K_BY, K_DEFAULT]) { .Some(.ByDefault) }
+            else { .None }
+        p.expect_kws([K_AS, K_IDENTITY])?
+        let sequence_options: Option<Vec<SequenceOption>> = .None
+        if p.eat(.LParen) {
+            sequence_options = .Some(p.sequence_options()?)
+            p.expect(.RParen)?
+        }
+        return .AddGenerated { generated_as, sequence_options }
+    }
+    fail p.expected(if p.d.kind is .PostgreSql {
+        "SET/DROP NOT NULL, SET DEFAULT, SET DATA TYPE, or ADD GENERATED after ALTER COLUMN"
+    } else {
+        "SET/DROP NOT NULL, SET DEFAULT, or SET DATA TYPE after ALTER COLUMN"
+    })
+}
+
+priv fn Parser.enable_disable(mut p: Parser) -> AlterTableOperation fails { Reject } {
+    let enable = p.next().keyword == K_ENABLE
+    let what = if enable { "ENABLE" } else { "DISABLE" }
+    if p.eat_kws([K_ROW, K_LEVEL, K_SECURITY]) { return .EnableDisable { what: "$what ROW LEVEL SECURITY", name: .None } }
+    if enable && p.is_one_of([K_ALWAYS, K_REPLICA]) && p.kw_nth(1) is K_RULE | K_TRIGGER {
+        what = "ENABLE ${keyword_text(p.next().keyword)}"
+    }
+    if !p.is_one_of([K_RULE, K_TRIGGER]) {
+        fail p.expected(if enable {
+            "ALWAYS, REPLICA, ROW LEVEL SECURITY, RULE, or TRIGGER after ENABLE"
+        } else {
+            "ROW LEVEL SECURITY, RULE, or TRIGGER after DISABLE"
+        })
+    }
+    what = "$what ${keyword_text(p.next().keyword)}"
+    .EnableDisable { what, name: .Some(p.ident()?) }
+}
+
+priv fn Parser.column_position(mut p: Parser) -> Option<ColumnPosition> fails { Reject } {
+    if !(p.d.kind is .MySql | .Generic) { return .None }
+    if p.eat_kw(K_FIRST) { return .Some(.First) }
+    if p.eat_kw(K_AFTER) { return .Some(.After(p.ident()?)) }
+    .None
+}
+
+// ---- GRANT and REVOKE
+
+// What follows `GRANT` or `REVOKE`.
+fn Parser.grant(mut p: Parser, revoke: bool) -> Grant fails { Reject } {
+    let with_grant_option = revoke && p.eat_kws([K_GRANT, K_OPTION, K_FOR])
+    let privileges: Vec<Privilege> = []
+    let with_privileges_keyword = false
+    if p.eat_kw(K_ALL) {
+        privileges.push(Privilege { action: "ALL" })
+        with_privileges_keyword = p.eat_kw(K_PRIVILEGES)
+    } else {
+        privileges = p.list(Parser.privilege)?
+    }
+    let objects: Option<GrantObjects> = if p.eat_kw(K_ON) { .Some(p.grant_objects()?) } else { .None }
+    p.expect_kw(if revoke { K_FROM } else { K_TO })?
+    let g = Grant { privileges, with_privileges_keyword, objects, with_grant_option, grantees: p.grantees()? }
+    if !revoke { g.with_grant_option = p.eat_kws([K_WITH, K_GRANT, K_OPTION]) }
+    if p.eat_kws([K_GRANTED, K_BY]) { g.granted_by = .Some(p.ident()?) }
+    if revoke { g.cascade = p.drop_behavior() }
+    g
+}
+
+priv fn Parser.privilege(mut p: Parser) -> Privilege fails { Reject } {
+    let k = p.eat_one_of([
+        K_SELECT, K_INSERT, K_UPDATE, K_REFERENCES, K_DELETE, K_TRUNCATE, K_TRIGGER, K_USAGE, K_CONNECT, K_CREATE
+        K_EXECUTE, K_TEMPORARY, K_OWNERSHIP, K_DROP, K_READ, K_OPERATE, K_MONITOR, K_MODIFY, K_ROLE
+    ])
+    if k == NO_KEYWORD { fail p.expected("a privilege keyword") }
+    let action = keyword_text(k)
+    if k == K_ROLE { action = "ROLE ${p.object_name(false)?}" }
+    let columns: Option<Vec<Ident>> = .None
+    if k is K_SELECT | K_INSERT | K_UPDATE | K_REFERENCES {
+        let names = p.column_list(true, false)?
+        if !names.is_empty() { columns = .Some(names) }
+    }
+    Privilege { action, columns }
+}
+
+priv fn Parser.grant_objects(mut p: Parser) -> GrantObjects fails { Reject } {
+    let from = p.at
+    let kind = ""
+    if p.eat_one_of([K_ALL, K_FUTURE]) != NO_KEYWORD {
+        // `ALL TABLES IN SCHEMA` and the like.
+        while p.eat_one_of([K_TABLES, K_VIEWS, K_SEQUENCES, K_FUNCTIONS, K_SCHEMAS, K_EXTERNAL, K_MATERIALIZED]) != NO_KEYWORD {}
+        p.expect_kw(K_IN)?
+        p.expect_one_of([K_SCHEMA, K_DATABASE])?
+        for i in from..p.at { kind = if i == from { keyword_text(p.token_at(i).keyword) } else { "$kind ${keyword_text(p.token_at(i).keyword)}" } }
+    } else {
+        let k = p.eat_one_of([
+            K_SEQUENCE, K_DATABASE, K_SCHEMA, K_TABLE, K_VIEW, K_WAREHOUSE, K_INTEGRATION, K_USER, K_CONNECTION
+        ])
+        if k != NO_KEYWORD && k != K_TABLE { kind = keyword_text(k) }
+    }
+    GrantObjects { kind, names: p.list(Parser.grant_object_name)? }
+}
+
+// A name whose last parts may be `*`.
+priv fn Parser.grant_object_name(mut p: Parser) -> ObjectName fails { Reject } {
+    let parts: Vec<Ident> = []
+    while true {
+        if p.eat(.Mul) { parts.push(Ident.new("*")) } else { parts.push(p.ident()?) }
+        if !p.eat(.Period) { break }
+    }
+    ObjectName { parts }
+}
+
+priv fn Parser.grantees(mut p: Parser) -> Vec<Grantee> fails { Reject } {
+    let out: Vec<Grantee> = []
+    // The kind of a grantee holds for those after it.
+    let kind = ""
+    while true {
+        let k = p.eat_one_of([K_ROLE, K_USER, K_SHARE, K_GROUP, K_PUBLIC])
+        if k != NO_KEYWORD { kind = keyword_text(k) }
+        let name: Option<GranteeName> = if kind == "PUBLIC" { .None } else { .Some(p.grantee_name()?) }
+        out.push(Grantee { kind: kind.clone(), name })
+        if !p.eat(.Comma) { return out }
+    }
+    out
+}
