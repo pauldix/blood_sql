@@ -2,18 +2,47 @@ namespace col
 
 priv fn floats(xs: [f64]) -> Column { Column.new(.Float64, .None, .F64(copy_vec(xs))) }
 
-test "float order: NaN on top, equal zeros" {
-    let c: Column = floats([std.f64.NEG_INFINITY, -1.5, -0.0, 0.0, 1.0e-300, 2.0, std.f64.INFINITY, std.f64.NAN])
-    for i in 0u64..8 {
-        for j in 0u64..8 {
-            let r: Ordering = c.cmp_rows(i, c, j, SortOptions {})
-            let (x, y): (u64, u64) = (if i == 3 { 2 } else { i }, if j == 3 { 2 } else { j })
-            assert r == x.cmp(y)
+test "floats sort in the total order, and operators take the zeros for equal" {
+    let low_nan: f64 = std.f64.from_bits(0xfff8_0000_0000_0000)
+    let other_nan: f64 = std.f64.from_bits(0x7ff8_0000_0000_0001)
+    let c: Column = floats([low_nan, std.f64.NEG_INFINITY, -1.5, -1.0e-300, -0.0, 0.0, 1.0e-300, 2.0, std.f64.INFINITY, std.f64.NAN, other_nan])
+    let .F64(v) = c.data else { return }
+    let small: Column = Column.new(.Float32, .None, .F32([x.to_f32() for x in v[0..3]]))
+    let hashes: Vec<u64> = Vec.filled(c.len, 0u64)
+    hash_columns([c], mut hashes)
+    for i in 0..c.len {
+        for j in 0..c.len {
+            assert c.cmp_rows(i, c, j, SortOptions {}) == i.cmp(j)
+            // Row 5 is 0.0, row 4 is -0.0.
+            let (x, y): (u64, u64) = (if i == 5 { 4 } else { i }, if j == 5 { 4 } else { j })
+            assert c.cmp_values(i, c, j) == x.cmp(y)
+            assert c.eq_rows(i, c, j) == (x == y) && c.is_same_row(i, c, j) == (i == j)
+            assert (hashes[i] == hashes[j]) == (x == y)
+            let (a, b): (Scalar, Scalar) = (c.scalar(i), c.scalar(j))
+            assert a.cmp(b)? == x.cmp(y) && a.sort_cmp(b)? == i.cmp(j) && (a == b) == (i == j)
+            let less: Column = compare(.Lt, .Column(c), .Scalar(b), c.len)?
+            let .Bool(yes) = less.data else { return }
+            assert yes.get(i) == (x < y)
         }
     }
-    let other_nan: f64 = std.f64.from_bits(0xfff8_0000_0000_0001)
-    assert f64_key(other_nan) == f64_key(std.f64.NAN) && f32_key(-0.0) == f32_key(0.0)
-    assert f32_key(-3.5) < f32_key(-3.25) && f32_key(-1.0) < f32_key(0.0) && f32_key(5.0) < f32_key(std.f32.NAN)
+    for i in 0u64..2 { assert small.cmp_rows(i, small, i + 1, SortOptions {}) is .Less }
+    assert f32_sort_key(-0.0) < f32_sort_key(0.0) && f32_compare_key(-0.0) == f32_compare_key(0.0)
+    assert f32_sort_key(-3.5) < f32_sort_key(-3.25) && f32_sort_key(std.f32.INFINITY) < f32_sort_key(std.f32.NAN)
+    assert f32_compare_key(-1.0) < f32_compare_key(-0.0) && f32_compare_key(0.0) < f32_compare_key(1.0e-40)
+}
+
+test "operators put nulls inside a value first" {
+    // {NULL} < {0} < {1}
+    let c: Column = Column.new(.Struct { fields: [Field.new("x", .Int64, true)] }, .None, .Struct([Column.new(.Int64, .Some(Bits.from_bools([false, true, true])), .I64([7, 0, 1]))]))
+    for i in 0u64..3 {
+        let .Bool(less) = compare(.Lt, .Column(c), .Scalar(c.scalar(i)), 3)?.data else { return }
+        for j in 0u64..3 { assert less.get(j) == (j < i) }
+    }
+    let up: Column = c.take([1, 2, 0])
+    let .Bool(less) = compare(.Lt, .Column(c), .Column(up), 3)?.data else { return }
+    assert less.get(0) && less.get(1) && !less.get(2)
+    // Sorting has its own rule: here nulls last.
+    assert c.cmp_rows(0, c, 1, SortOptions {}) is .Greater
 }
 
 test "nulls and descending" {
@@ -59,10 +88,10 @@ test "lists compare item by item, and nulls inside follow the options" {
 
 priv const ALL_OPS: [CmpOp; 8] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge, .Distinct, .NotDistinct]
 
-/// The answer for one pair of rows, from `cmp_rows`: 0 false, 1 true, 2 null.
+/// The answer for one pair of rows, from `cmp_values`: 0 false, 1 true, 2 null.
 priv fn expected(op: CmpOp, a: Column, i: u64, b: Column, j: u64) -> u8 {
     let nulls: bool = a.is_null(i) || b.is_null(j)
-    let r: Ordering = a.cmp_rows(i, b, j, SortOptions {})
+    let r: Ordering = a.cmp_values(i, b, j)
     let yes: bool = match op {
         .Eq | .NotDistinct => r is .Equal
         .Ne | .Distinct => !(r is .Equal)
@@ -79,7 +108,7 @@ priv fn answer(c: Column, i: u64) -> u8 {
     if c.data is .Bool(b) && b.get(i) { 1 } else { 0 }
 }
 
-test "column comparisons agree with cmp_rows for every type and operator" {
+test "column comparisons agree with cmp_values for every type and operator" {
     for dt in sample_types() {
         for null_one_in in [0u64, 4] {
             let a: Column = random_column(dt, 130, 21, null_one_in)
@@ -193,7 +222,7 @@ test "scalars read, repeat and compare" {
                 for k in 0..n { assert many.eq_rows(k, c, i) }
             }
             assert (s == c.scalar(0)) == c.eq_rows(i, c, 0)
-            assert s.cmp(c.scalar(0))? == c.cmp_rows(i, c, 0, SortOptions {})
+            assert s.cmp(c.scalar(0))? == c.cmp_values(i, c, 0)
         }
         assert Scalar.null(dt.clone()) == Scalar.null(dt.clone())
         assert Scalar.null(dt.clone()).to_column(5)?.null_count() == 5

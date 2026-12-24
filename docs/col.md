@@ -21,14 +21,24 @@ for every type, dictionaries and unions included.
     c.take(rows)  c.take_or_null(rows)  c.filter(bits)  c.slice(from, len)    // the same four on Batch, but take_or_null
     concat(type, [view Column])?   concat_batches(schema, [Batch])?   c.flatten()       // flatten: no dictionary or runs
     compare(CmpOp.Lt, a, b, len)?       // Args in, boolean column out; also IS [NOT] DISTINCT FROM
-    a.cmp_rows(i, b, j, SortOptions { descending, nulls_first })   a.eq_rows(i, b, j)
+    a.cmp_rows(i, b, j, SortOptions { descending, nulls_first })   a.cmp_values(i, b, j)   a.eq_rows(i, b, j)   a.is_same_row(i, b, j)
     a.eq_pairs(rows_a, b, rows_b, mut same)     // verify hash table hits a column at a time
     hash_columns([view Column], mut hashes)     c.hash_into(mut hashes)     c.digests()
     select(type, mask, a, b)?   is_null(a, len)   is_not_null(a, len)   c.true_rows()?
     c.scalar(i)  c.value(i)  s.to_column(n)?  s.cmp(t)?  s == t  s.hash()  Scalar.null(type)  Column.new_null(type, n)
 
-Float order everywhere: NaN equals NaN and is the greatest, `-0.0 == 0.0`. `f64_key` maps floats to integers in that
-order, which is handy for sort keys.
+Floats have two orders, both as DataFusion has them:
+
+- Sorting (`cmp_rows`, `Scalar.sort_cmp`, `f64_sort_key`): IEEE 754's total order, which is NaN with the sign bit,
+  -inf, .., -0.0, 0.0, .., inf, other NaN. It serves ORDER BY, windows and the order inside aggregates.
+- Values (`compare`, `cmp_values`, `eq_rows`, `eq_pairs`, `Scalar.cmp`, hashes, `f64_compare_key`): the same, but
+  -0.0 equals 0.0. It serves operators, GROUP BY, DISTINCT and joins.
+
+In both, NaN equals only NaN with the same bits. `is_same_row` and `==` of scalars and columns tell the zeros apart,
+since they ask whether one value can stand for the other.
+The key functions map floats to integers in that order, with `f32` variants.
+A binary search with `cmp_values` over rows that `cmp_rows` sorted works, because the second order refines the first.
+Bounds in Parquet files leave NaN out, so on floats they can rule out only `=`.
 
 ## Growing a column
 
