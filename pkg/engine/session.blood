@@ -71,8 +71,8 @@ pub fn Session.resolve(s: Session, r: expr.TableRef) -> expr.TableRef {
 pub fn Session.sql(mut s: Session, mut registry: expr.Registry, text: str) -> QueryResult
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
     s.prepare_registry(mut registry)
-    let plan = s.plan_sql(text)?
-    s.run_plan(registry, move plan)?
+    let logical = s.plan_sql(registry, text)?
+    s.run_plan(registry, move logical)?
 }
 
 /// Give the registry the settings that planning reads from it. Do this before each statement: a setting may
@@ -82,11 +82,18 @@ pub fn Session.prepare_registry(s: Session, mut registry: expr.Registry) {
     registry.time_zone = if zone.is_empty() { .None } else { .Some(zone) }
 }
 
-/// The logical plan of one statement, before any optimization.
-///
-/// This is where package `plan` goes in. Until it exists every statement that parses is refused.
-priv fn Session.plan_sql(s: Session, text: str) -> expr.LogicalPlan fails { expr.SqlError } {
-    let _ = s.parse_one(text)?
+/// The logical plan of one statement, before any optimization. Only queries so far.
+priv fn Session.plan_sql(s: Session, registry: expr.Registry, text: str) -> expr.LogicalPlan
+    needs { std.sys.Clock } fails { expr.SqlError } {
+    let statement = s.parse_one(text)?
+    let config = s.config.plan_config(std.sys.Clock.wall().ns)
+    let tables = plan.Tables {}
+    if statement is .Query(q) {
+        for r in plan.query_tables(q, config) {
+            if s.catalog.find(r) is .Some(i) { tables.add(r, s.catalog.tables[i].source.clone()) }
+        }
+        return plan.plan_query(q, tables, registry, config)?
+    }
     fail expr.SqlError.NotImplemented("SQL planning")
 }
 
@@ -169,26 +176,28 @@ struct Planned { plan: phys.PhysicalPlan, config: expr.PlanConfig, tables: Vec<u
 /// Plan and run a query over the session's tables.
 fn Session.query(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
-    let planned = s.physical(registry, p)?
+    let planned = s.physical(registry, move p)?
     let batches = s.collect(registry, planned, planned.plan)?
     QueryResult { schema: planned.plan.schema.clone(), batches }
 }
 
 /// Make the physical plan of a query, or of a statement that writes rows.
-fn Session.physical(s: Session, registry: expr.Registry, p: expr.LogicalPlan) -> Planned
+fn Session.physical(s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> Planned
     needs { std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
     s.check_write(p)?
     let config = s.config.plan_config(std.sys.Clock.wall().ns)
+    // `opt.optimize` goes here as soon as its rules link.
+    let best = opt.analyze(move p, config, registry)?
     let options = s.config.phys_options()
     let used: Vec<u64> = []
-    collect_tables(p, mut used)
+    collect_tables(best, mut used)
     let infos: Vec<phys.TableInfo> = []
     for id in used {
         let .Some(i) = s.catalog.find_id(id) else { fail expr.SqlError.Internal("no table with id $id") }
         infos.push(s.table_info(s.catalog.tables[i])?)
     }
     let tables = phys.Tables { items: infos }
-    let plan = plan_statement(p, phys.PlanContext { registry, config, options, tables })?
+    let plan = plan_statement(best, phys.PlanContext { registry, config, options, tables })?
     Planned { plan, config, tables: used }
 }
 
@@ -204,8 +213,14 @@ fn Session.collect(s: Session, registry: expr.Registry, made: Planned, plan: phy
     exec.collect(plan, exec.ExecContext { registry, config: made.config, options, tables: rows })?
 }
 
-/// The ids of the tables that a plan scans, each once.
+/// The ids of the tables that a plan scans, also in subqueries, each once.
 priv fn collect_tables(p: expr.LogicalPlan, mut out: Vec<u64>) {
     if p.node is .TableScan(t) && !out.contains(t.source.id) { out.push(t.source.id) }
+    for e in p.exprs() {
+        e.visit { x =>
+            if x.subquery() is .Some(q) { collect_tables(q.plan, mut out) }
+            true
+        }
+    }
     for i in p.inputs { collect_tables(i, mut out) }
 }
