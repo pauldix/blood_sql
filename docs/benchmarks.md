@@ -70,3 +70,17 @@ Once an error is fixed, its `.json` goes to `bench/fuzz_cases`, under a name tha
 All of those must replay without a difference.
 To test the fuzzer itself, `--mutate "LEFT JOIN=INNER JOIN"` puts a bug into DataFusion and compares that with the
 original; `--mutate X=X` must find nothing.
+
+### Differences where DataFusion 56 is wrong
+
+The fuzzer reports these too, because it cannot know which engine is right.
+Compare a new difference with this list first:
+
+- `CASE WHEN false THEN x END` compared with a constant, or in `ILIKE` or `NOT IN`, is NULL, and yet a filter lets the
+  row through.
+- The output of a window function with a `ROWS` frame is taken for sorted when it is not.
+  A final `ORDER BY` is then left out, or a `GROUP BY` with one partition returns a group twice.
+- Rows with timestamps are lost when a cast to another time zone changes their order.
+- `avg` and `median` of decimals round differently from 57.0.0-dev, which our tests follow.
+- A comparison of `Decimal(38, 0)` with `Decimal(20, 0)` is refused.
+- `-0.0` and `0.0` are different sort keys, which decides which rows a `LIMIT` keeps.
