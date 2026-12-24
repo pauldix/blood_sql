@@ -19,6 +19,7 @@ Say so if you did not find the cause.
   put it back.
 - `let (a, b) = (x.view(), y.view())` can fail with `UseUninit`. Call a helper function with two parameters.
 - An `@inline` function may call its closure parameter at one place only. Merge the branches first.
+  Nor may it pass the closure on to another function (`block_expand`).
 - An `@overflow(wrap)` function that takes a closure cannot expand into a caller with another overflow mode
   (`block_expand`). Leave the attribute off the outer function and put it on a helper that has the arithmetic.
 - A `mut` argument of a function that takes a closure must be a variable or a field, not an expression.
@@ -57,6 +58,12 @@ Say so if you did not find the cause.
 - `Precision<u64>.add` is not a legal name for a function. Write `Precision.add` and give the type in the parameters.
 - A pattern in a tuple `let` cannot have a type. `[u64]` has no `contains`, `Vec` has it.
 - `if k is .List(inner)` binds a copy, so changing it does not change `k`.
+  A binding in a pattern cannot be `mut`: write `let r = r` below it.
+- `for a in args` lends `a` from the loop variable, so views of `a` cannot be kept in a list. Index `args[i]` instead.
+- `\$` is not an escape. A dollar sign in a string is `$$`, which matters in patterns like `"^a$$"`.
+- `x.to_u64()`, `x.to_u8()` and the like wrap and extend the sign. There is no `wrapping_to_u64`.
+- An enum variant with several values needs names for them: `.Uniform { n: 2, types: [..] }`.
+- `priv fn Type.name` cannot be called from other files of the package. Leave out `priv`, or use a free function.
 
 ## Library
 
@@ -64,6 +71,9 @@ Say so if you did not find the cause.
 - There is no unchecked way from `[u8]` to `str`. Work on `[u8]` where speed matters.
 - `std.text.push_f64_shortest` and `push_f32_shortest` change to exponents at other sizes than Rust's `ryu`.
   Use `col.push_f64`, `col.push_f32` and `col.push_f16`, which match arrow-rs.
+- The `regex` package has its own error texts and size limits. `func.compile_regex` gives those of Rust's crate.
+  `regex.Matcher` says where a match starts; `regex.Pike` gives its end and groups as Rust does (leftmost first).
+- `blood test` shortens long values of a failed `assert ==`. Print them with `dbg` and run with `--show-output`.
 - There is no bzip2 (`text_io` has a decoder), and `std.compress.zstd` has one compression level.
 - When two shortest float texts are equally near, Blood takes the even digit and Rust the larger one.
 - `std.sys.argv_command` sends the output of the child to nowhere unless told otherwise.
