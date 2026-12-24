@@ -25,7 +25,7 @@ class Saved:
     """All pairs of a file: `pairs[query, threads]` is a list of records with the times of [reference, ours]."""
 
     def __init__(self, name=None):
-        self.pairs, self.checks, self.loads, self.commits = {}, {}, [], set()
+        self.pairs, self.checks, self.commits = {}, {}, set()
         if name and os.path.exists(path(name)):
             with open(path(name)) as f:
                 for line in filter(str.strip, f):
@@ -36,7 +36,6 @@ class Saved:
         self.checks.update(record["checks"])
         for p in record.get("pairs", []):
             self.pairs.setdefault((p["query"], p["threads"]), []).append(p)
-            self.loads.append(p["load"])
 
     def valid(self, query, threads):
         """The pairs in which both engines gave a result."""

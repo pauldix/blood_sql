@@ -43,7 +43,7 @@ bench/run.py tpch --check-only                  # only the results
   This holds for results in our favour as well.
   Queries of `h2o_window` get 3 pairs in any case, because one pair can take minutes.
 - All pairs stay in `bench/results/NAME.json`, each with the load average at its start.
-- With N threads, DataFusion gets N partitions and N runtime threads, and at most 2 GB for its operators.
+- With N threads, DataFusion gets N partitions and N runtime threads.
 - Either engine can be replaced by DuckDB with `--engines datafusion,duckdb`.
 
 Results are compared as bags of rows (`bench/results_cmp.py`), with a relative tolerance of 1e-9 for floats.
@@ -53,6 +53,91 @@ Where a `LIMIT` cuts through ties, the rows may differ but must come from the re
 `bench/report.py NAME` sums up what `--save NAME` kept: queries per suite, geometric means, in how many queries we are
 slower, which queries are missing or still doubtful, and at which load the pairs ran.
 `--queries` adds a table of all queries.
+
+### Settings of both engines
+
+| | blood_sql | DataFusion 56 |
+|---|---|---|
+| Program | `pkg/cli`, release build | the Python package, results collected into Arrow batches |
+| Threads (N is 1 or 8) | N workers | N partitions, N runtime threads |
+| Limit of the process | 4000 MB | 4000 MB |
+| Limit of the operators | none | none; `--pool MB` sets one |
+| Allocator | glibc, told to keep up to 1 GB of freed memory (below) | mimalloc, as built into the package |
+| Options | defaults | defaults, and the runs below with `--set` |
+
+Both read the same files, and both see the text columns of `hits` as text (`binary_as_string`).
+
+Some things that we always do are options in DataFusion 56 that are off by default, so a comparison with its defaults
+can show a difference in settings instead of one in speed.
+`bench/run.py --set "KEY = VALUE"` sets an option for DataFusion only.
+These are the options that are off in 56 and could matter for the queries here:
+
+| Option of DataFusion 56 | What we do | Measured with it |
+|---|---|---|
+| `optimizer.enable_window_topn` (on in 57) | always, as in 57 | `h2o_window` q13 to q29, `h2o_groupby` q08 |
+| `execution.parquet.pushdown_filters`, `reorder_filters` | columns that no filter needs are only decoded for the rows that are left | `clickbench`, `tpch`, `micro`, `h2o_join`, `h2o_window` q13 to q29 |
+| `optimizer.enable_piecewise_merge_join` | off as well | no |
+| `optimizer.filter_null_join_keys` | off as well | no |
+| `execution.hash_join_buffering_capacity` | off as well | no |
+
+Until 2026-12-24 the runner gave DataFusion a memory pool of 2000 MB, while blood_sql had none.
+In all suites that made two queries write to disk, `h2o_groupby` q10 and `h2o_window` q03, both on eight threads.
+Without the pool, our ratio for q10 is 0.65 and not 0.25.
+
+### Results of 61bbf44
+
+2026-12-24, 16 cores (AArch64), a machine shared with other work.
+Ratios are ours divided by DataFusion's: below 1 we are faster.
+Each suite counts from the configuration in which **DataFusion does better**, over both numbers of threads and for the
+whole suite, not for single queries.
+
+| Suite | DataFusion's options | Threads | Queries | Time | CPU time | We are slower in |
+|---|---|---:|---:|---:|---:|---:|
+| `tpch` | pushdown | 1 | 22 of 22 | 0.65 | 0.64 | 1 |
+| | | 8 | 22 of 22 | 0.59 | 0.56 | 0 |
+| `clickbench` | pushdown | 1 | 43 of 43 | 0.90 | 1.00 | 18 |
+| | | 8 | 43 of 43 | 0.69 | 1.04 | 4 |
+| `h2o_groupby` | window top-n | 1 | 10 of 10 | 0.62 | 0.63 | 1 |
+| | | 8 | 10 of 10 | 0.54 | 0.53 | 0 |
+| `h2o_join` | pushdown | 1 | 5 of 5 | 0.92 | 0.90 | 2 |
+| | | 8 | 5 of 5 | 0.58 | 0.76 | 0 |
+| `h2o_window` | window top-n, pushdown | 1 | 28 of 29 | 0.27 | 0.27 | 1 |
+| | | 8 | 29 of 29 | 0.34 | 0.27 | 0 |
+| `micro` | defaults | 1 | 39 of 39 | 0.65 | 0.69 | 5 |
+| | | 8 | 39 of 39 | 0.50 | 0.48 | 1 |
+
+- 1004 pairs, 3 to 7 for each query and number of threads.
+  The load average at their start was 11 to 55, with a median of 26.
+- **On a machine that is not busy, our lead in time on eight threads is probably smaller.**
+  The 17 window queries q13 to q29 were measured at a load of about 37 without pushdown and of about 13 with it.
+  In time their ratio went from 0.31 to 0.43, but in CPU time it stayed the same, 0.27 and 0.26.
+  The CPU ratios depend less on the load.
+- "pushdown" is `pushdown_filters` and `reorder_filters`, "window top-n" is `enable_window_topn`.
+  With DataFusion's defaults, `h2o_window` would be 0.09 and 0.12, and ClickBench 0.83 and 0.67.
+- `h2o_window` q03 is missing on one thread, where DataFusion needs more than 4000 MB.
+- `h2o_window` q13 to q29 filter their scan, so they were measured with top-n alone and with pushdown as well, and
+  DataFusion does better with both.
+  Of the others in `h2o_window` and `h2o_groupby` only `h2o_groupby` q08 has a filter; it has no run with pushdown.
+- The two queries that wrote to disk were measured without the pool, the others before it was removed; they did not
+  reach it.
+- All results agree.
+- Slower on one thread, time and CPU ratio: `tpch` q01 1.05/0.98; `clickbench` q04 1.06/0.87, q10 1.01/0.70,
+  q13 1.15/1.09, q14 1.11/1.14, q17 1.11/1.12, q18 1.10/1.28, q23 1.59/1.61, q24 1.32/1.16, q25 1.13/1.07,
+  q26 1.05/0.90, q30 1.02/1.10, q31 1.14/1.22, q32 1.51/1.58, q33 1.33/1.31, q34 1.34/1.29, q36 1.07/1.09,
+  q37 1.23/1.20, q39 1.61/1.57; `h2o_groupby` q06 1.52/1.58; `h2o_join` q04 1.14/1.15, q05 1.15/0.96;
+  `h2o_window` q01 1.19/1.31; `micro` topk_number 2.01/2.11, filter_and 1.49/1.51, filter_0900 1.24/1.21,
+  join_semi 1.12/0.79, filter_0500 1.05/1.04.
+- Slower on eight threads: `clickbench` q09 1.28/1.35, q14 1.38/1.47, q30 1.02/1.43, q32 1.34/1.89; `micro`
+  filter_and 1.05/1.15.
+
+These replace all ratios that were given for earlier commits, among them those of 74ed164.
+Those came from the best run of each engine, with DataFusion always first, its default options and the pool of 2000 MB.
+
+The table comes from five files of `bench/run.py`:
+
+```sh
+bench/report.py r61bbf44 --replace r61bbf44-topn,r61bbf44-nopool,r61bbf44-topn-pushdown --or r61bbf44-pushdown
+```
 
 ### The shell keeps freed memory
 

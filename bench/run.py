@@ -12,7 +12,8 @@ A query is given by the start of its name. Suites: tpch clickbench h2o_groupby h
   --no-check         do not compare results
   --check-only       compare results, and measure nothing
   --limit MB         stop a process that uses more memory than this (default 4000)
-  --pool MB            the memory pool of DataFusion's operators, 0 for none (only the limit of the process counts)
+  --pool MB          the memory pool of DataFusion's operators; default 0: only the limit of the process counts.
+                     DuckDB gets 2000 then
   --set "KEY = VALUE"  a setting for DataFusion, such as "datafusion.optimizer.enable_window_topn = true"
   --save NAME        add the numbers to bench/results/NAME.json, with the commit that BLOOD_SQL_REV names, else HEAD.
                      What the file already has counts, so repeat the same command until it says "complete".
@@ -94,7 +95,7 @@ def main():
     ap.add_argument("--no-check", action="store_true")
     ap.add_argument("--check-only", action="store_true")
     ap.add_argument("--limit", type=int, default=4000)
-    ap.add_argument("--pool", type=int, default=2000)
+    ap.add_argument("--pool", type=int, default=0)
     ap.add_argument("--save")
     ap.add_argument("--set", action="append", default=[])
     opts = ap.parse_args()

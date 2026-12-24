@@ -114,7 +114,7 @@ def blood_script(setup, sql, threads, repeat, out, limit_mb, seconds):
 
 
 def duckdb(setup, sql, threads, repeat, out, limit_mb, seconds, pool_mb):
-    lines = ["set threads=%d;" % threads, "set memory_limit='%dMB';" % pool_mb, "set temp_directory='%s';" % TEMP]
+    lines = ["set threads=%d;" % threads, "set memory_limit='%dMB';" % (pool_mb or 2000), "set temp_directory='%s';" % TEMP]
     for s in setup:
         m = re.match(r"create external table (\w+) stored as parquet location ('[^']+')", s.strip(), re.I)
         lines.append("create view %s as select * from read_parquet(%s, binary_as_string=true);" % m.groups() if m
