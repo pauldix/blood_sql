@@ -84,3 +84,70 @@ priv fn not_false(op: col.CmpOp, c: col.Column, v: col.Scalar) -> col.Bits fails
         .None => yes
     }
 }
+
+// ---- the order of conditions
+
+/// The conditions with the cheap ones first, which leave fewer rows to the others. One that may fail or is
+/// volatile stays where it is, and no other passes it.
+fn cheap_first(filters: [phys.PhysExpr], t: col.Schema) -> Vec<phys.PhysExpr> {
+    let out: Vec<phys.PhysExpr> = []
+    let run: Vec<(u64, u64)> = []
+    for i in 0..filters.len() {
+        if condition_cost(filters[i], t) is .Some(c) {
+            run.push((c, i))
+            continue
+        }
+        put_sorted(filters, mut run, mut out)
+        out.push(filters[i].clone())
+    }
+    put_sorted(filters, mut run, mut out)
+    out
+}
+
+priv fn put_sorted(filters: [phys.PhysExpr], mut run: Vec<(u64, u64)>, mut out: Vec<phys.PhysExpr>) {
+    run.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    for (_, i) in run { out.push(filters[i].clone()) }
+    run.clear()
+}
+
+/// A rough price of a condition that cannot fail: its operations, and reading its columns. `.None` for others.
+priv fn condition_cost(e: phys.PhysExpr, t: col.Schema) -> Option<u64> {
+    let .Some(steps) = safe_steps(e) else { return .None }
+    let cost = steps
+    for c in e.columns() {
+        if c >= t.fields.len() { return .None }
+        cost += if t.fields[c].data_type.layout() is .Bytes | .List | .Struct | .Union | .Dict | .Run { 8 } else { 2 }
+    }
+    .Some(cost)
+}
+
+/// The number of operations, if they are only comparisons and their combinations over columns and constants.
+priv fn safe_steps(e: phys.PhysExpr) -> Option<u64> {
+    let own: u64 = match e.kind {
+        .Column { .. } | .Literal(_) => return .Some(0)
+        .Binary { op, .. } => match op {
+            .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq | .IsDistinctFrom | .IsNotDistinctFrom | .And | .Or => 1
+            _ => return .None
+        }
+        .Not | .IsNull | .IsNotNull => 1
+        .InList { .. } => 2
+        .Like { .. } => 4
+        _ => return .None
+    }
+    for a in e.args { own += safe_steps(a)? }
+    .Some(own)
+}
+
+test "cheap conditions go first, but not past one that may fail" {
+    let t = col.Schema { fields: [col.Field.new("s", .Utf8View, true), col.Field.new("a", .Int64, true), col.Field.new("b", .Int64, true)] }
+    let one = phys.PhysExpr.lit(col.Scalar.new(.Int64, .Int(1)))
+    let (s, a, b) = (phys.PhysExpr.col(t, 0), phys.PhysExpr.col(t, 1), phys.PhysExpr.col(t, 2))
+    let text = phys.PhysExpr.predicate(s, .Eq, phys.PhysExpr.lit(col.Scalar.new(.Utf8View, .Str("x"))))
+    let two = phys.PhysExpr.predicate(a.clone(), .Lt, b)
+    let number = phys.PhysExpr.predicate(a.clone(), .Eq, one.clone())
+    let divided = phys.PhysExpr { kind: .Binary { op: .Divide, fail_on_overflow: false }, args: [one.clone(), a], data_type: .Int64, nullable: true }
+    let risky = phys.PhysExpr.predicate(divided, .Eq, one)
+    let written: Vec<phys.PhysExpr> = [text.clone(), two.clone(), number.clone(), risky.clone(), text.clone(), number.clone()]
+    let wanted: Vec<phys.PhysExpr> = [number.clone(), two, text.clone(), risky, number, text]
+    assert cheap_first(written, t) == wanted
+}
