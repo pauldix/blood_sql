@@ -22,6 +22,8 @@ pub struct FileSource {
     filters: [phys.PhysExpr]
     /// The top-k that takes the rows.
     top: Option<TopScan>
+    /// The aggregates that take the rows, if each wants only the least or the greatest value.
+    extremes: Vec<TopScan>
     /// The input columns of each condition.
     filter_columns: Vec<Vec<u64>>
     /// Joins that rows must have a partner in.
@@ -292,6 +294,7 @@ priv fn scan_mapped(
     }
     let output_columns: Vec<u64> = []
     for e in outputs { e.push_columns(mut output_columns) }
+    let extremes = extreme_scans(outputs, ops, sink, width)
     let read_by: Vec<view phys.PhysExpr> = []
     for i in 0..outputs.len() { let e: view phys.PhysExpr = outputs[i]; read_by.push(e) }
     for i in 0..filters.len() { let e: view phys.PhysExpr = filters[i]; read_by.push(e) }
@@ -364,7 +367,7 @@ priv fn scan_mapped(
                     if limit_groups(f, here, b, k) is .Some(some) { alive = some }
                 }
                 let mine: Vec<Piece> = []
-                let ranks = group_ranks(s, f, columns)?
+                let ranks = if extremes.len() > 0 { extreme_ranks(extremes, f, columns)? } else { group_ranks(s, f, columns)? }
                 let order: Vec<u64> = if ranks.is_empty() { [g for g in 0..f.meta.row_groups.len()] } else { by_rank(ranks) }
                 for g in order {
                     if !alive.get(g) || !in_range(parts[i], f.meta.row_groups[g]) { continue }
@@ -372,7 +375,7 @@ priv fn scan_mapped(
                     let cuts: u64 = piece_count(n)
                     for k in 0..cuts {
                         mine.push(Piece { file: i, group: g, from: parquet_io.part_start(n, cuts, k), to: parquet_io.part_start(n, cuts, k + 1) })
-                        if s.reorder_by.is_some() && !s.reverse_rows { urgency.push(if ranks.is_empty() { std.u64.MAX } else { ranks[g] }) }
+                        if extremes.len() > 0 || (s.reorder_by.is_some() && !s.reverse_rows) { urgency.push(if ranks.is_empty() { std.u64.MAX } else { ranks[g] }) }
                     }
                 }
                 if s.reverse_rows { mine.reverse() }
@@ -457,15 +460,15 @@ priv fn scan_mapped(
     let top_by_row: Option<bool> = if s.filter_exact { .Some(true) } else if env.meter.is_some() { .Some(false) } else { .None }
     let top = top_scan(outputs, ops, sink, width, top_by_row)
     let met: Vec<Vec<GroupTally>> = []
-    if counted.is_some() && top.is_some() {
+    if counted.is_some() && (top.is_some() || extremes.len() > 0) {
         for x in files {
             let n: u64 = if x.parquet is .Some(q) { q.meta.row_groups.len() } else { 0 }
             met.push([GroupTally { read: Tally.new(), passed: Tally.new() } for _ in 0..n])
         }
     }
-    if top.is_some() && files.len() > 0 && files[0].parquet.is_some() { cut_first(mut pieces, s.reverse_rows) }
+    if (top.is_some() || extremes.len() > 0) && files.len() > 0 && files[0].parquet.is_some() { cut_first(mut pieces, s.reverse_rows) }
     let source = FileSource {
-        codes, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top
+        codes, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top, extremes
         text: text_format(s), text_columns: stored
         files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
         reverse_rows: s.reverse_rows, shared
@@ -507,7 +510,7 @@ priv fn Local.known_limit(l: Local, sink: Sink) -> u64 {
     own
 }
 
-priv fn least(own: u64, shared: std.sync.Atomic<u64>) -> u64 {
+fn least(own: u64, shared: std.sync.Atomic<u64>) -> u64 {
     let x: u64 = shared.load(.Relaxed)
     if x < own { x } else { own }
 }
@@ -515,7 +518,8 @@ priv fn least(own: u64, shared: std.sync.Atomic<u64>) -> u64 {
 /// Whether one worker should read the first morsel before the others begin: a top-k then has seen enough rows to know a
 /// limit, by which the scan leaves out others.
 fn FileSource.learns_first(f: FileSource, sink: Sink) -> bool {
-    f.top.is_some() && f.files[f.pieces[0].file].parquet.is_some() && sink is .TopK { k, .. } && k <= FIRST_ROWS
+    let wants_few = f.extremes.len() > 0 || (f.top.is_some() && sink is .TopK { k, .. } && k <= FIRST_ROWS)
+    wants_few && f.files[f.pieces[0].file].parquet.is_some()
 }
 
 /// Make a small piece of the rows that are read first.
@@ -550,7 +554,7 @@ test "the first piece is cut from the side that is read first" {
 /// Pieces that a worker takes in one go. Small row groups go together: waking a worker for each costs more than reading
 /// it, and what a top-k learns from one may make the next one unnecessary.
 ///
-/// Before a top-k the first morsel is small, see `learns_first`.
+/// Before a top-k or a `min` the first morsel is small, see `learns_first`.
 fn FileSource.morsels(f: FileSource) -> Vec<Morsel> {
     let out: Vec<Morsel> = []
     let from: u64 = 0
@@ -558,7 +562,7 @@ fn FileSource.morsels(f: FileSource) -> Vec<Morsel> {
     for i in 0..f.pieces.len() {
         let p: Piece = f.pieces[i]
         rows += if f.files[p.file].parquet.is_some() { p.to - p.from } else { MORSEL_ROWS }
-        let enough: u64 = if out.is_empty() && f.top.is_some() { FIRST_ROWS } else { MORSEL_ROWS }
+        let enough: u64 = if out.is_empty() && (f.top.is_some() || f.extremes.len() > 0) { FIRST_ROWS } else { MORSEL_ROWS }
         if rows < enough && i + 1 < f.pieces.len() { continue }
         out.push(Morsel { from, to: i + 1 })
         from = i + 1
@@ -668,6 +672,8 @@ pub struct PieceReader {
     counted: u64 = 0
     /// See `TopScan.page_limits`.
     top_pages: Vec<(u64, u64)>
+    /// The same for each of the `extremes`.
+    extreme_pages: Vec<Vec<(u64, u64)>>
 }
 
 /// Read a piece and push its rows through the steps.
@@ -712,6 +718,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
                 .Some(t) => t.page_limits(src, p.group, file.columns)
                 .None => []
             }
+            extreme_pages: [t.page_limits(src, p.group, file.columns) for t in f.extremes]
         }
     }
     for x in 0..width { r.behind[x] += p.from - r.next }
@@ -727,7 +734,8 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         // The rows that are left, if not all.
         let rows: Option<Vec<u32>> = if r.alive is .Some(a) { a.rows(at - n, at) } else { .None }
         let dead = rows is .Some(some) && some.len() == 0
-        if dead || (limit < std.u64.MAX && all_after(r.top_pages, at - n, at, limit)) {
+        let late = limit < std.u64.MAX && all_after(r.top_pages, at - n, at, limit)
+        if dead || late || (f.extremes.len() > 0 && !l.can_improve(f.extremes, r.extreme_pages, at - n, at, sink)?) {
             for x in 0..width { r.behind[x] += n }
             if !dead { f.noted(p.file, p.group, false) }
             continue

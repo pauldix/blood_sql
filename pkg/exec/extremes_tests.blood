@@ -1,0 +1,73 @@
+/// `min` and `max` of all rows of a file, of which only a part is read.
+namespace exec
+
+test "min and max of a file are those of all its rows" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        let said: str = match try check_extremes() { .Ok(_) => "", .Err(e) => e.message() }
+        assert said == ""
+    }
+}
+
+/// `min` or `max` of columns, without groups.
+priv fn extreme_plan(move input: phys.PhysicalPlan, of: [(str, u64)], registry: expr.Registry) -> phys.PhysicalPlan {
+    let s = input.schema.clone()
+    let aggs: Vec<phys.AggExpr> = []
+    let fields: Vec<col.Field> = []
+    for (name, c) in of {
+        let v = phys.PhysExpr.col(s, c)
+        let f = col.Field.new("$name $c", s.fields[c].data_type.clone(), true)
+        fields.push(f.clone())
+        aggs.push(phys.AggExpr {
+            func: registry.aggregate(name) ?? expr.FuncRef { id: 0, name: "" }
+            arg_fields: [phys.arg_field(v)], args: [v], return_field: f, name: "$name $c"
+        })
+    }
+    phys.PhysicalPlan.new(.Aggregate(phys.Aggregate {
+        mode: .Single, group: phys.GroupBy { exprs: [], sets: [[]] }, aggs, input_schema: s
+    }), [input], col.Schema { fields })
+}
+
+priv fn check_extremes() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let t = col.Schema { fields: [
+        col.Field.new("near", .Int64, true), col.Field.new("far", .Int64, false), col.Field.new("f", .Float64, false)
+        col.Field.new("t", .Utf8View, false)
+    ] }
+    let rows = paged_rows()
+    let options = parquet_io.WriteOptions { row_group_rows: 10000, data_page_rows: 1500, write_batch_size: 100 }
+    let w = parquet_io.ParquetWriter.new(t.clone(), options) catch { e => fail parquet_error(e) }
+    w.write(rows.clone()) catch { e => fail parquet_error(e) }
+    w.finish() catch { e => fail parquet_error(e) }
+    std.sys.Fs.write("/extremes.parquet", w.take_bytes()) catch { e => fail expr.SqlError.Io("$e") }
+    let memory = MemTable { schema: t.clone(), partitions: [[rows]] }
+    let part = phys.FilePart { location: "/extremes.parquet", path: "/extremes.parquet", size: 0, partition_values: [] }
+    let from_file = phys.PhysicalPlan.new(.Scan(.Files(phys.FileScan {
+        table: 2, format: .Parquet(phys.ParquetScan {}), groups: [[part]], table_schema: t.clone(), n_partition_cols: 0
+        projection: [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in 0..4u64]
+        statistics: phys.Statistics.unknown(4)
+    })), [], t.clone())
+    let batch = phys.BatchRef { partition: 0, batch: 0, size: phys.BatchSize { rows: 0, bytes: 0 } }
+    let from_memory = phys.PhysicalPlan.new(.Scan(.Memory(phys.MemoryScan { table: 1, partitions: [[batch]], projection: [0, 1, 2, 3] })), [], t.clone())
+    let near = phys.PhysExpr.col(t, 0)
+    let filters: Vec<Option<phys.PhysExpr>> = [
+        .None
+        .Some(phys.PhysExpr.predicate(near.clone(), .GtEq, int(38000)))
+        .Some(phys.PhysExpr { kind: .IsNull, args: [near], data_type: .Boolean, nullable: false })
+        .Some(phys.PhysExpr.predicate(phys.PhysExpr.col(t, 1), .Lt, int(9)))
+    ]
+    let registry = func.registry()
+    let wanted: Vec<Vec<(str, u64)>> = [
+        [("min", 0)], [("max", 0)], [("min", 1), ("max", 0)], [("max", 1), ("min", 0), ("max", 0)], [("min", 2)], [("max", 2), ("max", 0)]
+        [("min", 3)], [("max", 3)], [("max", 3), ("min", 0)]
+    ]
+    for f in filters {
+        for of in wanted {
+            let both: Vec<col.Batch> = []
+            for from in 0..2u64 {
+                let scan = if from == 0 { from_file.clone() } else { from_memory.clone() }
+                let input = if f is .Some(e) { filtered(move scan, e.clone()) } else { move scan }
+                both.push(run_test(extreme_plan(move input, of, registry), memory)?)
+            }
+            assert same_batch(both[0], both[1])
+        }
+    }
+}

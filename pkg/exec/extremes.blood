@@ -1,0 +1,85 @@
+/// Dynamic filters of aggregations: `min` and `max` over all rows let the scan leave out what cannot change them.
+///
+/// Every worker tells the others the best value of each aggregate that it has seen, as a prefix of a sort key: `min` wants
+/// the first value in rising order, and `max` in falling order. A stretch of rows is not read if no page of it has a
+/// better value for any of the aggregates. The row groups with the best bounds come first.
+namespace exec
+
+/// A `min` or `max` over all rows.
+pub struct Extreme {
+    options: col.SortOptions
+    null_bit: bool
+    /// The prefix of the best value so far.
+    best: std.sync.Atomic<u64>
+}
+
+/// What the aggregates want, or nothing if some of them need all rows.
+fn extremes_of(a: phys.Aggregate, options: phys.PhysOptions) -> Vec<Extreme> {
+    if !options.enable_aggregate_dynamic_filter_pushdown || !options.enable_dynamic_filter_pushdown { return [] }
+    if a.group.exprs.len() > 0 || a.group.has_grouping_set { return [] }
+    let out: Vec<Extreme> = []
+    for x in a.aggs {
+        if !(x.func.name == "min" || x.func.name == "max") || x.args.len() != 1 || x.args[0].as_column().is_none() { return [] }
+        out.push(Extreme {
+            options: col.SortOptions { descending: x.func.name == "max", nulls_first: false }, null_bit: x.args[0].nullable
+            best: std.sync.Atomic.new(std.u64.MAX)
+        })
+    }
+    out
+}
+
+/// The aggregates that take the rows of a scan, in terms of the table's columns.
+fn extreme_scans(outputs: [view phys.PhysExpr], ops: [Op], sink: Sink, width: u64) -> Vec<TopScan> {
+    let .Aggregate { spec } = sink else { return [] }
+    let out: Vec<TopScan> = []
+    for i in 0..spec.extremes.len() {
+        let x: view Extreme = spec.extremes[i]
+        let key: phys.PhysExpr = spec.aggs[i].args[0].clone()
+        if !to_table(mut key, outputs, ops) { return [] }
+        let columns = key.columns()
+        if !is_path(key) || columns.any({ c => c >= width }) { return [] }
+        out.push(TopScan { key, columns, by_row: false, options: x.options, null_bit: x.null_bit })
+    }
+    out
+}
+
+/// Tell the other workers what this one has found, and whether the rows `from..to` of a row group can still matter.
+/// `pages` has the limits of its pages for each of the aggregates.
+fn Local.can_improve(l: Local, tops: [TopScan], pages: [Vec<(u64, u64)>], from: u64, to: u64, sink: Sink) -> bool fails { expr.SqlError } {
+    let .Aggregate { spec } = sink else { return true }
+    let better = false
+    for i in 0..tops.len() {
+        let x: view Extreme = spec.extremes[i]
+        let a: view func.Accumulator = l.agg[0].accs[i]
+        if a.len() > 0 {
+            let v = a.evaluate(0, 1)?
+            // Prefixes of other types cannot be compared with those of the pages.
+            if v.data_type == tops[i].key.data_type {
+                let k = SortKeys.new([v], [x.options])
+                if x.null_bit || k.columns[0].is_null(0) { k.with_null_bit() }
+                lower(x.best, k.prefixes()[0])
+            }
+        }
+        let best: u64 = least(std.u64.MAX, x.best)
+        better = better || best == std.u64.MAX || !all_after(pages[i], from, to, best)
+    }
+    better
+}
+
+/// How early a scan should read each row group of a file, as `group_ranks` says it. With several aggregates, the best
+/// group of each comes first.
+fn extreme_ranks(tops: [TopScan], f: parquet_io.ParquetFile, columns: [FileColumn]) -> Vec<u64> fails { expr.SqlError } {
+    let n: u64 = f.meta.row_groups.len()
+    let out: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    for t in tops {
+        let .Some(node) = plain_leaf(f, columns, t.key) else { return [] }
+        let b = f.group_bounds(node.first_leaf) catch { e => fail parquet_error(e) }
+        let k = SortKeys.new([if t.options.descending { b.max.clone() } else { b.min.clone() }], [t.options])
+        k.with_null_bit()
+        let ranks = k.prefixes()
+        if tops.len() == 1 { return ranks }
+        let order = by_rank(ranks)
+        for i in 0..n { out[order[i]] = std.num.min(out[order[i]], i) }
+    }
+    out
+}
