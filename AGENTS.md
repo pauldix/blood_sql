@@ -9,7 +9,7 @@ Blood repo, plus `blood guide <topic>`. Blood is new: do not guess syntax, check
     export PATH="$HOME/.blood/bin:$PATH"
     export BLOOD_CC="$HOME/.local/opt/llvm-21.1.8/bin/clang"
     export BLOOD_JOBS=3
-    export BLOOD_CACHE_MAX_GB=40   # the default of 10 makes Blood delete packages that we still need
+    export BLOOD_CACHE_MAX_GB=20   # the default of 10 makes Blood delete packages that we still need
 
 - Run every `blood check`, `test` and `build`, and every benchmark, through `scripts/heavy.sh`. It limits how many run
   at once across all clones and waits while memory is low: the machine has no swap, and running out kills other work.
