@@ -1,0 +1,86 @@
+/// Which parts of a Parquet file a scan can leave out, going by what the file says about its values.
+///
+/// The conditions include those that a join passes to the scan of its probe side.
+namespace exec
+
+/// The row groups in which all conditions may be true for some row.
+priv fn group_filter(f: parquet_io.ParquetFile, columns: [FileColumn], filters: [phys.PhysExpr]) -> col.Bits
+    fails { expr.SqlError } {
+    let all = col.Bits.filled(f.meta.row_groups.len(), true)
+    for e in filters { all = all.and(may_hold(f, columns, e)?) }
+    all
+}
+
+/// The row groups in which a condition may be true for some row, going by the bounds.
+priv fn may_hold(f: parquet_io.ParquetFile, columns: [FileColumn], e: phys.PhysExpr) -> col.Bits fails { expr.SqlError } {
+    let n: u64 = f.meta.row_groups.len()
+    match e.kind {
+        .Literal(v) => col.Bits.filled(n, v.value.value is .Bool(true))
+        .Binary { op, .. } => {
+            if op is .And { return may_hold(f, columns, e.args[0])?.and(may_hold(f, columns, e.args[1])?) }
+            if op is .Or { return may_hold(f, columns, e.args[0])?.or(may_hold(f, columns, e.args[1])?) }
+            if e.args[1].as_literal() is .Some(v) { return may_compare(f, columns, e.args[0], op, v)? }
+            if e.args[0].as_literal() is .Some(v) && flip(op) is .Some(o) { return may_compare(f, columns, e.args[1], o, v)? }
+            col.Bits.filled(n, true)
+        }
+        .InList { negated } => {
+            if negated { return col.Bits.filled(n, true) }
+            let any = col.Bits.filled(n, false)
+            for i in 1..e.args.len() {
+                let .Some(v) = e.args[i].as_literal() else { return col.Bits.filled(n, true) }
+                any = any.or(may_compare(f, columns, e.args[0], .Eq, v)?)
+            }
+            any
+        }
+        _ => col.Bits.filled(n, true)
+    }
+}
+
+/// The operator with its sides exchanged.
+priv fn flip(op: expr.Operator) -> Option<expr.Operator> {
+    match op {
+        .Eq => .Some(.Eq)
+        .Lt => .Some(.Gt)
+        .LtEq => .Some(.GtEq)
+        .Gt => .Some(.Lt)
+        .GtEq => .Some(.LtEq)
+        _ => .None
+    }
+}
+
+priv fn may_compare(
+    f: parquet_io.ParquetFile, columns: [FileColumn], e: phys.PhysExpr, op: expr.Operator, v: col.Scalar,
+) -> col.Bits fails { expr.SqlError } {
+    let n: u64 = f.meta.row_groups.len()
+    let unknown = col.Bits.filled(n, true)
+    let .Column { index, .. } = e.kind else { return unknown }
+    // Bounds are in the order of the stored type, so only for columns that are used as they are.
+    let .Stored { at, cast } = columns[index] else { return unknown }
+    let node: view parquet_io.Node = f.schema.nodes[at]
+    if cast || node.kind != .Leaf || v.data_type != node.field.data_type { return unknown }
+    if !(op is .Eq | .Lt | .LtEq | .Gt | .GtEq) { return unknown }
+    // `x op null` is never true.
+    if v.is_null() { return col.Bits.filled(n, false) }
+    let is_float = v.data_type is .Float16 | .Float32 | .Float64
+    if is_float {
+        // NaN is the greatest value here, but bounds leave it out.
+        if op is .Gt | .GtEq { return unknown }
+        if v.value is .Float(x) && x != x { return unknown }
+    }
+    let b = f.group_bounds(node.first_leaf) catch { e => fail parquet_error(e) }
+    if b.min.data_type.layout() != v.data_type.layout() { return unknown }
+    let ok = unknown
+    if op is .Eq | .Lt | .LtEq { ok = ok.and(not_false(if op is .Lt { .Lt } else { .Le }, b.min, v)?) }
+    if op is .Eq | .Gt | .GtEq { ok = ok.and(not_false(if op is .Gt { .Gt } else { .Ge }, b.max, v)?) }
+    ok
+}
+
+/// Where `c op v` is true, or null because the bound is unknown.
+priv fn not_false(op: col.CmpOp, c: col.Column, v: col.Scalar) -> col.Bits fails { expr.SqlError } {
+    let r = col.compare(op, .Column(c), .Scalar(v), c.len) catch { e => fail col_error(e) }
+    let yes = r.true_rows() catch { e => fail col_error(e) }
+    match r.nulls {
+        .Some(known) => yes.or(known.not())
+        .None => yes
+    }
+}
