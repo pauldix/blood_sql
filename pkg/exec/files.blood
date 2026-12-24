@@ -15,6 +15,8 @@ pub struct FileSource {
     /// struct that both owns and borrows.
     contents: Vec<[u8]>
     partition_values: Vec<[col.Scalar]>
+    /// What `input_file_name()` gives for each file.
+    locations: Vec<str>
     pieces: Vec<Piece>
     /// Conditions that every row must meet, in terms of the table's schema. Lent by the frame that made them.
     filters: [phys.PhysExpr]
@@ -52,6 +54,10 @@ enum FileColumn {
     Partition { at: u64 }
     /// The file does not have it: null.
     Missing
+    /// `input_file_name()`, the first column after the table's own.
+    FileName
+    /// `file_row_index()`, the second column after the table's own: the number of the row in its Parquet file.
+    RowIndex
 }
 
 /// What a worker reads in one go: rows of a row group, or bytes of a text file.
@@ -116,14 +122,23 @@ priv fn scan_mapped(
         substitute(mut e, s.projection)
         e.push_conjuncts(mut filters)
     }
+    let width: u64 = s.table_schema.fields.len()
+    let has_rows = s.format is .Parquet(_)
+    for e in mut filters { read_file_facts(mut e, width, has_rows) }
+    let computed: Vec<phys.PhysExpr> = []
+    for x in s.projection {
+        let e = x.expr.clone()
+        read_file_facts(mut e, width, has_rows)
+        computed.push(move e)
+    }
     let outputs: Vec<view phys.PhysExpr> = []
     match keep {
         .Some(cs) => { for i in 0..cs.len() {
-            let e: view phys.PhysExpr = s.projection[cs[i]].expr
+            let e: view phys.PhysExpr = computed[cs[i]]
             outputs.push(e)
         } }
-        .None => { for i in 0..s.projection.len() {
-            let e: view phys.PhysExpr = s.projection[i].expr
+        .None => { for i in 0..computed.len() {
+            let e: view phys.PhysExpr = computed[i]
             outputs.push(e)
         } }
     }
@@ -202,13 +217,26 @@ priv fn scan_mapped(
     stored.sort()
     let source = FileSource {
         text: text_format(s), text_columns: stored
-        files, contents, partition_values, pieces, filter_columns: [f.columns() for f in filters], filters, outputs, output_columns, table_schema: s.table_schema
+        files, contents, partition_values, locations: [p.location.clone() for p in parts], pieces, filter_columns: [f.columns() for f in filters], filters, outputs, output_columns, table_schema: s.table_schema
     }
     run_source(.Files(source), ops, sink, env, mut run)?
 }
 
 /// How many morsels the scan has.
 pub fn FileSource.piece_count(f: FileSource) -> u64 { f.pieces.len() }
+
+/// Replace calls of `input_file_name()` and, with `has_rows`, of `file_row_index()` by the columns that follow
+/// the table's `width` own ones.
+priv fn read_file_facts(mut e: phys.PhysExpr, width: u64, has_rows: bool) {
+    e.rewrite_up { mut x =>
+        let at: Option<u64> = match x.kind {
+            .ScalarFn { func: f, .. } if f.name == "input_file_name" => .Some(width)
+            .ScalarFn { func: f, .. } if f.name == "file_row_index" && has_rows => .Some(width + 1)
+            _ => .None
+        }
+        if at is .Some(i) { x.kind = .Column { name: "", index: i } }
+    }
+}
 
 /// Replace column `i` by `by[i]`.
 priv fn substitute(mut e: phys.PhysExpr, by: [phys.NamedExpr]) {
@@ -237,6 +265,8 @@ priv fn match_columns(table: col.Schema, n_partition: u64, file: col.Schema) -> 
         }
         out.push(found)
     }
+    out.push(.FileName)
+    out.push(.RowIndex)
     out
 }
 
@@ -284,6 +314,8 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         return
     }
     let width: u64 = file.columns.len()
+    let first: u64 = 0
+    for g in 0..p.group { first += q.meta.row_groups[g].num_rows }
     let r = PieceReader { readers: [.None for _ in 0..width], behind: Vec.filled(width, p.from) }
     let at: u64 = p.from
     while at < p.to {
@@ -296,7 +328,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         let rows: Option<Vec<u32>> = .None
         let k: u64 = 0
         while k < f.filters.len() && c.len > 0 {
-            for x in f.filter_columns[k] { read_column(f, file, src, p.file, p.group, x, n, rows, mut r, mut c, mut have)? }
+            for x in f.filter_columns[k] { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, mut r, mut c, mut have)? }
             let ok = eval_filter(f.filters[k], c, cx, mut l.eval)?
             k += 1
             if ok.all() { continue }
@@ -309,7 +341,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
             })
         }
         if c.len > 0 {
-            for x in f.output_columns { read_column(f, file, src, p.file, p.group, x, n, rows, mut r, mut c, mut have)? }
+            for x in f.output_columns { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, mut r, mut c, mut have)? }
         }
         for x in 0..width { if !have[x] { r.behind[x] += n } }
         if c.len > 0 { push_outputs(f, move c, ops, sink, cx, mut l)? }
@@ -318,9 +350,11 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     }
 }
 
-/// Read table column `x` for the wanted ones of the next `n` rows, unless that is done.
+/// Read table column `x` for the wanted ones of the next `n` rows, unless that is done. They start at row `from`
+/// of the file.
 priv fn read_column(
-    f: FileSource, file: OpenFile, src: parquet_io.Source, at_file: u64, group: u64, x: u64, n: u64, rows: Option<Vec<u32>>,
+    f: FileSource, file: OpenFile, src: parquet_io.Source, at_file: u64, group: u64, x: u64, from: u64, n: u64,
+    rows: Option<Vec<u32>>,
     mut r: PieceReader, mut c: Chunk, mut have: Vec<bool>,
 ) fails { expr.SqlError } {
     if have[x] { return }
@@ -328,6 +362,14 @@ priv fn read_column(
     match file.columns[x] {
         .Missing => { c.own[x] = col.Column.new_null(f.table_schema.fields[x].data_type.clone(), c.len) }
         .Partition { at } => { c.own[x] = f.partition_values[at_file][at].to_column(c.len) catch { e => fail col_error(e) } }
+        .FileName => { c.own[x] = file_name_column(f, at_file, c.len)? }
+        .RowIndex => {
+            let v: Vec<i64> = match rows {
+                .Some(some) => [(from + i.to_u64()).to_i64() for i in some]
+                .None => [i.to_i64() for i in from..from + n]
+            }
+            c.own[x] = col.Column.new(.Int64, .None, .I64(v))
+        }
         .Stored { at, cast } => {
             let reader = match std.mem.replace(mut r.readers[x], .None) {
                 .Some(old) => old
@@ -345,6 +387,10 @@ priv fn read_column(
             c.own[x] = if cast { convert(move v, f.table_schema.fields[x].data_type)? } else { v }
         }
     }
+}
+
+priv fn file_name_column(f: FileSource, at_file: u64, n: u64) -> col.Column fails { expr.SqlError } {
+    col.Scalar.new(.Utf8, .Str(f.locations[at_file].clone())).to_column(n) catch { e => fail col_error(e) }
 }
 
 priv fn push_outputs(f: FileSource, move c: Chunk, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local) fails { expr.SqlError } {
@@ -377,7 +423,9 @@ priv fn text_error(e: text_io.Error) -> expr.SqlError { expr.SqlError.Arrow(e.me
 /// Text files have the table's columns in the table's order, or by name without a list of them.
 priv fn by_position(s: phys.FileScan) -> Vec<FileColumn> {
     let stored: u64 = s.table_schema.fields.len() - s.n_partition_cols
-    [if i < stored { .Stored { at: i, cast: false } } else { .Partition { at: i - stored } } for i in 0..s.table_schema.fields.len()]
+    let out: Vec<FileColumn> = [if i < stored { .Stored { at: i, cast: false } } else { .Partition { at: i - stored } } for i in 0..s.table_schema.fields.len()]
+    out.push(.FileName)
+    out
 }
 
 priv fn text_format(s: phys.FileScan) -> TextFormat {
@@ -491,6 +539,7 @@ priv fn push_read(f: FileSource, file: OpenFile, at_file: u64, move c: Chunk, op
         if file.columns[i] is .Partition { at: k } {
             c.own[i] = f.partition_values[at_file][k].to_column(c.len) catch { e => fail col_error(e) }
         }
+        if file.columns[i] is .FileName { c.own[i] = file_name_column(f, at_file, c.len)? }
     }
     for i in 0..f.filters.len() {
         if c.len == 0 { break }
