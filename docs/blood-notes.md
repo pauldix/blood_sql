@@ -17,6 +17,9 @@ Say so if you did not find the cause.
 - `b.view()` of a `Box` bound in a pattern cannot be returned. Return the box: `Option<view Box<Field>>`.
 - The payload of an enum cannot be changed in place. Use a struct of buffers (`col.Builder`), or take the value out and
   put it back.
+- `for e in es { if e.kind is .A(x) { .. continue } f(e) }` fails with `UseUninit` at `f(e)`: the pattern takes the
+  field out of `e`. Put the test into a function that borrows `e`. `let (a, _) = f()` fails in the same way; keep the
+  tuple and read `t.0`. `blood build --all-errors` shows only the first of these errors.
 - `let (a, b) = (x.view(), y.view())` can fail with `UseUninit`. Call a helper function with two parameters.
 - An `@inline` function may call its closure parameter at one place only. Merge the branches first.
   Nor may it pass the closure on to another function (`block_expand`).
@@ -106,9 +109,9 @@ version of our syntax tree: `Expr` 0.07, `Query` 0.7, `Update` 6.1, `CreateFunct
   into the cycle. Hold rarely used parts as text, or as an index into a list, instead.
 
 Taking a value apart by view is not free either: each `x is .Variant(y)` walks the type once. Measured seconds per
-test: `SetExpr` 0.43, `PipeOperator` 0.38, `TableFactor` 0.17, `JoinOperator` 0.16, `Expr` under 0.01.
+test: `Statement` 8, `SetExpr` 0.43, `PipeOperator` 0.38, `TableFactor` 0.17, `JoinOperator` 0.16, `Expr` under 0.01.
 
-- Test such a value once: a `match` costs less than two tests, however many arms it has. In a `match`, unlike with
+- Test such a value once: a `match` costs less than two tests, however many arms it has: 15 seconds for `Statement`. In a `match`, unlike with
   `is`, patterns joined by `|` can bind a name.
 - Do not return views of such values in a struct. Two functions that did, and called each other, took 30 seconds.
   Return a position in the list, or do the work where the view is. A plain `Option<view T>` is fine.
