@@ -1,0 +1,141 @@
+/// Encrypted Parquet files through SQL: they are written and read, every misuse is an error, and no output has a key.
+namespace engine
+
+priv const FOOTER_HEX: str = "30313233343536373839303132333435"
+priv const COLUMN_HEX: str = "31323334353637383930313233343530"
+priv const OTHER_HEX: str = "31323334353637383930313233343531"
+
+/// `file_encryption` options, with a key for column `a` if asked for.
+priv fn to_write(column: bool) -> str {
+    let one: str = "'format.crypto.file_encryption.footer_key_as_hex' '$FOOTER_HEX'"
+    if column { "$one, 'format.crypto.file_encryption.column_key_as_hex::a' '$COLUMN_HEX'" } else { one }
+}
+
+priv fn to_read(footer: str, column: str) -> str {
+    let one: str = "'format.crypto.file_decryption.footer_key_as_hex' '$footer'"
+    if column.is_empty() { one } else { "$one, 'format.crypto.file_decryption.column_key_as_hex::a' '$column'" }
+}
+
+/// The rows of a statement as text, or its error. Neither may have a key, as digits or as it is.
+priv fn no_key_in(mut s: Session, mut r: expr.Registry, sql: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let result = try { provide { exec.NoSources } { s.sql_encrypting(mut r, sql)? } }
+    let out: str = match result {
+        .Err(e) => "error: $e"
+        .Ok(q) => cells(q.schema, [q.batches])
+    }
+    for key in [FOOTER_HEX, COLUMN_HEX, OTHER_HEX, "0123456789012345", "1234567890123450", "1234567890123451", "48, 49, 50", "49, 50, 51"] { assert !out.contains(key) }
+    out
+}
+
+priv fn table_over(path: str, options: str) -> str {
+    "CREATE OR REPLACE EXTERNAL TABLE t STORED AS PARQUET LOCATION '$path' OPTIONS ($options)"
+}
+
+priv fn encrypted_files() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.SqlError, std.sys.IoError } {
+    let r = func.registry()
+    let s = Session.new(2, "/")
+    let rows: str = "(SELECT column1 AS a, column2 AS b FROM (VALUES (1, 'one'), (2, 'two'), (3, 'three')))"
+    assert no_key_in(mut s, mut r, "COPY $rows TO '/k/all.parquet' STORED AS PARQUET OPTIONS (${to_write(false)})").contains("3")
+    assert no_key_in(mut s, mut r, "COPY $rows TO '/k/some.parquet' STORED AS PARQUET OPTIONS (${to_write(true)})").contains("3")
+    let file: Vec<u8> = std.sys.Fs.read("/k/all.parquet")?
+    assert file.view_of()[0..4] == std.bytes.of_str("PARE")
+
+    // The right keys.
+    assert !no_key_in(mut s, mut r, table_over("/k/all.parquet", to_read(FOOTER_HEX, ""))).contains("error")
+    let want: str = no_key_in(mut s, mut r, "SELECT * FROM $rows ORDER BY a")
+    assert no_key_in(mut s, mut r, "SELECT * FROM t ORDER BY a") == want && want.contains("three")
+    assert no_key_in(mut s, mut r, "SELECT b FROM t WHERE a > 2").contains("three")
+    let _ = no_key_in(mut s, mut r, table_over("/k/some.parquet", to_read(FOOTER_HEX, COLUMN_HEX)))
+    assert no_key_in(mut s, mut r, "SELECT * FROM t ORDER BY a") == want
+
+    // No key is in what can be asked about the table.
+    let _ = no_key_in(mut s, mut r, "SET datafusion.catalog.information_schema = true")
+    for sql in [
+        "EXPLAIN SELECT * FROM t WHERE a > 1", "EXPLAIN VERBOSE SELECT * FROM t", "EXPLAIN ANALYZE SELECT * FROM t"
+        "EXPLAIN FORMAT INDENT SELECT * FROM t", "SELECT * FROM information_schema.df_settings"
+        "SELECT table_name FROM information_schema.tables"
+    ] { assert !no_key_in(mut s, mut r, sql).starts_with("error") }
+    let shown: str = no_key_in(mut s, mut r, "SHOW CREATE TABLE t")
+    assert shown.contains("CREATE OR REPLACE EXTERNAL TABLE t") && shown.contains("/k/some.parquet")
+    assert no_key_in(mut s, mut r, "SELECT * FROM information_schema.views").contains("/k/some.parquet")
+    let copy: str = no_key_in(mut s, mut r, "EXPLAIN COPY $rows TO '/k/x.parquet' STORED AS PARQUET OPTIONS (${to_write(true)}, 'format.compression' 'snappy')")
+    assert copy.contains("file_encryption.footer_key_as_hex ***") && copy.contains("format.compression snappy")
+
+    // Wrong and missing keys: errors, and no rows.
+    assert no_key_in(mut s, mut r, table_over("/k/all.parquet", to_read(OTHER_HEX, ""))).contains("unable to decrypt parquet footer")
+    assert no_key_in(mut s, mut r, table_over("/k/some.parquet", to_read(FOOTER_HEX, OTHER_HEX))).contains("Unable to decrypt column 'a'")
+    let _ = no_key_in(mut s, mut r, table_over("/k/some.parquet", to_read(FOOTER_HEX, "")))
+    assert no_key_in(mut s, mut r, "SELECT * FROM t").contains("No column decryption key set for encrypted column 'a'")
+    assert no_key_in(mut s, mut r, "SELECT b FROM t WHERE a > 1").contains("No column decryption key set for encrypted column 'a'")
+    s.paths_are_tables = true
+    let none: str = "Parquet error: Parquet error: Parquet file has an encrypted footer but decryption properties were not provided"
+    assert no_key_in(mut s, mut r, "SELECT * FROM '/k/all.parquet'").contains(none)
+    assert no_key_in(mut s, mut r, "CREATE EXTERNAL TABLE u STORED AS PARQUET LOCATION '/k/all.parquet'").contains(none)
+
+    // A changed file, read by a table that knew the file before.
+    let _ = no_key_in(mut s, mut r, table_over("/k/all.parquet", to_read(FOOTER_HEX, "")))
+    assert no_key_in(mut s, mut r, "SELECT * FROM t ORDER BY a") == want
+    for at in [40u64, file.len() / 3, file.len() - 60] {
+        file[at] ^= 4
+        std.sys.Fs.write("/k/all.parquet", file)?
+        assert no_key_in(mut s, mut r, "SELECT * FROM t").contains("decrypt")
+        file[at] ^= 4
+    }
+    // A file of somebody without the key.
+    let _ = no_key_in(mut s, mut r, "COPY $rows TO '/k/all.parquet' STORED AS PARQUET")
+    assert no_key_in(mut s, mut r, "SELECT * FROM t").contains("The file is not encrypted")
+}
+
+test "encrypted files" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Random.Live } { encrypted_files()? }
+}
+
+/// Statements that must not write anything.
+priv fn nothing_written() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.SqlError, std.sys.IoError } {
+    let r = func.registry()
+    let s = Session.new(2, "/")
+    std.sys.Fs.make_dir_all("/w")?
+    let e: str = "format.crypto.file_encryption"
+    for (options, why) in [
+        ("'$e.footer_key_as_hex' '3031323334353637383930313233343Z'", "pairs of hexadecimal digits")
+        ("'$e.footer_key_as_hex' '303'", "pairs of hexadecimal digits")
+        ("'$e.footer_key_as_hex' '3031'", "It has 2 bytes")
+        ("'$e.encrypt_footer' 'true'", "Invalid footer key")
+        ("'$e.column_key_as_hex::a' '$COLUMN_HEX'", "Invalid footer key")
+        ("'$e.footer_key' '$FOOTER_HEX'", "\"footer_key\" not found on ConfigFileEncryptionProperties")
+        ("'format.crypto.footer_key_as_hex' '$FOOTER_HEX'", "not found on ParquetEncryptionOptions")
+        ("'format.crypto.factory_id' 'mine'", "encryption factories")
+        ("${to_write(false)}, '$e.column_key_as_hex::z' '$COLUMN_HEX'", "not found in the schema: z")
+        ("${to_write(false)}, '$e.column_metadata_as_hex::a' '3031'", "Invalid key of column 'a'")
+        ("${to_write(false)}, '$e.encrypt_footer' 'maybe'", "true or false")
+        ("${to_write(false)}, 'format.bloom_filter_on_write' 'true'", "bloom filters")
+        (to_read(FOOTER_HEX, ""), "although there are options format.crypto.file_decryption")
+    ] {
+        let text: str = no_key_in(mut s, mut r, "COPY (SELECT 1 AS a) TO '/w/a.parquet' STORED AS PARQUET OPTIONS ($options)")
+        assert text.starts_with("error: ") && text.contains(why)
+        assert paths("/w/")?.len() == 0
+    }
+    // Without the random numbers that encryption needs.
+    let plain = try s.sql(mut r, "COPY (SELECT 1 AS a) TO '/w/a.parquet' STORED AS PARQUET OPTIONS (${to_write(false)})")
+    assert plain is .Err(why) && "$why".contains("no random numbers")
+    assert paths("/w/")?.len() == 0
+    // A table that can only read encrypted files.
+    let _ = no_key_in(mut s, mut r, "CREATE EXTERNAL TABLE t (a BIGINT) STORED AS PARQUET LOCATION '/w/' OPTIONS (${to_read(FOOTER_HEX, "")})")
+    assert no_key_in(mut s, mut r, "INSERT INTO t VALUES (1)").contains("although there are options")
+    assert paths("/w/")?.len() == 0
+    // With both, rows go in and come out, also with partitions.
+    let _ = no_key_in(mut s, mut r, "DROP TABLE t")
+    let _ = no_key_in(mut s, mut r, "CREATE EXTERNAL TABLE t (a BIGINT, p BIGINT) STORED AS PARQUET PARTITIONED BY (p) LOCATION '/w/' OPTIONS (${to_read(FOOTER_HEX, "")}, ${to_write(false)})")
+    assert no_key_in(mut s, mut r, "INSERT INTO t VALUES (1, 7), (2, 8)").contains("2")
+    assert no_key_in(mut s, mut r, "SELECT sum(a), max(p) FROM t").contains("3 8")
+    let files = paths("/w/")?
+    assert files.len() == 2
+    for f in files {
+        let d: Vec<u8> = std.sys.Fs.read(f.path)?
+        assert d.view_of()[0..4] == std.bytes.of_str("PARE") && d.view_of()[d.len() - 4..] == std.bytes.of_str("PARE")
+    }
+}
+
+test "keys never give a file that is not encrypted" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Random.Live } { nothing_written()? }
+}

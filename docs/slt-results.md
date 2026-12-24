@@ -51,7 +51,6 @@ What still fails:
 | 11 explain | `sort_pushdown` | names plan nodes of DataFusion's runner; see `docs/slt.md` | none |
 | 6 query | `limit`, `window`, `clickbench_extended`, `sort_pushdown_exact_reverse` | rows with equal sort keys below a `LIMIT` come in another order | `exec` |
 | 2 query, 1 statement | `copy` | the Parquet encoding ALP does not exist | `parquet_io` |
-| 2 query, 1 error | `encrypted_parquet` | Parquet encryption does not exist, and its options are refused | `parquet_io` |
 | 1 query | `aggregate` | `approx_percentile_cont` over small batches is slightly off | `agg` |
 | 1 query | `volatile_evaluations` | the second half of a volatile `BETWEEN` is evaluated for too many rows | `exec` |
 | 2 error | `metadata`, `string/string_literal` | DataFusion fails where the query runs here | none |

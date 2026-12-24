@@ -88,6 +88,14 @@ columns, encrypted or signed footers, and prefixes that identify a file.
   If only some columns have keys, the others are not encrypted, as the format says.
 * Nonces start at a random number for each file and count up.
   A key seals at most 2^32 parts of one file; nothing counts its uses over many files.
+* SQL has DataFusion's options `format.crypto.file_encryption.*` and `format.crypto.file_decryption.*`, for `COPY`
+  and `CREATE EXTERNAL TABLE`.
+  A table with keys for reading only refuses `INSERT`, so that no unencrypted file gets among its files.
+  Encryption factories (`factory_id`) do not exist.
+* `Session.sql_encrypting` and `Database.sql_encrypting` can write encrypted files, and need `std.sys.Random`.
+  The other functions that run statements read encrypted files, and fail when they should write one.
+* `EXPLAIN` shows `***` for keys, and no error contains one.
+  Types that hold keys do not derive `Show`.
 * Page checksums are not written for encrypted pages, and not checked: the tag of each part covers more.
 * `AES_GCM_CTR_V1` is an error, as in arrow-rs, because its pages have no tag, so that changed data would not be noticed.
   It could be read without a cipher of our own: the key stream starts with the tag of an empty message, and goes on

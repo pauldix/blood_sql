@@ -83,6 +83,7 @@ std.sys.Fs.write("result.arrow", result.arrow_ipc(false)?)?
 ```
 
 Queries need a thread pool: `provide { std.tasks.PoolTasks } { .. }`.
+To write encrypted Parquet files, call `db.sql_encrypting`, which also needs `std.sys.Random`.
 Errors are `expr.SqlError`, with a variant for each kind, and print as text.
 
 Blood gives fetched packages no access to files or threads by default, so your `package.blood` has to grant it:
