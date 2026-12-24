@@ -12,6 +12,7 @@ Blood repo, plus `blood guide <topic>`. Blood is new: do not guess syntax, check
 
 - Run every `blood check`, `test` and `build`, and every benchmark, through `scripts/heavy.sh`. It limits how many run
   at once across all clones and waits while memory is low: the machine has no swap, and running out kills other work.
+- Look for syntax errors with `blood map FILE` first: it takes seconds, needs no slot, and saves a wait in the queue.
 - `blood test` on code that does not compile repeats the whole check for each refused test. Run one test first
   (`-k NAME`), then the suite. If a test run takes minutes without output, stop it and look for this.
 - The machine is shared. Keep `BLOOD_JOBS=3`, prefix long builds with `nice -n 10`, and check `free -g` before
