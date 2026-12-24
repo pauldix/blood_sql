@@ -115,8 +115,8 @@ priv fn always_compares(z: Zones, columns: [FileColumn], e: phys.PhysExpr, op: e
 priv fn without_nulls(z: Zones, columns: [FileColumn], e: phys.PhysExpr) -> col.Bits fails { expr.SqlError } {
     let never = col.Bits.filled(z.n, false)
     if z.bloom.is_some() { return never }
-    let .Some((_, leaf)) = plain_leaf(z, columns, e) else { return never }
-    let .Some(b) = z.bounds(leaf)? else { return never }
+    let .Some(node) = plain_leaf(z.file, columns, e) else { return never }
+    let .Some(b) = z.bounds(node.first_leaf)? else { return never }
     let ok: Vec<bool> = [b.null_count.is_valid(i) && b.null_count.value(i) is .UInt(0) for i in 0..b.rows.len()]
     z.marks(col.Bits.from_bools(ok), b)
 }
@@ -154,21 +154,44 @@ priv fn Zones.marks(z: Zones, move ok: col.Bits, b: parquet_io.Bounds) -> col.Bi
     if z.pages.is_none() { ok } else { spread(ok, b.rows, z.n, z.cell) }
 }
 
-/// The place in the file of a column that is stored in the table's type, and its leaf.
-priv fn plain_leaf(z: Zones, columns: [FileColumn], e: phys.PhysExpr) -> Option<(u64, u64)> {
-    let index = e.as_column()?
-    if index >= columns.len() { return .None }
-    let .Stored { at, cast } = columns[index] else { return .None }
-    let node: view parquet_io.Node = z.file.schema.nodes[at]
-    if cast || node.kind != .Leaf { return .None }
-    .Some((at, node.first_leaf))
+/// The leaf of the file that holds the values of an expression as they are: a column, or a field of a struct, that is
+/// stored in the type that the table has. The nulls of a leaf include those of the structs around it.
+fn plain_leaf(f: view parquet_io.ParquetFile, columns: [FileColumn], e: phys.PhysExpr) -> Option<view parquet_io.Node> from { f } {
+    let node = place_in_file(f, columns, e)?
+    if node.kind != .Leaf || node.field.data_type != e.data_type { return .None }
+    .Some(node)
 }
+
+priv fn place_in_file(f: view parquet_io.ParquetFile, columns: [FileColumn], e: phys.PhysExpr) -> Option<view parquet_io.Node> from { f } {
+    if e.as_column() is .Some(index) {
+        if index >= columns.len() { return .None }
+        let .Stored { at, .. } = columns[index] else { return .None }
+        let node: view parquet_io.Node = f.schema.nodes[at]
+        return .Some(node)
+    }
+    if !is_field(e) { return .None }
+    let node: view parquet_io.Node = place_in_file(f, columns, e.args[0])?
+    for i in 1..e.args.len() {
+        let .Some(v) = e.args[i].as_literal() else { return .None }
+        let .Str(name) = v.value else { return .None }
+        if node.kind != .Struct { return .None }
+        let next: Option<u64> = .None
+        for k in 0..node.children.len() { if next.is_none() && node.children[k].field.name == name { next = .Some(k) } }
+        node = node.children[next?]
+    }
+    .Some(node)
+}
+
+priv fn is_field(e: phys.PhysExpr) -> bool { e.kind is .ScalarFn { func: f, .. } && f.name == "get_field" && e.args.len() > 1 }
+
+/// Whether an expression is a column or a field of a struct.
+fn is_path(e: phys.PhysExpr) -> bool { e.as_column().is_some() || (is_field(e) && is_path(e.args[0])) }
 
 /// The zones that may have a null, or a value.
 priv fn null_zones(z: Zones, columns: [FileColumn], e: phys.PhysExpr, null: bool) -> col.Bits fails { expr.SqlError } {
     if z.bloom.is_some() { return col.Bits.filled(z.n, true) }
-    let .Some((_, leaf)) = plain_leaf(z, columns, e) else { return col.Bits.filled(z.n, true) }
-    let .Some(b) = z.bounds(leaf)? else { return col.Bits.filled(z.n, true) }
+    let .Some(node) = plain_leaf(z.file, columns, e) else { return col.Bits.filled(z.n, true) }
+    let .Some(b) = z.bounds(node.first_leaf)? else { return col.Bits.filled(z.n, true) }
     let ok: Vec<bool> = [match b.null_count.value(i) {
         .UInt(k) => if null { k > 0 } else { k < b.rows[i] }
         _ => true
@@ -192,19 +215,19 @@ priv fn may_compare(z: Zones, columns: [FileColumn], e: phys.PhysExpr, op: expr.
     fails { expr.SqlError } {
     let unknown = col.Bits.filled(z.n, true)
     // Bounds are in the order of the stored type, so only for columns that are used as they are.
-    let .Some((at, leaf)) = plain_leaf(z, columns, e) else { return unknown }
-    if v.data_type != z.file.schema.nodes[at].field.data_type { return unknown }
+    let .Some(node) = plain_leaf(z.file, columns, e) else { return unknown }
+    if v.data_type != node.field.data_type { return unknown }
     if !(op is .Eq | .Lt | .LtEq | .Gt | .GtEq) { return unknown }
     // `x op null` is never true.
     if v.is_null() { return col.Bits.filled(z.n, false) }
-    if z.bloom is .Some((src, alive)) { return if op is .Eq { may_contain(src, alive, leaf, v)? } else { unknown } }
+    if z.bloom is .Some((src, alive)) { return if op is .Eq { may_contain(src, alive, node.first_leaf, v)? } else { unknown } }
     let is_float = v.data_type is .Float16 | .Float32 | .Float64
     if is_float {
         // Bounds leave NaN out, which is below or above all numbers, depending on its sign.
         if !(op is .Eq) { return unknown }
         if v.value is .Float(x) && x != x { return unknown }
     }
-    let .Some(b) = z.bounds(leaf)? else { return unknown }
+    let .Some(b) = z.bounds(node.first_leaf)? else { return unknown }
     if b.min.data_type.layout() != v.data_type.layout() { return unknown }
     // Where all is null there are no bounds, and nothing compares as true.
     let some: Vec<bool> = [match b.null_count.value(i) { .UInt(k) => k < b.rows[i], _ => true } for i in 0..b.rows.len()]
