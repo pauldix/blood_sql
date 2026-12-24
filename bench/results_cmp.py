@@ -145,7 +145,10 @@ class Rows:
 
 
 def close(a, b, slack=0.0):
+    """`slack` widens the tolerance; if negative, it is the whole tolerance, apart from what a double cannot hold."""
     with np.errstate(invalid="ignore"):
+        if slack < 0:
+            return np.abs(a - b) <= -slack + 4e-16 * np.abs(a)
         return (a == b) | (np.abs(a - b) <= np.maximum(max(ABS, slack), REL * np.maximum(np.abs(a), np.abs(b))))
 
 
@@ -259,10 +262,28 @@ def kind(t):
 
 
 def compare(ours, ref, sql, unlimited=None, loose=False):
+    """`compare_with`, but `avg` of a decimal may be one more in the last place: DataFusion cuts off digits up to
+    version 56, which is the reference here, and rounds half up in 57, which we follow. The note names the columns."""
+    wrong, note = compare_with(ours, ref, sql, unlimited, loose)
+    if not wrong or not re.search(r"\bavg\s*\(", sql, re.I) or ours.rows != ref.rows or len(ours.schema) != len(ref.schema):
+        return wrong, note
+    off = [i for i in range(len(ref.schema)) if all(pt.is_decimal(r.schema.field(i).type) for r in (ours, ref))]
+    if not off or compare_with(ours, ref, sql, unlimited, loose, off)[0]:
+        return wrong, note
+    for i in list(off):
+        fewer = [c for c in off if c != i]
+        if not compare_with(ours, ref, sql, unlimited, loose, fewer)[0]:
+            off = fewer
+    more = "avg(decimal) rounded up in column %s" % ", ".join(str(i + 1) for i in off)
+    return None, "; ".join(x for x in (note, more) if x)
+
+
+def compare_with(ours, ref, sql, unlimited=None, loose=False, off_by_one=()):
     """`None` if the results agree, else what is wrong. The second value is a note about types or unchecked order.
 
     With `loose`, decimals may be compared with floats, to the last digit of the decimal (DuckDB's averages).
     `unlimited` makes the reference result of the SQL without its LIMIT, which is needed where ties decide the rows.
+    Decimals in the columns `off_by_one` may differ by one in the last place.
     """
     if len(ours.schema) != len(ref.schema):
         return "%d columns, not %d" % (len(ours.schema), len(ref.schema)), ""
@@ -277,7 +298,8 @@ def compare(ours, ref, sql, unlimited=None, loose=False):
     if mixed and not loose:
         return "type: " + "; ".join(note), ""
     slack = {i: 1.01 * 10.0 ** -scales[i] for i in mixed}
-    floats = sorted(set(floats) | set(mixed))
+    slack.update({i: -1.01 * 10.0 ** -scales[i] for i in off_by_one})
+    floats = sorted(set(floats) | set(mixed) | set(off_by_one))
     if ours.rows != ref.rows:
         return "%d rows, not %d" % (ours.rows, ref.rows), "; ".join(note)
     keys, limited, bare = clauses(sql)

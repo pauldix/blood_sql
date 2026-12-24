@@ -75,6 +75,15 @@ assert same(f, g) and not same(f, g.set_column(1, "f", pa.array([1.0, 1.0, 5.0, 
 # Types: a float is not a decimal, unless asked.
 x, y = pa.table({"a": [1.25]}), pa.table({"a": pa.array([D("1.2")], pa.decimal128(5, 1))})
 assert not same(x, y) and same(x, y, loose=True) and not same(pa.table({"a": [1.45]}), y, loose=True)
+# The last place of averages of decimals, and of nothing else.
+big = pa.decimal128(20, 6)
+two = lambda x, z: pa.table({"k": [1, 2], "a": pa.array([D(x), D("123456789.000001")], big), "s": pa.array([D(z), None], big)})  # noqa: E731
+q = "select k, avg(a), sum(a) from t group by k"
+assert same(two("123456789.000002", "5"), two("123456789.000001", "5"), q)
+assert not same(two("123456789.000002", "5"), two("123456789.000001", "5"), "select k, sum(a) from t group by k")
+assert not same(two("123456789.000003", "5"), two("123456789.000001", "5"), q)
+note = rc.compare(res(two("0.000002", "5")), res(two("0.000001", "5")), q)[1]
+assert note == "avg(decimal) rounded up in column 2", note
 # Order.
 up = pa.table({"k": [1, 1, 2, 3], "v": [1, 2, 3, 4]})
 tie = pa.table({"k": [1, 1, 2, 3], "v": [2, 1, 3, 4]})
