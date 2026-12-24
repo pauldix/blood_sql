@@ -38,6 +38,8 @@ Blood repo, plus `blood guide <topic>`. Blood is new: do not guess syntax, check
   even in a quoted heredoc or a `sed` script. The safety check cannot read such a command with certainty and asks a
   person to approve it. Nobody sees the question, and you hang for good. Write such text with the Edit and Write
   tools. If a command is refused, never work around it: resend it in plain syntax only if it deletes nothing.
+- For the same reason, do not mix `rm` with background groups in one command: two commands of that form hung.
+  Mostly no deletion is needed: overwrite the file or use a new name. Start builds with `run_in_background`.
 - Several agents share one scratchpad directory. Keep scratch files in a subdirectory named after your clone
   (`scratchpad/<clone>/`), never source a script from outside it, and use `git -C ~/blood_sql_wt/<clone>` with
   explicit paths in `git add`, so that a wrong working directory cannot commit someone else's work.
