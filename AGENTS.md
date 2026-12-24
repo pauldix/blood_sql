@@ -26,7 +26,10 @@ Blood repo, plus `blood guide <topic>`. Blood is new: do not guess syntax, check
   widely used type, or in a new clone.
 - So work in one clone and keep its `.blood` directory. Do not make further clones to build in; if you must, copy
   `.blood` along, because a cold build costs about 450 CPU seconds.
-- Before a push, build `slt.main --dev` as above, or `blood check` only the small packages you changed. A loop builds
+- Before a push that touches `pkg/engine`, `pkg/exec`, `pkg/phys`, `pkg/slt` or `pkg/cli`, build `slt.main --dev` as
+  above, on the state after your last rebase. `blood check` misses errors that only show in lowering or linking, such
+  as `UseUninit`, and three broken states of `main` came from pushes without a build. For other packages, `blood
+  check` of the packages you changed is enough. A loop builds
   every new state of `main` and runs all test files. Its results are in `~/blood_sql_bin`: `bsql` and `slt` are the
   newest builds that worked, `run.tsv` the full results, `ci.log` one line per build and run. Look there after your
   push. If the build fails in your code, fixing it comes first.
