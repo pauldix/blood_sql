@@ -55,26 +55,97 @@ priv fn may_contain(src: parquet_io.Source, alive: col.Bits, leaf: u64, v: col.S
 fn may_hold(z: Zones, columns: [FileColumn], e: phys.PhysExpr) -> col.Bits fails { expr.SqlError } {
     match e.kind {
         .Literal(v) => col.Bits.filled(z.n, v.value.value is .Bool(true))
+        .Column { .. } => may_compare(z, columns, e, .Eq, col.Scalar.new(.Boolean, .Bool(true)))?
+        .Not => may_fail(z, columns, e.args[0])?
         .Binary { op, .. } => {
             if op is .And { return may_hold(z, columns, e.args[0])?.and(may_hold(z, columns, e.args[1])?) }
             if op is .Or { return may_hold(z, columns, e.args[0])?.or(may_hold(z, columns, e.args[1])?) }
-            if e.args[1].as_literal() is .Some(v) { return may_compare(z, columns, e.args[0], op, v)? }
-            if e.args[0].as_literal() is .Some(v) && flip(op) is .Some(o) { return may_compare(z, columns, e.args[1], o, v)? }
-            col.Bits.filled(z.n, true)
+            may_relate(z, columns, e.args[0], op, e.args[1])?
         }
         .IsNull => null_zones(z, columns, e.args[0], true)?
         .IsNotNull => null_zones(z, columns, e.args[0], false)?
-        .InList { negated } => {
-            if negated { return col.Bits.filled(z.n, true) }
-            let any = col.Bits.filled(z.n, false)
-            for i in 1..e.args.len() {
-                let .Some(v) = e.args[i].as_literal() else { return col.Bits.filled(z.n, true) }
-                any = any.or(may_compare(z, columns, e.args[0], .Eq, v)?)
-            }
-            any
+        .InList { negated } => may_be_in(z, columns, e, !negated)?
+        .Like { negated, case_insensitive } => {
+            let all = col.Bits.filled(z.n, true)
+            if negated || case_insensitive { return all }
+            let .Some(v) = e.args[1].as_literal() else { return all }
+            let .Some((least, greatest)) = phys.like_range(v) else { return all }
+            if least == greatest { return may_compare(z, columns, e.args[0], .Eq, least)? }
+            may_compare(z, columns, e.args[0], .GtEq, least)?.and(may_compare(z, columns, e.args[0], .LtEq, greatest)?)
         }
         _ => col.Bits.filled(z.n, true)
     }
+}
+
+/// The zones in which a condition may be false for some row. Where it can only be true or null, it is not.
+priv fn may_fail(z: Zones, columns: [FileColumn], e: phys.PhysExpr) -> col.Bits fails { expr.SqlError } {
+    match e.kind {
+        .Literal(v) => col.Bits.filled(z.n, v.value.value is .Bool(false))
+        .Column { .. } => may_compare(z, columns, e, .Eq, col.Scalar.new(.Boolean, .Bool(false)))?
+        .Not => may_hold(z, columns, e.args[0])?
+        .Binary { op, .. } => {
+            if op is .And { return may_fail(z, columns, e.args[0])?.or(may_fail(z, columns, e.args[1])?) }
+            if op is .Or { return may_fail(z, columns, e.args[0])?.and(may_fail(z, columns, e.args[1])?) }
+            let .Some(o) = op.negate() else { return col.Bits.filled(z.n, true) }
+            may_relate(z, columns, e.args[0], o, e.args[1])?
+        }
+        .IsNull => null_zones(z, columns, e.args[0], false)?
+        .IsNotNull => null_zones(z, columns, e.args[0], true)?
+        .InList { negated } => may_be_in(z, columns, e, negated)?
+        _ => col.Bits.filled(z.n, true)
+    }
+}
+
+/// The zones in which a row may have a value that is in the list, or one that is not.
+priv fn may_be_in(z: Zones, columns: [FileColumn], e: phys.PhysExpr, inside: bool) -> col.Bits fails { expr.SqlError } {
+    let ok = col.Bits.filled(z.n, !inside)
+    for i in 1..e.args.len() {
+        let .Some(v) = e.args[i].as_literal() else { return col.Bits.filled(z.n, true) }
+        let one = may_compare(z, columns, e.args[0], if inside { .Eq } else { .NotEq }, v)?
+        ok = if inside { ok.or(one) } else { ok.and(one) }
+    }
+    ok
+}
+
+/// The zones in which `a op b` may be true for some row.
+priv fn may_relate(z: Zones, columns: [FileColumn], a: phys.PhysExpr, op: expr.Operator, b: phys.PhysExpr) -> col.Bits
+    fails { expr.SqlError } {
+    if b.as_literal() is .Some(v) { return may_compare(z, columns, a, op, v)? }
+    let .Some(o) = flip(op) else { return col.Bits.filled(z.n, true) }
+    if a.as_literal() is .Some(v) { return may_compare(z, columns, b, o, v)? }
+    match op {
+        .Lt | .LtEq => may_be_less(z, columns, a, op, b)?
+        .Gt | .GtEq => may_be_less(z, columns, b, o, a)?
+        .Eq => may_be_less(z, columns, a, .LtEq, b)?.and(may_be_less(z, columns, b, .LtEq, a)?)
+        _ => col.Bits.filled(z.n, true)
+    }
+}
+
+/// The row groups in which a value of one column may be less than one of another: than the greatest.
+priv fn may_be_less(z: Zones, columns: [FileColumn], a: phys.PhysExpr, op: expr.Operator, b: phys.PhysExpr) -> col.Bits
+    fails { expr.SqlError } {
+    let unknown = col.Bits.filled(z.n, true)
+    // Pages of two columns have different rows. Bounds of floats leave NaN out.
+    if z.pages.is_some() || z.bloom.is_some() || a.data_type != b.data_type { return unknown }
+    if a.data_type is .Float16 | .Float32 | .Float64 { return unknown }
+    let .Some(low) = plain_leaf(z.file, columns, a) else { return unknown }
+    let .Some(high) = plain_leaf(z.file, columns, b) else { return unknown }
+    let .Some(x) = z.bounds(low.first_leaf)? else { return unknown }
+    let .Some(y) = z.bounds(high.first_leaf)? else { return unknown }
+    if x.min.data_type.layout() != y.max.data_type.layout() { return unknown }
+    let r = col.compare(if op is .Lt { .Lt } else { .Le }, .Column(x.min), .Column(y.max), z.n) catch { e => fail col_error(e) }
+    let yes = r.true_rows() catch { e => fail col_error(e) }
+    let ok = match r.nulls {
+        .Some(known) => yes.or(known.not())
+        .None => yes
+    }
+    ok.and(has_values(x)).and(has_values(y))
+}
+
+/// Where not all is null.
+priv fn has_values(b: parquet_io.Bounds) -> col.Bits {
+    let some: Vec<bool> = [match b.null_count.value(i) { .UInt(k) => k < b.rows[i], _ => true } for i in 0..b.rows.len()]
+    col.Bits.from_bools(some)
 }
 
 /// The row groups in which a condition is true for every row, going by the bounds.
@@ -99,6 +170,7 @@ priv fn always_compares(z: Zones, columns: [FileColumn], e: phys.PhysExpr, op: e
     fails { expr.SqlError } {
     let against: Vec<expr.Operator> = match op {
         .Eq => [.Lt, .Gt]
+        .NotEq => [.Eq]
         .Lt => [.GtEq]
         .LtEq => [.Gt]
         .Gt => [.LtEq]
@@ -203,6 +275,7 @@ priv fn null_zones(z: Zones, columns: [FileColumn], e: phys.PhysExpr, null: bool
 priv fn flip(op: expr.Operator) -> Option<expr.Operator> {
     match op {
         .Eq => .Some(.Eq)
+        .NotEq => .Some(.NotEq)
         .Lt => .Some(.Gt)
         .LtEq => .Some(.GtEq)
         .Gt => .Some(.Lt)
@@ -217,7 +290,7 @@ priv fn may_compare(z: Zones, columns: [FileColumn], e: phys.PhysExpr, op: expr.
     // Bounds are in the order of the stored type, so only for columns that are used as they are.
     let .Some(node) = plain_leaf(z.file, columns, e) else { return unknown }
     if v.data_type != node.field.data_type { return unknown }
-    if !(op is .Eq | .Lt | .LtEq | .Gt | .GtEq) { return unknown }
+    if !(op is .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq) { return unknown }
     // `x op null` is never true.
     if v.is_null() { return col.Bits.filled(z.n, false) }
     if z.bloom is .Some((src, alive)) { return if op is .Eq { may_contain(src, alive, node.first_leaf, v)? } else { unknown } }
@@ -230,8 +303,12 @@ priv fn may_compare(z: Zones, columns: [FileColumn], e: phys.PhysExpr, op: expr.
     let .Some(b) = z.bounds(node.first_leaf)? else { return unknown }
     if b.min.data_type.layout() != v.data_type.layout() { return unknown }
     // Where all is null there are no bounds, and nothing compares as true.
-    let some: Vec<bool> = [match b.null_count.value(i) { .UInt(k) => k < b.rows[i], _ => true } for i in 0..b.rows.len()]
-    let ok = col.Bits.from_bools(some)
+    let ok = has_values(b)
+    if op is .NotEq {
+        // Only where the bounds are values are all rows equal to them.
+        let (low, high) = (not_false(.Ne, b.min, v)?, not_false(.Ne, b.max, v)?)
+        ok = ok.and(low.or(high).or(col.Bits.from_bools(b.exact).not()))
+    }
     if op is .Eq | .Lt | .LtEq { ok = ok.and(not_false(if op is .Lt { .Lt } else { .Le }, b.min, v)?) }
     if op is .Eq | .Gt | .GtEq { ok = ok.and(not_false(if op is .Gt { .Gt } else { .Ge }, b.max, v)?) }
     z.marks(ok, b)

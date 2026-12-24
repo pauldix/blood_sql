@@ -166,6 +166,56 @@ priv fn check_pruned_groups(bytes: [u8]) fails { expr.SqlError } {
     }
 }
 
+test "conditions that the bounds of row groups decide" { provide { std.tasks.PoolTasks } { check_bounds()? } }
+
+priv fn text_lit(x: str) -> phys.PhysExpr { phys.PhysExpr.lit(col.Scalar.new(.Utf8, .Str(x.clone()))) }
+
+priv fn not_of(e: phys.PhysExpr) -> phys.PhysExpr { phys.PhysExpr { kind: .Not, args: [e.clone()], data_type: .Boolean, nullable: true } }
+
+/// `e IN (0, 3000)`
+priv fn in_ends(e: phys.PhysExpr, negated: bool) -> phys.PhysExpr {
+    phys.PhysExpr { kind: .InList { negated }, args: [e.clone(), int(0), int(3000)], data_type: .Boolean, nullable: true }
+}
+
+priv fn check_bounds() needs { std.tasks.Tasks } fails { expr.SqlError } {
+    // `a` rises, `k` is 0, 1500 and 3000 in the three groups, and `s` starts with the number of the group and is null in the last.
+    let t = col.Schema { fields: [col.Field.new("a", .Int64, true), col.Field.new("k", .Int64, true), col.Field.new("s", .Utf8, true)] }
+    let w = parquet_io.ParquetWriter.new(t.clone(), parquet_io.WriteOptions { row_group_rows: 1000 }) catch { e => fail parquet_error(e) }
+    let a: Vec<i64> = [i.to_i64() for i in 0..3000u64]
+    let k: Vec<i64> = [(i / 1000 * 1500).to_i64() for i in 0..3000u64]
+    let s = col.Builder.new(.Utf8, 3000)
+    for i in 0..3000u64 { if i < 2000 { let _ = try s.push_str("g${i / 1000} ${i % 10}") } else { s.push_null() } }
+    let columns: Vec<col.Column> = [col.Column.new(.Int64, .None, .I64(a)), col.Column.new(.Int64, .None, .I64(k)), s.finish()]
+    w.write(col.Batch { columns, len: 3000 }) catch { e => fail parquet_error(e) }
+    w.finish() catch { e => fail parquet_error(e) }
+    let f = parquet_io.open(w.take_bytes(), parquet_io.SchemaOptions {}) catch { e => fail parquet_error(e) }
+    let (a, k, s) = (phys.PhysExpr.col(t, 0), phys.PhysExpr.col(t, 1), phys.PhysExpr.col(t, 2))
+    let like = phys.PhysExpr { kind: .Like { negated: false, case_insensitive: false }, args: [s.clone(), text_lit("g1%")], data_type: .Boolean, nullable: true }
+    let null = phys.PhysExpr { kind: .IsNull, args: [s.clone()], data_type: .Boolean, nullable: false }
+    let cases: Vec<(phys.PhysExpr, [bool; 3])> = [
+        (phys.PhysExpr.predicate(a.clone(), .Lt, k.clone()), [false, true, true])
+        (phys.PhysExpr.predicate(k.clone(), .Gt, a.clone()), [false, true, true])
+        (phys.PhysExpr.predicate(a.clone(), .Eq, k.clone()), [true, true, false])
+        (phys.PhysExpr.predicate(k.clone(), .NotEq, int(1500)), [true, false, true])
+        (not_of(phys.PhysExpr.predicate(k.clone(), .Eq, int(1500))), [true, false, true])
+        (not_of(phys.PhysExpr.predicate(k.clone(), .NotEq, int(1500))), [false, true, false])
+        (in_ends(k, false), [true, false, true])
+        (in_ends(k, true), [false, true, false])
+        (not_of(in_ends(k, false)), [false, true, false])
+        (like.clone(), [false, true, false])
+        (not_of(like), [true, true, true])
+        (not_of(phys.PhysExpr.predicate(s.clone(), .Eq, text_lit("zz"))), [true, true, false])
+        (null.clone(), [false, false, true])
+        (not_of(null), [true, true, false])
+    ]
+    let columns = match_columns(t, 0, f.schema.schema)
+    for (e, want) in cases {
+        let keep = group_filter(f, columns, [e.clone()])?
+        let got: [bool; 3] = [keep.get(0), keep.get(1), keep.get(2)]
+        assert (e.args[0].clone(), got) == (e.args[0].clone(), want)
+    }
+}
+
 test "bloom filters rule out row groups" { provide { std.tasks.PoolTasks } { check_blooms()? } }
 
 priv fn check_blooms() needs { std.tasks.Tasks } fails { expr.SqlError } {
