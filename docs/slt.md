@@ -209,6 +209,12 @@ The two sources are table sources (`docs/table-sources.md`).
 So `pkg/slt/sort_tables.blood` registers the `custom_*` tables as views with the same rows: the queries are tested, and
 the 6 `EXPLAIN` records that name nodes such as `CustomFilterExec` fail.
 
+### `statistics_registry.slt`
+
+DataFusion's runner registers a `StatisticsRegistry` with a provider that is written in Rust: it takes the
+product of the rows of both inputs as its estimate for a hash join.
+`blood_sql` cannot be given such a provider, so the `EXPLAIN` records in lines 82, 105 and 125 fail.
+
 ### `range_partitioning.slt`
 
 Columns `range_key`, `non_range_key`, `value`, all Int32 NOT NULL. Tables are directories of Parquet

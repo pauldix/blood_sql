@@ -236,7 +236,8 @@ A filter directly above a Parquet scan runs inside it, from the cheapest means t
    A condition on one text column is decided once for each value of the dictionary (`codes.blood`), and the column's
    values are not looked up at all if nothing else reads them.
 4. If the rows go straight into a top-k, its first key is read before the other columns.
-   Rows, and whole pages, that come after the rows it has are left out.
+   Rows, and whole pages and row groups, that come after the rows it has are left out.
+   One worker reads the first 8192 rows before the others begin, so that all of them know a limit from the start.
 
 Text keys of an aggregation above a scan stay in dictionary codes.
 Each combination of codes in a batch is looked up in the hash table once, so grouping by a few short texts costs about

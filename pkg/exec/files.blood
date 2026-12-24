@@ -156,6 +156,10 @@ struct Piece { file: u64, group: u64, from: u64, to: u64 }
 
 /// Rows in a piece of a row group, about.
 const PIECE_ROWS: u64 = 131072
+
+/// Rows that are read before all others if the scan can learn from them.
+const FIRST_ROWS: u64 = 8192
+
 /// Rows that are decoded and filtered together.
 const FILE_BATCH: u64 = 8192
 
@@ -425,6 +429,7 @@ priv fn scan_mapped(
             met.push([GroupTally { read: Tally.new(), passed: Tally.new() } for _ in 0..n])
         }
     }
+    if top.is_some() && files.len() > 0 && files[0].parquet.is_some() { cut_first(mut pieces, s.reverse_rows) }
     let source = FileSource {
         codes, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top
         text: text_format(s), text_columns: stored
@@ -460,8 +465,58 @@ priv fn partition_rows(s: phys.FileScan, only: Option<u64>, given: [Tally]) -> V
     out
 }
 
+/// Rows whose prefix is greater cannot be among those that a top-k wants, as far as this worker or another has seen.
+priv fn Local.known_limit(l: Local, sink: Sink) -> u64 {
+    let own: u64 = 0xffff_ffff_ffff_ffff
+    if l.topk.len() > 0 { own = l.topk[0].limit }
+    if sink is .TopK { limit, .. } { return least(own, limit) }
+    own
+}
+
+priv fn least(own: u64, shared: std.sync.Atomic<u64>) -> u64 {
+    let x: u64 = shared.load(.Relaxed)
+    if x < own { x } else { own }
+}
+
+/// Whether one worker should read the first morsel before the others begin: a top-k then has seen enough rows to know a
+/// limit, by which the scan leaves out others.
+fn FileSource.learns_first(f: FileSource, sink: Sink) -> bool {
+    f.top.is_some() && f.files[f.pieces[0].file].parquet.is_some() && sink is .TopK { k, .. } && k <= FIRST_ROWS
+}
+
+/// Make a small piece of the rows that are read first.
+priv fn cut_first(mut pieces: Vec<Piece>, from_end: bool) {
+    if pieces.len() == 0 || pieces[0].to - pieces[0].from <= FIRST_ROWS * 2 { return }
+    let p: Piece = pieces[0]
+    let a = p
+    let b = p
+    if from_end {
+        a.from = p.to - FIRST_ROWS
+        b.to = a.from
+    } else {
+        a.to = p.from + FIRST_ROWS
+        b.from = a.to
+    }
+    let rest = std.mem.replace(mut pieces, [a, b])
+    for i in 1..rest.len() { pieces.push(rest[i]) }
+}
+
+test "the first piece is cut from the side that is read first" {
+    let whole = Piece { file: 0, group: 2, from: 100, to: 100_000 }
+    for end in [false, true] {
+        let v: Vec<Piece> = [whole, Piece { file: 0, group: 3, from: 0, to: 9 }]
+        cut_first(mut v, end)
+        assert v.len() == 3 && v[0].to - v[0].from == FIRST_ROWS && v[2].group == 3
+        assert if end { v[0].to == 100_000 && v[1].from == 100 && v[1].to == v[0].from } else { v[0].from == 100 && v[1].from == v[0].to && v[1].to == 100_000 }
+        cut_first(mut v, end)
+        assert v.len() == 3
+    }
+}
+
 /// Pieces that a worker takes in one go. Small row groups go together: waking a worker for each costs more than reading
 /// it, and what a top-k learns from one may make the next one unnecessary.
+///
+/// Before a top-k the first morsel is small, see `learns_first`.
 fn FileSource.morsels(f: FileSource) -> Vec<Morsel> {
     let out: Vec<Morsel> = []
     let from: u64 = 0
@@ -469,7 +524,8 @@ fn FileSource.morsels(f: FileSource) -> Vec<Morsel> {
     for i in 0..f.pieces.len() {
         let p: Piece = f.pieces[i]
         rows += if f.files[p.file].parquet.is_some() { p.to - p.from } else { MORSEL_ROWS }
-        if rows < MORSEL_ROWS && i + 1 < f.pieces.len() { continue }
+        let enough: u64 = if out.is_empty() && f.top.is_some() { FIRST_ROWS } else { MORSEL_ROWS }
+        if rows < enough && i + 1 < f.pieces.len() { continue }
         out.push(Morsel { from, to: i + 1 })
         from = i + 1
         rows = 0
@@ -632,8 +688,8 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     while at < p.to {
         let n: u64 = std.num.min(FILE_BATCH, p.to - at)
         at += n
-        // The top-k has its rows already if the others come after this prefix.
-        let limit: u64 = if f.top.is_some() && l.topk.len() > 0 { l.topk[0].limit } else { std.u64.MAX }
+        // The top-k has its rows already if the others come after this prefix. Other workers may know a lesser one.
+        let limit: u64 = if f.top.is_some() { l.known_limit(sink) } else { std.u64.MAX }
         // The rows that are left, if not all.
         let rows: Option<Vec<u32>> = if r.alive is .Some(a) { a.rows(at - n, at) } else { .None }
         let dead = rows is .Some(some) && some.len() == 0
