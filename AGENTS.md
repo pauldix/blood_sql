@@ -34,6 +34,10 @@ Blood repo, plus `blood guide <topic>`. Blood is new: do not guess syntax, check
   every new state of `main` and runs all test files. Its results are in `~/blood_sql_bin`: `bsql` and `slt` are the
   newest builds that worked, `run.tsv` the full results, `ci.log` one line per build and run. Look there after your
   push. If the build fails in your code, fixing it comes first.
+- After a change in `pkg/exec` or `pkg/phys`, or in how `pkg/col` hashes, compares or copies keys, also run
+  `bench/large.py --shell PATH` before the push, with an optimized shell; it takes about five minutes and has to end with
+  0 different. The test files and the random queries use small tables, and an error that needs two of 100,000 keys to
+  share 32 bits of their hash went through millions of them.
 - Never put a dollar sign followed by an opening brace, as in Blood's string interpolation, into a shell command, not
   even in a quoted heredoc or a `sed` script. The safety check cannot read such a command with certainty and asks a
   person to approve it. Nobody sees the question, and you hang for good. Write such text with the Edit and Write
