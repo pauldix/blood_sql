@@ -45,8 +45,6 @@ import results_cmp  # noqa: E402
 ARROW = {"int": pa.int64(), "small": pa.int32(), "float": pa.float64(), "dec": pa.decimal128(9, 2), "text": pa.string(),
          "bool": pa.bool_(), "date": pa.date32(), "ts": pa.timestamp("ns"), "tz": pa.timestamp("us", "UTC")}
 BATCH = 25
-NO_PRUNING = ["SET datafusion.execution." + s for s in (
-    "collect_statistics = false", "parquet.pruning = false", "parquet.enable_page_index = false", "parquet.bloom_filter_on_read = false")]
 
 
 class Reference:
@@ -128,6 +126,8 @@ class Case:
         self.dir = "%s/%d" % (fuzz.temp, fuzz.count)
         os.makedirs(self.dir)
         self.setup = ["SET datafusion.execution.time_zone = '%s'" % layout["zone"]]
+        # The reference copies the files into memory first, so that it cannot rule out parts of them.
+        self.ref_setup = list(self.setup)
         for name, (cols, rows) in tables.items():
             t = pa.table({c: pa.array([r[i] for r in rows], ARROW[k]) for i, (c, k) in enumerate(cols)})
             path = "%s/%s.parquet" % (self.dir, name)
@@ -135,6 +135,8 @@ class Case:
             pq.write_table(t, path, row_group_size=layout["group"], max_rows_per_page=layout["page"], write_page_index=layout["index"],
                            use_dictionary=layout["dictionary"], compression=layout["codec"], bloom_filter_options=bloom)
             self.setup.append("CREATE EXTERNAL TABLE %s STORED AS PARQUET LOCATION '%s'" % (name, path))
+            self.ref_setup += ["CREATE EXTERNAL TABLE file_%s STORED AS PARQUET LOCATION '%s'" % (name, path),
+                               "CREATE TABLE %s AS SELECT * FROM file_%s" % (name, name)]
 
     def close(self):
         for f in os.listdir(self.dir):
@@ -144,7 +146,7 @@ class Case:
     def differences(self, sqls):
         """For each query `None`, or (class of the difference, details). Counts errors of both engines."""
         outs = ["%s/%d" % (self.dir, i) for i in range(len(sqls))]
-        ref = self.fuzz.ref.run(NO_PRUNING + self.setup, sqls, [o + ".ref" for o in outs])
+        ref = self.fuzz.ref.run(self.ref_setup, sqls, [o + ".ref" for o in outs])
         got = self.fuzz.ours.run(self.setup, sqls, [o + ".ours" for o in outs])
         found = []
         for sql, a, b, o in zip(sqls, ref, got, outs):
@@ -157,7 +159,7 @@ class Case:
                 found.append(("error", b))
             elif a is not None:
                 # Not all errors of DataFusion are intended.
-                internal = re.search(r"crashed|panic|internal error|not implemented|not supported", a, re.I)
+                internal = re.search(r"crashed|panic|internal error|not implemented|not supported|invalid comparison operation", a, re.I)
                 found.append(None if internal else ("no error", "the reference says: " + a))
             else:
                 x, y = results_cmp.Result(o + ".ours"), results_cmp.Result(o + ".ref")

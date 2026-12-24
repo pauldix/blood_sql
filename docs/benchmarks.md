@@ -58,7 +58,7 @@ text, booleans, dates and timestamps with and without time zones, with NULLs.
 Every other seed, and with `--scans` every seed, has only scans with filters, aggregates and `LIMIT`, over files that are
 sorted or nearly so and have small row groups and pages, a page index and bloom filters.
 Those look for rows that are lost because a part of a file was ruled out wrongly.
-DataFusion runs without pruning, so that its results come from all rows.
+DataFusion copies the files into memory first, so that its results come from all rows.
 
 A seed always makes the same tables and queries, and the output names the seeds that ran.
 The binary is `target/bench_cli`, or the one that `BLOOD_SQL_CLI` names.
