@@ -1,8 +1,11 @@
 /// Sorting within a memory limit.
 ///
-/// Every worker collects rows until the pool is full. Then it sorts them and writes them to a file, a sorted run, in
-/// chunks. In the end the runs are merged, as many at a time as fit. A merge step takes the rows of all loaded chunks
-/// that no later chunk can come before, and sorts them again, which costs little as they are nearly in order.
+/// Every worker collects rows until the pool is full, with room for sorting them. Then it sorts them in small parts, sorted
+/// runs, which stay in memory: they take less than half of what was counted. When runs fill most of the pool, each worker
+/// merges its own into a file. In the end all runs are merged, as many at a time as fit.
+///
+/// A run consists of chunks. A merge step takes the rows of all loaded chunks that no later chunk can come before, and
+/// sorts them again, which costs little as they are nearly in order.
 namespace exec
 
 /// Rows of a chunk at most and at least.
@@ -23,7 +26,28 @@ struct Collected {
     at: u64 = 0
     /// No more rows come, for rows that wait to be divided.
     last: bool = false
+    /// Sorted runs in memory, the bytes taken for them, and those in files.
+    ready: Vec<SortedRun> = []
+    ready_held: u64 = 0
     runs: Vec<SpillFile> = []
+}
+
+/// A sorted run in memory. The last column of its chunks says where the rows were in the input.
+struct SortedRun { chunks: Vec<col.Batch> }
+
+/// Runs in memory, followed by some in files.
+struct RunSet { here: [SortedRun], readers: [ipc_io.IpcReader], contents: Vec<[u8]> }
+
+fn RunSet.len(r: RunSet) -> u64 { r.here.len() + r.readers.len() }
+
+/// How many chunks run `i` has.
+fn RunSet.chunks(r: RunSet, i: u64) -> u64 { if i < r.here.len() { r.here[i].chunks.len() } else { r.readers[i - r.here.len()].batches() } }
+
+fn RunSet.chunk(r: RunSet, i: u64, k: u64) -> col.Batch fails { expr.SqlError } {
+    if i < r.here.len() { return r.here[i].chunks[k].clone() }
+    let f: u64 = i - r.here.len()
+    let which: Vec<u64> = [c for c in 0..r.readers[f].schema.fields.len()]
+    r.readers[f].read(r.contents[f], k, which) catch { e => fail arrow_error(e) }
 }
 
 /// The keys of rows whose last column says where they were in the input: it decides between equal rows.
@@ -43,7 +67,8 @@ priv fn placed_keys(b: col.Batch, keys: [phys.SortKey], move places: col.Column,
     k
 }
 
-/// Count what the worker collected last, and write everything to a run if that is too much.
+/// Count what the worker collected last. If that is too much, sort what there is, and if most of the pool is taken even so,
+/// write it to a file.
 fn Local.settle_rows(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) needs { std.sys.Fs } fails { expr.SqlError } {
     let more: u64 = 0
     for i in l.sorting.counted..l.batches.len() { more += sum_bytes(l.batches[i].batch.columns) + l.batches[i].batch.len * SORT_BYTES }
@@ -52,11 +77,16 @@ fn Local.settle_rows(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: Eval
         l.sorting.counted = l.batches.len()
         return
     }
-    l.write_run(keys, m, cx)?
+    l.sort_here(keys, m, cx)?
+    // The runs of all workers may take three quarters of the limit. If others need the memory, they may take less, but not
+    // so little that the files are small.
+    let used: u64 = m.used.load(.Relaxed)
+    let ready: u64 = l.sorting.ready_held
+    if ready > m.share && used > m.limit || ready > m.share * 3 && used > m.limit / 4 * 3 { l.write_runs(keys, m, cx)? }
 }
 
-/// Sort the rows collected so far, and write them to a file.
-fn Local.write_run(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) needs { std.sys.Fs } fails { expr.SqlError } {
+/// Sort the rows collected so far in parts whose sorting takes about one share.
+priv fn Local.sort_here(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) fails { expr.SqlError } {
     let n: u64 = 0
     for t in l.batches { n += t.batch.len }
     let places: Vec<u64> = Vec.with_capacity(n)
@@ -74,15 +104,47 @@ fn Local.write_run(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx
     l.sorting.seq = last
     l.sorting.at = at
     l.sorting.counted = 0
-    if places.len() > 0 { l.sorting.runs.push(write_rows(move rows, move places, keys, m, cx)?) }
+    let held: u64 = 0
+    let from: u64 = 0
+    let some: Vec<col.Batch> = []
+    let (count, bytes): (u64, u64) = (0, 0)
+    for b in move rows {
+        count += b.len
+        bytes += sum_bytes(b.columns) + b.len * SORT_BYTES
+        some.push(b)
+        if bytes < m.share && from + count < n { continue }
+        if count > 0 {
+            let r = sorted_run(std.mem.replace(mut some, []), places[from..from + count].to_vec(), keys, m, cx)?
+            for c in r.chunks { held += sum_bytes(c.columns) }
+            l.sorting.ready.push(r)
+        }
+        from += count
+        count = 0
+        bytes = 0
+    }
     // Not before, so that others do not collect more while there are still two copies of these.
-    m.shrink(l.sorting.held)
+    if held > l.sorting.held { let _ = m.used.fetch_add(held - l.sorting.held, .Relaxed) } else { m.shrink(l.sorting.held - held) }
     l.sorting.held = 0
+    l.sorting.ready_held += held
 }
 
-/// Sort rows and write them to a file. `places` says where each was in the input.
-priv fn write_rows(move rows: Vec<col.Batch>, move places: Vec<u64>, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) -> SpillFile
-    needs { std.sys.Fs } fails { expr.SqlError } {
+/// Merge the worker's runs in memory into one in a file.
+priv fn Local.write_runs(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) needs { std.sys.Fs } fails { expr.SqlError } {
+    let here = std.mem.replace(mut l.sorting.ready, [])
+    if here.len() > 0 { l.sorting.runs.push(write_merged(RunSet { here, readers: [], contents: [] }, keys, m.new_path(), cx)?) }
+    m.shrink(l.sorting.ready_held)
+    l.sorting.ready_held = 0
+}
+
+/// Sort all rows that the worker has, and write them to a file.
+fn Local.write_sorted(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) needs { std.sys.Fs } fails { expr.SqlError } {
+    l.sort_here(keys, m, cx)?
+    l.write_runs(keys, m, cx)?
+}
+
+/// Sort rows. `places` says where each was in the input.
+priv fn sorted_run(move rows: Vec<col.Batch>, move places: Vec<u64>, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) -> SortedRun
+    fails { expr.SqlError } {
     let all = concat_all(move rows)?
     let order = {
         let k = placed_keys(all, keys, col.Column.new(.UInt64, .None, .U64(places)), cx)?
@@ -92,27 +154,45 @@ priv fn write_rows(move rows: Vec<col.Batch>, move places: Vec<u64>, keys: [phys
     }
     let size: u64 = sum_bytes(all.columns) / all.len + 1
     let step: u64 = std.num.max(LEAST_CHUNK, std.num.min(CHUNK_ROWS, m.limit / 128 / size))
-    let path = m.new_path()
+    let chunks: Vec<col.Batch> = []
+    let from: u64 = 0
+    while from < all.len {
+        let to: u64 = std.num.min(from + step, all.len)
+        chunks.push(all.take(order.view_of()[from..to]))
+        from = to
+    }
+    SortedRun { chunks }
+}
+
+/// Merge runs into a new file.
+priv fn write_merged(r: RunSet, keys: [phys.SortKey], move path: str, cx: EvalCx) -> SpillFile needs { std.sys.Fs } fails { expr.SqlError } {
     let fd = open_temporary(path)?
+    let (chunks, total): (u64, u64) = (0, 0)
     let done = try {
-        let w = ipc_io.IpcWriter.new(run_schema(all), ipc_io.IpcOptions {})
+        let g = Merge.new(r, keys, cx)?
+        let w = ipc_io.IpcWriter.new(run_schema(g.cursors[0].chunk), ipc_io.IpcOptions {})
         let out = std.bytes.Bytes.new()
         w.start(mut out)
-        let (chunks, bytes): (u64, u64) = (0, 0)
-        let from: u64 = 0
-        while from < all.len {
-            let to: u64 = std.num.min(from + step, all.len)
-            w.write(all.take(order.view_of()[from..to]), mut out) catch { e => fail arrow_error(e) }
+        let bytes: u64 = 0
+        loop {
+            let .Some(b) = g.next(r, keys, cx)? else { break }
+            total += b.len
+            // Chunks as small as those that came in.
+            let step: u64 = std.num.max(LEAST_CHUNK, g.chunk)
+            let from: u64 = 0
+            while from < b.len {
+                let to: u64 = std.num.min(from + step, b.len)
+                w.write(b.slice(from, to - from), mut out) catch { e => fail arrow_error(e) }
+                chunks += 1
+                from = to
+            }
             bytes += pour(fd, mut out, false)?
-            chunks += 1
-            from = to
         }
         w.finish(mut out) catch { e => fail arrow_error(e) }
-        bytes += pour(fd, mut out, true)?
-        (chunks, bytes)
+        bytes + pour(fd, mut out, true)?
     }
-    let (chunks, bytes) = close_temporary(move fd, path, move done)?
-    SpillFile { path, parts: [], chunks, bytes, rows: all.len }
+    let bytes = close_temporary(move fd, path, move done)?
+    SpillFile { path, parts: [], chunks, bytes, rows: total }
 }
 
 /// The schema of a run. The names do not matter.
@@ -120,8 +200,9 @@ priv fn run_schema(b: col.Batch) -> col.Schema {
     col.Schema { fields: [col.Field.new("", c.data_type.clone(), true) for c in b.columns] }
 }
 
-/// Rows that are not sorted yet, with the bytes held for them, or if there are too many, sorted runs in files.
-struct Unsorted { batches: Vec<col.Batch>, held: u64, runs: Vec<SpillFile> }
+/// Rows that are not sorted yet, or sorted runs in memory, with the bytes held for them and for merging them. If there are
+/// too many, sorted runs in files.
+struct Unsorted { batches: Vec<col.Batch>, ready: Vec<SortedRun> = [], held: u64, runs: Vec<SpillFile> }
 
 /// Run a plan and keep its rows if they take at most `most` bytes, all workers together.
 priv fn collect_runs(
@@ -131,26 +212,53 @@ priv fn collect_runs(
     let run = Run.new(env, sink)?
     let ran = try drive(input, env, [], sink, mut run)
     let held: u64 = 0
-    let spilled = false
+    let (spilled, sorted): (bool, bool) = (false, false)
+    let own: u64 = 0
     for l in run.locals {
         note_files(l.sorting.runs, mut paths, mut counts)
         held += l.sorting.held
+        // Without the places.
+        for r in l.sorting.ready { for c in r.chunks { own += sum_bytes(c.columns) - c.len * 8 } }
         spilled = spilled || l.sorting.runs.len() > 0
+        sorted = sorted || l.sorting.ready.len() > 0
     }
     if ran is .Err(e) { fail e.clone() }
-    let own: u64 = 0
     for l in run.locals { for t in l.batches { own += sum_bytes(t.batch.columns) } }
-    if !spilled && own <= most { return Unsorted { batches: run.into_batches(), held, runs: [] } }
-    let files: Vec<SpillFile> = []
+    let fits = !spilled && own <= most
+    if fits && !sorted { return Unsorted { batches: run.into_batches(), held, runs: [] } }
     let cx = env.eval_cx()
-    for l in mut run.locals {
-        let before: u64 = l.sorting.runs.len()
-        l.write_run(keys, m, cx)?
-        let own = std.mem.replace(mut l.sorting.runs, [])
-        note_files(own.view_of()[before..own.len()], mut paths, mut counts)
-        for f in move own { files.push(f) }
+    let known: Vec<u64> = [l.sorting.runs.len() for l in run.locals]
+    std.tasks.par_for_chunks_mut(mut run.locals, 1, { _, mut l =>
+        let done = if fits { try l[0].sort_here(keys, m, cx) } else { try l[0].write_sorted(keys, m, cx) }
+        if move done is .Err(e) { l[0].error = .Some(e) }
+    })
+    // Merging in memory makes a copy, so it is asked for when all rows are sorted, and take least.
+    let here = fits && m.try_grow(own)
+    if fits && !here {
+        std.tasks.par_for_chunks_mut(mut run.locals, 1, { _, mut l =>
+            let done = try l[0].write_runs(keys, m, cx)
+            if move done is .Err(e) { l[0].error = .Some(e) }
+        })
     }
-    Unsorted { batches: [], held: 0, runs: files }
+    let files: Vec<SpillFile> = []
+    let ready: Vec<SortedRun> = []
+    let taken: u64 = if here { own } else { 0 }
+    for i in 0..run.locals.len() {
+        let own = std.mem.replace(mut run.locals[i].sorting.runs, [])
+        note_files(own.view_of()[known[i]..own.len()], mut paths, mut counts)
+        for f in move own { files.push(f) }
+        ready.append_move(std.mem.replace(mut run.locals[i].sorting.ready, []))
+        taken += run.locals[i].sorting.ready_held
+    }
+    for l in run.locals { if l.error is .Some(e) { fail e.clone() } }
+    Unsorted { batches: [], ready, held: taken, runs: files }
+}
+
+/// Merge runs in memory.
+priv fn merge_here(ready: [SortedRun], keys: [phys.SortKey], fetch: Option<u64>, env: Env) -> Vec<col.Batch> fails { expr.SqlError } {
+    let out: Vec<col.Batch> = []
+    merge_to_batches(RunSet { here: ready, readers: [], contents: [] }, keys, fetch, env.eval_cx(), mut out)?
+    out
 }
 
 /// Run a plan and sort its rows within the limit. Paths of files are added to `paths`, which the caller removes.
@@ -158,9 +266,9 @@ fn sort_limited(
     input: phys.PhysicalPlan, keys: [phys.SortKey], fetch: Option<u64>, m: MemoryPool, env: Env, mut paths: Vec<str>,
     mut counts: SpillCounts,
 ) -> Vec<col.Batch> needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
-    let Unsorted { batches, held, runs } = collect_runs(input, keys, std.u64.MAX, m, env, mut paths, mut counts)?
+    let Unsorted { batches, ready, held, runs } = collect_runs(input, keys, std.u64.MAX, m, env, mut paths, mut counts)?
     if runs.len() == 0 {
-        let done = sort_batches(move batches, keys, fetch, env)?
+        let done = if ready.len() > 0 { merge_here(ready, keys, fetch, env)? } else { sort_batches(move batches, keys, fetch, env)? }
         m.shrink(held)
         return done
     }
@@ -175,9 +283,11 @@ fn sorted_side(plan: phys.PhysicalPlan, keys: [phys.SortKey], m: MemoryPool, env
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let before: u64 = if env.meter.is_some() { env.turn_to(plan.id) } else { 0 }
     let counts = SpillCounts {}
-    let Unsorted { batches, held, runs } = collect_runs(plan.inputs[0], keys, m.limit / 2, m, env, mut paths, mut counts)?
+    let Unsorted { batches, ready, held, runs } = collect_runs(plan.inputs[0], keys, m.limit / 2, m, env, mut paths, mut counts)?
     let side: Side = if runs.len() == 0 {
-        let sorted = sort_batches(move batches, keys, .None, env)?
+        let sorted = if ready.len() > 0 { merge_here(ready, keys, .None, env)? } else { sort_batches(move batches, keys, .None, env)? }
+        // The runs have done their work.
+        ready = []
         let own: u64 = 0
         for b in sorted { own += sum_bytes(b.columns) }
         own = std.num.min(own, held)
@@ -259,9 +369,15 @@ priv fn merge_runs(
     // The maps must be closed whatever happens.
     let done = try {
         let made: Option<SpillFile> = .None
+        let readers = open_files(files, mut maps)?
+        let contents: Vec<[u8]> = []
+        for i in 0..maps.len() { let c: [u8] = maps[i].view_of(); contents.push(c) }
+        let r = RunSet { here: [], readers, contents }
         if to_file {
-            made = .Some(merge_to_file(files, keys, m, env, mut maps, mut paths, mut counts)?)
-        } else { merge_to_batches(files, keys, fetch, env, mut maps, mut out)? }
+            let f = write_merged(r, keys, m.new_path(), env.eval_cx())?
+            note_files([f.clone()], mut paths, mut counts)
+            made = .Some(f)
+        } else { merge_to_batches(r, keys, fetch, env.eval_cx(), mut out)? }
         made
     }
     for x in move maps { let _ = try x.close() }
@@ -269,14 +385,12 @@ priv fn merge_runs(
 }
 
 priv fn merge_to_batches(
-    files: [SpillFile], keys: [phys.SortKey], fetch: Option<u64>, env: Env, mut maps: Vec<std.ReadMap>, mut out: Vec<col.Batch>,
-) needs { std.sys.Fs } fails { expr.SqlError } {
-    let readers = open_files(files, mut maps)?
-    let cx = env.eval_cx()
-    let g = Merge.new(readers, maps, keys, cx)?
+    r: RunSet, keys: [phys.SortKey], fetch: Option<u64>, cx: EvalCx, mut out: Vec<col.Batch>,
+) fails { expr.SqlError } {
+    let g = Merge.new(r, keys, cx)?
     let left: u64 = fetch ?? std.u64.MAX
     while left > 0 {
-        let .Some(b) = g.next(readers, maps, keys, cx)? else { return }
+        let .Some(b) = g.next(r, keys, cx)? else { return }
         let n: u64 = std.num.min(b.len, left)
         let row = if n < b.len { b.slice(0, n) } else { b }
         // The places have done their work.
@@ -284,47 +398,6 @@ priv fn merge_to_batches(
         left -= n
         out.push(row)
     }
-}
-
-priv fn merge_to_file(
-    files: [SpillFile], keys: [phys.SortKey], m: MemoryPool, env: Env, mut maps: Vec<std.ReadMap>, mut paths: Vec<str>,
-    mut counts: SpillCounts,
-) -> SpillFile needs { std.sys.Fs } fails { expr.SqlError } {
-    let readers = open_files(files, mut maps)?
-    let path = m.new_path()
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) catch { e => fail spill_error(e) }
-    let f = SpillFile { path: path.clone(), parts: [], bytes: 0, rows: 0 }
-    let done = try {
-        let cx = env.eval_cx()
-        let g = Merge.new(readers, maps, keys, cx)?
-        let w = ipc_io.IpcWriter.new(readers[0].schema.clone(), ipc_io.IpcOptions {})
-        let out = std.bytes.Bytes.new()
-        w.start(mut out)
-        loop {
-            let .Some(b) = g.next(readers, maps, keys, cx)? else { break }
-            f.rows += b.len
-            // Chunks as small as those that came in.
-            let step: u64 = std.num.max(LEAST_CHUNK, g.chunk)
-            let from: u64 = 0
-            while from < b.len {
-                let to: u64 = std.num.min(from + step, b.len)
-                w.write(b.slice(from, to - from), mut out) catch { e => fail arrow_error(e) }
-                f.chunks += 1
-                from = to
-            }
-            std.sys.Fs.write_all(fd, out.view_of()) catch { e => fail spill_error(e) }
-            f.bytes += out.len()
-            out.clear()
-        }
-        w.finish(mut out) catch { e => fail arrow_error(e) }
-        std.sys.Fs.write_all(fd, out.view_of()) catch { e => fail spill_error(e) }
-        f.bytes += out.len()
-    }
-    let closed = try std.sys.Fs.close(move fd)
-    note_files([f.clone()], mut paths, mut counts)
-    done?
-    if closed is .Err(e) { fail spill_error(e) }
-    f
 }
 
 /// Where a merge is in one run.
@@ -343,9 +416,9 @@ priv struct Merge {
     chunk: u64
 }
 
-priv fn load_chunk(r: ipc_io.IpcReader, bytes: [u8], i: u64, keys: [phys.SortKey], cx: EvalCx) -> Cursor fails { expr.SqlError } {
-    let which: Vec<u64> = [k for k in 0..r.schema.fields.len()]
-    let chunk = r.read(bytes, i, which) catch { e => fail arrow_error(e) }
+/// Load chunk `i` of run `run`.
+priv fn load_chunk(r: RunSet, run: u64, i: u64, keys: [phys.SortKey], cx: EvalCx) -> Cursor fails { expr.SqlError } {
+    let chunk = r.chunk(run, i)?
     let own = chunk_keys(chunk, keys, cx)?
     let prefix = own.prefixes()
     Cursor { chunk, keys: own, prefix, at: 0, next: i + 1 }
@@ -363,12 +436,12 @@ priv fn cmp_across(a: Cursor, i: u64, b: Cursor, j: u64) -> Ordering {
     .Equal
 }
 
-priv fn Merge.new(readers: [ipc_io.IpcReader], maps: [std.ReadMap], keys: [phys.SortKey], cx: EvalCx) -> Merge fails { expr.SqlError } {
+priv fn Merge.new(r: RunSet, keys: [phys.SortKey], cx: EvalCx) -> Merge fails { expr.SqlError } {
     let cursors: Vec<Cursor> = []
     let chunk: u64 = 0
-    for i in 0..readers.len() {
-        if readers[i].batches() == 0 { fail expr.SqlError.Internal("a sorted run is empty") }
-        let c = load_chunk(readers[i], maps[i].view_of(), 0, keys, cx)?
+    for i in 0..r.len() {
+        if r.chunks(i) == 0 { fail expr.SqlError.Internal("a sorted run is empty") }
+        let c = load_chunk(r, i, 0, keys, cx)?
         chunk = std.num.max(chunk, c.chunk.len)
         cursors.push(c)
     }
@@ -376,19 +449,18 @@ priv fn Merge.new(readers: [ipc_io.IpcReader], maps: [std.ReadMap], keys: [phys.
 }
 
 /// The next rows in order.
-priv fn Merge.next(mut g: Merge, readers: [ipc_io.IpcReader], maps: [std.ReadMap], keys: [phys.SortKey], cx: EvalCx)
-    -> Option<col.Batch> fails { expr.SqlError } {
+priv fn Merge.next(mut g: Merge, r: RunSet, keys: [phys.SortKey], cx: EvalCx) -> Option<col.Batch> fails { expr.SqlError } {
     let n: u64 = g.cursors.len()
     for i in 0..n {
-        if g.cursors[i].at == g.cursors[i].chunk.len && g.cursors[i].next < readers[i].batches() {
+        if g.cursors[i].at == g.cursors[i].chunk.len && g.cursors[i].next < r.chunks(i) {
             let next: u64 = g.cursors[i].next
-            g.cursors[i] = load_chunk(readers[i], maps[i].view_of(), next, keys, cx)?
+            g.cursors[i] = load_chunk(r, i, next, keys, cx)?
         }
     }
     // Rows after the last one of a chunk may have to wait for the next chunk of that run.
     let bound: Option<u64> = .None
     for i in 0..n {
-        if g.cursors[i].next == readers[i].batches() { continue }
+        if g.cursors[i].next == r.chunks(i) { continue }
         let less = match bound {
             .None => true
             .Some(b) => cmp_across(g.cursors[i], g.cursors[i].chunk.len - 1, g.cursors[b], g.cursors[b].chunk.len - 1) is .Less

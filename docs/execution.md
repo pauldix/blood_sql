@@ -197,10 +197,13 @@ too large.
 DataFusion does not write hash joins to disk.
 A materialized CTE that takes more than half of the limit goes to one file, which every reference reads.
 A sort takes, after each chunk, the size of its rows and 48 bytes for each, which is what sorting them needs besides.
-If that is over the limit, the worker sorts its rows and writes them to a file as a run (`runs.blood`).
+If that is over the limit, the worker sorts its rows in small parts and keeps those runs in memory (`runs.blood`), where
+they take less than half of what was counted.
+A worker whose runs fill its part of the limit merges them into one run in a file.
+If no worker had to, the runs are merged in memory, provided that the sorted copy fits as well.
 A worker may always have a small share, all shares together a quarter of the limit, so that nobody writes tiny files
 because the others have taken everything.
-The runs are merged a chunk of each at a time, as many together as fit, and if that is not all, into a new run.
+Runs in files are merged a chunk of each at a time, as many together as fit, and if that is not all, into a new run.
 The query fails if not even two chunks fit.
 A nested-loop join whose left side does not fit writes both sides to a file each (`spool.blood`).
 It then reads as much of one side as fits, compares it with the whole other file, and goes on with the next part.
@@ -250,33 +253,33 @@ The shell asks for the latter, as it makes large queries faster, and has it keep
 of that, at least 1 MB.
 The table shows the peak of `RssAnon`, which has no mapped files in it, on eight threads with 10 million rows
 (`bench/memory.py`; median time of three to five runs on a busy machine).
-Memory in use, without what the C library keeps, was 515 MB for the window by partition at 500 MB, and 124 MB at 100 MB.
+At 500 MB the rows of the sorts and windows fit once they are sorted, so nothing is written to files.
 DataFusion does not count the memory of windows, and its aggregations take much more than they count.
 
 | Query | Limit | Memory | Time | DataFusion 56: memory | Time |
 |---|---|---|---|---|---|
-| scan | none | 31 MB | 0.07 s | 219 MB | 0.04 s |
-| sort, running window | none | 676 MB | 0.35 s | 424 MB | 3.02 s |
-| | 500 MB | 742 MB | 1.02 s | 463 MB | 2.94 s |
-| | 100 MB | 229 MB | 1.20 s | error | |
-| window by partition | none | 570 MB | 0.34 s | 608 MB | 0.70 s |
-| | 500 MB | 786 MB | 1.28 s | 567 MB | 0.78 s |
-| | 100 MB | 241 MB | 1.22 s | error | |
-| group by, 10 million groups | none | 479 MB | 0.34 s | 904 MB | 0.73 s |
-| | 500 MB | 488 MB | 0.29 s | 898 MB | 1.12 s |
-| | 100 MB | 269 MB | 0.44 s | 565 MB | 0.52 s |
-| median by group | none | 547 MB | 0.21 s | 515 MB | 0.32 s |
-| | 500 MB | 366 MB | 0.16 s | 490 MB | 0.32 s |
-| | 100 MB | 312 MB | 0.25 s | 540 MB | 0.22 s |
-| hash join | none | 519 MB | 0.52 s | 895 MB | 0.92 s |
-| | 500 MB | 519 MB | 0.51 s | error | |
-| | 100 MB | 199 MB | 1.16 s | error | |
-| sort-merge join | none | 752 MB | 1.18 s | 909 MB | 1.12 s |
-| | 500 MB | 840 MB | 2.07 s | 779 MB | 1.60 s |
-| | 100 MB | error | | error | |
-| materialized CTE, read twice | none | 176 MB | 0.08 s | 300 MB | 0.40 s |
-| | 500 MB | 176 MB | 0.07 s | 371 MB | 0.41 s |
-| | 100 MB | 90 MB | 0.27 s | 378 MB | 0.28 s |
+| scan | none | 31 MB | 0.07 s | 223 MB | 0.09 s |
+| sort, running window | none | 743 MB | 0.42 s | 438 MB | 3.16 s |
+| | 500 MB | 600 MB | 1.00 s | 436 MB | 3.80 s |
+| | 100 MB | 190 MB | 1.48 s | error | |
+| window by partition | none | 606 MB | 0.42 s | 596 MB | 1.03 s |
+| | 500 MB | 662 MB | 0.97 s | 589 MB | 1.26 s |
+| | 100 MB | 187 MB | 1.34 s | error | |
+| group by, 10 million groups | none | 491 MB | 0.27 s | 932 MB | 1.00 s |
+| | 500 MB | 488 MB | 0.25 s | 964 MB | 1.38 s |
+| | 100 MB | 225 MB | 0.68 s | 580 MB | 0.81 s |
+| median by group | none | 577 MB | 0.28 s | 520 MB | 0.25 s |
+| | 500 MB | 368 MB | 0.21 s | 522 MB | 0.18 s |
+| | 100 MB | 276 MB | 0.28 s | 524 MB | 0.61 s |
+| hash join | none | 519 MB | 0.48 s | 902 MB | 1.29 s |
+| | 500 MB | 519 MB | 0.67 s | error | |
+| | 100 MB | 161 MB | 1.28 s | error | |
+| sort-merge join | none | 829 MB | 0.91 s | 918 MB | 1.55 s |
+| | 500 MB | 827 MB | 2.15 s | 898 MB | 1.70 s |
+| | 100 MB | 266 MB | 3.86 s | error | |
+| materialized CTE, read twice | none | 176 MB | 0.09 s | 373 MB | 0.39 s |
+| | 500 MB | 176 MB | 0.09 s | 391 MB | 0.09 s |
+| | 100 MB | 85 MB | 0.38 s | 421 MB | 0.13 s |
 
 `bench/memory.py --check` makes its own data, runs these queries under 50 MB with four threads, and fails if one takes
 more than twice the limit and 20 MB for each thread.
