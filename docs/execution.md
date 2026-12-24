@@ -83,7 +83,11 @@ A worker that finds hardly any repeated keys stops looking them up and only part
 
 ### Joins
 
-The left input is the build side. Above 100,000 rows it is divided into 16 parts by hash that are indexed in parallel.
+The left input is the build side.
+A single key of whole numbers whose range is at most 8 times the number of rows needs no hash table: the key minus the
+least key is a position in an array (`dense.blood`).
+Otherwise there is a hash table, and above 100,000 rows 16 of them by hash, built in parallel. Keys that fit into
+64 bits are looked up in all 16 in one loop, others by first dividing the probe rows.
 Rows with equal keys are a range in one array; with unique keys the array is left out.
 Matches of build rows are marked in a bitmap per worker, and the rows that depend on them come after the last probe
 row. A sort-merge join runs as a hash join that probes with the side whose order it keeps.
@@ -117,12 +121,22 @@ Spilling, dynamic filters, pruning by page index and bloom filter, filtering on 
 Build and time it through `scripts/heavy.sh`. For one core, also pin it with `taskset -c N`: it shows work that leaks to
 other threads.
 
-One core, 10 million rows of two 64-bit integers, in million rows per second (measured on 24 December 2026 on a shared machine;
-several cores were too busy to measure well):
+The first number of a join is by CPU time, so it can be measured on a busy machine; several cores cannot.
+
+One core, 10 million rows of two 64-bit integers, in million rows per second (24 December 2026):
 
 | Case | Rate |
 |---|---|
 | `sum`, `count` by 10, 1,000, 100,000 and 6.3 million groups | 261, 226, 67, 11 |
-| join with 1,000, 100,000 and 10 million build rows, one match each, then `sum` | 109, 70, 18 |
 | sort by one random integer | 17 |
 | first 100 by one random integer | 617 |
+
+Joins with one match for each probe row, then `sum`, in million build and probe rows per second of CPU time.
+DuckDB 2.0.1 runs the same query on one thread, on the same machine:
+
+| Build rows | Keys next to each other | DuckDB | Keys far apart | DuckDB |
+|---|---|---|---|---|
+| 1,000 | 309 | 238 | 113 | 87 |
+| 100,000 | 177 | 180 | 82 | 38 |
+| 1 million | 99 | 110 | 38 | 19 |
+| 10 million | 49 | 18 | 20 | 18 |
