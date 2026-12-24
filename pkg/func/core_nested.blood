@@ -1,116 +1,7 @@
-/// Reading parts of nested values: struct fields, map values, unions, and JSON text.
+/// `to_json`.
 namespace func
 
-/// `get_field(value, name, ..)`: a field of a struct or the value for a key of a map, along a path.
-fn core_get_field(a: EvalArgs) -> col.Datum fails { expr.SqlError } {
-    if a.arg_fields[0].data_type is .Null { return .Scalar(col.Scalar.null(a.return_field.data_type.to_owned())) }
-    let at: col.Column = arg_to_column(a.args[0], working_rows(a))?
-    for i in 1..a.args.len() {
-        let .Scalar(name) = a.args[i] else {
-            fail expr.SqlError.Execution("get_field function requires all field_name arguments to be scalars")
-        }
-        at = core_one_field(at, name)?
-        if at.data_type is .Null { return .Scalar(col.Scalar.null(a.return_field.data_type.to_owned())) }
-    }
-    finish_args(a, move at)
-}
-
-fn core_one_field(c: col.Column, name: col.Scalar) -> col.Column fails { expr.SqlError } {
-    match c.data {
-        .Struct(kids) => {
-            let .Struct { fields } = c.data_type else { fail wrong_data(c) }
-            let .Str(k) = name.value else {
-                fail expr.SqlError.Execution("get_field is only possible on struct with utf8 indexes. Received with ${expr.scalar_debug(name)} index")
-            }
-            match field_position(fields, k) {
-                .Some(i) => with_nulls_of(kids[i], c.nulls)
-                .None => fail expr.SqlError.Execution("Field $k not found in struct")
-            }
-        }
-        .Dict(d) if d.values.view().data is .Struct(_) => {
-            let v: col.Column = core_one_field(d.values.view(), name)?
-            let .Dictionary { key, .. } = c.data_type else { fail wrong_data(c) }
-            let k: view col.DataType = key.view()
-            let nulls: Option<col.Bits> = c.nulls.clone()
-            if v.nulls is .Some(bits) { nulls = col.union_nulls(c.nulls, .Some(bits.take(dictionary_keys(c, d)))) }
-            let t: col.DataType = col.DataType.dict_of(k.to_owned(), v.data_type.clone())
-            col.Column.new(move t, move nulls, .Dict(col.DictData { keys: d.keys.clone(), values: Box.new(move v) }))
-        }
-        .List(l) if c.data_type is .Map { .. } => {
-            let .Struct(kv) = l.items.view().data else { fail wrong_data(c) }
-            let rows: Vec<u32> = find_keys(c, l, kv[0], name)?
-            kv[1].take_or_null(rows)
-        }
-        _ => fail expr.SqlError.Execution("get_field is only possible on maps or structs. Received ${c.data_type} with ${expr.scalar_debug(name)} index")
-    }
-}
-
 fn wrong_data(c: col.Column) -> expr.SqlError { .Internal("data does not match type ${c.data_type}") }
-
-/// The column with the nulls of a parent added.
-fn with_nulls_of(c: col.Column, parent: Option<col.Bits>) -> col.Column {
-    match parent {
-        .None => c.clone()
-        .Some(v) => null_where(c, v.not())
-    }
-}
-
-/// For each map of `c`, the entry whose key is `key`, or `NULL_ROW`.
-fn find_keys(c: col.Column, l: col.ListData, keys: col.Column, key: col.Scalar) -> Vec<u32> fails { expr.SqlError } {
-    let out: Vec<u32> = Vec.filled(c.len, col.NULL_ROW)
-    if key.is_null() { return out }
-    let ok: bool = if is_nested(keys.data_type) { is_nested(key.data_type) } else {
-        expr.equals_datatype(expr.plain_type(keys.data_type), expr.plain_type(key.data_type))
-    }
-    if !ok { fail expr.SqlError.Execution("The key type ${key.data_type} does not match the map key type ${keys.data_type}") }
-    let want: col.Scalar = cast_scalar(key, keys.data_type, false)?
-    let same: col.Column = col.compare(.Eq, .Column(keys), .Scalar(want), keys.len) catch { e => fail expr.SqlError.from_col(e) }
-    let hits: col.Bits = true_rows_of(same)
-    for i in 0..c.len {
-        if !bit_valid(c.nulls, i) { continue }
-        for k in l.offsets[i]..l.offsets[i + 1] {
-            if hits.get(k) {
-                out[i] = k.to_u32()
-                break
-            }
-        }
-    }
-    out
-}
-
-/// `union_extract(union, name)`
-fn core_union_extract(a: EvalArgs) -> col.Datum fails { expr.SqlError } {
-    let c: col.Column = arg_to_column(a.args[0], working_rows(a))?
-    let .Scalar(name) = a.args[1] else {
-        fail expr.SqlError.Execution("union_extract second argument must be a non-null string literal, got ${a.args[1].data_type()} instead")
-    }
-    let .Str(want) = name.value else {
-        fail expr.SqlError.Execution("union_extract second argument must be a non-null string literal, got a null instead")
-    }
-    let .Union { fields, .. } = c.data_type else {
-        fail expr.SqlError.Execution("union_extract first argument must be a union, got ${c.data_type} instead")
-    }
-    let .Union(u) = c.data else { fail wrong_data(c) }
-    for k in 0..fields.len() {
-        if fields[k].field.name != want { continue }
-        let id: i8 = fields[k].type_id
-        let rows: Vec<u32> = [if u.type_ids[i] == id && bit_valid(c.nulls, i) { u.offsets[i] } else { col.NULL_ROW } for i in 0..c.len]
-        return finish_args(a, u.children[k].take_or_null(rows))
-    }
-    fail expr.SqlError.Execution("field $want not found on union")
-}
-
-/// `union_tag(union)`: the name of the field that is set.
-fn core_union_tag(a: EvalArgs) -> col.Datum fails { expr.SqlError } {
-    let c: col.Column = arg_to_column(a.args[0], working_rows(a))?
-    let .Union { fields, .. } = c.data_type else { fail expr.SqlError.Execution("union_tag only support unions, got ${c.data_type}") }
-    let .Union(u) = c.data else { fail wrong_data(c) }
-    let names: Vec<str> = [f.field.name.clone() for f in fields]
-    let positions: [u8; 128] = c.data_type.union_positions()
-    let keys: Vec<u32> = [positions[u.type_ids[i].to_u64()].to_u32() for i in 0..c.len]
-    let data: col.ColumnData = .Dict(col.DictData { keys: move keys, values: Box.new(text_column(names)) })
-    finish_args(a, col.Column.new(col.DataType.dict_of(.Int8, .Utf8), c.nulls.clone(), move data))
-}
 
 /// Whether `to_json` has a text for every value of the type.
 fn json_can_encode(t: col.DataType) -> bool {
@@ -167,7 +58,7 @@ fn push_json(mut out: std.bytes.Bytes, c: col.Column, i: u64, w: TextWriter) fai
                 if kids[k].is_null(i) { continue }
                 if !first { out.push_byte(',') }
                 first = false
-                push_json_text(mut out, fields[k].name.bytes())
+                push_json_text(mut out, std.bytes.of_str(fields[k].name))
                 out.push_byte(':')
                 push_json(mut out, kids[k], i, w.parts[k])?
             }
