@@ -1,0 +1,300 @@
+/// What the operators of a plan learned while it ran. `EXPLAIN ANALYZE` shows it: the dynamic filters of the scans
+/// with their last value, and the filter of each top-k sort.
+///
+/// The rows come from the executor, one list of batches for each node:
+/// - a sort with a fetch: the keys of the last row that it kept, if it had enough rows,
+/// - a hash join with a dynamic filter: the left keys of all rows of the build side,
+/// - an aggregation that makes a dynamic filter: its row of least and greatest values.
+///
+/// The conditions follow DataFusion's `TopK::build_filter_expression`, `SharedBuildAccumulator` and
+/// `AggregateStream`.
+namespace phys
+
+/// The part of a learned condition that only plans have, never what the executor evaluates.
+@derive(Copy, Eq, Hash)
+pub enum LearnedPart {
+    /// The value of a dynamic filter. `args`: [condition]
+    Filter
+    /// The keys of a join as one value. `args`: the keys
+    KeyTuple
+    /// Whether the build side of a join has the keys. `args`: the keys. A single key of an integer type also has a
+    /// bitmap of the ranges where there are keys: `set` of `total` bits. Without one, `total` is 0.
+    KeyLookup { set: u64, total: u64 }
+    /// Whether the bitmap has a bit between two values. `args`: [least, greatest]
+    KeyRanges { set: u64, total: u64 }
+}
+
+/// A condition about columns 0, 1, .. that stand for the arguments of the dynamic filter `id`.
+priv struct LearnedFilter { id: u64, value: PhysExpr }
+
+/// Put what the nodes learned into the plan. `learned[id - 1]` has the rows of node `id`. `batch_size` is that of
+/// the session. The plan is then only good for showing it.
+pub fn PhysicalPlan.show_learned(mut p: PhysicalPlan, learned: [Vec<col.Batch>], o: PhysOptions, batch_size: u64) {
+    let all: Vec<LearnedFilter> = []
+    collect_learned(mut p, learned, o, batch_size, false, mut all)
+    if all.len() > 0 { put_learned(mut p, all) }
+}
+
+/// `repeats`: below the recursive term of a recursive query, whose filters start anew in each iteration.
+priv fn collect_learned(
+    mut p: PhysicalPlan, learned: [Vec<col.Batch>], o: PhysOptions, batch_size: u64, repeats: bool, mut all: Vec<LearnedFilter>
+) {
+    let recursive = p.node is .RecursiveQuery { .. }
+    for i in 0..p.inputs.len() { collect_learned(mut p.inputs[i], learned, o, batch_size, repeats || (recursive && i == 1), mut all) }
+    let filter: Option<u64> = match p.node {
+        .Sort(s) => s.dynamic_filter
+        .HashJoin(j) => j.dynamic_filter
+        .Aggregate(a) => a.dynamic_filter
+        _ => .None
+    }
+    if repeats {
+        if filter is .Some(id) { all.push(LearnedFilter { id, value: PhysExpr.bool(true) }) }
+        return
+    }
+    if p.id == 0 || p.id > learned.len() { return }
+    let rows: view Vec<col.Batch> = learned[p.id - 1]
+    let value: Option<PhysExpr> = match p.node {
+        .Sort(s) => if s.fetch.is_some() { top_k_filter(s.keys, rows) } else { .None }
+        .HashJoin(j) => if filter.is_some() { probe_filter(j, p.inputs[0], rows, o, batch_size) } else { .None }
+        .Aggregate(a) => if filter.is_some() { extremes_filter(a, rows) } else { .None }
+        _ => .None
+    }
+    let .Some(v) = value else { return }
+    if p.node is .Sort(s) {
+        let t = s.clone()
+        t.learned = v.with_columns({ c => .Some(s.keys[c].expr.clone()) })
+        p.node = .Sort(t)
+    }
+    if filter is .Some(id) { all.push(LearnedFilter { id, value: v.clone() }) }
+}
+
+/// Replace the dynamic filters of scans and filter nodes.
+priv fn put_learned(mut p: PhysicalPlan, all: [LearnedFilter]) {
+    for x in mut p.inputs { put_learned(mut x, all) }
+    if p.node is .Scan(s) && s is .Files(f) && f.predicate is .Some(e) && e.has_dynamic_filter() {
+        let g = f.clone()
+        g.predicate = .Some(with_learned(e, all))
+        p.node = .Scan(.Files(g))
+        return
+    }
+    if p.node is .Filter { predicate, projection, fetch, selectivity } && predicate.has_dynamic_filter() {
+        let columns: Option<Vec<u64>> = projection.clone()
+        let (rows, share) = (fetch, selectivity)
+        let e = with_learned(predicate, all)
+        p.node = .Filter { predicate: e, projection: columns, fetch: rows, selectivity: share }
+    }
+}
+
+fn PhysExpr.has_dynamic_filter(e: PhysExpr) -> bool { e.any({ x => x.kind is .DynamicFilter { .. } }) }
+
+priv fn with_learned(e: PhysExpr, all: [LearnedFilter]) -> PhysExpr {
+    if e.kind is .DynamicFilter { id } {
+        for l in all {
+            if l.id != id { continue }
+            let value = l.value.with_columns({ c => if c < e.args.len() { .Some(e.args[c].clone()) } else { .None } })
+            if value is .Some(v) { return learned_expr(.Filter, [v.clone()]) }
+        }
+        return e.clone()
+    }
+    let out = e.clone()
+    for i in 0..e.args.len() { out.args[i] = with_learned(e.args[i], all) }
+    out
+}
+
+/// The condition with the values of its dynamic filters in place of these.
+fn PhysExpr.without_learned(e: PhysExpr) -> PhysExpr {
+    if e.kind is .Learned(part) && part is .Filter { return e.args[0].without_learned() }
+    let out = e.clone()
+    for i in 0..e.args.len() { out.args[i] = e.args[i].without_learned() }
+    out
+}
+
+/// A boolean expression that only plans have.
+fn learned_expr(part: LearnedPart, move args: Vec<PhysExpr>) -> PhysExpr {
+    PhysExpr { kind: .Learned(part), args, data_type: .Boolean }
+}
+
+/// Argument `i` of the dynamic filter.
+priv fn argument(i: u64, like: PhysExpr) -> PhysExpr {
+    PhysExpr { kind: .Column { name: "", index: i }, data_type: like.data_type.clone(), nullable: like.nullable }
+}
+
+priv fn null_test(e: PhysExpr, not: bool) -> PhysExpr {
+    PhysExpr { kind: if not { .IsNotNull } else { .IsNull }, args: [e.clone()], data_type: .Boolean, nullable: false }
+}
+
+priv fn row_of(b: col.Batch, i: u64) -> Vec<col.Scalar> { [c.scalar(i) for c in b.columns] }
+
+/// Rows that a top-k sort may still need: those before the last one that it has.
+priv fn top_k_filter(keys: [SortKey], batches: [col.Batch]) -> Option<PhysExpr> {
+    let last: Option<Vec<col.Scalar>> = .None
+    for b in batches {
+        for i in 0..b.len {
+            let row = row_of(b, i)
+            let sooner = match last { .Some(old) => compare_rows(row, old, keys) is .Less, .None => true }
+            if sooner { last = .Some(row) }
+        }
+    }
+    let .Some(row) = last else { return .None }
+    let any: Vec<PhysExpr> = []
+    // The keys before this one are equal.
+    let same: Vec<PhysExpr> = []
+    for k in 0..keys.len() {
+        if is_nested(row[k].data_type) {
+            if same.len() > 0 { any.push(PhysExpr.join_and(same)) }
+            break
+        }
+        let key = argument(k, keys[k].expr)
+        let o: SortOptions = keys[k].options
+        let null = row[k].is_null()
+        let value = PhysExpr.lit(row[k].clone())
+        let before = if null {
+            if o.nulls_first { PhysExpr.bool(false) } else { null_test(key, true) }
+        } else {
+            let less = PhysExpr.predicate(key.clone(), if o.descending { .Gt } else { .Lt }, value.clone())
+            if o.nulls_first { PhysExpr.predicate(null_test(key, false), .Or, less) } else { less }
+        }
+        let parts: Vec<PhysExpr> = [x.clone() for x in same]
+        parts.push(before)
+        any.push(PhysExpr.join_and(parts))
+        let equal = PhysExpr.predicate(key.clone(), .Eq, value)
+        same.push(if null { PhysExpr.predicate(null_test(key, false), .Or, equal) } else { equal })
+    }
+    .Some(join_or(any))
+}
+
+priv fn join_or(parts: [PhysExpr]) -> PhysExpr {
+    let out = parts[0].clone()
+    for i in 1..parts.len() { out = PhysExpr.predicate(out, .Or, parts[i].clone()) }
+    out
+}
+
+/// Rows that can change the least and greatest values. All of them, as long as one of these is unknown.
+priv fn extremes_filter(a: Aggregate, batches: [col.Batch]) -> Option<PhysExpr> {
+    let any: Vec<PhysExpr> = []
+    for k in 0..a.aggs.len() {
+        let least = a.aggs[k].func.name == "min"
+        let best: Option<col.Scalar> = .None
+        for b in batches { for i in 0..b.len { widen(mut best, b.columns[k].scalar(i), least) } }
+        let .Some(v) = best else { return .Some(PhysExpr.bool(true)) }
+        any.push(PhysExpr.predicate(argument(k, a.aggs[k].args[0]), if least { .Lt } else { .Gt }, PhysExpr.lit(v.clone())))
+    }
+    if any.len() == 0 { .None } else { .Some(join_or(any)) }
+}
+
+/// Keep the lesser (`least`) or the greater of two values. Nulls do not count.
+priv fn widen(mut best: Option<col.Scalar>, move v: col.Scalar, least: bool) {
+    if v.is_null() { return }
+    let better = match best {
+        .Some(old) => {
+            let c: Ordering = v.cmp(old) ?? Ordering.Equal
+            if least { c is .Less } else { c is .Greater }
+        }
+        .None => true
+    }
+    if better { best = .Some(v) }
+}
+
+/// Rows of the probe side that may have a partner: between the least and the greatest key, and with keys that the
+/// build side has.
+priv fn probe_filter(j: HashJoin, left: PhysicalPlan, batches: [col.Batch], o: PhysOptions, batch_size: u64) -> Option<PhysExpr> {
+    let n: u64 = 0
+    for b in batches { n += b.len }
+    if n == 0 { return if j.mode is .Partitioned { .Some(PhysExpr.bool(false)) } else { .None } }
+    let keys: Vec<PhysExpr> = [argument(k, j.on[k].1) for k in 0..j.on.len()]
+    let least: Vec<Option<col.Scalar>> = [.None for _ in keys]
+    let greatest: Vec<Option<col.Scalar>> = [.None for _ in keys]
+    let nulls: Vec<bool> = [false for _ in keys]
+    let tuple_type: col.DataType = .Struct { fields: [col.Field { name: "c$k", data_type: j.on[k].0.data_type.clone(), nullable: true } for k in 0..keys.len()] }
+    let distinct: Set<col.Scalar> = Set.new()
+    let listed_keys: Vec<PhysExpr> = []
+    let wanted = o.hash_join_inlist_pushdown_max_distinct_values
+    for b in batches {
+        for i in 0..b.len {
+            let row = row_of(b, i)
+            for k in 0..keys.len() {
+                if row[k].is_null() { nulls[k] = true }
+                widen(mut least[k], row[k].clone(), true)
+                widen(mut greatest[k], row[k].clone(), false)
+            }
+            let value: col.Scalar = if keys.len() == 1 { row[0].clone() } else { col.Scalar.new(tuple_type.clone(), .Struct(row)) }
+            // Past this no list is made.
+            if distinct.len() <= wanted { listed_keys.push(PhysExpr.lit(value.clone())) }
+            let _ = distinct.insert(value)
+        }
+    }
+    let conditions: Vec<PhysExpr> = []
+    for k in 0..keys.len() {
+        let (.Some(lo), .Some(hi)) = (least[k], greatest[k]) else { continue }
+        conditions.push(PhysExpr.predicate(keys[k].clone(), .GtEq, PhysExpr.lit(lo.clone())))
+        conditions.push(PhysExpr.predicate(keys[k].clone(), .LtEq, PhysExpr.lit(hi.clone())))
+    }
+    let bytes = key_bytes(j, left, batches, nulls, batch_size)
+    if distinct.len() <= wanted && bytes <= o.hash_join_inlist_pushdown_max_size {
+        let args: Vec<PhysExpr> = [if keys.len() == 1 { keys[0].clone() } else { learned_expr(.KeyTuple, [k.clone() for k in keys]) }]
+        for x in move listed_keys { args.push(x) }
+        conditions.push(PhysExpr { kind: .InList { negated: false }, args, data_type: .Boolean })
+    } else {
+        let (set, total) = if keys.len() == 1 { key_bitmap(distinct, least[0], greatest[0]) } else { (0u64, 0u64) }
+        conditions.push(learned_expr(.KeyLookup { set, total }, [k.clone() for k in keys]))
+    }
+    let all = PhysExpr.join_and(conditions)
+    // Nulls of the probe side that matter: to `NOT IN` always, to joins on equal nulls if there are nulls to find.
+    let needed: u64 = if j.null_aware { j.null_aware_value_keys } else if j.null_equals_null && nulls.contains(true) { keys.len() } else { 0 }
+    let any: Vec<PhysExpr> = [null_test(keys[k], false) for k in 0..needed if keys[k].nullable]
+    any.push(all)
+    .Some(join_or(any))
+}
+
+/// Bytes of the build side's keys in DataFusion's arrays, which decide whether they become a list.
+priv fn key_bytes(j: HashJoin, left: PhysicalPlan, batches: [col.Batch], nulls: [bool], batch_size: u64) -> u64 {
+    let n: u64 = 0
+    for b in batches { n += b.len }
+    let growth = left.array_growth()
+    let total: u64 = 0
+    for k in 0..j.on.len() {
+        let e: view PhysExpr = j.on[k].0
+        let how: ArrayGrowth = if e.as_column() is .Some(c) { if left.gathers_batches(c) { .Reserved(batch_size) } else { growth[c] } } else { .Exact }
+        let text: u64 = 0
+        for b in batches { if b.columns[k].data is .Bytes(d) { for i in 0..b.len { text += d.row(i).len() } } }
+        total += array_bytes(e.data_type, n, nulls[k], text, how)
+    }
+    total
+}
+
+/// Whether column `c` comes from a node that fills batches row by row, with room for a whole batch from the start.
+priv fn PhysicalPlan.gathers_batches(p: PhysicalPlan, c: u64) -> bool {
+    match p.node {
+        .HashJoin(_) | .SortMergeJoin(_) | .NestedLoopJoin { .. } | .Filter { .. } => true
+        .Projection { exprs } => if exprs[c].expr.as_column() is .Some(below) { p.inputs[0].gathers_batches(below) } else { false }
+        .Cooperative | .Buffer { .. } => p.inputs[0].gathers_batches(c)
+        _ => false
+    }
+}
+
+/// How many ranges of integer keys have a key, and how many ranges there are; both 0 if that says no more than the
+/// bounds.
+fn key_bitmap(keys: Set<col.Scalar>, least: Option<col.Scalar>, greatest: Option<col.Scalar>) -> (u64, u64) {
+    let (.Some(lo), .Some(hi)) = (least, greatest) else { return (0, 0) }
+    let (.Some(from), .Some(to)) = (integer_key(lo), integer_key(hi)) else { return (0, 0) }
+    let most: u64 = 1 << 20
+    let span: u64 = to.wrapping_sub(from)
+    let buckets: u64 = 1
+    while buckets < most && buckets <= span { buckets *= 2 }
+    if keys.len() * 2 > std.num.min(span, buckets) { return (0, 0) }
+    let shift: u64 = 0
+    while (span >> shift) >= buckets { shift += 1 }
+    let used: Set<u64> = Set.new()
+    for x in keys.items_view() { if integer_key(x) is .Some(v) { let _ = used.insert(v.wrapping_sub(from) >> shift) } }
+    if used.len() > (span >> shift) { (0, 0) } else { (used.len(), buckets) }
+}
+
+/// The bits of an integer that is no decimal, date or time.
+priv fn integer_key(v: col.Scalar) -> Option<u64> {
+    if !expr.is_integer(v.data_type) { return .None }
+    match v.value {
+        .Int(x) => .Some(x.to_u64())
+        .UInt(x) => .Some(x)
+        _ => .None
+    }
+}

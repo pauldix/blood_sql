@@ -1,0 +1,80 @@
+/// Conditions made from what operators learned.
+namespace phys
+
+fn ints_of(names: [str]) -> Vec<PhysExpr> {
+    let fields: Vec<col.Field> = [col.Field { name: n.clone(), data_type: .Int64, nullable: true } for n in names]
+    let s = col.Schema { fields }
+    [PhysExpr.col(s, i) for i in 0..names.len()]
+}
+
+fn int_or_null(v: Option<i64>) -> col.Scalar {
+    if v is .Some(x) { col.Scalar.new(.Int64, .Int(x)) } else { col.Scalar.null(.Int64) }
+}
+
+/// A batch from its rows.
+fn int_rows(rows: [Vec<Option<i64>>]) -> col.Batch fails { col.Error } {
+    let columns: Vec<col.Column> = []
+    for c in 0..rows[0].len() {
+        let b = col.Builder.new(.Int64, rows.len())
+        for r in rows { b.push_scalar(int_or_null(r[c]))? }
+        columns.push(b.finish())
+    }
+    col.Batch.new(columns, rows.len())
+}
+
+/// The condition over these columns, as text.
+fn over_columns(e: Option<PhysExpr>, columns: [PhysExpr]) -> str {
+    let .Some(x) = e else { return "none" }
+    let y = x.with_columns({ c => .Some(columns[c].clone()) })
+    if y is .Some(z) { "$z" } else { "no column" }
+}
+
+test "a top-k sort needs rows before its last one" {
+    let ks = ints_of(["a", "b"])
+    let keys = [SortKey { expr: ks[0].clone(), options: SortOptions { descending: false, nulls_first: false } }
+        SortKey { expr: ks[1].clone(), options: SortOptions { descending: true, nulls_first: true } }]
+    let one = int_rows([[.Some(3), .Some(5)]])?
+    let want = "a@0 < 3 OR a@0 = 3 AND (b@1 IS NULL OR b@1 > 5)"
+    assert over_columns(top_k_filter(keys, [one]), ks) == want
+    // Of several partitions the one that needs the fewest rows counts.
+    let more = int_rows([[.Some(4), .Some(9)]])?
+    assert over_columns(top_k_filter(keys, [more, one]), ks) == want
+    let nulls = int_rows([[.None, .None]])?
+    assert over_columns(top_k_filter(keys, [nulls]), ks) == "a@0 IS NOT NULL OR (a@0 IS NULL OR a@0 = NULL) AND false"
+    assert over_columns(top_k_filter(keys, []), ks) == "none"
+}
+
+test "a join needs rows with keys of its build side" {
+    let p = joined([3], [10], .Inner)
+    let .HashJoin(made) = p.node else { assert false }
+    let j = made.clone()
+    let ks = ints_of(["x", "y"])
+    let o = PhysOptions {}
+    j.on = [(ks[0].clone(), ks[0].clone())]
+    let one = int_rows([[.Some(11)], [.None], [.Some(22)]])?
+    let list = "x@0 >= 11 AND x@0 <= 22 AND x@0 IN (SET) ([11, NULL, 22])"
+    assert over_columns(probe_filter(j, p.inputs[0], [one], o, 8192), ks) == list
+    j.null_equals_null = true
+    assert over_columns(probe_filter(j, p.inputs[0], [one], o, 8192), ks) == "x@0 IS NULL OR $list"
+    j.null_equals_null = false
+    j.on = [(ks[0].clone(), ks[0].clone()), (ks[1].clone(), ks[1].clone())]
+    let two = int_rows([[.Some(1), .Some(10)], [.Some(2), .None]])?
+    let want = "x@0 >= 1 AND x@0 <= 2 AND y@1 >= 10 AND y@1 <= 10 AND struct(x@0, y@1) IN (SET) ([{c0:1,c1:10}, {c0:2,c1:}])"
+    assert over_columns(probe_filter(j, p.inputs[0], [two], o, 8192), ks) == want
+    o.hash_join_inlist_pushdown_max_distinct_values = 0
+    assert over_columns(probe_filter(j, p.inputs[0], [two], o, 8192), ks) == "x@0 >= 1 AND x@0 <= 2 AND y@1 >= 10 AND y@1 <= 10 AND hash_lookup"
+}
+
+test "files are left out by what a join learned" {
+    let ks = ints_of(["b"])
+    let p = joined([3], [10], .Inner)
+    let .HashJoin(made) = p.node else { assert false }
+    let j = made.clone()
+    j.on = [(ks[0].clone(), ks[0].clone())]
+    let o = PhysOptions { hash_join_inlist_pushdown_max_distinct_values: 0 }
+    let rows = int_rows([[.Some(1000)], [.Some(1050)], [.Some(3050)]])?
+    let .Some(e) = probe_filter(j, p.inputs[0], [rows], o, 8192) else { assert false }
+    let .Some(found) = pruning_predicate(learned_expr(.Filter, [e.with_columns({ _ => .Some(ks[0].clone()) }) ?? PhysExpr.bool(true)]), 20) else { assert false }
+    let known = "b_null_count@1 != row_count@2 AND"
+    assert "${found.predicate}" == "$known b_max@0 >= 1000 AND $known b_min@3 <= 3050 AND $known KEY_RANGE_BITMAP(b_min@3, b_max@0, 3/4096 buckets)"
+}

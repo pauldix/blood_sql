@@ -24,9 +24,9 @@ const MAX_IN_LIST: u64 = 20
 
 /// What statistics say about this filter over rows of `schema`. None if they never exclude anything.
 pub fn pruning_predicate(filter: PhysExpr, max_in_list: u64) -> Option<PruningPredicate> {
-    let e = filter.clone()
+    let e = filter.without_learned()
     // What operators find out at run time is not known yet.
-    if e.any({ x => x.kind is .DynamicFilter { .. } }) {
+    if e.has_dynamic_filter() {
         let parts: Vec<PhysExpr> = []
         for x in e.split_and() { if !(x.kind is .DynamicFilter { .. }) { parts.push(x.clone()) } }
         e = PhysExpr.join_and(parts)
@@ -165,6 +165,13 @@ priv fn PruneBuilder.build(mut b: PruneBuilder, e: PhysExpr) -> PhysExpr {
             }
             let .Some(t) = prune_term(e.args[0], op, e.args[1]) else { return anything }
             b.comparison(t) ?? anything
+        }
+        .Learned(part) => {
+            let .KeyLookup { set, total } = part else { return anything }
+            if total == 0 || !e.args[0].has_statistics() { return anything }
+            let least = b.stat(e.args[0], .Min)
+            let greatest = b.stat(e.args[0], .Max)
+            b.not_only_nulls(e.args[0], learned_expr(.KeyRanges { set, total }, [least, greatest]))
         }
         .Like { negated, case_insensitive } => {
             if case_insensitive || !e.args[0].has_statistics() || e.args[1].as_literal().is_none() { return anything }
@@ -398,6 +405,20 @@ priv fn value_term(e: PhysExpr) -> Option<ValueTerm> {
     }
 }
 
+/// What `(a, b) IN ((1, 2), ..)` says about each of the columns. Nothing about one that has nulls there.
+priv fn tuple_terms(e: PhysExpr) -> Vec<ValueTerm> {
+    let out: Vec<ValueTerm> = []
+    for k in 0..e.args[0].args.len() {
+        let x: view PhysExpr = e.args[0].args[k]
+        let values: Vec<col.Scalar> = []
+        for a in e.args[1..e.args.len()] {
+            if a.as_literal() is .Some(v) && v.value is .Struct(parts) && !parts[k].is_null() { values.push(parts[k].clone()) }
+        }
+        if x.has_statistics() && values.len() + 1 == e.args.len() { out.push(ValueTerm { expr: x.clone(), not: false, values }) }
+    }
+    out
+}
+
 priv fn has_value(all: [col.Scalar], v: col.Scalar) -> bool { all.any({ x => x == v }) }
 
 priv fn PhysExpr.push_or_parts(e: PhysExpr, mut out: Vec<PhysExpr>) {
@@ -436,6 +457,10 @@ fn literal_guarantees(filter: PhysExpr) -> Vec<Guarantee> {
     for e in filter.split_and() {
         if value_term(e) is .Some(t) {
             combine(mut all, t)
+            continue
+        }
+        if e.kind is .InList { negated } && !negated && e.args[0].kind is .Learned(part) && part is .KeyTuple {
+            for t in tuple_terms(e) { combine(mut all, t) }
             continue
         }
         let parts: Vec<PhysExpr> = []
