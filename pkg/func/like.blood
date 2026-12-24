@@ -115,56 +115,8 @@ priv fn LikePattern.matches_exactly(p: LikePattern, data: col.BytesData, n: u64)
             }
         }
         .Contains => rows_containing(data, needle, n)
-        .General => {
-            // A row must contain the longest plain segment: find those rows first, and look at them only.
-            let best: u64 = 0
-            for k in 0..p.segments.len() {
-                if !p.segments[k].has_any && (p.segments[best].has_any || p.segments[k].bytes.len() > p.segments[best].bytes.len()) { best = k }
-            }
-            if p.segments[best].has_any || p.segments[best].bytes.len() == 0 {
-                return col.pack(n) { i => p.matches_text(bytes[offsets[i]..offsets[i + 1]]) }
-            }
-            let may: col.Bits = rows_containing(data, p.segments[best].bytes, n)
-            col.pack(n) { i => may.get(i) && p.matches_text(bytes[offsets[i]..offsets[i + 1]]) }
-        }
+        .General => p.match_segments(data, n)
     }
-}
-
-/// Whether each row contains `needle`. Searches the text of all rows as one, which is much faster than row
-/// by row, and drops matches that cross a boundary.
-pub fn rows_containing(data: col.BytesData, needle: [u8], n: u64) -> col.Bits {
-    if needle.len() == 0 { return col.Bits.filled(n, true) }
-    let out: col.Bits = col.Bits.filled(n, false)
-    if n == 0 { return out }
-    let offsets: [u64] = data.offsets
-    let bytes: [u8] = data.bytes
-    let end: u64 = offsets[n]
-    let at: u64 = offsets[0]
-    let row: u64 = 0
-    // Starting a search over many rows costs more than searching one, so a row after a match is searched by itself.
-    let near: bool = false
-    while at < end {
-        if near {
-            let stop: u64 = offsets[row + 1]
-            near = std.bytes.find(bytes, at, stop, needle) < stop
-            if near { out.set(row, true) }
-            at = stop
-            row += 1
-            continue
-        }
-        let hit: u64 = std.bytes.find(bytes, at, end, needle)
-        if hit == end { break }
-        while offsets[row + 1] <= hit { row += 1 }
-        if hit + needle.len() <= offsets[row + 1] {
-            out.set(row, true)
-            at = offsets[row + 1]
-            row += 1
-            near = true
-        } else {
-            at = hit + 1
-        }
-    }
-    out
 }
 
 /// Fold the case of every row.
@@ -233,48 +185,98 @@ priv fn chars_from_end(t: [u8], from: u64, count: u64) -> Option<u64> {
     .Some(i)
 }
 
-priv fn LikePattern.matches_text(p: LikePattern, t: [u8]) -> bool {
-    let at: u64 = 0
+/// Marks a row that does not match.
+const NO_MATCH: u64 = std.u64.MAX
+
+/// Match the segments one after the other, each in all rows at once. Between two steps, every row has the place
+/// where the segments so far end, each taken where it first occurs.
+priv fn LikePattern.match_segments(p: LikePattern, data: col.BytesData, n: u64) -> col.Bits {
+    let offsets: [u64] = data.offsets
+    let bytes: [u8] = data.bytes
+    let at: Vec<u64> = offsets[0..n].to_vec()
     let first: u64 = 0
     let last: u64 = p.segments.len()
     if !p.open_start {
-        let .Some(end) = p.segments[0].match_at(t, 0) else { return false }
-        if last == 1 { return p.open_end || end == t.len() }
-        at = end
+        let s: view LikeSegment = p.segments[0]
+        for i in 0..n {
+            at[i] = match s.match_at(bytes[offsets[i]..offsets[i + 1]], 0) {
+                .Some(end) => offsets[i] + end
+                .None => NO_MATCH
+            }
+        }
+        if last == 1 { return if p.open_end { col.pack(n) { i => at[i] != NO_MATCH } } else { col.pack(n) { i => at[i] == offsets[i + 1] } } }
         first = 1
     }
-    if !p.open_end {
-        last -= 1
-        let s: view LikeSegment = p.segments[last]
-        let .Some(start) = chars_from_end(t, at, s.chars.len()) else { return false }
-        if s.match_at(t, start) != .Some(t.len()) { return false }
-        // The middle segments must fit before it.
-        return p.match_middle(t[0..start], at, first, last)
+    let ends: u64 = if p.open_end { last } else { last - 1 }
+    for k in first..ends { at = p.segments[k].next_match(data, at) }
+    let out: col.Bits = col.pack(n) { i => at[i] != NO_MATCH }
+    if p.open_end { return out }
+    // The last segment is at the end of the text, after the others.
+    let s: view LikeSegment = p.segments[last - 1]
+    for i in 0..n {
+        if at[i] == NO_MATCH { continue }
+        let t: [u8] = bytes[at[i]..offsets[i + 1]]
+        let ok: bool = match chars_from_end(t, 0, s.chars.len()) {
+            .Some(start) => s.match_at(t, start) == .Some(t.len())
+            .None => false
+        }
+        if !ok { out.set(i, false) }
     }
-    p.match_middle(t, at, first, last)
+    out
 }
 
-/// Whether segments `first..last` occur in order from `at`, taking each at its first place.
-priv fn LikePattern.match_middle(p: LikePattern, t: [u8], from: u64, first: u64, last: u64) -> bool {
-    let at: u64 = from
-    for k in first..last {
-        let s: view LikeSegment = p.segments[k]
+/// Where the first match of the segment ends in each row, from `at` on.
+priv fn LikeSegment.next_match(s: LikeSegment, data: col.BytesData, at: [u64]) -> Vec<u64> {
+    let n: u64 = at.len()
+    let offsets: [u64] = data.offsets
+    let bytes: [u8] = data.bytes
+    let out: Vec<u64> = Vec.filled(n, NO_MATCH)
+    if n == 0 { return out }
+    let (before, probe) = s.longest_text()
+    if probe.len() == 0 {
+        // Only `_`: any characters will do.
+        for i in 0..n {
+            if at[i] == NO_MATCH { continue }
+            if s.match_at(bytes[at[i]..offsets[i + 1]], 0) is .Some(end) { out[i] = at[i] + end }
+        }
+        return out
+    }
+    let row: u64 = 0
+    for hit in find_all(bytes, offsets[0], offsets[n], probe) {
+        while offsets[row + 1] <= hit { row += 1 }
+        if out[row] != NO_MATCH || at[row] == NO_MATCH || hit < at[row] || hit + probe.len() > offsets[row + 1] { continue }
         if !s.has_any {
-            let hit: u64 = std.bytes.find(t, at, t.len(), s.bytes)
-            if hit + s.bytes.len() > t.len() || (hit == t.len() && s.bytes.len() > 0) { return false }
-            at = hit + s.bytes.len()
+            out[row] = hit + probe.len()
             continue
         }
-        loop {
-            if s.match_at(t, at) is .Some(end) {
-                at = end
-                break
-            }
-            if at >= t.len() { return false }
-            at += char_at(t, at).1
+        let t: [u8] = bytes[at[row]..offsets[row + 1]]
+        let .Some(start) = chars_from_end(t[0..hit - at[row]], 0, before) else { continue }
+        if s.match_at(t, start) is .Some(end) { out[row] = at[row] + end }
+    }
+    out
+}
+
+/// The longest part without `_`, and how many characters come before it.
+priv fn LikeSegment.longest_text(s: LikeSegment) -> (u64, Vec<u8>) {
+    if !s.has_any { return (0, s.bytes.clone()) }
+    let best: Vec<u8> = []
+    let before: u64 = 0
+    let run: Vec<u8> = []
+    let from: u64 = 0
+    for i in 0..s.chars.len() {
+        if s.chars[i] == ANY_CHAR {
+            run.clear()
+            from = i + 1
+            continue
+        }
+        let t: str = std.text.from_scalar(s.chars[i])
+        for k in 0..t.len() { run.push(t.byte(k)) }
+        if run.len() > best.len() {
+            best = run.clone()
+            before = from
         }
     }
-    true
+    (before, best)
 }
 
 /// `l LIKE r` and its variants. A constant pattern is compiled once; a pattern per row is compiled again
