@@ -87,12 +87,12 @@ where the tags agree.
 ### Aggregation
 
 Every worker groups its rows in a table of at most 262,144 groups (`ExecContext.local_groups`).
-If that is enough, the tables are merged into one.
-If not, the worker moves its partial states to 64 partitions by hash and starts again, and the partitions are
-merged in parallel.
+A worker with more moves its partial states to 64 partitions by hash and starts again.
+At the end, one worker merges the tables if they have at most 8192 groups together.
+Otherwise all are partitioned, and the partitions are merged in parallel.
 Partitions by a single whole number go by the hash of its block, so that a partition's keys stay close together.
 A worker that finds hardly any repeated keys stops looking them up and only partitions.
-A lone worker does not partition as long as its table needs no hashing.
+A lone worker does not partition as long as its table needs no hashing, and never if a key is text.
 The groups of several grouping sets come set by set for each chunk of rows.
 
 If the input arrives as one stream ordered by the group keys, or by some of them, equal ones are neighbours
