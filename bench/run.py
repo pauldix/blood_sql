@@ -137,7 +137,7 @@ def main():
             a, b = (best.get((q, e, t)) for e in pair)
             row += [fmt(a and a["ms"]), fmt(b and b["ms"])]
             if a and b:
-                r = b["ms"] / max(a["ms"], 1e-3), b["cpu_ms"] / max(a["cpu_ms"], 1e-3)
+                r = tuple(max(b[k], 0.1) / max(a[k], 0.1) for k in ("ms", "cpu_ms"))
                 ratios.setdefault(t, []).append(r)
                 row += ["%.2f" % r[0], "%.2f" % r[1]]
             else:
