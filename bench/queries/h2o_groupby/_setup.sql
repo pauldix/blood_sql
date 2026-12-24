@@ -1,0 +1,1 @@
+CREATE EXTERNAL TABLE x STORED AS PARQUET LOCATION '{data}/h2o/groupby.parquet';

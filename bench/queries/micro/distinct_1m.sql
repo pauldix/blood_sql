@@ -1,0 +1,1 @@
+SELECT count(DISTINCT g1m) FROM m;

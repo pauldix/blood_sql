@@ -1,0 +1,1 @@
+SELECT i, t FROM m ORDER BY t, i LIMIT 100;

@@ -1,0 +1,1 @@
+SELECT i, t FROM m WHERE r < 100000 ORDER BY t, i;

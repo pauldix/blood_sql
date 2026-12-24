@@ -1,0 +1,1 @@
+SELECT i, f FROM m WHERE r < 200000 ORDER BY f, i;

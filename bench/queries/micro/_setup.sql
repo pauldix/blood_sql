@@ -1,0 +1,2 @@
+CREATE EXTERNAL TABLE m STORED AS PARQUET LOCATION '{data}/micro/m.parquet';
+CREATE EXTERNAL TABLE dim STORED AS PARQUET LOCATION '{data}/micro/dim.parquet';

@@ -1,0 +1,1 @@
+SELECT i, f FROM m ORDER BY f DESC, i LIMIT 10;

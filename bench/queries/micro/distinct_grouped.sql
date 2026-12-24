@@ -1,0 +1,1 @@
+SELECT g10, count(DISTINCT s1k) FROM m GROUP BY g10;
