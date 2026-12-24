@@ -1,0 +1,372 @@
+/// Types and rewrites of the `core` functions.
+namespace func
+
+/// A constant string argument that is not empty.
+fn constant_text(a: expr.ReturnArgs, i: u64) -> Option<str> {
+    match a.scalars[i] {
+        .Some(s) => match s.value {
+            .Str(t) => if t.len() > 0 { .Some(t.clone()) } else { .None }
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+fn core_named_type(a: expr.ReturnArgs, name: str) -> Result<col.DataType, expr.SqlError> {
+    match constant_text(a, 1) {
+        .Some(t) => .Ok((try parse_type(t))?)
+        .None => .Err(.Execution("$name requires its second argument to be a non-empty constant string"))
+    }
+}
+
+fn core_arrow_cast_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let t: col.DataType = core_named_type(a, "arrow_cast")?
+    .Ok(col.Field.new("arrow_cast", move t, a.fields[0].nullable || a.fields[1].nullable))
+}
+
+fn core_arrow_try_cast_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let t: col.DataType = core_named_type(a, "arrow_try_cast")?
+    .Ok(col.Field.new("arrow_try_cast", move t, true))
+}
+
+fn core_cast_to_type_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let t: col.DataType = a.fields[1].data_type.clone()
+    let nullable: bool = a.fields[0].nullable || t is .Null
+    .Ok(col.Field.new("cast_to_type", move t, nullable))
+}
+
+fn core_try_cast_to_type_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    .Ok(col.Field.new("try_cast_to_type", a.fields[1].data_type.clone(), true))
+}
+
+/// The cast that a call stands for.
+fn core_as_cast(args: Vec<expr.Expr>, to: col.DataType, info: expr.SimplifyInfo, safe: bool) -> Result<expr.Simplified, expr.SqlError> {
+    let from: col.DataType = (try args[0].data_type(info.schema, info.registry))?
+    if from == to { return .Ok(.Expr(args[0].clone())) }
+    .Ok(.Expr(if safe { expr.Expr.try_cast(args[0].clone(), to.clone()) } else { expr.Expr.cast(args[0].clone(), to.clone()) }))
+}
+
+fn core_literal_type(args: Vec<expr.Expr>, name: str) -> Result<col.DataType, expr.SqlError> {
+    if args.len() != 2 { return .Err(wrong_arg_count(name, 2, args.len())) }
+    if args[1].as_literal() is .Some(s) && s.value is .Str(t) { return .Ok((try parse_type(t))?) }
+    .Err(.Execution("$name requires its second argument to be a constant string, got ${args[1]}"))
+}
+
+fn core_arrow_cast_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    let to: col.DataType = core_literal_type(args, "arrow_cast")?
+    core_as_cast(args, to, info, false)
+}
+
+fn core_arrow_try_cast_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    let to: col.DataType = core_literal_type(args, "arrow_try_cast")?
+    core_as_cast(args, to, info, true)
+}
+
+fn core_cast_to_type_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    let to: col.DataType = (try args[1].data_type(info.schema, info.registry))?
+    core_as_cast(args, to, info, false)
+}
+
+fn core_try_cast_to_type_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    let to: col.DataType = (try args[1].data_type(info.schema, info.registry))?
+    core_as_cast(args, to, info, true)
+}
+
+fn core_with_metadata_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let n: u64 = a.fields.len()
+    if n < 3 {
+        return .Err(.Execution("with_metadata requires the input expression plus at least one (key, value) pair (minimum 3 arguments), got $n"))
+    }
+    if n % 2 == 0 {
+        return .Err(.Execution("with_metadata requires an odd number of arguments (expression followed by key/value pairs), got $n"))
+    }
+    let extra: Vec<col.Meta> = []
+    let i: u64 = 1
+    while i < n {
+        let .Some(key) = constant_text(a, i) else {
+            return .Err(.Execution("with_metadata requires argument $i (key) to be a non-empty constant string"))
+        }
+        let value: Option<str> = .None
+        if a.scalars[i + 1] is .Some(s) { if s.value is .Str(t) { value = .Some(t.clone()) } }
+        let .Some(text) = value else {
+            return .Err(.Execution("with_metadata requires argument ${i + 1} (value) to be a constant string"))
+        }
+        extra.push(col.Meta { key: key.clone(), value: text.clone() })
+        i += 2
+    }
+    let f: col.Field = a.fields[0].clone()
+    for m in extra { f.metadata = core_set_meta(f.metadata, m) }
+    .Ok(f)
+}
+
+/// Sorted metadata with one more entry, or another value for its key.
+fn core_set_meta(ms: [col.Meta], m: col.Meta) -> Vec<col.Meta> {
+    let out: Vec<col.Meta> = []
+    let done: bool = false
+    for x in ms {
+        if !done && !(x.key < m.key) {
+            out.push(m.clone())
+            done = true
+        }
+        if x.key != m.key { out.push(x.clone()) }
+    }
+    if !done { out.push(m.clone()) }
+    out
+}
+
+fn core_coalesce_types(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    if args.len() == 0 { return .Err(.Execution("coalesce must have at least one argument")) }
+    core_common_types(args)
+}
+
+/// Every argument gets the common type that `UNION` would use.
+fn core_common_types(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    match expr.resolve_types(args) {
+        .Some(t) => .Ok([t.clone() for _ in args])
+        .None => .Err(.Execution("Fail to find the coerced type"))
+    }
+}
+
+/// The types for which `nvl` picks from a list instead of following `coalesce`.
+const NVL_TYPES: [col.DataType; 14] = [
+    .Boolean, .UInt8, .UInt16, .UInt32, .UInt64, .Int8, .Int16, .Int32, .Int64, .Float32, .Float64, .Utf8View, .Utf8, .LargeUtf8,
+]
+
+fn core_nvl_types(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    if args.len() != 2 { return .Err(wrong_arg_count("nvl", 2, args.len())) }
+    let listed: bool = true
+    for t in args {
+        let known: bool = t is .Null
+        for x in NVL_TYPES { if x == t { known = true } }
+        if !known { listed = false }
+    }
+    if !listed {
+        let r: Result<Vec<col.DataType>, expr.SqlError> = core_common_types(args)
+        if r is .Ok(_) { return r }
+    }
+    let types: Vec<col.DataType> = [t.clone() for t in NVL_TYPES]
+    let fields: Vec<col.Field> = [col.Field.new("", t.clone(), true) for t in args]
+    let out: Vec<col.Field> = (try expr.resolve_args("coalesce", expr.Signature.uniform(2, move types, .Immutable), .None, fields))?
+    .Ok([f.data_type.clone() for f in out])
+}
+
+/// The first argument that is not of type `Null` gives the type.
+fn core_coalesce_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let nullable: bool = true
+    let t: Option<col.DataType> = .None
+    for f in a.fields {
+        if !f.nullable { nullable = false }
+        if t.is_none() && !(f.data_type is .Null) { t = .Some(f.data_type.clone()) }
+    }
+    let out: col.Field = col.Field.new("coalesce", t ?? .Null, nullable)
+    out.metadata = (try expr.coerced_metadata(a.fields))?
+    .Ok(out)
+}
+
+/// `CASE WHEN a IS NOT NULL THEN a ... ELSE last END`, which evaluates only what it needs.
+fn core_coalesce_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    let n: u64 = args.len()
+    if n == 0 { return .Err(.Plan("coalesce must have at least one argument")) }
+    if n == 1 { return .Ok(.Expr(args[0].clone())) }
+    // A volatile argument must not be evaluated twice.
+    let cut: u64 = n - 1
+    for i in 0..n - 1 { if cut == n - 1 && args[i].is_volatile(info.registry) { cut = i } }
+    if cut == 0 { return .Ok(.Original(args.clone())) }
+    let rest: expr.Expr = args[n - 1].clone()
+    if cut < n - 1 {
+        let .Some(f) = info.registry.scalar("coalesce") else { return .Ok(.Original(args.clone())) }
+        rest = expr.Expr.call(f, [args[i].clone() for i in cut..n])
+    }
+    let whens: Vec<(expr.Expr, expr.Expr)> = [(expr.Expr.unary(.IsNotNull, args[i].clone()), args[i].clone()) for i in 0..cut]
+    .Ok(.Expr(expr.Expr.case(expr.CaseParts { base: .None, whens: move whens, otherwise: .Some(move rest) })))
+}
+
+fn core_nvl2_types(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    if args.len() != 3 { return .Err(wrong_arg_count("nvl2", 3, args.len())) }
+    match expr.union_type(args[2], args[1]) {
+        .Some(t) => .Ok([args[0].clone(), t.clone(), t.clone()])
+        .None => .Err(.Plan("nvl2 cannot coerce ${args[1]} and ${args[2]} to a common type"))
+    }
+}
+
+fn core_nvl2_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let out: col.Field = col.Field.new("nvl2", a.fields[1].data_type.clone(), a.fields[1].nullable || a.fields[2].nullable)
+    out.metadata = (try expr.coerced_metadata(a.fields[1..3]))?
+    .Ok(out)
+}
+
+fn core_nvl2_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    if args.len() != 3 { return .Err(wrong_arg_count("nvl2", 3, args.len())) }
+    let whens: Vec<(expr.Expr, expr.Expr)> = [(expr.Expr.unary(.IsNotNull, args[0].clone()), args[1].clone())]
+    .Ok(.Expr(expr.Expr.case(expr.CaseParts { base: .None, whens: move whens, otherwise: .Some(args[2].clone()) })))
+}
+
+fn core_greatest_types(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { core_extreme_types(args, "greatest") }
+fn core_least_types(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> { core_extreme_types(args, "least") }
+
+fn core_extreme_types(args: [col.DataType], name: str) -> Result<Vec<col.DataType>, expr.SqlError> {
+    if args.len() == 0 { return .Err(.Plan("$name was called without any arguments. It requires at least 1.")) }
+    let t: col.DataType = args[0].clone()
+    for i in 1..args.len() {
+        match expr.comparison_type(t, args[i]) {
+            .Some(x) => t = x
+            .None => return .Err(.Plan("Cannot find a common type for arguments to $name"))
+        }
+    }
+    .Ok([t.clone() for _ in args])
+}
+
+/// A struct field that holds an argument.
+fn core_struct_field(f: col.Field, name: str) -> col.Field {
+    let out: col.Field = f.clone()
+    out.name = name.clone()
+    out.nullable = true
+    out
+}
+
+fn core_struct_result(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    if a.fields.len() == 0 { return .Err(.Execution("struct requires at least one argument, got 0 instead")) }
+    let fields: Vec<col.Field> = [core_struct_field(a.fields[i], "c$i") for i in 0..a.fields.len()]
+    .Ok(col.Field.new("struct", .Struct { fields: move fields }, false))
+}
+
+fn core_named_struct_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let n: u64 = a.fields.len()
+    if n == 0 { return .Err(.Execution("named_struct requires at least one pair of arguments, got 0 instead")) }
+    if n % 2 != 0 { return .Err(.Execution("named_struct requires an even number of arguments, got $n instead")) }
+    let fields: Vec<col.Field> = []
+    let i: u64 = 0
+    while i < n {
+        let .Some(name) = constant_text(a, i) else {
+            return .Err(.Execution("named_struct requires $i-th (0-indexed) field name as non-empty constant string"))
+        }
+        fields.push(core_struct_field(a.fields[i + 1], name))
+        i += 2
+    }
+    .Ok(col.Field.new("named_struct", .Struct { fields: move fields }, false))
+}
+
+fn core_get_field_types(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    if args.len() < 2 { return .Err(.Execution("get_field requires at least 2 arguments, got ${args.len()}")) }
+    .Ok([t.clone() for t in args])
+}
+
+fn core_child_field(fields: [col.Field], a: expr.ReturnArgs, i: u64) -> Result<col.Field, expr.SqlError> {
+    let .Some(name) = constant_text(a, i) else { return .Err(.Execution("Field name must be a non-empty string")) }
+    match field_position(fields, name) {
+        .Some(k) => .Ok(fields[k].clone())
+        .None => .Err(.Plan("Field $name not found in struct"))
+    }
+}
+
+fn core_get_field_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let n: u64 = a.fields.len()
+    if n < 2 { return .Err(.Execution("get_field requires at least 2 arguments, got $n")) }
+    let at: col.Field = a.fields[0].clone()
+    for i in 1..n {
+        let nullable: bool = at.nullable
+        let next: col.Field = match at.data_type {
+            .Map { entries, .. } => match entries.view().data_type {
+                .Struct { fields } if fields.len() == 2 => {
+                    let v: col.Field = fields[1].clone()
+                    v.nullable = true
+                    v
+                }
+                _ => return .Err(.Execution("Map fields must contain a Struct with exactly 2 fields"))
+            }
+            .Struct { fields } => core_child_field(fields, a, i)?
+            .Dictionary { key, value } => match value.view() {
+                .Struct { fields } => {
+                    let f: col.Field = core_child_field(fields, a, i)?
+                    let k: view col.DataType = key.view()
+                    f.data_type = col.DataType.dict_of(k.to_owned(), f.data_type.clone())
+                    f
+                }
+                _ => return .Err(.Execution("Cannot access field at argument $i: type ${at.data_type} is not Struct, Map, or Null"))
+            }
+            .Null => return .Ok(col.Field.new("get_field", .Null, true))
+            _ => return .Err(.Execution("Cannot access field at argument $i: type ${at.data_type} is not Struct, Map, or Null"))
+        }
+        if nullable { next.nullable = true }
+        at = move next
+    }
+    .Ok(at)
+}
+
+fn core_get_field_placement(args: [expr.Placement]) -> expr.Placement {
+    if args.len() == 0 || !(args[0] is .Column | .MoveTowardsLeafNodes) { return .KeepInPlace }
+    for i in 1..args.len() { if !(args[i] is .Literal) { return .KeepInPlace } }
+    .MoveTowardsLeafNodes
+}
+
+/// Join nested calls into one with a longer path, and read a field of a struct constructor directly.
+fn core_get_field_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    if args.len() < 2 { return .Ok(.Original(args.clone())) }
+    let all: Vec<expr.Expr> = args.clone()
+    let joined: bool = false
+    while core_is_call(all[0], "get_field") {
+        let inner: Vec<expr.Expr> = all[0].args.clone()
+        for i in 1..all.len() { inner.push(all[i].clone()) }
+        all = move inner
+        joined = true
+    }
+    if core_constructed_field(all) is .Some(v) {
+        if all.len() == 2 { return .Ok(.Expr(v.clone())) }
+        let path: Vec<expr.Expr> = [v.clone()]
+        for i in 2..all.len() { path.push(all[i].clone()) }
+        return core_call_get_field(path, info)
+    }
+    if joined { return core_call_get_field(all, info) }
+    .Ok(.Original(args.clone()))
+}
+
+fn core_call_get_field(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    let .Some(f) = info.registry.scalar("get_field") else { return .Err(.Internal("no function get_field")) }
+    .Ok(.Expr(expr.Expr.call(f, args.clone())))
+}
+
+fn core_is_call(e: expr.Expr, name: str) -> bool { e.kind is .ScalarFn(f) && f.name == name }
+
+/// The argument that `get_field(struct(..), name, ..)` reads.
+fn core_constructed_field(args: [expr.Expr]) -> Option<expr.Expr> {
+    let name: str = ""
+    if args[1].as_literal() is .Some(s) { if s.value is .Str(t) { name = t.clone() } }
+    if name.len() == 0 { return .None }
+    let made: [expr.Expr] = args[0].args
+    if core_is_call(args[0], "struct") {
+        for i in 0..made.len() { if name == "c$i" { return .Some(made[i].clone()) } }
+        return .None
+    }
+    if !core_is_call(args[0], "named_struct") || made.len() % 2 != 0 { return .None }
+    let hit: Option<expr.Expr> = .None
+    for i in 0..made.len() / 2 {
+        let .Some(s) = made[2 * i].as_literal() else { return .None }
+        let .Str(t) = s.value else { return .None }
+        if hit.is_none() && t == name { hit = .Some(made[2 * i + 1].clone()) }
+    }
+    hit
+}
+
+fn core_to_json_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if args.len() != 1 { return .Err(wrong_arg_count("to_json", 1, args.len())) }
+    if !json_can_encode(args[0]) { return .Err(.Plan("to_json does not support ${args[0]}")) }
+    .Ok(.Utf8)
+}
+
+fn core_union_extract_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    if a.fields.len() != 2 { return .Err(.Execution("union_extract expects 2 arguments, got ${a.fields.len()} instead")) }
+    match a.fields[0].data_type {
+        .Union { fields, .. } => {
+            let name: Option<str> = .None
+            if a.scalars[1] is .Some(s) { if s.value is .Str(t) { name = .Some(t.clone()) } }
+            let .Some(want) = name else {
+                return .Err(.Execution("union_extract second argument must be a non-null string literal, got ${a.fields[1].data_type} instead"))
+            }
+            for u in fields { if u.field.name == want { return .Ok(col.Field.new("union_extract", u.field.data_type.clone(), true)) } }
+            .Err(.Execution("field $want not found on union"))
+        }
+        _ => .Err(.Execution("union_extract first argument must be a union, got ${a.fields[0].data_type} instead"))
+    }
+}
+
+fn core_union_tag_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(col.DataType.dict_of(.Int8, .Utf8)) }

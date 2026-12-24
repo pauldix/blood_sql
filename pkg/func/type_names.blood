@@ -1,0 +1,468 @@
+/// Reading Arrow type names such as `Int32`, `Timestamp(ns, "UTC")` or `List(nullable Int64)`: the second
+/// argument of `arrow_cast`. The grammar and the error texts are those of arrow-rs's `DataType::from_str`.
+namespace func
+
+@derive(Copy, Eq)
+enum TypeTokenKind { Word, Number, Quoted, Single, Mark, End }
+
+struct TypeToken { kind: TypeTokenKind, text: str, number: i64 = 0 }
+
+/// How an error message shows the token.
+fn TypeToken.shown(t: TypeToken) -> str {
+    match t.kind {
+        .Number => "Integer(${t.number})"
+        .Quoted => "DoubleQuotedString(${t.text})"
+        .Single => "SingleQuotedString(${t.text})"
+        _ => match t.text {
+            "s" | "Second" => "TimeUnit(Second)"
+            "ms" | "Millisecond" => "TimeUnit(Millisecond)"
+            "µs" | "us" | "Microsecond" => "TimeUnit(Microsecond)"
+            "ns" | "Nanosecond" => "TimeUnit(Nanosecond)"
+            "YearMonth" | "DayTime" | "MonthDayNano" => "IntervalUnit(${t.text})"
+            _ => t.text.clone()
+        }
+    }
+}
+
+const TYPE_WORDS: [str; 63] = [
+    "Null", "Boolean", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Utf8", "LargeUtf8", "Utf8View",
+    "Binary", "BinaryView", "LargeBinary", "Float16", "Float32", "Float64", "Date32", "Date64", "List", "ListView", "LargeList",
+    "LargeListView", "FixedSizeList", "s", "Second", "ms", "Millisecond", "µs", "us", "Microsecond", "ns", "Nanosecond", "Timestamp",
+    "Time32", "Time64", "Duration", "Interval", "Dictionary", "FixedSizeBinary", "Decimal32", "Decimal64", "Decimal128", "Decimal256",
+    "YearMonth", "DayTime", "MonthDayNano", "Some", "None", "non-null", "nullable", "field", "x", "Struct", "Union", "Sparse",
+    "Dense", "Map", "sorted", "unsorted", "RunEndEncoded",
+]
+
+struct TypeParser {
+    text: str
+    pos: u64
+    /// The token after the current position, once somebody looked.
+    ahead: Option<TypeToken>
+}
+
+/// The type that `text` names.
+pub fn parse_type(text: str) -> col.DataType fails { expr.SqlError } {
+    let p = TypeParser { text: text.clone(), pos: 0, ahead: .None }
+    let t: col.DataType = p.data_type()?
+    let rest: TypeToken = p.next_or_end()?
+    if rest.kind != .End { fail p.wrong("checking trailing content after parsing '$t'") }
+    t
+}
+
+fn TypeParser.wrong(p: TypeParser, reason: str) -> expr.SqlError {
+    .Execution("Unsupported type '${p.text}'. Must be a supported arrow type name such as 'Int32' or 'Timestamp(ns)'. Error $reason")
+}
+
+/// The next token, which must exist.
+fn TypeParser.next(mut p: TypeParser) -> TypeToken fails { expr.SqlError } {
+    let t: TypeToken = p.next_or_end()?
+    if t.kind == .End { fail p.wrong("finding next token") }
+    t
+}
+
+fn TypeParser.next_or_end(mut p: TypeParser) -> TypeToken fails { expr.SqlError } {
+    if p.ahead.is_some() {
+        let t: Option<TypeToken> = std.mem.replace(mut p.ahead, .None)
+        if move t is .Some(x) { return x }
+    }
+    let n: u64 = p.text.len()
+    while p.pos < n && p.text.byte(p.pos) == ' ' { p.pos += 1 }
+    if p.pos == n { return TypeToken { kind: .End, text: "" } }
+    let c: u8 = p.text.byte(p.pos)
+    if c == '(' || c == ')' || c == ',' || c == ':' {
+        p.pos += 1
+        return TypeToken { kind: .Mark, text: p.text[p.pos - 1..p.pos].clone() }
+    }
+    if c == '"' || c == 39 { return TypeToken { kind: if c == '"' { .Quoted } else { .Single }, text: p.string(c)? } }
+    let from: u64 = p.pos
+    while p.pos < n && !(p.text.byte(p.pos) is '(' | ')' | ',' | ':' | ' ') { p.pos += 1 }
+    let word: str = p.text[from..p.pos].clone()
+    if c == '-' || (c >= '0' && c <= '9') {
+        let parsed: Option<i64> = try std.num.parse_i64(word)
+        match parsed {
+            .Some(number) => return TypeToken { kind: .Number, text: move word, number }
+            .None => {
+                let digits: bool = word != "-"
+                let sign: u64 = if c == '-' { 1 } else { 0 }
+                for i in sign..word.len() { if word.byte(i) < '0' || word.byte(i) > '9' { digits = false } }
+                let why: str = if !digits { "invalid digit found in string" } else if c == '-' { "number too small to fit in target type" } else { "number too large to fit in target type" }
+                fail p.wrong("parsing $word as integer: $why")
+            }
+        }
+    }
+    for w in TYPE_WORDS { if w == word { return TypeToken { kind: .Word, text: move word } } }
+    fail p.wrong("unknown token: $word")
+}
+
+/// A string in quotes, from the opening quote on.
+fn TypeParser.string(mut p: TypeParser, quote: u8) -> str fails { expr.SqlError } {
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    let n: u64 = p.text.len()
+    loop {
+        if p.pos == n { fail expr.SqlError.Execution("Unterminated string at: \"${col.text_of(out.view_of())}") }
+        let c: u8 = p.text.byte(p.pos)
+        p.pos += 1
+        if c == quote { break }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        if p.pos == n { fail p.wrong("unterminated escape sequence") }
+        let e: u8 = p.text.byte(p.pos)
+        p.pos += 1
+        match e {
+            '\\' => out.push_byte('\\')
+            '"' => out.push_byte('"')
+            39 => out.push_byte(39)
+            'n' => out.push_byte(10)
+            'r' => out.push_byte(13)
+            't' => out.push_byte(9)
+            '0' => out.push_byte(0)
+            'u' => p.unicode(mut out)?
+            _ => fail p.wrong("invalid escape sequence: \\${p.text[p.pos - 1..p.pos]}")
+        }
+    }
+    if out.len() == 0 { fail p.wrong("empty strings aren't allowed") }
+    col.text_of(out.view_of())
+}
+
+/// The rest of `\u{1f600}`.
+fn TypeParser.unicode(mut p: TypeParser, mut out: std.bytes.Bytes) fails { expr.SqlError } {
+    let n: u64 = p.text.len()
+    if p.pos == n || p.text.byte(p.pos) != '{' { fail p.wrong("expected '{' after \\u") }
+    p.pos += 1
+    let v: u32 = 0
+    let digits: u64 = 0
+    loop {
+        let c: u8 = if p.pos < n { p.text.byte(p.pos) } else { 0 }
+        p.pos += 1
+        if c == '}' && digits > 0 { break }
+        let d: u8 = hex_digit(c)
+        if d > 15 || digits == 6 { fail p.wrong("invalid Unicode escape") }
+        v = v * 16 + d.to_u32()
+        digits += 1
+    }
+    if v > 0x10ffff || (v >= 0xd800 && v < 0xe000) { fail p.wrong("invalid Unicode scalar value") }
+    push_code_point(mut out, v)
+}
+
+/// The value of a hexadecimal digit, or 255.
+@inline
+pub fn hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    255
+}
+
+/// Append a code point in UTF-8.
+@inline
+pub fn push_code_point(mut out: std.bytes.Bytes, v: u32) {
+    if v < 0x80 { return out.push_byte(v.to_u8()) }
+    if v < 0x800 { out.push_byte((0xc0 | (v >> 6)).to_u8()) } else {
+        if v < 0x10000 { out.push_byte((0xe0 | (v >> 12)).to_u8()) } else {
+            out.push_byte((0xf0 | (v >> 18)).to_u8())
+            out.push_byte((0x80 | ((v >> 12) & 63)).to_u8())
+        }
+        out.push_byte((0x80 | ((v >> 6) & 63)).to_u8())
+    }
+    out.push_byte((0x80 | (v & 63)).to_u8())
+}
+
+fn TypeParser.expect(mut p: TypeParser, text: str) fails { expr.SqlError } {
+    let t: TypeToken = p.next()?
+    if t.text != text || t.kind == .Quoted || t.kind == .Single { fail p.wrong("Expected '$text', got '${t.shown()}'") }
+}
+
+/// Take the next token if it is this word or mark.
+fn TypeParser.accept(mut p: TypeParser, text: str) -> bool {
+    if p.ahead.is_none() {
+        let from: u64 = p.pos
+        match move (try p.next_or_end()) {
+            .Ok(t) => p.ahead = .Some(t)
+            .Err(_) => {
+                // The error comes back when somebody needs the token.
+                p.pos = from
+                return false
+            }
+        }
+    }
+    let hit: bool = p.ahead is .Some(t) && t.text == text && t.kind is .Word | .Mark
+    if hit { p.ahead = .None }
+    hit
+}
+
+fn TypeParser.nullable(mut p: TypeParser) -> bool {
+    if p.accept("non-null") { return false }
+    let _ = p.accept("nullable")
+    true
+}
+
+fn TypeParser.integer(mut p: TypeParser, what: str, context: str, lo: i64, hi: i64) -> i64 fails { expr.SqlError } {
+    let t: TypeToken = p.next()?
+    if t.kind != .Number { fail p.wrong("finding i64 for $context, got '${t.shown()}'") }
+    if t.number < lo || t.number > hi {
+        fail p.wrong("converting ${t.number} into $what for $context: number too ${if t.number < lo { "small" } else { "large" }} to fit in target type")
+    }
+    t.number
+}
+
+fn TypeParser.quoted(mut p: TypeParser, context: str) -> str fails { expr.SqlError } {
+    let t: TypeToken = p.next()?
+    if t.kind != .Quoted { fail p.wrong("expected double quoted string for $context, got '${t.shown()}'") }
+    t.text.clone()
+}
+
+fn TypeParser.unit(mut p: TypeParser, context: str) -> col.TimeUnit fails { expr.SqlError } {
+    let t: TypeToken = p.next()?
+    if t.kind == .Word {
+        match t.text {
+            "s" | "Second" => return .Second
+            "ms" | "Millisecond" => return .Millisecond
+            "µs" | "us" | "Microsecond" => return .Microsecond
+            "ns" | "Nanosecond" => return .Nanosecond
+            _ => {}
+        }
+    }
+    fail p.wrong("finding TimeUnit for $context, got ${t.shown()}")
+}
+
+fn unit_symbol(u: col.TimeUnit) -> str { match u { .Second => "s", .Millisecond => "ms", .Microsecond => "µs", .Nanosecond => "ns" } }
+
+/// `"name": nullable Type`
+fn TypeParser.field(mut p: TypeParser) -> col.Field fails { expr.SqlError } {
+    let name: str = p.quoted("Field")?
+    p.expect(":")?
+    let nullable: bool = p.nullable()
+    col.Field.new(name, p.data_type()?, nullable)
+}
+
+/// The item of a list: `nullable Type, field: 'name'`.
+fn TypeParser.item(mut p: TypeParser, context: str) -> Box<col.Field> fails { expr.SqlError } {
+    let nullable: bool = p.nullable()
+    let t: col.DataType = p.data_type()?
+    if !p.accept(",") { return Box.new(col.Field.new("item", move t, nullable)) }
+    p.expect("field")?
+    p.expect(":")?
+    let name: TypeToken = p.next()?
+    if name.kind != .Single { fail p.wrong("expected single quoted string for $context, got '${name.shown()}'") }
+    Box.new(col.Field.new(name.text, move t, nullable))
+}
+
+/// `(precision, scale)`
+fn TypeParser.decimal(mut p: TypeParser, name: str, most: u8) -> (u8, i8) fails { expr.SqlError } {
+    p.expect("(")?
+    let precision: u8 = p.integer("u8", name, 0, 255)?.to_u8()
+    p.expect(",")?
+    let scale: i8 = p.integer("i8", name, -128, 127)?.to_i8()
+    p.expect(")")?
+    if precision == 0 || precision > most { fail p.wrong("$name precision must be in range [1, $most], got '$precision'") }
+    if scale > 0 && scale.to_u8() > precision { fail p.wrong("$name scale '$scale' cannot be greater than precision '$precision'") }
+    (precision, scale)
+}
+
+fn TypeParser.data_type(mut p: TypeParser) -> col.DataType fails { expr.SqlError } {
+    let t: TypeToken = p.next()?
+    if t.kind != .Word { fail p.wrong("finding next type, got unexpected '${t.shown()}'") }
+    match t.text {
+        "Null" => .Null
+        "Boolean" => .Boolean
+        "Int8" => .Int8
+        "Int16" => .Int16
+        "Int32" => .Int32
+        "Int64" => .Int64
+        "UInt8" => .UInt8
+        "UInt16" => .UInt16
+        "UInt32" => .UInt32
+        "UInt64" => .UInt64
+        "Utf8" => .Utf8
+        "LargeUtf8" => .LargeUtf8
+        "Utf8View" => .Utf8View
+        "Binary" => .Binary
+        "BinaryView" => .BinaryView
+        "LargeBinary" => .LargeBinary
+        "Float16" => .Float16
+        "Float32" => .Float32
+        "Float64" => .Float64
+        "Date32" => .Date32
+        "Date64" => .Date64
+        "Timestamp" => p.timestamp()?
+        "Time32" => {
+            p.expect("(")?
+            let unit: col.TimeUnit = p.unit("Time32")?
+            if unit is .Microsecond | .Nanosecond { fail p.wrong("Time32 time unit must be 's' or 'ms', got '${unit_symbol(unit)}'") }
+            p.expect(")")?
+            .Time32 { unit }
+        }
+        "Time64" => {
+            p.expect("(")?
+            let unit: col.TimeUnit = p.unit("Time64")?
+            if unit is .Second | .Millisecond { fail p.wrong("Time64 time unit must be 'µs' or 'ns', got '${unit_symbol(unit)}'") }
+            p.expect(")")?
+            .Time64 { unit }
+        }
+        "Duration" => {
+            p.expect("(")?
+            let unit: col.TimeUnit = p.unit("Duration")?
+            p.expect(")")?
+            .Duration { unit }
+        }
+        "Interval" => {
+            p.expect("(")?
+            let u: TypeToken = p.next()?
+            let unit: col.IntervalUnit = match u.text {
+                "YearMonth" => .YearMonth
+                "DayTime" => .DayTime
+                "MonthDayNano" => .MonthDayNano
+                _ => fail p.wrong("finding IntervalUnit for Interval, got ${u.shown()}")
+            }
+            p.expect(")")?
+            .Interval { unit }
+        }
+        "FixedSizeBinary" => {
+            p.expect("(")?
+            let size: i64 = p.integer("i32", "FixedSizeBinary", -2147483648, 2147483647)?
+            if size < 0 { fail p.wrong("FixedSizeBinary length must be non-negative, got $size") }
+            p.expect(")")?
+            .FixedSizeBinary { size: size.to_u64() }
+        }
+        "Decimal32" => {
+            let (precision, scale) = p.decimal("Decimal32", 9)?
+            .Decimal32 { precision, scale }
+        }
+        "Decimal64" => {
+            let (precision, scale) = p.decimal("Decimal64", 18)?
+            .Decimal64 { precision, scale }
+        }
+        "Decimal128" => {
+            let (precision, scale) = p.decimal("Decimal128", 38)?
+            .Decimal128 { precision, scale }
+        }
+        "Decimal256" => {
+            let (precision, scale) = p.decimal("Decimal256", 76)?
+            .Decimal256 { precision, scale }
+        }
+        "Dictionary" => {
+            p.expect("(")?
+            let key: col.DataType = p.data_type()?
+            p.expect(",")?
+            let value: col.DataType = p.data_type()?
+            p.expect(")")?
+            col.DataType.dict_of(move key, move value)
+        }
+        "List" => .List { item: p.list_of("List")? }
+        "ListView" => .ListView { item: p.list_of("ListView")? }
+        "LargeList" => .LargeList { item: p.list_of("LargeList")? }
+        "LargeListView" => .LargeListView { item: p.list_of("LargeListView")? }
+        "FixedSizeList" => p.fixed_list()?
+        "Struct" => p.structure()?
+        "Union" => p.union_type()?
+        "Map" => p.map_type()?
+        "RunEndEncoded" => p.run_type()?
+        _ => fail p.wrong("finding next type, got unexpected '${t.shown()}'")
+    }
+}
+
+fn TypeParser.list_of(mut p: TypeParser, name: str) -> Box<col.Field> fails { expr.SqlError } {
+    p.expect("(")?
+    let item: Box<col.Field> = p.item(name)?
+    p.expect(")")?
+    item
+}
+
+fn TypeParser.timestamp(mut p: TypeParser) -> col.DataType fails { expr.SqlError } {
+    p.expect("(")?
+    let unit: col.TimeUnit = p.unit("Timestamp")?
+    if p.accept(")") { return .Timestamp { unit, tz: .None } }
+    let comma: TypeToken = p.next()?
+    if comma.text != "," || comma.kind != .Mark { fail p.wrong("Expected comma followed by a timezone, or an ), got ${comma.shown()}") }
+    let z: TypeToken = p.next()?
+    let tz: Option<str> = .None
+    if z.kind == .Quoted { tz = .Some(z.text.clone()) } else if z.text == "Some" {
+        p.expect("(")?
+        tz = .Some(p.quoted("Timezone")?)
+        p.expect(")")?
+    } else if z.text != "None" { fail p.wrong("Expected None, Some, or a timezone string, got ${z.shown()}") }
+    p.expect(")")?
+    .Timestamp { unit, tz: move tz }
+}
+
+fn TypeParser.fixed_list(mut p: TypeParser) -> col.DataType fails { expr.SqlError } {
+    p.expect("(")?
+    let size: i64 = p.integer("i32", "FixedSizeList", -2147483648, 2147483647)?
+    if size < 0 { fail p.wrong("FixedSizeList length must be non-negative, got $size") }
+    let t: TypeToken = p.next()?
+    let item: Box<col.Field> = if t.text == "x" { p.item("FixedSizeList")? } else if t.text == "," { Box.new(col.Field.item(p.data_type()?)) } else {
+        fail p.wrong("Expected 'x' or ',' after length for FixedSizeList, got '${t.shown()}'")
+    }
+    p.expect(")")?
+    .FixedSizeList { item: move item, size: size.to_u64() }
+}
+
+fn TypeParser.structure(mut p: TypeParser) -> col.DataType fails { expr.SqlError } {
+    p.expect("(")?
+    let fields: Vec<col.Field> = []
+    while !p.accept(")") {
+        fields.push(p.field()?)
+        let t: TypeToken = p.next()?
+        if t.text == ")" { break }
+        if t.text != "," { fail p.wrong("Unexpected token while parsing Struct fields. Expected ',' or ')', but got '${t.shown()}'") }
+    }
+    .Struct { fields: move fields }
+}
+
+fn TypeParser.union_type(mut p: TypeParser) -> col.DataType fails { expr.SqlError } {
+    p.expect("(")?
+    let m: TypeToken = p.next()?
+    let mode: col.UnionMode = match m.text {
+        "Sparse" => .Sparse
+        "Dense" => .Dense
+        _ => fail p.wrong("finding UnionMode for Union, got ${m.shown()}")
+    }
+    let fields: Vec<col.UnionField> = []
+    while !p.accept(")") {
+        p.expect(",")?
+        let type_id: i8 = p.integer("i8", "UnionField", -128, 127)?.to_i8()
+        p.expect(":")?
+        p.expect("(")?
+        fields.push(col.UnionField { type_id, field: p.field()? })
+        p.expect(")")?
+    }
+    .Union { fields: move fields, mode }
+}
+
+fn TypeParser.map_type(mut p: TypeParser) -> col.DataType fails { expr.SqlError } {
+    p.expect("(")?
+    let entries: col.Field = p.field()?
+    if entries.nullable { fail p.wrong("Map entries field cannot be nullable") }
+    match entries.data_type {
+        .Struct { fields } => {
+            if fields.len() != 2 { fail p.wrong("Map entries must contain two children, got ${fields.len()}") }
+            if fields[0].nullable { fail p.wrong("Map key field cannot be nullable") }
+        }
+        _ => fail p.wrong("Map entries must be a Struct type, got ${entries.data_type}")
+    }
+    p.expect(",")?
+    let s: TypeToken = p.next()?
+    if s.text != "sorted" && s.text != "unsorted" { fail p.wrong("Expected sorted or unsorted for a map; got ${s.shown()}") }
+    p.expect(")")?
+    .Map { entries: Box.new(move entries), sorted: s.text == "sorted" }
+}
+
+fn TypeParser.run_type(mut p: TypeParser) -> col.DataType fails { expr.SqlError } {
+    p.expect("(")?
+    let nullable: bool = p.nullable()
+    let first: TypeToken = p.next()?
+    let named: bool = first.kind == .Quoted
+    p.ahead = .Some(move first)
+    let ends: col.Field = if named { p.field()? } else { col.Field.new("run_ends", p.data_type()?, false) }
+    if if named { ends.nullable } else { nullable } { fail p.wrong("RunEndEncoded run_ends field cannot be nullable") }
+    p.expect(",")?
+    let values: col.Field = if named { p.field()? } else {
+        let n: bool = p.nullable()
+        col.Field.new("values", p.data_type()?, n)
+    }
+    p.expect(")")?
+    .RunEndEncoded { run_ends: Box.new(move ends), values: Box.new(move values) }
+}

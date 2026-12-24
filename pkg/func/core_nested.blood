@@ -1,0 +1,272 @@
+/// Reading parts of nested values: struct fields, map values, unions, and JSON text.
+namespace func
+
+/// `get_field(value, name, ..)`: a field of a struct or the value for a key of a map, along a path.
+fn core_get_field(a: EvalArgs) -> col.Datum fails { expr.SqlError } {
+    if a.arg_fields[0].data_type is .Null { return .Scalar(col.Scalar.null(a.return_field.data_type.to_owned())) }
+    let at: col.Column = arg_to_column(a.args[0], working_rows(a))?
+    for i in 1..a.args.len() {
+        let .Scalar(name) = a.args[i] else {
+            fail expr.SqlError.Execution("get_field function requires all field_name arguments to be scalars")
+        }
+        at = core_one_field(at, name)?
+        if at.data_type is .Null { return .Scalar(col.Scalar.null(a.return_field.data_type.to_owned())) }
+    }
+    finish_args(a, move at)
+}
+
+fn core_one_field(c: col.Column, name: col.Scalar) -> col.Column fails { expr.SqlError } {
+    match c.data {
+        .Struct(kids) => {
+            let .Struct { fields } = c.data_type else { fail wrong_data(c) }
+            let .Str(k) = name.value else {
+                fail expr.SqlError.Execution("get_field is only possible on struct with utf8 indexes. Received with ${expr.scalar_debug(name)} index")
+            }
+            match field_position(fields, k) {
+                .Some(i) => with_nulls_of(kids[i], c.nulls)
+                .None => fail expr.SqlError.Execution("Field $k not found in struct")
+            }
+        }
+        .Dict(d) if d.values.view().data is .Struct(_) => {
+            let v: col.Column = core_one_field(d.values.view(), name)?
+            let .Dictionary { key, .. } = c.data_type else { fail wrong_data(c) }
+            let k: view col.DataType = key.view()
+            let nulls: Option<col.Bits> = c.nulls.clone()
+            if v.nulls is .Some(bits) { nulls = col.union_nulls(c.nulls, .Some(bits.take(dictionary_keys(c, d)))) }
+            let t: col.DataType = col.DataType.dict_of(k.to_owned(), v.data_type.clone())
+            col.Column.new(move t, move nulls, .Dict(col.DictData { keys: d.keys.clone(), values: Box.new(move v) }))
+        }
+        .List(l) if c.data_type is .Map { .. } => {
+            let .Struct(kv) = l.items.view().data else { fail wrong_data(c) }
+            let rows: Vec<u32> = find_keys(c, l, kv[0], name)?
+            kv[1].take_or_null(rows)
+        }
+        _ => fail expr.SqlError.Execution("get_field is only possible on maps or structs. Received ${c.data_type} with ${expr.scalar_debug(name)} index")
+    }
+}
+
+fn wrong_data(c: col.Column) -> expr.SqlError { .Internal("data does not match type ${c.data_type}") }
+
+/// The column with the nulls of a parent added.
+fn with_nulls_of(c: col.Column, parent: Option<col.Bits>) -> col.Column {
+    match parent {
+        .None => c.clone()
+        .Some(v) => null_where(c, v.not())
+    }
+}
+
+/// For each map of `c`, the entry whose key is `key`, or `NULL_ROW`.
+fn find_keys(c: col.Column, l: col.ListData, keys: col.Column, key: col.Scalar) -> Vec<u32> fails { expr.SqlError } {
+    let out: Vec<u32> = Vec.filled(c.len, col.NULL_ROW)
+    if key.is_null() { return out }
+    let ok: bool = if is_nested(keys.data_type) { is_nested(key.data_type) } else {
+        expr.equals_datatype(expr.plain_type(keys.data_type), expr.plain_type(key.data_type))
+    }
+    if !ok { fail expr.SqlError.Execution("The key type ${key.data_type} does not match the map key type ${keys.data_type}") }
+    let want: col.Scalar = cast_scalar(key, keys.data_type, false)?
+    let same: col.Column = col.compare(.Eq, .Column(keys), .Scalar(want), keys.len) catch { e => fail expr.SqlError.from_col(e) }
+    let hits: col.Bits = true_rows_of(same)
+    for i in 0..c.len {
+        if !bit_valid(c.nulls, i) { continue }
+        for k in l.offsets[i]..l.offsets[i + 1] {
+            if hits.get(k) {
+                out[i] = k.to_u32()
+                break
+            }
+        }
+    }
+    out
+}
+
+/// `union_extract(union, name)`
+fn core_union_extract(a: EvalArgs) -> col.Datum fails { expr.SqlError } {
+    let c: col.Column = arg_to_column(a.args[0], working_rows(a))?
+    let .Scalar(name) = a.args[1] else {
+        fail expr.SqlError.Execution("union_extract second argument must be a non-null string literal, got ${a.args[1].data_type()} instead")
+    }
+    let .Str(want) = name.value else {
+        fail expr.SqlError.Execution("union_extract second argument must be a non-null string literal, got a null instead")
+    }
+    let .Union { fields, .. } = c.data_type else {
+        fail expr.SqlError.Execution("union_extract first argument must be a union, got ${c.data_type} instead")
+    }
+    let .Union(u) = c.data else { fail wrong_data(c) }
+    for k in 0..fields.len() {
+        if fields[k].field.name != want { continue }
+        let id: i8 = fields[k].type_id
+        let rows: Vec<u32> = [if u.type_ids[i] == id && bit_valid(c.nulls, i) { u.offsets[i] } else { col.NULL_ROW } for i in 0..c.len]
+        return finish_args(a, u.children[k].take_or_null(rows))
+    }
+    fail expr.SqlError.Execution("field $want not found on union")
+}
+
+/// `union_tag(union)`: the name of the field that is set.
+fn core_union_tag(a: EvalArgs) -> col.Datum fails { expr.SqlError } {
+    let c: col.Column = arg_to_column(a.args[0], working_rows(a))?
+    let .Union { fields, .. } = c.data_type else { fail expr.SqlError.Execution("union_tag only support unions, got ${c.data_type}") }
+    let .Union(u) = c.data else { fail wrong_data(c) }
+    let names: Vec<str> = [f.field.name.clone() for f in fields]
+    let positions: [u8; 128] = c.data_type.union_positions()
+    let keys: Vec<u32> = [positions[u.type_ids[i].to_u64()].to_u32() for i in 0..c.len]
+    let data: col.ColumnData = .Dict(col.DictData { keys: move keys, values: Box.new(text_column(names)) })
+    finish_args(a, col.Column.new(col.DataType.dict_of(.Int8, .Utf8), c.nulls.clone(), move data))
+}
+
+/// Whether `to_json` has a text for every value of the type.
+fn json_can_encode(t: col.DataType) -> bool {
+    match t {
+        .Union { .. } => false
+        .Map { entries, .. } => match entries.view().data_type {
+            .Struct { fields } => fields.len() == 2 && fields[0].data_type.is_text() && json_can_encode(fields[1].data_type)
+            _ => false
+        }
+        .Struct { fields } => {
+            for f in fields { if !json_can_encode(f.data_type) { return false } }
+            true
+        }
+        .Dictionary { value, .. } => json_can_encode(value.view())
+        .RunEndEncoded { values, .. } => json_can_encode(values.view().data_type)
+        _ => match t.item() {
+            .Some(f) => json_can_encode(f.view().data_type)
+            .None => true
+        }
+    }
+}
+
+/// `to_json(value)`
+fn core_to_json(a: EvalArgs) -> col.Datum fails { expr.SqlError } {
+    let c: col.Column = arg_to_column(a.args[0], working_rows(a))?
+    let out = std.bytes.Bytes.with_capacity(c.len * 32)
+    let offsets: Vec<u64> = Vec.filled(c.len + 1, 0)
+    let plain: TextWriter = TextWriter.new(c.data_type)?
+    for i in 0..c.len {
+        if !c.is_null(i) { push_json(mut out, c, i, plain)? }
+        offsets[i + 1] = out.len()
+    }
+    let nulls: Option<col.Bits> = if c.data is .Null { .Some(col.Bits.filled(c.len, false)) } else { c.nulls.clone() }
+    finish_args(a, col.Column.new(.Utf8, move nulls, .Bytes(col.BytesData { offsets: move offsets, bytes: std.bytes.Bytes.into_vec(move out) })))
+}
+
+/// Append row `i`, which is not null, as arrow-rs's JSON writer does. `w` prints dates and times.
+fn push_json(mut out: std.bytes.Bytes, c: col.Column, i: u64, w: TextWriter) fails { expr.SqlError } {
+    match c.data {
+        .Bytes(b) => {
+            if c.data_type.is_text() { return push_json_text(mut out, b.row(i)) }
+            out.push_byte('"')
+            for x in b.row(i) { push_hex_pair(mut out, x) }
+            out.push_byte('"')
+        }
+        .F16(v) => push_json_float(mut out, v[i].to_f64(), true)
+        .F32(v) => push_json_float(mut out, v[i].to_f64(), true)
+        .F64(v) => push_json_float(mut out, v[i], false)
+        .Struct(kids) => {
+            let .Struct { fields } = c.data_type else { fail wrong_data(c) }
+            out.push_byte('{')
+            let first: bool = true
+            for k in 0..kids.len() {
+                if kids[k].is_null(i) { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                push_json_text(mut out, fields[k].name.bytes())
+                out.push_byte(':')
+                push_json(mut out, kids[k], i, w.parts[k])?
+            }
+            out.push_byte('}')
+        }
+        .List(l) => {
+            let (from, to): (u64, u64) = (l.offsets[i], l.offsets[i + 1])
+            let items: view col.Column = l.items.view()
+            if c.data_type is .Map { .. } {
+                let .Struct(kv) = items.data else { fail wrong_data(c) }
+                out.push_byte('{')
+                let first: bool = true
+                for k in from..to {
+                    if kv[1].is_null(k) { continue }
+                    if !first { out.push_byte(',') }
+                    first = false
+                    push_json(mut out, kv[0], k, w.parts[0].parts[0])?
+                    out.push_byte(':')
+                    push_json(mut out, kv[1], k, w.parts[0].parts[1])?
+                }
+                out.push_byte('}')
+                return
+            }
+            out.push_byte('[')
+            for k in from..to {
+                if k > from { out.push_byte(',') }
+                if items.is_null(k) { out.push_str("null") } else { push_json(mut out, items, k, w.parts[0])? }
+            }
+            out.push_byte(']')
+        }
+        .Dict(d) => push_json(mut out, d.values.view(), d.keys[i].to_u64(), w.parts[0])?
+        .Run(r) => push_json(mut out, r.values.view(), r.find(i), w.parts[0])?
+        _ => {
+            let quoted: bool = is_time_type(c.data_type)
+            if quoted { out.push_byte('"') }
+            w.push(mut out, c, i)?
+            if quoted { out.push_byte('"') }
+        }
+    }
+}
+
+/// A float as the `lexical` crate writes it: with an exponent from 1e10 on and below 1e-5.
+fn push_json_float(mut out: std.bytes.Bytes, x: f64, single: bool) {
+    if x != x || std.f64.abs(x) == std.f64.INFINITY { return out.push_str("null") }
+    let a: f64 = std.f64.abs(x)
+    if a == 0.0 || (a >= 1e-5 && a < 1e10) {
+        let from: u64 = out.len()
+        push_float_text(mut out, x, single)
+        let whole: bool = true
+        for c in out.view_of()[from..out.len()] { if c == '.' { whole = false } }
+        if whole { out.push_str(".0") }
+        return
+    }
+    // Take the digits from the plain text and write the exponent.
+    let s: str = ""
+    expr.push_float(a, single, mut s)
+    let digits = std.bytes.Bytes.new()
+    let point: i64 = -1
+    let lead: i64 = 0
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == '.' { point = i.to_i64() } else if digits.len() > 0 || c != '0' { digits.push_byte(c) } else { lead += 1 }
+    }
+    let exponent: i64 = if point < 0 { s.len().to_i64() - 1 } else if s.byte(0) != '0' { point - 1 } else { 0 - lead }
+    let d: [u8] = digits.view_of()
+    let n: u64 = d.len()
+    while n > 1 && d[n - 1] == '0' { n -= 1 }
+    if x < 0.0 { out.push_byte('-') }
+    out.push_byte(d[0])
+    out.push_byte('.')
+    if n == 1 { out.push_byte('0') } else { out.push_bytes(d[1..n]) }
+    out.push_byte('e')
+    out.push_i64(exponent)
+}
+
+/// A JSON string with quotes, as `serde_json` writes it.
+pub fn push_json_text(mut out: std.bytes.Bytes, t: [u8]) {
+    out.push_byte('"')
+    let from: u64 = 0
+    for i in 0..t.len() {
+        let c: u8 = t[i]
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push_bytes(t[from..i])
+        from = i + 1
+        out.push_byte('\\')
+        match c {
+            '"' => out.push_byte('"')
+            '\\' => out.push_byte('\\')
+            10 => out.push_byte('n')
+            13 => out.push_byte('r')
+            9 => out.push_byte('t')
+            8 => out.push_byte('b')
+            12 => out.push_byte('f')
+            _ => {
+                out.push_str("u00")
+                push_hex_pair(mut out, c)
+            }
+        }
+    }
+    out.push_bytes(t[from..t.len()])
+    out.push_byte('"')
+}
