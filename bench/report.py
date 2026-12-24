@@ -2,8 +2,8 @@
 """Sums up saved measurements by suite:  bench/report.py NAME
 
 For each suite and number of threads: how many queries were measured in both engines, and the geometric mean of our time
-divided by DataFusion's. CPU ratios leave out queries below 20 ms of CPU, which the clocks cannot tell apart. Of a query
-that was measured more than once, the last measurement counts. Queries of the suite that are missing are named.
+divided by DataFusion's. CPU ratios leave out queries below 20 ms of CPU, which the clocks cannot tell apart. If a query
+was measured more than once, the best time of each engine counts. Queries of the suite that are missing are named.
 """
 import json
 import math
@@ -36,7 +36,9 @@ def main():
             run = json.loads(line)
             loads += run["load"]
             for t in run["times"]:
-                times[t["query"], t["threads"], t["engine"]] = t
+                key = t["query"], t["threads"], t["engine"]
+                old = times.get(key, t)
+                times[key] = dict(t, ms=min(t["ms"], old["ms"]), cpu_ms=min(t["cpu_ms"], old["cpu_ms"]))
     print("| suite | threads | queries | time ratio | worst | CPU ratio | of queries |")
     print("| ----- | ------- | ------- | ---------- | ----- | --------- | ---------- |")
     missing = {}

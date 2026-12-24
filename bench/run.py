@@ -12,7 +12,7 @@ A query is given by the start of its name. Suites: tpch clickbench h2o_groupby h
   --no-check         do not compare results
   --check-only       compare results, and measure nothing
   --limit MB         stop a process that uses more memory than this (default 4000)
-  --save NAME        add the numbers to bench/results/NAME.json
+  --save NAME        add the numbers to bench/results/NAME.json, with the commit that BLOOD_SQL_REV names, else HEAD
 
 Engines take turns, so that other work on the machine disturbs them alike. As long as time is left, all is measured
 again, and the best counts. "ratio" is our time divided by DataFusion's: below 1 we are faster. CPU time suffers
@@ -173,7 +173,7 @@ def main():
 
 def save(opts, pair, best, checks, load_before, load_after):
     """Adds a record to a JSON file of one record per line."""
-    rev = subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    rev = os.environ.get("BLOOD_SQL_REV") or subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     rec = {"when": time.strftime("%Y-%m-%d %H:%M", time.gmtime()), "commit": rev, "engines": pair, "cores": os.cpu_count(),
            "load": [round(load_before[0], 1), round(load_after[0], 1)],
            "times": [{"query": "/".join(q), "engine": e, "threads": t, "ms": round(b["ms"], 2), "cpu_ms": round(b["cpu_ms"], 1),
