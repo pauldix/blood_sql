@@ -1,13 +1,16 @@
-/// The command line: `cli [OPTIONS] [SQL...]`, see `USAGE`.
+/// The command line: `bsql [OPTIONS] [SQL...]`, see `USAGE`.
 namespace cli_main
 
 const USAGE: str = """
     Runs SQL and prints the results.
 
-    cli [OPTIONS] [SQL...]
+    bsql [OPTIONS] [SQL...]
 
     SQL is one or more statements separated by semicolons. Without SQL and without --file, it is read from
-    standard input. All statements share one session, in the order given.
+    standard input: statement by statement from a terminal, and otherwise to its end before the first one runs.
+    All statements share one session, in the order given. A table's name can be the path of a file:
+
+      bsql "select count(*) from 'data/orders.parquet'"
 
       -f, --file FILE     run the statements in FILE; may be repeated, and runs before SQL arguments
           --format NAME   table (default), csv, json (one object per line), arrow (a stream) or none
@@ -44,13 +47,24 @@ fn parse_options(args: [str]) -> Options fails { UsageError } {
         i += 1
         if !a.starts_with("-") || a == "-" { o.sql.push(a); continue }
         if a == "-t" || a == "--timing" { o.timing = true; continue }
-        if i >= args.len() { fail UsageError { why: "$a needs a value, or is not an option" } }
-        let v: str = args[i].clone()
-        i += 1
+        let known: Vec<str> = ["-f", "--file", "--format", "--set", "--repeat", "--plan", "--max-rows"]
+        // `--name=value` is `--name value`.
+        let v: str = ""
+        let cut = if a.starts_with("--") { a.find("=") ?? a.len() } else { a.len() }
+        if cut < a.len() {
+            v = a[cut + 1..].clone()
+            a = a[0..cut].clone()
+        }
+        if !known.contains(a) { fail UsageError { why: "unknown option $a; --help lists them" } }
+        if v.is_empty() {
+            if i >= args.len() { fail UsageError { why: "$a needs a value" } }
+            v = args[i].clone()
+            i += 1
+        }
         match a {
             "-f" | "--file" => o.files.push(v)
             "--format" => {
-                let .Some(f) = Format.named(v) else { fail UsageError { why: "unknown format '$v'" } }
+                let .Some(f) = Format.named(v) else { fail UsageError { why: "unknown format '$v'; there are table, csv, json, arrow and none" } }
                 o.format = f
             }
             "--set" => {
@@ -62,7 +76,7 @@ fn parse_options(args: [str]) -> Options fails { UsageError } {
             "--repeat" => o.repeat = number(a, v)?
             "--plan" => o.plan = number(a, v)?
             "--max-rows" => o.max_rows = .Some(number(a, v)?)
-            _ => { fail UsageError { why: "unknown option $a" } }
+            _ => {}
         }
     }
     o
@@ -84,7 +98,11 @@ fn keep_freed_memory() needs { Malloc } {
     let _ = Malloc.mallopt(-3, 1 << 30)
 }
 
+/// Planning recurses once or more for each level of a statement, and a big statement needs more than the usual 8 MB.
+const STACK_BYTES: u64 = 104857600
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { std.os.Libc } { let _ = std.os.raise_stack_limit(STACK_BYTES) }
     provide { Malloc } { keep_freed_memory() }
     let args = std.os.args()
     if args.contains("--help") || args.contains("-h") {
@@ -96,9 +114,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
         provide { std.tasks.PoolTasks } { run_all(o)? }
         0
     } catch {
-        UsageError { why } => { std.sys.Stdio.eprintln("cli: $why"); 2 }
-        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cli: cannot read or write $path"); 2 }
-        std.Malformed { .. } => { std.sys.Stdio.eprintln("cli: the SQL is not UTF-8 text"); 2 }
+        UsageError { why } => { std.sys.Stdio.eprintln("bsql: $why"); 2 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("bsql: cannot read or write $path"); 2 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bsql: the SQL is not UTF-8 text"); 2 }
         Failed { why } => { std.sys.Stdio.eprintln(why); 1 }
     }
 }
@@ -110,16 +128,48 @@ fn run_all(o: Options) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tas
     fails { Failed, std.sys.IoError, std.Malformed } {
     let registry = func.registry()
     let s = engine.Session.new(std.num.max(std.tasks.Tasks.width(), 1), std.sys.Fs.resolve(".")?)
+    s.paths_are_tables = true
+    s.config.preset("catalog.information_schema", "true")
     for kv in o.set { try { s.config.set(kv.0, kv.1)? } catch { e => { fail Failed { why: "$e" } } } }
     let texts: Vec<str> = []
     for f in o.files { texts.push(std.sys.Fs.read_text(f)?) }
     for t in o.sql { texts.push(t.clone()) }
     if texts.len() == 0 {
+        if std.sys.Stdio.is_tty(0) { return interactive(mut s, mut registry, o)? }
         texts.push(std.bytes.Bytes.into_str(std.sys.Stdio.read_all_bytes(1 << 32)?)?)
     }
-    for t in texts {
-        let parts = try { engine.split_statements(t)? } catch { e => { fail Failed { why: "$e" } } }
-        for sql in parts { run_one(mut s, mut registry, sql, o)? }
+    for t in texts { run_text(mut s, mut registry, t, o)? }
+}
+
+/// Run the statements of a text.
+fn run_text(mut s: engine.Session, mut registry: expr.Registry, text: str, o: Options)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.sys.IoError } {
+    let parts = try { engine.split_statements(text)? } catch { e => { fail Failed { why: "$e" } } }
+    for sql in parts { run_one(mut s, mut registry, sql, o)? }
+}
+
+/// Statements from a terminal: each runs once its semicolon is there. An error does not end the shell.
+fn interactive(mut s: engine.Session, mut registry: expr.Registry, o: Options)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.eprintln("End each statement with a semicolon. Ctrl-D or quit ends the shell, and --help lists its options.")
+    let text: str = ""
+    while true {
+        std.sys.Stdio.write_err_bytes(if text.is_empty() { "sql> " } else { "...> " })?
+        let line = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut line)? == 0 {
+            std.sys.Stdio.eprintln("")
+            return
+        }
+        text.push(line.to_str()?)
+        let said = text.trim()
+        if said.is_empty() { text = ""; continue }
+        if said == "quit" || said == "exit" || said == "quit;" || said == "exit;" { return }
+        if !engine.is_complete(text) { continue }
+        try { run_text(mut s, mut registry, text, o)? } catch {
+            Failed { why } => std.sys.Stdio.eprintln(why)
+            _ => ?
+        }
+        text = ""
     }
 }
 

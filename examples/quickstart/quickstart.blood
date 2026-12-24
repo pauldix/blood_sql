@@ -1,0 +1,76 @@
+/// blood_sql as a library: tables from files and from memory, a query, its rows, an Arrow file, and errors.
+///
+///     blood build quickstart.main -o target/quickstart && target/quickstart DIR
+///
+/// It writes its input files to the directory DIR first.
+namespace quickstart
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: quickstart DIR")
+        return 2
+    }
+    // Queries run on a pool with one thread for each processor.
+    provide { std.tasks.PoolTasks } {
+        try {
+            let text = run(args[0])?
+            std.sys.Stdio.write_out(text) ?? ()
+            0
+        } catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
+    }
+}
+
+/// Does everything, and returns what to print.
+fn run(dir: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let db = engine.Database.new()?
+
+    // Two files to read.
+    let _ = db.sql("copy (values (1, 2), (1, 3), (2, 1), (3, 4)) to '$dir/orders.parquet'")?
+    let _ = db.sql("copy (select * from (values (1, 0.5), (2, 2.0), (3, 3.0)) t(id, price)) to '$dir/items.arrow'")?
+    db.register_file("orders", "$dir/orders.parquet")?
+    db.register_file("items", "$dir/items.arrow")?
+
+    // A table from columns. A column of numbers wraps a `Vec`; a `Builder` takes values one by one, nulls too.
+    let ids: Vec<i64> = [1, 2, 3]
+    let names = col.Builder.new(.Utf8, 3)
+    try {
+        names.push_str("apple")?
+        names.push_null()
+        names.push_str("cherry")?
+    } catch { e => fail expr.SqlError.from_col(e) }
+    let schema = col.Schema.new([col.Field.new("id", .Int64, false), col.Field.new("name", .Utf8, true)])
+    let rows = col.Batch.new([col.Column.new(.Int64, .None, .I64(move ids)), names.finish()], 3)
+    db.register_batches("names", move schema, [rows])?
+
+    let result = db.sql("""
+        select n.name, count(*) as orders, sum(o.column2 * i.price) as total
+        from orders o join items i on o.column1 = i.id join names n on n.id = i.id
+        group by n.name order by total desc
+        """)?
+
+    // A result is a schema and batches of columns. `value` gives one value to match on, `Formatter` any value as text.
+    let out: str = ""
+    let format = col.Formatter.new(col.FormatOptions.new())
+    for b in result.batches {
+        for row in 0..b.len {
+            let name: str = if b.columns[0].value(row) is .Str(s) { s.clone() } else { "(no name)" }
+            out.push("$name: ${format.text(b.columns[1], row)} orders, total ${format.text(b.columns[2], row)}\n")
+        }
+    }
+
+    // The same rows as an Arrow IPC file. `true` instead of `false` makes an Arrow stream.
+    let bytes = result.arrow_ipc(false)?
+    std.sys.Fs.write("$dir/result.arrow", bytes) catch { std.sys.IoError { path, .. } => fail .Io("cannot write $path") }
+
+    // An error has a kind to match on, and prints as text.
+    for bad in ["selec 1", "select * from nowhere", "select 1 / (column2 - column2) from orders"] {
+        try {
+            let _ = db.sql(bad)?
+        } catch {
+            expr.SqlError.Sql(why) => out.push("not SQL: $why\n")
+            e => out.push("$e\n")
+        }
+    }
+    out
+}
