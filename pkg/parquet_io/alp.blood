@@ -1,0 +1,349 @@
+/// ALP, adaptive lossless floating point: floats that were decimals are stored as whole numbers.
+///
+/// A page has a header of 7 bytes, the offset of each vector counted from the end of the header, and the vectors.
+/// A vector holds up to 1024 values. Each value `x` is stored as `round(x * 10^exponent * 10^-factor)`, less the
+/// smallest such number, in as few bits as the vector needs. Values that do not come back exactly that way are
+/// exceptions: their positions and their bits follow the packed numbers.
+namespace parquet_io
+
+priv const ALP_HEADER: u64 = 7
+/// Values in a vector are `1 << log`. These are the limits of the format and what we write.
+priv const ALP_LOG_MIN: u64 = 3
+priv const ALP_LOG_MAX: u64 = 15
+priv const ALP_LOG: u64 = 10
+priv const ALP_VECTOR: u64 = 1024
+
+priv const UP8: [f64; 19] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0,
+    100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0,
+    100000000000000000.0, 1000000000000000000.0,
+]
+priv const DOWN8: [f64; 19] = [
+    1.0, 0.1, 0.01, 0.001, 0.0001, 0.00001, 0.000001, 0.0000001, 0.00000001, 0.000000001, 0.0000000001,
+    0.00000000001, 0.000000000001, 0.0000000000001, 0.00000000000001, 0.000000000000001, 0.0000000000000001,
+    0.00000000000000001, 0.000000000000000001,
+]
+priv const UP4: [f32; 11] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0,
+]
+priv const DOWN4: [f32; 11] = [
+    1.0, 0.1, 0.01, 0.001, 0.0001, 0.00001, 0.000001, 0.0000001, 0.00000001, 0.000000001, 0.0000000001,
+]
+
+/// Powers of ten that turn the floats of a vector into whole numbers. `factor` is at most `exponent`.
+@derive(Copy, Eq)
+struct AlpScale { exponent: u64 = 0, factor: u64 = 0 }
+
+/// The largest exponent for 4-byte and for 8-byte floats.
+priv fn alp_most(narrow: bool) -> u64 { if narrow { 10 } else { 18 } }
+
+/// The floats that the whole numbers `xs` stand for, as bits.
+@inline(never)
+@overflow(wrap)
+priv fn alp_floats8(xs: [i64], c: AlpScale, mut out: [u64]) {
+    let up: f64 = UP8[c.factor]
+    let down: f64 = DOWN8[c.exponent]
+    let n: u64 = xs.len()
+    // Two products, in this order: the format asks for exactly this rounding.
+    for i in 0..n { out[i] = (xs[i].to_f64() * up * down).to_bits() }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn alp_floats4(xs: [i64], c: AlpScale, mut out: [u64]) {
+    let up: f32 = UP4[c.factor]
+    let down: f32 = DOWN4[c.exponent]
+    let n: u64 = xs.len()
+    for i in 0..n { out[i] = (xs[i].to_i32().to_f32() * up * down).to_bits().to_u64() }
+}
+
+priv fn alp_floats(xs: [i64], narrow: bool, c: AlpScale, mut out: [u64]) {
+    if narrow { alp_floats4(xs, c, mut out) } else { alp_floats8(xs, c, mut out) }
+}
+
+/// The whole numbers for the floats with bits `xs`. What cannot be one (NaN, infinities, -0.0, large values) gets a
+/// number that stands for another float, so that the comparison afterwards finds an exception.
+@inline(never)
+@overflow(wrap)
+priv fn alp_numbers8(xs: [u64], c: AlpScale, mut out: [i64]) {
+    let up: f64 = UP8[c.exponent]
+    let down: f64 = DOWN8[c.factor]
+    let most: f64 = 9223372036854774784.0
+    // Adding and taking away 1.5 * 2^52 rounds to a whole number.
+    let magic: f64 = 6755399441055744.0
+    for i in 0..xs.len() {
+        let x: f64 = std.f64.from_bits(xs[i]) * up * down
+        out[i] = if x >= 0.0 - most && x <= most {
+            let r: f64 = x + magic - magic
+            // Rounding can step just past the largest number.
+            if r <= most && r >= 0.0 - most { r.to_i64() } else { 9223372036854774784 }
+        } else { 9223372036854774784 }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn alp_numbers4(xs: [u64], c: AlpScale, mut out: [i64]) {
+    let up: f32 = UP4[c.exponent]
+    let down: f32 = DOWN4[c.factor]
+    let most: f32 = 2147483520.0
+    let magic: f32 = 12582912.0
+    for i in 0..xs.len() {
+        let x: f32 = std.f32.from_bits(xs[i].to_u32()) * up * down
+        out[i] = if x >= 0.0 - most && x <= most {
+            let r: f32 = x + magic - magic
+            if r <= most && r >= 0.0 - most { r.to_i64() } else { 2147483520 }
+        } else { 2147483520 }
+    }
+}
+
+/// Buffers for one vector.
+struct AlpScratch {
+    bits: Vec<u64> = []
+    back: Vec<u64> = []
+    numbers: Vec<i64> = []
+    sample: Vec<u64> = []
+}
+
+/// Fills `numbers` for the floats `xs`, and `back` with what they decode to.
+priv fn alp_try(xs: [u64], narrow: bool, c: AlpScale, mut numbers: Vec<i64>, mut back: Vec<u64>) {
+    let n: u64 = xs.len()
+    size_to(mut numbers, n, 0)
+    size_to(mut back, n, 0)
+    if narrow { alp_numbers4(xs, c, mut numbers.slice_mut(0, n)) } else { alp_numbers8(xs, c, mut numbers.slice_mut(0, n)) }
+    alp_floats(numbers.view_of()[0..n], narrow, c, mut back.slice_mut(0, n))
+}
+
+/// Bits that the sample takes with this scale. `.None` if `strict` and fewer than two values are not exceptions.
+@overflow(wrap)
+priv fn alp_cost(xs: [u64], narrow: bool, c: AlpScale, strict: bool, mut s: AlpScratch) -> Option<u64> {
+    alp_try(xs, narrow, c, mut s.numbers, mut s.back)
+    let least: i64 = std.i64.MAX
+    let most: i64 = std.i64.MIN
+    let good: u64 = 0
+    for i in 0..xs.len() {
+        if s.back[i] == xs[i] {
+            least = std.num.min(least, s.numbers[i])
+            most = std.num.max(most, s.numbers[i])
+            good += 1
+        }
+    }
+    if strict && good < 2 { return .None }
+    let exceptions: u64 = (xs.len() - good) * (if narrow { 48 } else { 80 })
+    if good == 0 { return .Some(exceptions) }
+    .Some(xs.len() * (64 - (most - least).to_u64().leading_zeros()) + exceptions)
+}
+
+/// Every `n`-th value, at most 256 of them.
+priv fn alp_sample(xs: [u64], mut out: Vec<u64>) {
+    out.clear()
+    let step: u64 = std.num.max((xs.len() + 255) / 256, 1)
+    let i: u64 = 0
+    while i < xs.len() {
+        out.push(xs[i])
+        i += step
+    }
+}
+
+/// The bits of values `a..b`.
+priv fn alp_load(s: Stored, a: u64, b: u64, mut out: Vec<u64>) {
+    out.clear()
+    if s.physical == .Float {
+        for x in s.w4.view_of()[a..b] { out.push(x.to_u64()) }
+    } else {
+        for x in s.w8.view_of()[a..b] { out.push(x) }
+    }
+}
+
+/// Up to five scales for a column chunk: those that are most often the best in vectors spread over values `a..b`.
+priv fn alp_choose(st: Stored, a: u64, b: u64, mut s: AlpScratch) -> Vec<AlpScale> {
+    let narrow: bool = st.physical == .Float
+    let vectors: u64 = (b - a + ALP_VECTOR - 1) / ALP_VECTOR
+    let step: u64 = std.num.max((vectors + 7) / 8, 1)
+    // Scales with the number of vectors in which they are best.
+    let found: Vec<(AlpScale, u64)> = []
+    let bits: Vec<u64> = []
+    let sample: Vec<u64> = []
+    let v: u64 = 0
+    while v < vectors {
+        let from: u64 = a + v * ALP_VECTOR
+        alp_load(st, from, std.num.min(from + ALP_VECTOR, b), mut bits)
+        alp_sample(bits, mut sample)
+        let top: u64 = alp_most(narrow)
+        let best: AlpScale = AlpScale { exponent: top, factor: top }
+        let cost: u64 = sample.len() * (if narrow { 80 } else { 144 })
+        for exponent in 0..top + 1 {
+            for factor in 0..exponent + 1 {
+                let c: AlpScale = AlpScale { exponent, factor }
+                // Of equals the largest exponent wins, then the largest factor.
+                if alp_cost(sample, narrow, c, true, mut s) is .Some(x) && x <= cost {
+                    best = c
+                    cost = x
+                }
+            }
+        }
+        let known: bool = false
+        for f in mut found {
+            if f.0 == best {
+                f.1 += 1
+                known = true
+            }
+        }
+        if !known { found.push((best, 1)) }
+        v += step
+    }
+    found.sort_by { x, y =>
+        if x.1 != y.1 { return if x.1 > y.1 { .Less } else { .Greater } }
+        if x.0.exponent != y.0.exponent { return if x.0.exponent > y.0.exponent { .Less } else { .Greater } }
+        if x.0.factor == y.0.factor { .Equal } else if x.0.factor > y.0.factor { .Less } else { .Greater }
+    }
+    found.truncate(5)
+    [f.0 for f in found]
+}
+
+/// Appends values `a..b` as an ALP page. `scales` belongs to the column chunk: the first page with values fills it.
+fn Stored.push_alp(st: Stored, a: u64, b: u64, mut scales: Vec<AlpScale>, mut s: AlpScratch, mut out: Vec<u8>) fails { Error } {
+    let n: u64 = b - a
+    if n > MAX_PAGE_VALUES { fail .TooLarge("page") }
+    if scales.len() == 0 && n > 0 { scales = alp_choose(st, a, b, mut s) }
+    out.push(0)
+    out.push(0)
+    out.push(ALP_LOG.to_u8())
+    push_u32(mut out, n.to_u32())
+    let body: u64 = out.len()
+    let vectors: u64 = (n + ALP_VECTOR - 1) / ALP_VECTOR
+    for _ in 0..vectors { push_u32(mut out, 0) }
+    let narrow: bool = st.physical == .Float
+    let bits: Vec<u64> = []
+    for v in 0..vectors {
+        let at: u64 = out.len() - body
+        if at > MAX_PAGE { fail .TooLarge("page") }
+        out.put_u32_le(body + v * 4, at.to_u32())
+        let from: u64 = a + v * ALP_VECTOR
+        alp_load(st, from, std.num.min(from + ALP_VECTOR, b), mut bits)
+        let c: AlpScale = alp_pick(bits, narrow, scales, mut s)
+        push_alp_vector(bits, narrow, c, mut s, mut out)
+    }
+}
+
+/// The scale that makes a sample of the vector smallest.
+priv fn alp_pick(xs: [u64], narrow: bool, scales: [AlpScale], mut s: AlpScratch) -> AlpScale {
+    if scales.len() == 1 { return scales[0] }
+    let sample: Vec<u64> = std.mem.take(mut s.sample)
+    alp_sample(xs, mut sample)
+    let best: AlpScale = scales[0]
+    let cost: u64 = std.u64.MAX
+    for c in scales {
+        if alp_cost(sample, narrow, c, false, mut s) is .Some(x) && x < cost {
+            best = c
+            cost = x
+        }
+    }
+    s.sample = move sample
+    best
+}
+
+@overflow(wrap)
+priv fn push_alp_vector(xs: [u64], narrow: bool, c: AlpScale, mut s: AlpScratch, mut out: Vec<u8>) {
+    let n: u64 = xs.len()
+    alp_try(xs, narrow, c, mut s.numbers, mut s.back)
+    let wrong: Vec<u64> = []
+    let least: i64 = std.i64.MAX
+    let most: i64 = std.i64.MIN
+    for i in 0..n {
+        if s.back[i] == xs[i] {
+            least = std.num.min(least, s.numbers[i])
+            most = std.num.max(most, s.numbers[i])
+        } else { wrong.push(i) }
+    }
+    if wrong.len() == n {
+        least = 0
+        most = 0
+    }
+    // Exceptions leave a zero among the packed numbers.
+    for i in wrong { s.numbers[i] = least }
+    let bw: u64 = 64 - (most - least).to_u64().leading_zeros()
+    out.push(c.exponent.to_u8())
+    out.push(c.factor.to_u8())
+    push_low(mut out, wrong.len(), 2)
+    push_low(mut out, least.to_u64(), if narrow { 4 } else { 8 })
+    out.push(bw.to_u8())
+    if bw > 0 {
+        for i in 0..n { s.back[i] = (s.numbers[i] - least).to_u64() }
+        push_bits(s.back.view_of()[0..n], bw, mut out)
+    }
+    for i in wrong { push_low(mut out, i, 2) }
+    for i in wrong { push_low(mut out, xs[i], if narrow { 4 } else { 8 }) }
+}
+
+/// Appends the lowest `k` bytes of `x`.
+@overflow(wrap)
+priv fn push_low(mut out: Vec<u8>, x: u64, k: u64) { for b in 0..k { out.push(((x >> (b * 8)) & 255).to_u8()) } }
+
+/// Decodes an ALP page into plain values, which replace `out`. Returns how many there are; more than `limit` is an
+/// error.
+@overflow(wrap)
+fn read_alp(src: [u8], narrow: bool, limit: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    out.clear()
+    if src.len() < ALP_HEADER { fail .Truncated("ALP page") }
+    if src[0] != 0 || src[1] != 0 { fail .Unsupported("this form of ALP pages") }
+    let log: u64 = src[2].to_u64()
+    if log < ALP_LOG_MIN || log > ALP_LOG_MAX { fail .Malformed("ALP vector size") }
+    let total: u64 = std.bytes.load_u32_le(src, 3).to_u64()
+    // The count is a signed number in the file, so `limit` also refuses negative ones.
+    if total > std.num.min(limit, MAX_PAGE_VALUES) { fail .Malformed("ALP page has more values than its header says") }
+    let body: [u8] = src[ALP_HEADER..]
+    let size: u64 = 1u64 << log
+    let vectors: u64 = (total + size - 1) >> log
+    if vectors * 4 > body.len() { fail .Truncated("ALP offsets") }
+    let w: u64 = if narrow { 4 } else { 8 }
+    let numbers: [u64; 1024] = [0u64; 1024]
+    let signed: [i64; 1024] = [0i64; 1024]
+    let at: u64 = vectors * 4
+    for v in 0..vectors {
+        if std.bytes.load_u32_le(body, v * 4).to_u64() != at { fail .Malformed("ALP vector offset") }
+        let n: u64 = std.num.min(size, total - v * size)
+        if body.len() - at < 5 + w { fail .Truncated("ALP vector") }
+        let c: AlpScale = AlpScale { exponent: body[at].to_u64(), factor: body[at + 1].to_u64() }
+        if c.exponent > alp_most(narrow) || c.factor > c.exponent { fail .Malformed("ALP exponent") }
+        let wrong: u64 = std.bytes.load_u16_le(body, at + 2).to_u64()
+        if wrong > n { fail .Malformed("ALP exceptions") }
+        let least: u64 = if narrow { std.bytes.load_u32_le(body, at + 4).to_u64() } else { std.bytes.load_u64_le(body, at + 4) }
+        let bw: u64 = body[at + 4 + w].to_u64()
+        if bw > w * 8 { fail .Malformed("ALP bit width") }
+        let packed: u64 = at + 5 + w
+        let places: u64 = packed + (bw * n + 7) / 8
+        let values: u64 = places + wrong * 2
+        let end: u64 = values + wrong * w
+        if end > body.len() { fail .Truncated("ALP vector") }
+        // The output grows with the vectors that were checked, not with what the header claims.
+        let to: u64 = out.len()
+        out.resize_u8(to + n * w, 0)
+        let d: [u8] = out.slice_mut(to, to + n * w)
+        let done: u64 = 0
+        while done < n {
+            let k: u64 = std.num.min(n - done, 1024)
+            unpack_u64(body[packed..places], bw, done, mut numbers[0..k])
+            for i in 0..k { signed[i] = (numbers[i] + least).to_i64() }
+            alp_floats(signed[0..k], narrow, c, mut numbers[0..k])
+            if narrow {
+                for i in 0..k { std.bytes.store_u32_le_slice(mut d, (done + i) * 4, numbers[i].to_u32()) }
+            } else {
+                for i in 0..k { std.bytes.store_u64_le_slice(mut d, (done + i) * 8, numbers[i]) }
+            }
+            done += k
+        }
+        for i in 0..wrong {
+            let p: u64 = std.bytes.load_u16_le(body, places + i * 2).to_u64()
+            if p >= n { fail .Malformed("ALP exception position") }
+            for b in 0..w { d[p * w + b] = body[values + i * w + b] }
+        }
+        at = end
+    }
+    if at != body.len() { fail .Malformed("ALP page is longer than its vectors") }
+    total
+}
+
+/// Most bytes that `n` values can take in an ALP page. Like arrow-rs, pages end by this bound, because the real size
+/// is only known when a page is encoded.
+fn alp_bound(n: u64, width: u64) -> u64 { ALP_HEADER + (n + ALP_VECTOR - 1) / ALP_VECTOR * (9 + width) + n * (2 * width + 2) }

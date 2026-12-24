@@ -1,0 +1,122 @@
+namespace parquet_io
+
+priv fn doubles(xs: [f64]) -> Stored {
+    let s: Stored = Stored.new(.Double, 8)
+    for x in xs { s.w8.push(x.to_bits()) }
+    s.len = xs.len()
+    s
+}
+
+priv fn floats(xs: [f32]) -> Stored {
+    let s: Stored = Stored.new(.Float, 4)
+    for x in xs { s.w4.push(x.to_bits()) }
+    s.len = xs.len()
+    s
+}
+
+priv fn alp_page(s: Stored) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let scales: Vec<AlpScale> = []
+    let scratch: AlpScratch = AlpScratch {}
+    s.push_alp(0, s.len, mut scales, mut scratch, mut out)?
+    out
+}
+
+/// Encodes and decodes; every bit must come back. Returns the size of the page.
+priv fn alp_round(s: Stored) -> u64 fails { Error } {
+    let page: Vec<u8> = alp_page(s)?
+    let back: Vec<u8> = []
+    assert read_alp(page, s.physical == .Float, s.len, mut back)? == s.len
+    let plain: Vec<u8> = []
+    s.push_values(0, s.len, mut plain)
+    assert back == plain
+    assert page.len() <= alp_bound(s.len, s.width)
+    page.len()
+}
+
+test "decimals take few bits" {
+    let cents: Vec<f64> = [(i * 37 % 10_000).to_f64() / 100.0 for i in 0..5000u64]
+    // 14 bits for a number below 10,000.
+    assert alp_round(doubles(cents))? < 5000 * 2
+    let small: Vec<f32> = [(i * 37 % 1000).to_f32() / 10.0 for i in 0..3000u64]
+    assert alp_round(floats(small))? < 3000 * 2
+    let same: Vec<f64> = Vec.filled(2500, 0.1)
+    assert alp_round(doubles(same))? == 7 + 3 * (4 + 13)
+}
+
+test "floats that are no decimals are exceptions" {
+    let inf: f64 = std.f64.from_bits(0x7ff0_0000_0000_0000)
+    let odd: Vec<f64> = [
+        0.0, -0.0, 1.5, std.f64.from_bits(0x7ff8_0000_0000_0001), std.f64.from_bits(0xfff8_0000_0000_0000), inf, 0.0 - inf,
+        1.0e300, -1.0e300, 5.0e-324, 9223372036854774784.0, -9223372036854775808.0, 0.1 + 0.2, 3.141592653589793,
+    ]
+    let _ = alp_round(doubles(odd))?
+    let _ = alp_round(doubles([-0.0]))?
+    let _ = alp_round(doubles([std.f64.from_bits(0x7ff8_0000_0000_0001)]))?
+    let _ = alp_round(doubles([]))?
+    let odd4: Vec<f32> = [
+        0.0, -0.0, 1.5, std.f32.from_bits(0x7fc0_0001), std.f32.from_bits(0x7f80_0000), std.f32.from_bits(0xff80_0000),
+        3.0e38, 1.0e-45, 2147483648.0, -2147483648.0, 2147483520.0, 0.3,
+    ]
+    let _ = alp_round(floats(odd4))?
+    // Any bits, in more than one vector.
+    let x: u64 = 88172645463325252
+    let any: Stored = Stored.new(.Double, 8)
+    let any4: Stored = Stored.new(.Float, 4)
+    for _ in 0..3000 {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        any.w8.push(x)
+        any4.w4.push((x >> 32).to_u32())
+    }
+    any.len = 3000
+    any4.len = 3000
+    let _ = alp_round(any)?
+    let _ = alp_round(any4)?
+}
+
+/// A page with one vector of 8 values: 4 numbers of 4 bits, exponent 1, factor 0 and one exception.
+priv fn small_page() -> Vec<u8> {
+    let p: Vec<u8> = [0, 0, 3, 4, 0, 0, 0, 4, 0, 0, 0, 1, 0, 1, 0]
+    p.push_bytes([10, 0, 0, 0, 0, 0, 0, 0, 4, 0x21, 0x03, 2, 0])
+    p.push_bytes([0, 0, 0, 0, 0, 0, 0xf0, 0x3f])
+    p
+}
+
+test "a page laid out by hand" {
+    let out: Vec<u8> = []
+    assert read_alp(small_page(), false, 4, mut out)? == 4
+    let xs: Vec<f64> = [std.f64.from_bits(std.bytes.load_u64_le(out, i * 8)) for i in 0..4u64]
+    // The format fixes the rounding: 12 * 0.1 is not quite 1.2.
+    let tenth: f64 = 0.1
+    assert xs == [11.0 * tenth, 12.0 * tenth, 1.0, 1.0] && xs[1] != 1.2
+}
+
+test "damaged pages are errors" {
+    let out: Vec<u8> = []
+    let whole: Vec<u8> = small_page()
+    assert (try read_alp(whole, false, 3, mut out)) is .Err(_)
+    for n in 0..whole.len() { assert (try read_alp(whole.view_of()[0..n], false, 4, mut out)) is .Err(_) }
+    // Mode, integer encoding, vector size, count, offset, exponent, factor, exceptions, bit width, position.
+    for (at, x) in [(0u64, 1u8), (1, 1), (2, 2), (2, 16), (3, 9), (6, 0x80), (7, 5), (11, 19), (12, 2), (13, 5), (23, 65), (26, 4)] {
+        let p: Vec<u8> = small_page()
+        p[at] = x
+        assert (try read_alp(p, false, 100, mut out)) is .Err(_)
+    }
+    let long: Vec<u8> = small_page()
+    long.push(0)
+    assert (try read_alp(long, false, 4, mut out)) is .Err(_)
+}
+
+test "columns in ALP" {
+    provide { std.tasks.PoolTasks } {
+        let t: Rows = everything(3000)?
+        let o: WriteOptions = WriteOptions { dictionary: false, encoding: .Some(.Alp), data_page_rows: 1100, write_batch_size: 100 }
+        let file: Vec<u8> = encode(t, move o, 3000)?
+        expect_same(file, t, 700)?
+        let f: ParquetFile = open(file, plain_views())?
+        // Only floating point columns take it.
+        for c in f.meta.row_groups[0].columns { assert ((c.encodings >> 10) & 1 == 1) == (c.physical is .Float | .Double) }
+    }
+}

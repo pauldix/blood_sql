@@ -70,7 +70,7 @@ read the values as DataFusion spells them.
 |---|---|
 | Types | All physical, logical and converted types, INT96, FLOAT16, decimals in all four storages, UUID; types restored from `ARROW:schema` |
 | Nesting | Structs, maps, lists of any depth, and the legacy two-level lists |
-| Encodings | PLAIN, dictionaries, RLE, BIT_PACKED, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT; pages V1 and V2 |
+| Encodings | PLAIN, dictionaries, RLE, BIT_PACKED, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT, ALP; pages V1 and V2 |
 | Codecs | Snappy, gzip, zstd, brotli, LZ4 (Hadoop framing) and LZ4_RAW, reading and writing |
 | Pruning | Statistics, page indexes, bloom filters, reading and writing |
 
@@ -80,7 +80,7 @@ Missing:
   A statement with any `format.crypto.*` option fails with "not implemented" when it reads or writes a file, so that
   data that was meant to be encrypted is never written in the clear.
   A file with an encrypted footer, or an encrypted column that a query reads, is an error too.
-* LZO, column chunks in other files, ALP, and the variant, geometry and geography types as more than
+* LZO, column chunks in other files, and the variant, geometry and geography types as more than
   their storage.
 * Writing unions and run-end encoded columns, size statistics, and content-defined chunks.
 * Levels for zstd: Blood's encoder has only one, so the level is accepted and ignored.
@@ -103,6 +103,8 @@ Both scripts explain their arguments; `pkg/parquet_tool` is the program they dri
 * **Bad files:** all of `bad_data` gives errors.
   `parquet_tool fuzz` damages bytes of a file and decodes it, together with its indexes and bloom filters.
   Several million rounds gave no trap.
+  A round's damage depends on seed plus round number, so give separate runs seeds that are further apart than the
+  number of rounds; with seeds 1, 2, 3 they repeat each other.
 * **Writing:** copies of all those files read the same in pyarrow and in this reader.
   The generated files were copied with the default settings and two others, and a subset of 58 with ten more
   (codecs, encodings, tiny pages, small dictionaries, checksums, no statistics).
@@ -111,6 +113,8 @@ Both scripts explain their arguments; `pkg/parquet_tool` is the program they dri
   2 GiB.
   DuckDB does not read BYTE_STREAM_SPLIT for fixed-length types, and pyarrow does not read dictionary types from
   DELTA text encodings, so those have only been checked with the other one.
+* **ALP:** pyarrow does not know it, so `scripts/parquet_alp.py` compares with the Python package of DataFusion 56:
+  each side reads the other's files with the same bits, including NaNs and -0.0.
 
 ## Speed
 
