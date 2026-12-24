@@ -61,8 +61,8 @@ priv fn text_table() -> col.Schema {
     ] }
 }
 
-priv fn write_text(path: str, from: u64, to: u64) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
-    let w = parquet_io.ParquetWriter.new(text_table(), parquet_io.WriteOptions { row_group_rows: 20000 }) catch { e => fail parquet_error(e) }
+priv fn write_text(path: str, from: u64, to: u64, group: u64) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let w = parquet_io.ParquetWriter.new(text_table(), parquet_io.WriteOptions { row_group_rows: group }) catch { e => fail parquet_error(e) }
     w.write(text_rows(from, to)) catch { e => fail parquet_error(e) }
     w.finish() catch { e => fail parquet_error(e) }
     std.sys.Fs.write_os(std.path.OsPath.from_str(path), w.take_bytes()) catch { e => fail expr.SqlError.Io("$e") }
@@ -118,8 +118,8 @@ priv fn text(x: str) -> phys.PhysExpr { phys.PhysExpr.lit(col.Scalar.new(.Utf8Vi
 priv fn check_code_scans() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let dir: str = "/codes"
     std.sys.Fs.make_dir_all(dir) catch { e => fail expr.SqlError.Io("$e") }
-    write_text("$dir/1.parquet", 0, 50000)?
-    write_text("$dir/2.parquet", 50000, 70000)?
+    write_text("$dir/1.parquet", 0, 50000, 20000)?
+    write_text("$dir/2.parquet", 50000, 70000, 20000)?
     let t = text_table()
     let memory = MemTable { schema: t.clone(), partitions: [[text_rows(0, 50000), text_rows(50000, 70000)]] }
     let columns: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in 0..4u64]
@@ -170,4 +170,34 @@ priv fn check_code_scans() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.Sq
             }
         }
     }
+}
+
+test "readers go on from piece to piece, but not from table to table" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_pieces()? }
+}
+
+/// Two tables, each a file with one row group of several pieces. Few rows pass the filter, so that the readers of
+/// the other columns stay behind.
+priv fn check_pieces() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/pieces") catch { e => fail expr.SqlError.Io("$e") }
+    let t = text_table()
+    let columns: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in 0..4u64]
+    let v = phys.PhysExpr.col(t, 3)
+    let last = phys.PhysExpr { kind: .Binary { op: .Modulo, fail_on_overflow: false }, args: [v, int(1000)], data_type: .Int64, nullable: false }
+    let each: Vec<phys.PhysicalPlan> = []
+    for i in 0..2u64 {
+        write_text("/pieces/$i.parquet", i * 400000, (i + 1) * 400000, 400000)?
+        let part = phys.FilePart { location: "/pieces/$i.parquet", path: "/pieces/$i.parquet", size: 0, partition_values: [] }
+        let scan = phys.PhysicalPlan.new(.Scan(.Files(phys.FileScan {
+            table: 2 + i, format: .Parquet(phys.ParquetScan {}), groups: [[part]], table_schema: t.clone(), n_partition_cols: 0
+            projection: columns, statistics: phys.Statistics.unknown(4)
+        })), [], t.clone())
+        each.push(filtered(move scan, phys.PhysExpr.predicate(last.clone(), .Eq, int(7))))
+    }
+    let memory = MemTable { schema: t.clone(), partitions: [] }
+    let rows = rows_text(concat_all(run_limited(phys.PhysicalPlan.new(.Union, move each, t.clone()), memory, 262144)?)?)
+    let picks: Vec<u32> = [k * 1000 + 7 for k in 0..400u32]
+    let want = rows_text(text_rows(0, 400000).take(picks))
+    want.append(rows_text(text_rows(400000, 800000).take(picks)))
+    assert rows == want
 }
