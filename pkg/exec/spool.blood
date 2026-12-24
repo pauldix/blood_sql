@@ -23,6 +23,7 @@ struct Spool {
     fd: std.os.Fd
     writer: ipc_io.IpcWriter
     buffer: std.bytes.Bytes
+    path: str
     /// The morsel of each chunk.
     order: Vec<u64> = []
     bytes: u64 = 0
@@ -40,8 +41,8 @@ priv fn join_part(hash: u64) -> u64 { (hash * 0x9e3779b97f4a7c15) >> (64 - JOIN_
 
 /// A finished file with its chunks in the order of the plan's rows.
 ///
-/// Rows that were divided by their keys come partition by partition; `tags` has that of each chunk.
-pub struct Spooled { file: SpillFile, order: Vec<u64>, tags: Vec<u64> = [] }
+/// `tags` has the morsel of each chunk, or if the rows were divided by their keys, the partition.
+pub struct Spooled { file: SpillFile, order: Vec<u64>, tags: Vec<u64> }
 
 /// The rows of one side: in memory, with the bytes taken from the pool for them, or in a file.
 struct Side { batches: Vec<col.Batch>, held: u64, file: Option<Spooled> }
@@ -91,22 +92,22 @@ fn Local.settle_spool(
         }
         divide_batches(std.mem.replace(mut l.batches, []), by, m, spool, cx)?
     }
-    for t in move std.mem.replace(mut l.batches, []) {
-        let n: u64 = t.batch.len
-        // Chunks of which several fit into memory at a time.
-        let size: u64 = sum_bytes(t.batch.columns) / std.num.max(1, n) + 1
-        let step: u64 = std.num.max(LEAST_CHUNK, m.limit / 16 / size)
-        let from: u64 = 0
-        while from < n {
-            let to: u64 = std.num.min(from + step, n)
-            let piece = t.batch.slice(from, to - from)
-            append_locked(spool, piece, t.seq)?
-            from = to
-        }
-    }
+    for t in move std.mem.replace(mut l.batches, []) { write_chunks(t.batch, t.seq, m, spool)? }
     m.shrink(l.sorting.held)
     l.sorting.held = 0
     l.sorting.counted = 0
+}
+
+/// Write rows of morsel `seq` in chunks of which several fit into memory at a time.
+fn write_chunks(b: col.Batch, seq: u64, m: MemoryPool, spool: std.sync.Mutex<Spool>) needs { std.sys.Fs } fails { expr.SqlError } {
+    let size: u64 = sum_bytes(b.columns) / std.num.max(1, b.len) + 1
+    let step: u64 = std.num.max(LEAST_CHUNK, m.limit / 16 / size)
+    let from: u64 = 0
+    while from < b.len {
+        let to: u64 = std.num.min(from + step, b.len)
+        append_locked(spool, b.slice(from, to - from), seq)?
+        from = to
+    }
 }
 
 /// Write rows to the partitions that their keys hash to.
@@ -156,31 +157,41 @@ fn write_side(
     from: SideRows, types: [col.DataType], keep: Keep, by: [view phys.PhysExpr], m: MemoryPool, env: Env, mut paths: Vec<str>,
     mut counts: SpillCounts,
 ) -> Side needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let spool = open_spool(types, m, mut paths)?
+    let ran = try collect_side(from, keep, by, m, spool, env)
+    let closed = try close_spool(move spool)
+    let (batches, held) = ran?
+    let file: Spooled = closed?
+    if file.file.rows == 0 && !(keep is .Never) { return Side { batches, held, file: .None } }
+    counts.files += 1
+    counts.bytes += file.file.bytes
+    counts.rows += file.file.rows
+    Side { batches: [], held: 0, file: .Some(file) }
+}
+
+/// A new file for rows with these types. The caller removes it.
+fn open_spool(types: [col.DataType], m: MemoryPool, mut paths: Vec<str>) -> std.sync.Mutex<Spool> needs { std.sys.Fs } fails { expr.SqlError } {
     let fields: Vec<col.Field> = [col.Field.new("", t.clone(), true) for t in types]
     let path = m.new_path()
     paths.push(path.clone())
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) catch { e => fail spill_error(e) }
+    let fd = open_temporary(path)?
     let writer = ipc_io.IpcWriter.new(col.Schema { fields }, ipc_io.IpcOptions {})
     let buffer = std.bytes.Bytes.new()
     writer.start(mut buffer)
-    let spool = std.sync.Mutex.new(Spool { fd, writer, buffer })
-    let ran = try collect_side(from, keep, by, m, spool, env)
-    let Spool { fd: f, writer: w, buffer: b, order, bytes, rows } = std.sync.Mutex.into_inner(move spool)
+    std.sync.Mutex.new(Spool { fd, writer, buffer, path })
+}
+
+/// End a file. Its chunks come by morsel; those of one morsel were written in order.
+fn close_spool(move spool: std.sync.Mutex<Spool>) -> Spooled needs { std.sys.Fs } fails { expr.SqlError } {
+    let Spool { fd: f, writer: w, buffer: b, path, order, bytes, rows } = std.sync.Mutex.into_inner(move spool)
     let ended = try end_file(f, mut w, mut b)
     let closed = try std.sys.Fs.close(move f)
-    let (batches, held) = ran?
-    if rows == 0 && !(keep is .Never) { return Side { batches, held, file: .None } }
     ended?
     if closed is .Err(e) { fail spill_error(e) }
-    // The chunks by morsel. Those of one morsel were written in order.
     let at: Vec<u64> = [i for i in 0..order.len()]
     at.sort_by { x, y => order[x].cmp(order[y]) }
-    counts.files += 1
-    counts.bytes += bytes + b.len()
-    counts.rows += rows
-    let chunks: u64 = order.len()
-    let tags: Vec<u64> = if by.len() > 0 { [order[i] for i in at] } else { [] }
-    Side { batches: [], held: 0, file: .Some(Spooled { file: SpillFile { path, parts: [], chunks, bytes, rows }, order: at, tags }) }
+    let tags: Vec<u64> = [order[i] for i in at]
+    Spooled { file: SpillFile { path, parts: [], chunks: order.len(), bytes: bytes + b.len(), rows }, order: at, tags }
 }
 
 priv fn end_file(fd: std.os.Fd, mut w: ipc_io.IpcWriter, mut b: std.bytes.Bytes) needs { std.sys.Fs } fails { expr.SqlError } {

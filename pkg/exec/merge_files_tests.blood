@@ -1,0 +1,104 @@
+/// Sort-merge joins whose keys do not fit into memory.
+namespace exec
+
+test "sort-merge joins beyond the memory limit work piece by piece" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        let said: str = match try check_merge_pieces(false) { .Ok(_) => "", .Err(e) => e.message() }
+        assert said == ""
+    }
+}
+
+test "sort-merge joins with a filter work piece by piece as well" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        let said: str = match try check_merge_pieces(true) { .Ok(_) => "", .Err(e) => e.message() }
+        assert said == ""
+    }
+}
+
+test "rows with equal keys stay in one piece" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        let said: str = match try check_equal_keys() { .Ok(_) => "", .Err(e) => e.message() }
+        assert said == ""
+    }
+}
+
+priv fn piece_join(l: phys.PhysicalPlan, r: phys.PhysicalPlan, jt: expr.JoinType, filtered: bool) -> phys.PhysicalPlan {
+    let key = phys.PhysExpr.col(l.schema, 0)
+    let sides = schema_of(["v", "w"], .Int64)
+    let e = phys.PhysExpr.predicate(phys.PhysExpr.col(sides, 0), .Lt, phys.PhysExpr.col(sides, 1))
+    let f = phys.JoinFilter { expr: e, columns: [(.Left, 1), (.Right, 1)], schema: sides.clone() }
+    let filter: Option<phys.JoinFilter> = if filtered { .Some(f) } else { .None }
+    let names: Vec<str> = match jt {
+        .Inner | .Left | .Right | .Full => ["a", "b", "c", "d"]
+        .LeftMark | .RightMark => ["a", "b", "mark"]
+        _ => ["a", "b"]
+    }
+    phys.PhysicalPlan.new(.SortMergeJoin(phys.SortMergeJoin {
+        on: [(key.clone(), key.clone())], join_type: jt, filter, options: [phys.SortOptions { descending: true, nulls_first: true }]
+    }), [l.clone(), r.clone()], schema_of(names, .Int64))
+}
+
+priv fn descending(move input: phys.PhysicalPlan) -> phys.PhysicalPlan {
+    let s = input.schema.clone()
+    let key = phys.SortKey { expr: phys.PhysExpr.col(s, 0), options: phys.SortOptions { descending: true, nulls_first: true } }
+    phys.PhysicalPlan.new(.Sort(phys.Sort { keys: [key], fetch: .None }), [input], s)
+}
+
+priv fn check_merge_pieces(filtered: bool) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    let t = numbers(80000, 30011, 2000)
+    // One key is null in every tenth row, and there are keys that only one side has.
+    let some = between(t, 0, 50000)
+    let others = between(t, 35000, 80000)
+    let types: Vec<expr.JoinType> = [
+        .Inner, .Left, .Right, .Full, .LeftSemi, .RightSemi, .LeftAnti, .RightAnti, .LeftMark, .RightMark
+    ]
+    for jt in types {
+        let p = piece_join(descending(some.clone()), descending(others.clone()), jt, filtered)
+        let want = run_test(p, t)?
+        assert want.len > 0
+        let (rows, counts) = run_within(p, t, .Some(1000000), 3)?
+        assert counts[0].counts[0].1 > 0
+        let got = concat_all(move rows)?
+        let all = in_order([want.clone()])?
+        // The rows of a full join that only the build side has come later or earlier.
+        if jt is .Full { assert same_batch(in_order([got])?, all) } else { assert same_batch(got, want) }
+        // Inputs that are not sorted, as they are if only their partitions are.
+        if !filtered { continue }
+        let (more, _) = run_within(piece_join(some, others, jt, filtered), t, .Some(1000000), 3)?
+        assert same_batch(in_order(move more)?, all)
+    }
+    let left = std.sys.Fs.list("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    assert left.len() == 0
+}
+
+/// Rows whose first key is one of -1, both zeros and 1, and whose second one is a number below 7001.
+priv fn signed_zeros(n: u64) -> MemTable {
+    let f: Vec<f64> = [match i % 4 { 0 => -1.0, 1 => -0.0, 2 => 0.0, _ => 1.0 } for i in 0..n]
+    let g: Vec<i64> = [(i * 13 % 7001).to_i64() for i in 0..n]
+    let b = col.Batch { columns: [col.Column.new(.Float64, .None, .F64(f)), col.Column.new(.Int64, .None, .I64(g))], len: n }
+    let schema = col.Schema { fields: [col.Field.new("f", .Float64, true), col.Field.new("g", .Int64, true)] }
+    MemTable { schema, partitions: [[b.slice(i * 2000, 2000) for i in 0..n / 2000]] }
+}
+
+priv fn check_equal_keys() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    let t = signed_zeros(60000)
+    let keys: Vec<phys.SortKey> = [
+        phys.SortKey { expr: phys.PhysExpr.col(t.schema, i), options: phys.SortOptions { descending: false, nulls_first: true } } for i in 0..2u64
+    ]
+    let side = phys.PhysicalPlan.new(.Sort(phys.Sort { keys, fetch: .None }), [scan_of(t)], t.schema.clone())
+    let on: Vec<(phys.PhysExpr, phys.PhysExpr)> = [(phys.PhysExpr.col(t.schema, i), phys.PhysExpr.col(t.schema, i)) for i in 0..2u64]
+    let fields = t.schema.clone()
+    for f in t.schema.fields { fields.fields.push(f.clone()) }
+    let p = phys.PhysicalPlan.new(.SortMergeJoin(phys.SortMergeJoin {
+        on, join_type: .Inner, options: [phys.SortOptions { descending: false, nulls_first: true } for _ in 0..2u64]
+    }), [side.clone(), side], fields)
+    let want = run_test(p, t)?
+    // Each value of the first key is a quarter of the rows, and the zeros are half of them.
+    let (rows, counts) = run_within(p, t, .Some(2000000), 3)?
+    assert counts[0].counts[0].1 > 0
+    assert same_batch(concat_all(move rows)?, want)
+    // The zeros do not fit.
+    assert (try run_within(p, t, .Some(1000000), 3)) is .Err(.ResourcesExhausted(_))
+}

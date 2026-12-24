@@ -124,12 +124,10 @@ def check(shell, scratch):
     for name, (setup, sql) in QUERIES.items():
         ok, _, free, want = ours(shell, CHECK_THREADS, "none", setup, sql, scratch)
         fits, _, most, got = ours(shell, CHECK_THREADS, f"{CHECK_LIMIT}M", setup, sql, scratch)
-        # A sort-merge join keeps its keys, and says so if they do not fit.
-        refused = not fits and "Resources exhausted" in got and name == "sort-merge join"
-        fine = ok and most <= allowed and (refused or (fits and same(got, want)))
+        fine = ok and most <= allowed and fits and same(got, want)
         bad += not fine
         print(f"{'ok  ' if fine else 'FAIL'} {name}: {most:.0f} MB of {allowed} MB, without a limit {free:.0f} MB"
-              + (", refused" if refused else "" if fine else f": {got} instead of {want}"), flush=True)
+              + ("" if fine else f": {got} instead of {want}"), flush=True)
     os.remove(path)
     sys.exit(1 if bad else 0)
 

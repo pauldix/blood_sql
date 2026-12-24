@@ -195,8 +195,15 @@ It then reads as much of one side as fits, compares it with the whole other file
 That one side is the left one, or the right one if the join type puts out right rows by whether they matched.
 A full join does both, one after the other.
 A sort-merge join keeps the keys and the columns that its filter needs (`late.blood`).
-The other columns of each batch of the build side go to a file of their own if they do not fit, and output rows fetch
-them from there.
+The other columns of each batch of the build side go to a file of their own if they take more than half of the limit, and
+output rows fetch them from there.
+If the keys do not fit either, or not together with their hash table, they go to one file, and the probe side to another
+unless it fits (`merge_files.blood`).
+Both are sorted by the keys, so the join works piece by piece: some build rows, as many as a quarter of the limit has room
+for, and the probe rows whose keys lie between theirs.
+Rows with equal keys are never divided, so the rows of one key must fit.
+The order of the probe side stays.
+If only the partitions of an input are sorted, and not all its rows, both inputs run again with a sort above them.
 A window node keeps its sorted input in memory while that takes no more than half of the limit (`window_files.blood`).
 Otherwise the input is one sorted file, which is read piece by piece, and each piece is evaluated and sent on.
 With `PARTITION BY` a piece is some whole partitions.
@@ -220,7 +227,7 @@ what it has kept to a file (`Run.give_back`).
 | Aggregation with keys, sort | goes to files |
 | Hash join | goes to files, unless the probe side is sorted or for `NOT IN` |
 | Nested-loop and cross join | goes to files |
-| Sort-merge join | goes to files, but not the keys |
+| Sort-merge join | goes to files, but the rows of one key must fit |
 | Window | goes to files, but one partition must fit if a call needs all of it |
 | Materialized CTE | goes to a file |
 | Aggregation without keys, `PartitionedTopK`, recursive query, `ASOF` join | ends the query |

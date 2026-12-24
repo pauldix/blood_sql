@@ -1,0 +1,243 @@
+/// Sort-merge joins whose build keys do not fit into memory.
+///
+/// Both sides are sorted. So the join works piece by piece: a piece is some build rows and all probe rows whose keys lie
+/// between theirs. Rows with equal keys are never divided. The rows come out in the order of the probe side, as from the
+/// join of everything at once.
+namespace exec
+
+/// A piece takes about this part of what the keys of all sort-merge joins may take.
+const MERGE_SHARE: u64 = 4
+
+/// The rows of one side in their order.
+struct Sorted { here: [col.Batch], file: Option<BlockFile> }
+
+/// What is known about a chunk of a side.
+priv struct Edge {
+    rows: u64
+    bytes: u64
+    /// The keys of the first and of the last row.
+    ends: Vec<col.Column>
+}
+
+/// A row by its chunk.
+@derive(Copy, Eq)
+priv struct Place { chunk: u64, row: u64 }
+
+priv fn Sorted.len(s: Sorted) -> u64 {
+    match s.file {
+        .Some(f) => f.order.len()
+        .None => s.here.len()
+    }
+}
+
+priv fn Sorted.chunk(s: Sorted, i: u64) -> col.Batch fails { expr.SqlError } {
+    match s.file {
+        .Some(f) => f.chunk(i)?
+        .None => s.here[i].clone()
+    }
+}
+
+/// How many of the keys decide where a side is cut.
+///
+/// A join takes both zeros as equal, but sorting does not, so rows that differ in a later key only may not be sorted for
+/// the join after a key with zeros of both signs.
+priv fn cutting_keys(columns: [col.Column]) -> u64 {
+    for i in 0..columns.len() {
+        if !(columns[i].data is .Bool(_) | .I8(_) | .I16(_) | .I32(_) | .I64(_) | .U8(_) | .U16(_) | .U32(_) | .U64(_) | .I128(_) | .Bytes(_)) {
+            return i + 1
+        }
+    }
+    columns.len()
+}
+
+/// Compare rows as the join does where they are equal, and as they are sorted where not.
+priv fn cmp_joined(a: [col.Column], i: u64, b: [col.Column], j: u64, options: [phys.SortOptions]) -> Ordering {
+    for k in 0..a.len() {
+        match a[k].cmp_rows(i, b[k], j, sort_options(options[k])) {
+            .Equal => {}
+            other => if !a[k].eq_rows(i, b[k], j) { return other }
+        }
+    }
+    .Equal
+}
+
+priv fn keys_of(b: col.Batch, keys: [view phys.PhysExpr], cx: EvalCx) -> Vec<col.Column> fails { expr.SqlError } {
+    let c = Chunk.borrow(b)
+    let st = EvalState.new()
+    let out: Vec<col.Column> = []
+    for k in keys { out.push(eval_column(k, c, cx, mut st)?) }
+    out
+}
+
+/// The edge of a chunk, or nothing if its rows are not sorted.
+priv fn edge_of(s: Sorted, i: u64, keys: [view phys.PhysExpr], options: [phys.SortOptions], cx: EvalCx) -> Option<Edge>
+    fails { expr.SqlError } {
+    let b = s.chunk(i)?
+    let bytes: u64 = sum_bytes(b.columns)
+    if b.len == 0 { return .Some(Edge { rows: 0, bytes, ends: [] }) }
+    let columns = keys_of(b, keys, cx)?
+    let ends: Vec<col.Column> = [c.take([0u32, (b.len - 1).to_u32()]) for c in columns]
+    let k = SortKeys.new(move columns, [sort_options(options[i]) for i in 0..keys.len()])
+    if !is_sorted(k, k.prefixes()) { return .None }
+    .Some(Edge { rows: b.len, bytes, ends })
+}
+
+/// The edges of all chunks, or nothing if the side is not sorted.
+priv fn edges_of(s: Sorted, keys: [view phys.PhysExpr], options: [phys.SortOptions], env: Env) -> Option<Vec<Edge>>
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let cx = env.eval_cx()
+    let numbers: Vec<u64> = [i for i in 0..s.len()]
+    let made: Vec<Result<Option<Edge>, expr.SqlError>> = std.tasks.par_map_dynamic(numbers, 1, { i => try edge_of(s, i, keys, options, cx) })
+    let out: Vec<Edge> = []
+    let last: Option<u64> = .None
+    for m in move made {
+        let e: Edge = match move m {
+            .Ok(.Some(e)) => e
+            .Ok(.None) => { return .None }
+            .Err(e) => { fail e }
+        }
+        if e.rows > 0 {
+            if last is .Some(l) && cmp_joined(out[l].ends, 1, e.ends, 0, options) is .Greater { return .None }
+            last = .Some(out.len())
+        }
+        out.push(e)
+    }
+    .Some(out)
+}
+
+/// The first row of a chunk that does not come before the last row of the chunk `edge` is from.
+priv fn first_from(b: col.Batch, edge: Edge, keys: [view phys.PhysExpr], options: [phys.SortOptions], env: Env) -> u64
+    fails { expr.SqlError } {
+    let columns = keys_of(b, keys, env.eval_cx())?
+    let low: u64 = 0
+    let high: u64 = b.len
+    while low < high {
+        let mid: u64 = low + (high - low) / 2
+        if cmp_joined(columns, mid, edge.ends, 1, options) is .Less { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// What a build side of so many rows and bytes takes. While it is put together, there are two copies of it, and then comes
+/// the table.
+fn build_need(rows: u64, bytes: u64) -> u64 { bytes + std.num.max(bytes, rows * BUILD_BYTES) }
+
+/// Where the piece from `from` on ends: before the first row with the last key of chunk `.1`, or with nothing, after the
+/// last row. `first` is an edge and an end of it with the key of the piece's first row.
+priv fn piece_end(
+    s: Sorted, edges: [Edge], from: Place, first: (u64, u64), budget: u64, keys: [view phys.PhysExpr], options: [phys.SortOptions],
+    env: Env,
+) -> (Place, Option<u64>) fails { expr.SqlError } {
+    let need: u64 = 0
+    for e in from.chunk..edges.len() {
+        need += build_need(edges[e].rows, edges[e].bytes)
+        if need < budget || edges[e].rows == 0 || e + 1 == edges.len() { continue }
+        // All rows so far have the same key.
+        if cmp_joined(edges[first.0].ends, first.1, edges[e].ends, 1, options) is .Equal { continue }
+        let c: u64 = e
+        while c > from.chunk && (edges[c - 1].rows == 0 || cmp_joined(edges[c - 1].ends, 1, edges[e].ends, 1, options) is .Equal) { c -= 1 }
+        return (Place { chunk: c, row: first_from(s.chunk(c)?, edges[e], keys, options, env)? }, .Some(e))
+    }
+    (Place { chunk: edges.len(), row: 0 }, .None)
+}
+
+/// Where the probe rows for a piece end that has the build rows before `edge`.
+priv fn probe_end(s: Sorted, edges: [Edge], from: Place, edge: Option<view Edge>, keys: [view phys.PhysExpr], options: [phys.SortOptions], env: Env)
+    -> Place fails { expr.SqlError } {
+    let .Some(x) = edge else { return Place { chunk: edges.len(), row: 0 } }
+    for c in from.chunk..edges.len() {
+        if edges[c].rows == 0 || cmp_joined(edges[c].ends, 1, x.ends, 1, options) is .Less { continue }
+        return Place { chunk: c, row: first_from(s.chunk(c)?, x, keys, options, env)? }
+    }
+    Place { chunk: edges.len(), row: 0 }
+}
+
+/// The rows of chunk `c` between two places.
+priv fn Sorted.between(s: Sorted, c: u64, from: Place, to: Place) -> Option<col.Batch> fails { expr.SqlError } {
+    let first: u64 = if c == from.chunk { from.row } else { 0 }
+    if c == to.chunk && to.row <= first { return .None }
+    let b = s.chunk(c)?
+    let last: u64 = if c == to.chunk { to.row } else { b.len }
+    if last <= first { return .None }
+    .Some(if last - first == b.len { b } else { b.slice(first, last - first) })
+}
+
+/// Join two sorted sides piece by piece. The answer is whether they were sorted; if not, nothing was joined.
+///
+/// `spec` names the build columns that are not in `build`, which has all rows of the build side.
+fn merge_pieces(
+    schema: col.Schema, build: Sorted, probe: Sorted, left_keys: [view phys.PhysExpr], spec: JoinSpec, options: [phys.SortOptions],
+    m: MemoryPool, env: Env, ops: [Op], sink: Sink, mut run: Run,
+) -> bool needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let n: u64 = cutting_keys(keys_of(build.chunk(0)?, left_keys, env.eval_cx())?)
+    let lk: [view phys.PhysExpr] = left_keys[0..n]
+    let rk: [view phys.PhysExpr] = spec.right_keys[0..n]
+    let .Some(left) = edges_of(build, lk, options, env)? else { return false }
+    let .Some(right) = edges_of(probe, rk, options, env)? else { return false }
+    let budget: u64 = m.most_apart() / MERGE_SHARE
+    let from = Place { chunk: 0, row: 0 }
+    let at = Place { chunk: 0, row: 0 }
+    // The build rows before the piece.
+    let base: u64 = 0
+    // A row with the first key of the piece.
+    let first: (u64, u64) = (0, 0)
+    while first.0 + 1 < left.len() && left[first.0].rows == 0 { first.0 += 1 }
+    while from.chunk < left.len() && !run.finished {
+        let (to, edge) = piece_end(build, left, from, first, budget, lk, options, env)?
+        let next: Option<view Edge> = match edge {
+            .Some(e) => { let x: view Edge = left[e]; .Some(x) }
+            .None => .None
+        }
+        let until = probe_end(probe, right, at, next, rk, options, env)?
+        let rows: u64 = 0
+        for c in from.chunk..std.num.min(to.chunk + 1, left.len()) { rows += if c == to.chunk { to.row } else { left[c].rows } }
+        rows -= from.row
+        if until != at || marks_build(spec.join_type) {
+            let right_keys: Vec<view phys.PhysExpr> = []
+            for i in 0..spec.right_keys.len() { let k: view phys.PhysExpr = spec.right_keys[i]; right_keys.push(k) }
+            let one = JoinSpec {
+                join_type: spec.join_type, right_keys, filter: spec.filter, projection: spec.projection
+                null_equals_null: spec.null_equals_null, null_aware: false, value_keys: spec.value_keys
+                left_types: spec.left_types.clone(), right_types: spec.right_types.clone(), late: spec.late, late_base: base
+            }
+            merge_piece(schema, build, probe, left_keys, one, (from, to), (at, until), m, env, ops, sink, mut run)?
+        }
+        base += rows
+        from = to
+        at = until
+        if edge is .Some(e) { first = (e, 1) }
+    }
+    true
+}
+
+/// Join the build rows and the probe rows between two places each.
+priv fn merge_piece(
+    schema: col.Schema, build: Sorted, probe: Sorted, left_keys: [view phys.PhysExpr], spec: JoinSpec, left: (Place, Place),
+    right: (Place, Place), m: MemoryPool, env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let rows: Vec<col.Batch> = []
+    let held: u64 = 0
+    for c in left.0.chunk..std.num.min(left.1.chunk + 1, build.len()) {
+        let .Some(b) = build.between(c, left.0, left.1)? else { continue }
+        let need: u64 = build_need(b.len, sum_bytes(b.columns))
+        m.grow_apart(need)?
+        held += need
+        rows.push(b)
+    }
+    let b = JoinBuild.new(one_batch(schema, move rows)?, left_keys, spec, env)?
+    let all: u64 = b.memory()
+    if all > held { m.grow_apart(all - held)? } else { m.shrink_apart(held - all) }
+    let slot = add_marks(spec, b.batch.len, mut run)
+    let c: u64 = right.0.chunk
+    let end: u64 = std.num.min(right.1.chunk + 1, probe.len())
+    while c < end && !run.finished {
+        let next: Vec<col.Batch> = []
+        while c < end && next.len() < env.workers * 2 {
+            if probe.between(c, right.0, right.1)? is .Some(x) { next.push(x) }
+            c += 1
+        }
+        send(next, env, with_op(ops, .Probe { join: spec, build: b, slot }), sink, mut run)?
+    }
+    finish_join(spec, b.batch, .Some(b), slot, env, ops, sink, mut run)?
+    m.shrink_apart(all)
+}
