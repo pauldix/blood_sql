@@ -401,7 +401,7 @@ pub fn probe_push(
             for r in maybe.build { l.marks[slot].unknown.set(r.to_u64(), true) }
         }
     }
-    emit_pairs(at, c, j, b.batch, move ps, slot, ops, sink, cx, mut l)?
+    emit_pairs(at, mut c, j, b.batch, move ps, slot, ops, sink, cx, mut l)?
 }
 
 /// The pairs that a `NOT IN` compares with a null result: the other keys are equal, the filter is true, no
@@ -480,7 +480,7 @@ const JOIN_CHUNK: u64 = 32768
 
 /// Put out what the join type wants of a chunk's pairs, which are in the order of the probe rows.
 priv fn emit_pairs(
-    at: u64, c: Chunk, j: JoinSpec, build: col.Batch, move ps: Pairs, slot: u64, ops: [Op], sink: Sink, cx: EvalCx,
+    at: u64, mut c: Chunk, j: JoinSpec, build: col.Batch, move ps: Pairs, slot: u64, ops: [Op], sink: Sink, cx: EvalCx,
     mut l: Local,
 ) fails { expr.SqlError } {
     if marks_build(j.join_type) { for r in ps.build { l.marks[slot].matched.set(r.to_u64(), true) } }
@@ -503,7 +503,7 @@ priv fn emit_pairs(
             if j.projection is .Some(p) { out.select(p) }
             push(at, move out, ops, sink, cx, mut l)?
         }
-        .Inner | .Left => push_pairs(at, c, j, build, ps.build, ps.probe, ops, sink, cx, mut l)?
+        .Inner | .Left => push_pairs(at, mut c, j, build, ps.build, ps.probe, true, ops, sink, cx, mut l)?
         .Right | .Full => {
             // Probe rows without a match go where their matches would have been.
             let bs: Vec<u32> = Vec.with_capacity(ps.build.len() + c.len)
@@ -521,7 +521,7 @@ priv fn emit_pairs(
                     rs.push(i.to_u32())
                 }
             }
-            push_pairs(at, c, j, build, bs, rs, ops, sink, cx, mut l)?
+            push_pairs(at, mut c, j, build, bs, rs, true, ops, sink, cx, mut l)?
         }
     }
 }
@@ -529,9 +529,9 @@ priv fn emit_pairs(
 /// Join types whose result depends on which build rows had a match.
 pub fn marks_build(t: expr.JoinType) -> bool { t is .Left | .Full | .LeftSemi | .LeftAnti | .LeftMark }
 
-/// Put out joined rows, in pieces.
+/// Put out joined rows, in pieces. If `last`, nobody needs the chunk any more, and its columns may be moved out.
 priv fn push_pairs(
-    at: u64, c: Chunk, j: JoinSpec, build: col.Batch, bs: [u32], rs: [u32], ops: [Op], sink: Sink, cx: EvalCx,
+    at: u64, mut c: Chunk, j: JoinSpec, build: col.Batch, bs: [u32], rs: [u32], last: bool, ops: [Op], sink: Sink, cx: EvalCx,
     mut l: Local,
 ) fails { expr.SqlError } {
     let nulls = j.join_type is .Right | .Full
@@ -550,19 +550,32 @@ priv fn push_pairs(
         }
         let refs: Vec<ColRef> = []
         let fetched: Vec<col.Column> = if j.late is .Some(x) { x.take(b)? } else { [] }
+        // Where in `columns` a fetched or moved column is, as the output can have it twice.
+        let placed: Vec<u32> = Vec.filled(fetched.len(), std.u32.MAX)
+        let moved: Vec<u32> = if same && last { Vec.filled(c.own.len(), std.u32.MAX) } else { [] }
         for k in 0..width {
             let i: u64 = match j.projection {
                 .Some(p) => p[k]
                 .None => k
             }
             if i < left && j.late is .Some(x) && x.position(i) is .Some(q) {
-                refs.push(ColRef { own: true, at: columns.len().to_u32() })
-                columns.push(fetched[q].clone())
+                if placed[q] == std.u32.MAX {
+                    placed[q] = columns.len().to_u32()
+                    columns.push(std.mem.replace(mut fetched[q], col.Column.new_null(.Null, 0)))
+                }
+                refs.push(ColRef { own: true, at: placed[q] })
             } else if i < left {
                 refs.push(ColRef { own: true, at: columns.len().to_u32() })
                 columns.push(if nulls { build.columns[i].take_or_null(b) } else { build.columns[i].take(b) })
             } else if same && !c.cols[i - left].own {
                 refs.push(c.cols[i - left])
+            } else if same && last {
+                let x: u64 = c.cols[i - left].at.to_u64()
+                if moved[x] == std.u32.MAX {
+                    moved[x] = columns.len().to_u32()
+                    columns.push(std.mem.replace(mut c.own[x], col.Column.new_null(.Null, 0)))
+                }
+                refs.push(ColRef { own: true, at: moved[x] })
             } else {
                 refs.push(ColRef { own: true, at: columns.len().to_u32() })
                 columns.push(if same { c.col(i - left).to_owned() } else { c.col(i - left).take(r) })
@@ -646,7 +659,7 @@ pub fn nested_push(
         if marks_build(j.join_type) { for r in ps.build { l.marks[slot].matched.set(r.to_u64(), true) } }
         if !streams { for r in ps.probe { hit.set(r.to_u64(), true) } }
         if j.join_type is .Inner | .Left | .Right | .Full {
-            push_pairs(at, c, j, build, ps.build, ps.probe, ops, sink, cx, mut l)?
+            push_pairs(at, mut c, j, build, ps.build, ps.probe, false, ops, sink, cx, mut l)?
         }
         b = end
     }
@@ -656,10 +669,10 @@ pub fn nested_push(
         .Right | .Full => {
             let rows = hit.not().indices()
             let none: Vec<u32> = Vec.filled(rows.len(), col.NULL_ROW)
-            push_pairs(at, c, j, build, none, rows, ops, sink, cx, mut l)?
+            push_pairs(at, mut c, j, build, none, rows, true, ops, sink, cx, mut l)?
             return
         }
         _ => Pairs { build: [], probe: hit.indices() }
     }
-    emit_pairs(at, c, j, build, move ps, slot, ops, sink, cx, mut l)?
+    emit_pairs(at, mut c, j, build, move ps, slot, ops, sink, cx, mut l)?
 }
