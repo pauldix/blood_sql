@@ -8,7 +8,7 @@ A fast wrong answer counts as a failure, so every query is also checked.
 ```sh
 bench/setup.sh                                  # DataFusion, pyarrow, numpy (Python wheels) and DuckDB, pinned
 bench/data.sh                                   # 1.8 GB of data, outside the repo
-scripts/heavy.sh blood build pkg/cli -o target/bench_cli
+scripts/heavy.sh blood build pkg/cli --release -o target/bench_cli
 ```
 
 The reference is DataFusion 56.0.0, the newest release, through its Python package.
