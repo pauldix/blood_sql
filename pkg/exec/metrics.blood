@@ -34,7 +34,18 @@ pub struct NodeMetrics {
     /// - A hash join with a `dynamic_filter`: the left keys of all build rows, in their order. The batch can be empty.
     /// - A partial aggregation without groups: its result row.
     pub learned: Vec<col.Batch> = []
+    /// For a projection, the time that each expression took.
+    pub expr_nanos: Vec<u64> = []
 }
+
+/// A sum that several workers add to.
+struct Tally { n: std.sync.Atomic<u64> }
+
+fn Tally.new() -> Tally { Tally { n: std.sync.Atomic.new(0) } }
+
+fn Tally.add(t: Tally, n: u64) { let _ = t.n.fetch_add(n, .Relaxed) }
+
+fn Tally.sum(t: Tally) -> u64 { count_of(t.n) }
 
 /// The rows of one node so far. All workers add to it.
 pub struct NodeMeter {
@@ -48,13 +59,18 @@ pub struct NodeMeter {
     c: std.sync.Atomic<u64>
     d: std.sync.Atomic<u64>
     e: std.sync.Atomic<u64>
+    /// Time for each expression of a projection.
+    exprs: Vec<Tally>
 }
 
-fn NodeMeter.new() -> NodeMeter {
+fn NodeMeter.new(exprs: u64) -> NodeMeter {
+    let times: Vec<Tally> = []
+    for _ in 0..exprs { times.push(Tally.new()) }
     NodeMeter {
         rows: std.sync.Atomic.new(0), batches: std.sync.Atomic.new(0), bytes: std.sync.Atomic.new(0)
         nanos: std.sync.Atomic.new(0), a: std.sync.Atomic.new(0)
         b: std.sync.Atomic.new(0), c: std.sync.Atomic.new(0), d: std.sync.Atomic.new(0), e: std.sync.Atomic.new(0)
+        exprs: times
     }
 }
 
@@ -251,9 +267,8 @@ pub fn collect_measured(plan: phys.PhysicalPlan, cx: ExecContext) -> (Vec<col.Ba
     let own = plan.clone()
     let n: u64 = own.number_nodes()
     let nodes: Vec<NodeMeter> = []
-    for _ in 0..n { nodes.push(NodeMeter.new()) }
     let names: Vec<Vec<str>> = []
-    find_names(own, mut names)
+    find_names(own, mut names, mut nodes)
     let meter = Meter {
         nodes, current: std.sync.Atomic.new(0), since: std.sync.Atomic.new(0), learned: std.sync.Mutex.new([])
         scans: std.sync.Mutex.new([])
@@ -290,7 +305,9 @@ pub fn collect_measured(plan: phys.PhysicalPlan, cx: ExecContext) -> (Vec<col.Ba
             if runs.is_empty() { runs.push(s.1.clone()) } else { runs[0].add(s.1) }
         }
         if !runs.is_empty() { counts.append_move(runs[0].named(rows)) }
-        found.push(NodeMetrics { rows, batches, bytes, nanos, counts })
+        let expr_nanos: Vec<u64> = []
+        for t in m.exprs { expr_nanos.push(t.sum()) }
+        found.push(NodeMetrics { rows, batches, bytes, nanos, counts, expr_nanos })
     }
     for l in kept { found[l.node - 1].learned.push(l.rows.clone()) }
     (rows, found)
@@ -299,10 +316,11 @@ pub fn collect_measured(plan: phys.PhysicalPlan, cx: ExecContext) -> (Vec<col.Ba
 /// The value of a counter. The sum makes it a number of its own; the compiler (0.0.21) refuses to keep what `load` gives.
 fn count_of(a: std.sync.Atomic<u64>) -> u64 { a.load(.Relaxed) + 0 }
 
-/// `count_names` for each node, in the order of the numbers.
-priv fn find_names(p: phys.PhysicalPlan, mut out: Vec<Vec<str>>) {
+/// `count_names` and a meter for each node, in the order of the numbers.
+priv fn find_names(p: phys.PhysicalPlan, mut out: Vec<Vec<str>>, mut meters: Vec<NodeMeter>) {
     out.push(count_names(p.node))
-    for x in p.inputs { find_names(x, mut out) }
+    meters.push(NodeMeter.new(if p.node is .Projection { exprs } { exprs.len() } else { 0 }))
+    for x in p.inputs { find_names(x, mut out, mut meters) }
 }
 
 /// The counters of a node, if this run counts.
