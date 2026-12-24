@@ -1,0 +1,296 @@
+/// Arrow's schema message, in both directions.
+namespace ipc_io
+
+/// What the metadata says about a field besides its `col.Field`: the ids of its dictionaries.
+struct Shape {
+    dict: Option<i64>
+    kids: Vec<Shape>
+}
+
+/// A dictionary that the schema mentions.
+struct DictDef {
+    id: i64
+    data_type: col.DataType
+    /// Of the values.
+    shape: Shape
+}
+
+const MOST_NESTED: u64 = 64
+
+fn read_schema(t: Table, mut shapes: Vec<Shape>, mut dicts: Vec<DictDef>) -> col.Schema fails { Error } {
+    if t.int16(0, 0)? != 0 { fail .Missing("big-endian Arrow data") }
+    let (at, n) = t.list(1, 4)?
+    let fields: Vec<col.Field> = []
+    for i in 0..n {
+        let (f, s) = read_field(table_at(t.d, at + 4 * i)?, 0, mut dicts)?
+        fields.push(move f)
+        shapes.push(move s)
+    }
+    col.Schema { fields: move fields, metadata: read_metadata(t, 2)? }
+}
+
+fn read_metadata(t: Table, k: u64) -> Vec<col.Meta> fails { Error } {
+    let (at, n) = t.list(k, 4)?
+    let out: Vec<col.Meta> = []
+    for i in 0..n {
+        let kv = table_at(t.d, at + 4 * i)?
+        out.push(col.Meta { key: kv.text(0)? ?? "", value: kv.text(1)? ?? "" })
+    }
+    out.sort_by(|a, b| a.key.cmp(b.key))
+    out
+}
+
+fn read_field(t: Table, depth: u64, mut dicts: Vec<DictDef>) -> (col.Field, Shape) fails { Error } {
+    if depth > MOST_NESTED { fail .Bad("types are nested too deeply") }
+    let (at, n) = t.list(5, 4)?
+    let kids: Vec<col.Field> = []
+    let shapes: Vec<Shape> = []
+    for i in 0..n {
+        let (f, s) = read_field(table_at(t.d, at + 4 * i)?, depth + 1, mut dicts)?
+        kids.push(move f)
+        shapes.push(move s)
+    }
+    let shape = Shape { dict: .None, kids: move shapes }
+    let kind: col.DataType = read_type(t, move kids)?
+    if t.child(4)? is .Some(d) {
+        let id = d.int64(0, 0)?
+        let key: col.DataType = match d.child(1)? { .None => .Int32, .Some(x) => int_type(x.int32(0, 32)?, x.int8(1, 0)? != 0)? }
+        let known = false
+        for x in dicts { if x.id == id { known = true } }
+        if !known { dicts.push(DictDef { id, data_type: kind.clone(), shape: move shape }) }
+        kind = .Dictionary { key: std.Box.new(move key), value: std.Box.new(kind.clone()) }
+        shape = Shape { dict: .Some(id), kids: [] }
+    }
+    (col.Field { name: t.text(0)? ?? "", data_type: move kind, nullable: t.int8(1, 0)? != 0, metadata: read_metadata(t, 6)? }, move shape)
+}
+
+fn int_type(bits: i32, signed: bool) -> col.DataType fails { Error } {
+    match (bits, signed) {
+        (8, true) => .Int8, (16, true) => .Int16, (32, true) => .Int32, (64, true) => .Int64,
+        (8, false) => .UInt8, (16, false) => .UInt16, (32, false) => .UInt32, (64, false) => .UInt64,
+        _ => fail .Bad("integers of $bits bits"),
+    }
+}
+
+fn read_unit(t: Table, k: u64, missing: i16) -> col.TimeUnit fails { Error } {
+    match t.int16(k, missing)? {
+        0 => .Second, 1 => .Millisecond, 2 => .Microsecond, 3 => .Nanosecond,
+        u => fail .Bad("unknown time unit $u"),
+    }
+}
+
+/// The only child of a list type.
+fn only(kids: [col.Field]) -> Box<col.Field> fails { Error } {
+    if kids.len() != 1 { fail .Bad("a list or map must have one child, not ${kids.len()}") }
+    std.Box.new(kids[0].clone())
+}
+
+fn read_type(f: Table, move kids: Vec<col.Field>) -> col.DataType fails { Error } {
+    let code = f.int8(2, 0)?
+    let .Some(t) = f.child(3)? else { fail .Bad("a field has no type") }
+    let item = code == 12 || code == 16 || code == 17 || code == 21 || code == 25 || code == 26
+    if !item && code != 13 && code != 14 && code != 22 && !kids.is_empty() { fail .Bad("a plain field has children") }
+    match code {
+        1 => .Null
+        2 => int_type(t.int32(0, 0)?, t.int8(1, 0)? != 0)?
+        3 => match t.int16(0, 0)? { 0 => .Float16, 1 => .Float32, 2 => .Float64, p => fail .Bad("unknown float precision $p") }
+        4 => .Binary
+        5 => .Utf8
+        6 => .Boolean
+        7 => {
+            let (p, s) = (t.int32(0, 0)?, t.int32(1, 0)?)
+            if p < 1 || p > 76 || s < -128 || s > 127 { fail .Bad("a decimal with precision $p and scale $s") }
+            let (precision, scale) = (p.to_u8(), s.to_i8())
+            match t.int32(2, 128)? {
+                32 => .Decimal32 { precision, scale }, 64 => .Decimal64 { precision, scale },
+                128 => .Decimal128 { precision, scale }, 256 => .Decimal256 { precision, scale },
+                b => fail .Bad("decimals of $b bits"),
+            }
+        }
+        8 => match t.int16(0, 1)? { 0 => .Date32, 1 => .Date64, u => fail .Bad("unknown date unit $u") }
+        9 => {
+            let unit = read_unit(t, 0, 1)?
+            match (t.int32(1, 32)?, unit) {
+                (32, .Second | .Millisecond) => .Time32 { unit }
+                (64, .Microsecond | .Nanosecond) => .Time64 { unit }
+                (b, _) => fail .Bad("times of $b bits in this unit")
+            }
+        }
+        10 => .Timestamp { unit: read_unit(t, 0, 0)?, tz: t.text(1)? }
+        11 => match t.int16(0, 0)? {
+            0 => .Interval { unit: .YearMonth }, 1 => .Interval { unit: .DayTime }, 2 => .Interval { unit: .MonthDayNano },
+            u => fail .Bad("unknown interval unit $u"),
+        }
+        12 => .List { item: only(kids)? }
+        13 => .Struct { fields: move kids }
+        14 => {
+            let (at, n) = t.list(1, 4)?
+            if n != 0 && n != kids.len() { fail .Bad("a union with ${kids.len()} fields and $n type ids") }
+            let fields: Vec<col.UnionField> = []
+            for i in 0..kids.len() {
+                let id = if n == 0 { i.to_i64() } else { std.bytes.load_i32_le(t.d, at + 4 * i).to_i64() }
+                if id < 0 || id > 127 { fail .Bad("a union with the type id $id") }
+                for x in fields { if x.type_id.to_i64() == id { fail .Bad("a union with the type id $id twice") } }
+                fields.push(col.UnionField { type_id: id.to_i8(), field: kids[i].clone() })
+            }
+            .Union { fields: move fields, mode: if t.int16(0, 0)? == 0 { .Sparse } else { .Dense } }
+        }
+        15 => {
+            let n = t.int32(0, 0)?
+            if n < 0 { fail .Bad("fixed-size values of $n bytes") }
+            .FixedSizeBinary { size: n.to_u64() }
+        }
+        16 => {
+            let n = t.int32(0, 0)?
+            if n < 0 { fail .Bad("lists of the fixed size $n") }
+            .FixedSizeList { item: only(kids)?, size: n.to_u64() }
+        }
+        17 => {
+            let entries = only(kids)?
+            if !(entries.view().data_type is .Struct { fields } && fields.len() == 2) { fail .Bad("a map must have entries with two fields") }
+            .Map { entries: move entries, sorted: t.int8(0, 0)? != 0 }
+        }
+        18 => .Duration { unit: read_unit(t, 0, 1)? }
+        19 => .LargeBinary
+        20 => .LargeUtf8
+        21 => .LargeList { item: only(kids)? }
+        22 => {
+            if kids.len() != 2 { fail .Bad("run-end encoding needs two children, not ${kids.len()}") }
+            if !(kids[0].data_type is .Int16 | .Int32 | .Int64) { fail .Bad("run ends of type ${kids[0].data_type}") }
+            .RunEndEncoded { run_ends: std.Box.new(kids[0].clone()), values: std.Box.new(kids[1].clone()) }
+        }
+        23 => .BinaryView
+        24 => .Utf8View
+        25 => .ListView { item: only(kids)? }
+        26 => .LargeListView { item: only(kids)? }
+        _ => fail .Missing("the Arrow type with number $code")
+    }
+}
+
+/// Writes the schema. Dictionaries get the ids 0, 1, ... in the order `number_dicts` meets them.
+fn build_schema(mut x: Build, s: col.Schema) -> u64 {
+    let next: i64 = 0
+    let kids: Vec<u64> = []
+    for f in s.fields { kids.push(build_field(mut x, f, mut next)) }
+    let fields = x.children(kids)
+    let meta = build_metadata(mut x, s.metadata)
+    let slots: Vec<Slot> = [slot_child(1, fields)]
+    if meta is .Some(m) { slots.push(slot_child(2, m)) }
+    x.table(slots)
+}
+
+fn build_metadata(mut x: Build, meta: [col.Meta]) -> Option<u64> {
+    if meta.is_empty() { return .None }
+    let items: Vec<u64> = []
+    for m in meta {
+        let k = x.text(m.key)
+        let v = x.text(m.value)
+        items.push(x.table([slot_child(0, k), slot_child(1, v)]))
+    }
+    .Some(x.children(items))
+}
+
+/// The fields inside a type, the way IPC orders them.
+fn children_of(t: col.DataType) -> Vec<col.Field> {
+    match t {
+        .Struct { fields } => fields.clone()
+        .Union { fields, .. } => {
+            let out: Vec<col.Field> = []
+            for f in fields { out.push(f.field.clone()) }
+            out
+        }
+        .RunEndEncoded { run_ends, values } => [run_ends.get(), values.get()]
+        _ => match t.item() { .Some(f) => [f.get()], .None => [] }
+    }
+}
+
+fn build_field(mut x: Build, f: col.Field, mut next: i64) -> u64 {
+    let plain: col.DataType = f.data_type.clone()
+    let dict: Option<u64> = .None
+    if f.data_type is .Dictionary { key, value } {
+        plain = value.get()
+        let id = next
+        next += 1
+        let int: (i32, bool) = match key.view() {
+            .Int8 => (8, true), .Int16 => (16, true), .Int64 => (64, true),
+            .UInt8 => (8, false), .UInt16 => (16, false), .UInt32 => (32, false), .UInt64 => (64, false), _ => (32, true),
+        }
+        let index = x.table([slot32(0, int.0), slot8(1, if int.1 { 1 } else { 0 })])
+        dict = .Some(x.table([slot64(0, id), slot_child(1, index)]))
+    }
+    let kids: Vec<u64> = []
+    for k in children_of(plain) { kids.push(build_field(mut x, k, mut next)) }
+    let children = x.children(kids)
+    let meta = build_metadata(mut x, f.metadata)
+    let (code, kind) = build_type(mut x, plain)
+    let name = x.text(f.name)
+    let slots: Vec<Slot> = [slot_child(0, name), slot8(1, if f.nullable { 1 } else { 0 }), slot8(2, code), slot_child(3, kind), slot_child(5, children)]
+    if dict is .Some(d) { slots.push(slot_child(4, d)) }
+    if meta is .Some(m) { slots.push(slot_child(6, m)) }
+    x.table(slots)
+}
+
+fn unit_code(u: col.TimeUnit) -> i16 { match u { .Second => 0, .Millisecond => 1, .Microsecond => 2, .Nanosecond => 3 } }
+
+/// The number and the table of a type.
+fn build_type(mut x: Build, t: col.DataType) -> (u8, u64) {
+    match t {
+        .Null => (1, x.table([]))
+        .Int8 => int_table(mut x, 8, 1)
+        .Int16 => int_table(mut x, 16, 1)
+        .Int32 => int_table(mut x, 32, 1)
+        .Int64 => int_table(mut x, 64, 1)
+        .UInt8 => int_table(mut x, 8, 0)
+        .UInt16 => int_table(mut x, 16, 0)
+        .UInt32 => int_table(mut x, 32, 0)
+        .UInt64 => int_table(mut x, 64, 0)
+        .Float16 => (3, x.table([slot16(0, 0)]))
+        .Float32 => (3, x.table([slot16(0, 1)]))
+        .Float64 => (3, x.table([slot16(0, 2)]))
+        .Binary => (4, x.table([]))
+        .Utf8 => (5, x.table([]))
+        .Boolean => (6, x.table([]))
+        .Decimal32 { precision, scale } => decimal_table(mut x, precision, scale, 32)
+        .Decimal64 { precision, scale } => decimal_table(mut x, precision, scale, 64)
+        .Decimal128 { precision, scale } => decimal_table(mut x, precision, scale, 128)
+        .Decimal256 { precision, scale } => decimal_table(mut x, precision, scale, 256)
+        .Date32 => (8, x.table([slot16(0, 0)]))
+        .Date64 => (8, x.table([slot16(0, 1)]))
+        .Time32 { unit } => (9, x.table([slot16(0, unit_code(unit)), slot32(1, 32)]))
+        .Time64 { unit } => (9, x.table([slot16(0, unit_code(unit)), slot32(1, 64)]))
+        .Timestamp { unit, tz } => {
+            let slots: Vec<Slot> = [slot16(0, unit_code(unit))]
+            if tz is .Some(name) { slots.push(slot_child(1, x.text(name))) }
+            (10, x.table(slots))
+        }
+        .Interval { unit } => (11, x.table([slot16(0, match unit { .YearMonth => 0, .DayTime => 1, .MonthDayNano => 2 })]))
+        .List { .. } => (12, x.table([]))
+        .Struct { .. } => (13, x.table([]))
+        .Union { fields, mode } => {
+            let ids: Vec<u8> = []
+            for f in fields { ids.push(f.type_id.to_u8()); for _ in 0..3 { ids.push(0) } }
+            let list = x.plain(ids, fields.len(), 4)
+            (14, x.table([slot16(0, if mode is .Sparse { 0 } else { 1 }), slot_child(1, list)]))
+        }
+        .FixedSizeBinary { size } => (15, x.table([slot32(0, size.to_i32())]))
+        .FixedSizeList { size, .. } => (16, x.table([slot32(0, size.to_i32())]))
+        .Map { sorted, .. } => (17, x.table([slot8(0, if sorted { 1 } else { 0 })]))
+        .Duration { unit } => (18, x.table([slot16(0, unit_code(unit))]))
+        .LargeBinary => (19, x.table([]))
+        .LargeUtf8 => (20, x.table([]))
+        .LargeList { .. } => (21, x.table([]))
+        .RunEndEncoded { .. } => (22, x.table([]))
+        .BinaryView => (23, x.table([]))
+        .Utf8View => (24, x.table([]))
+        .ListView { .. } => (25, x.table([]))
+        .LargeListView { .. } => (26, x.table([]))
+        // `build_field` writes the type of the values and the dictionary beside it.
+        .Dictionary { value, .. } => build_type(mut x, value.view())
+    }
+}
+
+fn int_table(mut x: Build, bits: i32, signed: u8) -> (u8, u64) { (2, x.table([slot32(0, bits), slot8(1, signed)])) }
+
+fn decimal_table(mut x: Build, precision: u8, scale: i8, bits: i32) -> (u8, u64) {
+    (7, x.table([slot32(0, precision.to_i32()), slot32(1, scale.to_i32()), slot32(2, bits)]))
+}

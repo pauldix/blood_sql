@@ -1,0 +1,183 @@
+/// The parts of FlatBuffers that Arrow's metadata needs. All positions are checked, as files are not trusted.
+namespace ipc_io
+
+/// A table: fields are found by their number.
+@derive(Copy)
+struct Table {
+    d: [u8]
+    at: u64
+    /// The offsets of the fields, two bytes each.
+    slots: u64
+    count: u64
+}
+
+@inline
+fn need(d: [u8], at: u64, n: u64) fails { Error } { if at > d.len() || d.len() - at < n { fail .Bad("metadata ends too early") } }
+
+fn u32_at(d: [u8], at: u64) -> u64 fails { Error } {
+    need(d, at, 4)?
+    std.bytes.load_u32_le(d, at).to_u64()
+}
+
+/// The table that the offset at `at` points to.
+fn table_at(d: [u8], at: u64) -> Table from { d } fails { Error } {
+    let t = at + u32_at(d, at)?
+    need(d, t, 4)?
+    let v = t.to_i64() - std.bytes.load_i32_le(d, t).to_i64()
+    if v < 0 { fail .Bad("a metadata table points outside") }
+    let slots = v.to_u64()
+    need(d, slots, 4)?
+    let size = std.bytes.load_u16_le(d, slots).to_u64()
+    if size < 4 { fail .Bad("a metadata table has no fields") }
+    need(d, slots, size)?
+    Table { d, at: t, slots: slots + 4, count: (size - 4) / 2 }
+}
+
+/// Where field `k` is, and that it has `n` bytes there.
+fn Table.find(t: Table, k: u64, n: u64) -> Option<u64> fails { Error } {
+    if k >= t.count { return .None }
+    let off = std.bytes.load_u16_le(t.d, t.slots + 2 * k).to_u64()
+    if off == 0 { return .None }
+    need(t.d, t.at + off, n)?
+    .Some(t.at + off)
+}
+
+fn Table.int8(t: Table, k: u64, missing: u8) -> u8 fails { Error } { match t.find(k, 1)? { .Some(p) => t.d[p], .None => missing } }
+
+fn Table.int16(t: Table, k: u64, missing: i16) -> i16 fails { Error } { match t.find(k, 2)? { .Some(p) => std.bytes.load_i16_le(t.d, p), .None => missing } }
+
+fn Table.int32(t: Table, k: u64, missing: i32) -> i32 fails { Error } { match t.find(k, 4)? { .Some(p) => std.bytes.load_i32_le(t.d, p), .None => missing } }
+
+fn Table.int64(t: Table, k: u64, missing: i64) -> i64 fails { Error } { match t.find(k, 8)? { .Some(p) => std.bytes.load_i64_le(t.d, p), .None => missing } }
+
+fn Table.child(t: view Table, k: u64) -> Option<Table> from { t } fails { Error } {
+    match t.find(k, 4)? { .Some(p) => .Some(table_at(t.d, p)?), .None => .None }
+}
+
+/// `child` for a table that does not live long enough: `d` is its data.
+fn child_in(d: [u8], t: Table, k: u64) -> Option<Table> from { d } fails { Error } {
+    match t.find(k, 4)? { .Some(p) => .Some(table_at(d, p)?), .None => .None }
+}
+
+fn Table.text(t: Table, k: u64) -> Option<str> fails { Error } {
+    let .Some(p) = t.find(k, 4)? else { return .None }
+    let s = p + u32_at(t.d, p)?
+    let n = u32_at(t.d, s)?
+    need(t.d, s + 4, n)?
+    if !std.bytes.is_valid_utf8(t.d[s + 4..s + 4 + n]) { fail .Bad("text in the metadata is not UTF-8") }
+    .Some(col.text_of(t.d[s + 4..s + 4 + n]))
+}
+
+/// Where the first item of a list is, and how many there are of `size` bytes each.
+fn Table.list(t: Table, k: u64, size: u64) -> (u64, u64) fails { Error } {
+    let .Some(p) = t.find(k, 4)? else { return (0, 0) }
+    let v = p + u32_at(t.d, p)?
+    let n = u32_at(t.d, v)?
+    need(t.d, v + 4, n * size)?
+    (v + 4, n)
+}
+
+/// Builds a flat buffer from its end to its start, like the official library: children come first.
+struct Build {
+    /// The bytes in reverse order.
+    b: Vec<u8>
+    /// The largest alignment used.
+    align: u64
+}
+
+/// A field of a table to be: its number, its size in bytes (4 for the position of a child) and its value.
+@derive(Copy)
+struct Slot {
+    k: u64
+    size: u64
+    value: i64
+    /// `value` is the position of something built before.
+    child: bool
+}
+
+fn Build.new() -> Build { Build { b: [], align: 8 } }
+
+fn slot8(k: u64, v: u8) -> Slot { Slot { k, size: 1, value: v.to_i64(), child: false } }
+
+fn slot16(k: u64, v: i16) -> Slot { Slot { k, size: 2, value: v.to_i64(), child: false } }
+
+fn slot32(k: u64, v: i32) -> Slot { Slot { k, size: 4, value: v.to_i64(), child: false } }
+
+fn slot64(k: u64, v: i64) -> Slot { Slot { k, size: 8, value: v, child: false } }
+
+fn slot_child(k: u64, pos: u64) -> Slot { Slot { k, size: 4, value: pos.to_i64(), child: true } }
+
+/// Pads so that after `n` more bytes the position is a multiple of `to`.
+fn Build.pad(mut x: Build, n: u64, to: u64) { while (x.b.len() + n) % to != 0 { x.b.push(0) } }
+
+/// Puts a little-endian number of `size` bytes in front.
+@overflow(wrap)
+fn Build.number(mut x: Build, v: i64, size: u64) {
+    for i in 0..size { x.b.push((v.to_u64() >> (8 * (size - 1 - i)).to_u32()).to_u8()) }
+}
+
+/// Text; the result is its position for `slot_child`.
+fn Build.text(mut x: Build, s: str) -> u64 {
+    let t: [u8] = s
+    x.pad(t.len() + 1, 4)
+    x.b.push(0)
+    for i in 0..t.len() { x.b.push(t[t.len() - 1 - i]) }
+    x.number(t.len().to_i64(), 4)
+    x.b.len()
+}
+
+/// A list of things built before.
+fn Build.children(mut x: Build, items: [u64]) -> u64 {
+    x.pad(4 * items.len(), 4)
+    for i in 0..items.len() {
+        x.number((x.b.len() + 4 - items[items.len() - 1 - i]).to_i64(), 4)
+    }
+    x.number(items.len().to_i64(), 4)
+    x.b.len()
+}
+
+/// A list of structs or numbers, `n` of them, from their bytes. `align` is 4 or 8.
+fn Build.plain(mut x: Build, bytes: [u8], n: u64, align: u64) -> u64 {
+    x.pad(bytes.len(), align)
+    x.pad(bytes.len(), 4)
+    for i in 0..bytes.len() { x.b.push(bytes[bytes.len() - 1 - i]) }
+    x.number(n.to_i64(), 4)
+    x.b.len()
+}
+
+fn Build.table(mut x: Build, slots: [Slot]) -> u64 {
+    let from = x.b.len()
+    let most: u64 = 0
+    // Positions of the fields, counted like all others from the end of the buffer.
+    let at: Vec<u64> = []
+    for s in slots {
+        x.pad(s.size, s.size)
+        if s.child { x.number((x.b.len() + 4).to_i64() - s.value, 4) } else { x.number(s.value, s.size) }
+        at.push(x.b.len())
+        most = std.num.max(most, s.k + 1)
+    }
+    x.pad(4, 4)
+    // The table starts with the distance to its list of slots, which goes just in front.
+    let size = 4 + 2 * most
+    x.pad(4 + size, 2)
+    let table = x.b.len() + 4
+    x.number(size.to_i64(), 4)
+    for i in 0..most {
+        let k = most - 1 - i
+        let off: u64 = 0
+        for j in 0..slots.len() { if slots[j].k == k { off = table - at[j] } }
+        x.number(off.to_i64(), 2)
+    }
+    x.number((table - from).to_i64(), 2)
+    x.number(size.to_i64(), 2)
+    table
+}
+
+/// The finished buffer with `root` as its table, padded to a multiple of 8 bytes.
+fn Build.finish(mut x: Build, root: u64) -> Vec<u8> {
+    x.pad(4, x.align)
+    x.number((x.b.len() + 4 - root).to_i64(), 4)
+    let out: Vec<u8> = Vec.with_capacity(x.b.len())
+    for i in 0..x.b.len() { out.push(x.b[x.b.len() - 1 - i]) }
+    out
+}

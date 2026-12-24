@@ -1,0 +1,480 @@
+/// Writing batches as an Arrow file or stream.
+namespace ipc_io
+
+/// How buffers are compressed.
+@derive(Copy, Eq, Show)
+pub enum Codec { None, Lz4, Zstd }
+
+/// How to write.
+@derive(Copy)
+pub struct IpcOptions {
+    pub codec: Codec = .None,
+    /// Write the stream format, which has no footer.
+    pub stream: bool = false,
+}
+
+/// A dictionary of the output: in a file the values of all batches so far, in a stream those sent last.
+struct Sent {
+    data_type: col.DataType
+    shape: Shape
+    values: Option<col.Column>
+    /// For a file: the rows of `values` with each digest.
+    rows: Map<u64, Vec<u32>>
+}
+
+/// Writes an Arrow file or stream. The bytes go to the caller's buffer, who may move them to a file and
+/// clear it between any two calls. Call `start` first and `finish` last.
+pub struct IpcWriter {
+    schema: col.Schema
+    options: IpcOptions
+    shapes: Vec<Shape>
+    sent: Vec<Sent>
+    /// Bytes written so far.
+    at: u64
+    batches: Vec<Part>
+}
+
+/// A writer for batches with the columns of `schema`.
+pub fn IpcWriter.new(move schema: col.Schema, move options: IpcOptions) -> IpcWriter {
+    let shapes: Vec<Shape> = []
+    let sent: Vec<Sent> = []
+    for f in schema.fields { shapes.push(number_dicts(f.data_type, mut sent)) }
+    IpcWriter { schema: move schema, options: move options, shapes: move shapes, sent: move sent, at: 0, batches: [] }
+}
+
+/// Gives dictionaries their ids, in the order of `build_field`.
+fn number_dicts(t: col.DataType, mut sent: Vec<Sent>) -> Shape {
+    if t is .Dictionary { value, .. } {
+        let id = sent.len()
+        sent.push(Sent { data_type: value.get(), shape: Shape { dict: .None, kids: [] }, values: .None, rows: Map.new() })
+        let inside = number_dicts(value.view(), mut sent)
+        sent[id].shape = move inside
+        return Shape { dict: .Some(id.to_i64()), kids: [] }
+    }
+    let kids: Vec<Shape> = []
+    let fields = children_of(t)
+    for i in 0..fields.len() { kids.push(number_dicts(fields[i].data_type, mut sent)) }
+    Shape { dict: .None, kids: move kids }
+}
+
+/// Appends what comes before the first batch.
+pub fn IpcWriter.start(mut w: IpcWriter, mut out: std.bytes.Bytes) {
+    if !w.options.stream {
+        out.push_str(FILE_MAGIC)
+        out.push_byte(0)
+        out.push_byte(0)
+        w.at = 8
+    }
+    let x = Build.new()
+    let s = build_schema(mut x, w.schema)
+    let _ = w.push_message(mut out, move x, 1, s, [])
+}
+
+/// Appends a message with its body, and gives its place.
+fn IpcWriter.push_message(mut w: IpcWriter, mut out: std.bytes.Bytes, move x: Build, kind: u8, header: u64, body: [u8]) -> Part {
+    let b: Build = move x
+    let root = b.table([slot64(3, body.len().to_i64()), slot_child(2, header), slot16(0, 4), slot8(1, kind)])
+    let meta = b.finish(root)
+    out.push_u32_le(0xffff_ffff)
+    out.push_u32_le(meta.len().to_u32())
+    out.push_bytes(meta)
+    out.push_bytes(body)
+    let part = Part { meta: w.at + 8, meta_len: meta.len(), body: w.at + 8 + meta.len(), body_len: body.len() }
+    w.at = part.body + body.len()
+    part
+}
+
+/// Appends a batch.
+pub fn IpcWriter.write(mut w: IpcWriter, batch: col.Batch, mut out: std.bytes.Bytes) fails { Error } {
+    let e = Encoded.new(w.options.codec)
+    for k in 0..batch.columns.len() {
+        let shape: Shape = w.shapes[k].clone()
+        w.column(mut e, batch.columns[k], shape, mut out)?
+    }
+    let x = Build.new()
+    let h = e.build(mut x, batch.len)
+    let part = w.push_message(mut out, move x, 3, h, e.body)
+    if !w.options.stream { w.batches.push(part) }
+}
+
+/// Appends what comes after the last batch.
+pub fn IpcWriter.finish(mut w: IpcWriter, mut out: std.bytes.Bytes) fails { Error } {
+    if w.options.stream {
+        out.push_u32_le(0xffff_ffff)
+        out.push_u32_le(0)
+        return
+    }
+    // The footer says where the dictionaries are, so they can come last, when all values are known. Encoding
+    // one can add values to those inside it, which have larger ids.
+    let parts: Vec<Part> = []
+    for id in 0..w.sent.len() {
+        let values: col.Column = match w.sent[id].values { .Some(v) => v.clone(), .None => col.Column.new_null(w.sent[id].data_type.clone(), 0) }
+        parts.push(w.push_dictionary(id, values, mut out)?)
+    }
+    // A reader needs the inner ones first.
+    let last_first: Vec<Part> = []
+    for i in 0..parts.len() { last_first.push(parts[parts.len() - 1 - i]) }
+    out.push_u32_le(0xffff_ffff)
+    out.push_u32_le(0)
+    let x = Build.new()
+    let schema = build_schema(mut x, w.schema)
+    let dicts = x.plain(block_bytes(last_first), last_first.len(), 8)
+    let batches = x.plain(block_bytes(w.batches), w.batches.len(), 8)
+    let root = x.table([slot_child(1, schema), slot_child(2, dicts), slot_child(3, batches), slot16(0, 4)])
+    let footer = x.finish(root)
+    out.push_bytes(footer)
+    out.push_u32_le(footer.len().to_u32())
+    out.push_str(FILE_MAGIC)
+}
+
+fn block_bytes(parts: [Part]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for p in parts {
+        b.push_u64_le(p.meta - 8)
+        b.push_u64_le(p.meta_len + 8)
+        b.push_u64_le(p.body_len)
+    }
+    b.into_vec()
+}
+
+fn IpcWriter.push_dictionary(mut w: IpcWriter, id: u64, values: col.Column, mut out: std.bytes.Bytes) -> Part fails { Error } {
+    let e = Encoded.new(w.options.codec)
+    let shape: Shape = w.sent[id].shape.clone()
+    w.column(mut e, values, shape, mut out)?
+    let x = Build.new()
+    let data = e.build(mut x, values.len)
+    let h = x.table([slot64(0, id.to_i64()), slot_child(1, data)])
+    w.push_message(mut out, move x, 2, h, e.body)
+}
+
+/// Makes the values of a dictionary known to the reader. Gives the new key of each value, or nothing if the
+/// keys stay the same.
+fn IpcWriter.send_values(mut w: IpcWriter, id: u64, values: col.Column, mut out: std.bytes.Bytes) -> Option<Vec<u32>> fails { Error } {
+    if w.sent[id].values is .Some(old) && old.same_rows(values) { return .None }
+    if w.options.stream {
+        let _ = w.push_dictionary(id, values, mut out)?
+        w.sent[id].values = .Some(values.clone())
+        return .None
+    }
+    let digests = values.digests()
+    let known: u64 = match w.sent[id].values { .Some(v) => v.len, .None => 0 }
+    let keys: Vec<u32> = []
+    let new: Vec<u32> = []
+    for i in 0..values.len {
+        let found: Option<u32> = .None
+        let same: Vec<u32> = w.sent[id].rows.lookup(digests[i]) ?? []
+        for r in same {
+            let k = r.to_u64()
+            let hit = if k >= known { values.eq_rows(new[k - known].to_u64(), values, i) } else {
+                match w.sent[id].values { .Some(v) => v.eq_rows(k, values, i), .None => false }
+            }
+            if hit { found = .Some(r); break }
+        }
+        if found is .Some(r) { keys.push(r); continue }
+        let r = (known + new.len()).to_u32()
+        new.push(i.to_u32())
+        same.push(r)
+        w.sent[id].rows.insert(digests[i], move same)
+        keys.push(r)
+    }
+    if !new.is_empty() {
+        let more = values.take(new)
+        let all: col.Column = match w.sent[id].values {
+            .None => more.clone(),
+            .Some(old) => col.concat(old.data_type, [old, more]) catch { _ => fail .Bad("dictionaries cannot be joined") },
+        }
+        w.sent[id].values = .Some(move all)
+    }
+    .Some(move keys)
+}
+
+/// The buffers of a batch in the making.
+struct Encoded {
+    codec: Codec
+    nodes: std.bytes.Bytes
+    node_count: u64
+    buffers: std.bytes.Bytes
+    buffer_count: u64
+    views: std.bytes.Bytes
+    view_count: u64
+    body: std.bytes.Bytes
+}
+
+fn Encoded.new(codec: Codec) -> Encoded {
+    Encoded {
+        codec, nodes: std.bytes.Bytes.new(), node_count: 0, buffers: std.bytes.Bytes.new(), buffer_count: 0,
+        views: std.bytes.Bytes.new(), view_count: 0, body: std.bytes.Bytes.new(),
+    }
+}
+
+/// The table of a record batch.
+fn Encoded.build(mut e: Encoded, mut x: Build, rows: u64) -> u64 {
+    let slots: Vec<Slot> = [slot64(0, rows.to_i64())]
+    if e.view_count > 0 { slots.push(slot_child(4, x.plain(e.views, e.view_count, 8))) }
+    if !(e.codec is .None) { slots.push(slot_child(3, x.table([slot8(0, if e.codec is .Lz4 { 0 } else { 1 }), slot8(1, 0)]))) }
+    slots.push(slot_child(2, x.plain(e.buffers, e.buffer_count, 8)))
+    slots.push(slot_child(1, x.plain(e.nodes, e.node_count, 8)))
+    x.table(slots)
+}
+
+fn Encoded.node(mut e: Encoded, len: u64, nulls: u64) {
+    e.nodes.push_u64_le(len)
+    e.nodes.push_u64_le(nulls)
+    e.node_count += 1
+}
+
+/// Adds a buffer, compressed if that makes it smaller.
+fn Encoded.buffer(mut e: Encoded, raw: [u8]) {
+    let from = e.body.len()
+    if e.codec is .None || raw.is_empty() { e.body.push_bytes(raw) } else {
+        let packed: Vec<u8> = if e.codec is .Lz4 { lz4.compress_frame(raw) } else { std.compress.zstd.compress(raw) }
+        if packed.len() < raw.len() {
+            e.body.push_u64_le(raw.len())
+            e.body.push_bytes(packed)
+        } else {
+            e.body.push_u64_le(std.u64.MAX)
+            e.body.push_bytes(raw)
+        }
+    }
+    e.buffers.push_u64_le(from)
+    e.buffers.push_u64_le(e.body.len() - from)
+    e.buffer_count += 1
+    while e.body.len() % 64 != 0 { e.body.push_byte(0) }
+}
+
+/// Adds the node and the null bitmap of a column.
+fn Encoded.head(mut e: Encoded, len: u64, nulls: Option<col.Bits>) {
+    match nulls {
+        .None => { e.node(len, 0); e.buffer([]) }
+        .Some(b) => { e.node(len, len - b.count()); e.bits(b) }
+    }
+}
+
+fn Encoded.bits(mut e: Encoded, b: col.Bits) {
+    let raw: Vec<u8> = Vec.filled(b.words.len() * 8, 0)
+    let to: [u8] = raw.slice_mut(0, raw.len())
+    for i in 0..b.words.len() { std.bytes.store_u64_le_slice(mut to, i * 8, b.words[i]) }
+    raw.truncate((b.len + 7) / 8)
+    e.buffer(raw)
+}
+
+/// Adds a buffer of `n` values of 8 bytes. The functions below do the same for smaller ones.
+@inline(always)
+@overflow(wrap)
+fn Encoded.values8(mut e: Encoded, n: u64, value: u64 -> u64) {
+    let raw: Vec<u8> = Vec.filled(n * 8, 0)
+    let to: [u8] = raw.slice_mut(0, raw.len())
+    for i in 0..n { std.bytes.store_u64_le_slice(mut to, i * 8, value(i)) }
+    e.buffer(raw)
+}
+
+@inline(always)
+@overflow(wrap)
+fn Encoded.values4(mut e: Encoded, n: u64, value: u64 -> u32) {
+    let raw: Vec<u8> = Vec.filled(n * 4, 0)
+    let to: [u8] = raw.slice_mut(0, raw.len())
+    for i in 0..n { std.bytes.store_u32_le_slice(mut to, i * 4, value(i)) }
+    e.buffer(raw)
+}
+
+@inline(always)
+@overflow(wrap)
+fn Encoded.values2(mut e: Encoded, n: u64, value: u64 -> u16) {
+    let raw: Vec<u8> = Vec.filled(n * 2, 0)
+    let to: [u8] = raw.slice_mut(0, raw.len())
+    for i in 0..n { std.bytes.store_u16_le_slice(mut to, i * 2, value(i)) }
+    e.buffer(raw)
+}
+
+@inline(always)
+fn Encoded.values1(mut e: Encoded, n: u64, value: u64 -> u8) {
+    let raw: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n { raw[i] = value(i) }
+    e.buffer(raw)
+}
+
+/// Two 32-bit numbers as one of 64 bits, the first one in front.
+@inline(always)
+fn pair(a: i32, b: i32) -> u64 { a.to_u32().to_u64() | (b.to_u32().to_u64() << 32) }
+
+/// Adds offsets, made to start at 0.
+fn Encoded.offsets(mut e: Encoded, v: [u64], wide: bool) fails { Error } {
+    let from = v[0]
+    if wide { e.values8(v.len(), |i| v[i] - from); return }
+    if v[v.len() - 1] - from > 0x7fff_ffff { fail .Bad("a column is too large for 32-bit offsets") }
+    e.values4(v.len(), |i| (v[i] - from).to_u32())
+}
+
+/// The rows `from..to` of `c`, without a copy if these are all.
+fn part_of(c: col.Column, from: u64, to: u64) -> Option<col.Column> { if from == 0 && to == c.len { .None } else { .Some(c.slice(from, to - from)) } }
+
+fn IpcWriter.column(mut w: IpcWriter, mut e: Encoded, c: col.Column, shape: Shape, mut out: std.bytes.Bytes) fails { Error } {
+    let n = c.len
+    match c.data {
+        .Null => { e.node(n, n); return }
+        .Union(u) => { w.union(mut e, c, u, shape, mut out)?; return }
+        .Run(r) => {
+            e.node(n, 0)
+            let ends: col.DataType = match c.data_type { .RunEndEncoded { run_ends, .. } => run_ends.view().data_type.clone(), _ => .Int32 }
+            let most: u64 = match ends { .Int16 => 0x7fff, .Int32 => 0x7fff_ffff, _ => std.i64.MAX.to_u64() }
+            if n > most { fail .Bad("a column of $n rows is too long for run ends of type $ends") }
+            e.node(r.ends.len(), 0)
+            e.buffer([])
+            match ends {
+                .Int16 => e.values2(r.ends.len(), |i| r.ends[i].to_u16())
+                .Int32 => e.values4(r.ends.len(), |i| r.ends[i].to_u32())
+                _ => e.values8(r.ends.len(), |i| r.ends[i])
+            }
+            w.column(mut e, r.values.view(), shape.kids[1], mut out)?
+            return
+        }
+        _ => {}
+    }
+    e.head(n, c.nulls)
+    match c.data {
+        .Bool(b) => e.bits(b)
+        .I8(v) => e.values1(n, |i| v[i].to_u8())
+        .U8(v) => e.buffer(v)
+        .I16(v) => e.values2(n, |i| v[i].to_u16())
+        .U16(v) => e.values2(n, |i| v[i])
+        .F16(v) => e.values2(n, |i| v[i].to_bits())
+        .I32(v) => e.values4(n, |i| v[i].to_u32())
+        .U32(v) => e.values4(n, |i| v[i])
+        .F32(v) => e.values4(n, |i| v[i].to_bits())
+        .I64(v) => e.values8(n, |i| v[i].to_u64())
+        .U64(v) => e.values8(n, |i| v[i])
+        .F64(v) => e.values8(n, |i| v[i].to_bits())
+        .I128(v) => e.values8(2 * n, |i| if i & 1 == 0 { v[i >> 1].lo } else { v[i >> 1].hi.to_u64() })
+        .I256(v) => e.values8(4 * n, |i| match i & 3 { 0 => v[i >> 2].w0, 1 => v[i >> 2].w1, 2 => v[i >> 2].w2, _ => v[i >> 2].w3.to_u64() })
+        .DayTime(v) => e.values8(n, |i| pair(v[i].days, v[i].millis))
+        .MonthDayNano(v) => e.values8(2 * n, |i| if i & 1 == 0 { pair(v[i >> 1].months, v[i >> 1].days) } else { v[i >> 1].nanos.to_u64() })
+        .Bytes(b) => write_bytes(mut e, c, b)?
+        .List(l) => w.list(mut e, c, l, shape, mut out)?
+        .Struct(kids) => for k in 0..kids.len() { w.column(mut e, kids[k], shape.kids[k], mut out)? }
+        .Dict(d) => {
+            let .Some(id) = shape.dict else { fail .Bad("a dictionary without an id") }
+            let moved: Option<Vec<u32>> = w.send_values(id.to_u64(), d.values.view(), mut out)?
+            let keys: Vec<u32> = Vec.filled(n, 0)
+            let most: u32 = 0
+            for i in 0..n {
+                if c.is_null(i) { continue }
+                keys[i] = match moved { .None => d.keys[i], .Some(m) => m[d.keys[i].to_u64()] }
+                most = std.num.max(most, keys[i])
+            }
+            let key: col.DataType = match c.data_type { .Dictionary { key, .. } => key.get(), _ => .Int32 }
+            let (size, limit) = key_range(key)
+            if most.to_u64() > limit { fail .Bad("a dictionary has too many values for keys of type $key") }
+            match size {
+                1 => e.values1(n, |i| keys[i].to_u8())
+                2 => e.values2(n, |i| keys[i].to_u16())
+                4 => e.values4(n, |i| keys[i])
+                _ => e.values8(n, |i| keys[i].to_u64())
+            }
+        }
+        _ => fail .Bad("a column of type ${c.data_type}")
+    }
+}
+
+/// The size of a key and the largest one.
+fn key_range(t: col.DataType) -> (u64, u64) {
+    match t {
+        .Int8 => (1, 0x7f), .UInt8 => (1, 0xff), .Int16 => (2, 0x7fff), .UInt16 => (2, 0xffff),
+        .Int32 => (4, 0x7fff_ffff), .UInt32 => (4, 0xffff_ffff), _ => (8, 0xffff_ffff),
+    }
+}
+
+fn write_bytes(mut e: Encoded, c: col.Column, b: col.BytesData) fails { Error } {
+    let n = c.len
+    match c.data_type {
+        .FixedSizeBinary { size } => {
+            let raw: Vec<u8> = Vec.with_capacity(n * size)
+            for i in 0..n {
+                let x = b.row(i)
+                // What is under a null may be empty.
+                if x.len() == size { col.append_slice(mut raw, x) } else { for _ in 0..size { raw.push(0) } }
+            }
+            e.buffer(raw)
+        }
+        .Utf8View | .BinaryView => {
+            let views: Vec<u8> = Vec.filled(16 * n, 0)
+            let to: [u8] = views.slice_mut(0, 16 * n)
+            let texts: Vec<Vec<u8>> = [[]]
+            for i in 0..n {
+                if c.is_null(i) { continue }
+                let x = b.row(i)
+                if x.len() > 0x7fff_ffff { fail .Bad("a value of ${x.len()} bytes is too long") }
+                std.bytes.store_u32_le_slice(mut to, 16 * i, x.len().to_u32())
+                if x.len() <= 12 { for k in 0..x.len() { to[16 * i + 4 + k] = x[k] }; continue }
+                if texts[texts.len() - 1].len() + x.len() > 0x7fff_ffff { texts.push([]) }
+                let last = texts.len() - 1
+                for k in 0..4 { to[16 * i + 4 + k] = x[k] }
+                std.bytes.store_u32_le_slice(mut to, 16 * i + 8, last.to_u32())
+                std.bytes.store_u32_le_slice(mut to, 16 * i + 12, texts[last].len().to_u32())
+                col.append_slice(mut texts[last], x)
+            }
+            if texts[0].is_empty() { texts.clear() }
+            e.buffer(views)
+            for t in texts { e.buffer(t) }
+            e.views.push_u64_le(texts.len())
+            e.view_count += 1
+        }
+        t => {
+            e.offsets(b.offsets, t is .LargeUtf8 | .LargeBinary)?
+            e.buffer(b.bytes[b.offsets[0]..b.offsets[n]])
+        }
+    }
+}
+
+fn IpcWriter.list(mut w: IpcWriter, mut e: Encoded, c: col.Column, l: col.ListData, shape: Shape, mut out: std.bytes.Bytes) fails { Error } {
+    let n = c.len
+    let (from, to) = (l.offsets[0], l.offsets[n])
+    match c.data_type {
+        .FixedSizeList { size, .. } => {
+            let whole = to - from == n * size
+            for i in 0..n { if l.offsets[i + 1] - l.offsets[i] != size { whole = false } }
+            if !whole {
+                // Arrow wants items under a null as well.
+                let rows: Vec<u32> = []
+                for i in 0..n {
+                    let there = !c.is_null(i) && l.offsets[i + 1] - l.offsets[i] == size
+                    for k in 0..size { rows.push(if there { (l.offsets[i] + k).to_u32() } else { col.NULL_ROW }) }
+                }
+                w.column(mut e, l.items.view().take_or_null(rows), shape.kids[0], mut out)?
+                return
+            }
+        }
+        .ListView { .. } => {
+            if to - from > 0x7fff_ffff { fail .Bad("a column is too large for 32-bit offsets") }
+            e.values4(n, |i| (l.offsets[i] - from).to_u32())
+            e.values4(n, |i| (l.offsets[i + 1] - l.offsets[i]).to_u32())
+        }
+        .LargeListView { .. } => {
+            e.values8(n, |i| l.offsets[i] - from)
+            e.values8(n, |i| l.offsets[i + 1] - l.offsets[i])
+        }
+        t => e.offsets(l.offsets, t is .LargeList { .. })?
+    }
+    match part_of(l.items.view(), from, to) {
+        .None => w.column(mut e, l.items.view(), shape.kids[0], mut out)?
+        .Some(x) => w.column(mut e, x, shape.kids[0], mut out)?
+    }
+}
+
+fn IpcWriter.union(mut w: IpcWriter, mut e: Encoded, c: col.Column, u: col.UnionData, shape: Shape, mut out: std.bytes.Bytes) fails { Error } {
+    let .Union { mode, .. } = c.data_type else { return }
+    let n = c.len
+    e.node(n, 0)
+    e.values1(n, |i| u.type_ids[i].to_u8())
+    if mode is .Dense {
+        e.values4(n, |i| u.offsets[i])
+        for k in 0..u.children.len() { w.column(mut e, u.children[k], shape.kids[k], mut out)? }
+        return
+    }
+    // A sparse union has a row in every child, used or not.
+    let places = c.data_type.union_positions()
+    for k in 0..u.children.len() {
+        let rows: Vec<u32> = []
+        for i in 0..n { rows.push(if places[u.type_ids[i].to_u64()].to_u64() == k { u.offsets[i] } else { col.NULL_ROW }) }
+        w.column(mut e, u.children[k].take_or_null(rows), shape.kids[k], mut out)?
+    }
+}

@@ -1,0 +1,118 @@
+/// Round trips through both formats, and a cross-check with Blood's own arrow package. The reader and the
+/// writer were also compared with arrow-rs on the golden files of the Arrow project.
+namespace ipc_io
+
+fn texts(words: [str]) -> col.BytesData {
+    let offsets: Vec<u64> = [0]
+    let bytes: Vec<u8> = []
+    for w in words { col.append_slice(mut bytes, w); offsets.push(bytes.len()) }
+    col.BytesData { offsets: move offsets, bytes: move bytes }
+}
+
+fn words(move t: col.DataType, items: [str]) -> col.Column { col.Column.new(move t, .None, .Bytes(texts(items))) }
+
+/// Four rows of many types. The values depend on `k`, so that batches have different dictionaries.
+fn sample(k: i64) -> Vec<col.Column> {
+    let nulls: Option<col.Bits> = .Some(col.Bits.from_bools([true, false, true, true]))
+    let ints = col.Column.new(.Int64, nulls.clone(), .I64([k, 0, -7, 9]))
+    let long: str = "a text that is longer than a view can hold itself $k"
+    let list_type = col.DataType.list_of(.Int64)
+    let pair_type: col.DataType = .Struct { fields: [col.Field.new("a", .Int64, true), col.Field.new("b", .Utf8, true)] }
+    let word_dict: col.DataType = .Dictionary { key: std.Box.new(.Int8), value: std.Box.new(.Utf8) }
+    let fixed: col.DataType = .FixedSizeList { item: std.Box.new(col.Field.item(.Int64)), size: 2 }
+    let choice: col.DataType = .Union { fields: [
+        col.UnionField { type_id: 3, field: col.Field.new("i", .Int64, true) }, col.UnionField { type_id: 5, field: col.Field.new("s", .Utf8, true) },
+    ], mode: .Sparse }
+    let runs: col.DataType = .RunEndEncoded { run_ends: std.Box.new(col.Field.new("run_ends", .Int32, false)), values: std.Box.new(col.Field.new("values", .Utf8, true)) }
+    let outer: col.DataType = .Dictionary { key: std.Box.new(.Int32), value: std.Box.new(col.DataType.list_of(word_dict.clone())) }
+    let keyed = col.Column.new(word_dict.clone(), nulls.clone(), .Dict(col.DictData { keys: [1, 0, 0, 1], values: std.Box.new(words(.Utf8, ["x$k", "y"])) }))
+    let lists = col.Column.new(col.DataType.list_of(word_dict.clone()), .None, .List(col.ListData { offsets: [0, 3, 4], items: std.Box.new(keyed.clone()) }))
+    [
+        ints.clone(),
+        col.Column.new(.Boolean, nulls.clone(), .Bool(col.Bits.from_bools([true, false, false, k > 1]))),
+        words(.Utf8, ["", "a", long.clone(), "\u{e9}"]),
+        words(.Utf8View, ["", "a", long.clone(), "twelve bytes"]),
+        words(.LargeBinary, ["", "a", long.clone(), "z"]),
+        col.Column.new(.Decimal256 { precision: 50, scale: 2 }, nulls.clone(), .I256([col.I256.from_i64(k), col.I256.ZERO, col.I256.from_i64(-1), col.I256.from_i64(5)])),
+        col.Column.new(.Interval { unit: .MonthDayNano }, .None, .MonthDayNano([col.MonthDayNano { months: 1, days: -2, nanos: k }, col.MonthDayNano { months: 0, days: 0, nanos: 0 }, col.MonthDayNano { months: 0, days: 5, nanos: 0 }, col.MonthDayNano { months: 0, days: 0, nanos: -1 }])),
+        col.Column.new(list_type.clone(), nulls.clone(), .List(col.ListData { offsets: [1, 2, 2, 2, 4], items: std.Box.new(ints.clone()) })),
+        col.Column.new(move fixed, .Some(col.Bits.from_bools([true, false, false, true])), .List(col.ListData { offsets: [0, 2, 2, 2, 4], items: std.Box.new(ints.clone()) })),
+        col.Column.new(move pair_type, nulls.clone(), .Struct([ints.clone(), words(.Utf8, ["p", "", "q", "r"])])),
+        col.Column.new(move choice, .None, .Union(col.UnionData { type_ids: [3, 5, 5, 3], offsets: [0, 1, 0, 3], children: [ints.clone(), words(.Utf8, ["u", "v"])] })),
+        col.Column.new(move runs, .None, .Run(col.RunData { ends: [3, 4], values: std.Box.new(words(.Utf8, ["r$k", "s"])) })),
+        keyed.clone(),
+        col.Column.new(move outer, .None, .Dict(col.DictData { keys: [1, 0, 1, 1], values: std.Box.new(move lists) })),
+        col.Column.new_null(.Null, 4),
+    ]
+}
+
+fn schema_of(columns: [col.Column]) -> col.Schema {
+    let fields: Vec<col.Field> = []
+    for i in 0..columns.len() { fields.push(col.Field.new("c$i", columns[i].data_type.clone(), true)) }
+    col.Schema { fields: move fields, metadata: [col.Meta { key: "k", value: "v" }] }
+}
+
+fn encode(batches: [Vec<col.Column>], move o: IpcOptions) -> Vec<u8> fails { Error } {
+    let w = IpcWriter.new(schema_of(batches[0]), move o)
+    let out = std.bytes.Bytes.new()
+    w.start(mut out)
+    for b in batches { w.write(col.Batch.new(b.clone(), b[0].len), mut out)? }
+    w.finish(mut out)?
+    out.into_vec()
+}
+
+test "batches of many types come back from both formats, compressed or not" {
+    let batches: Vec<Vec<col.Column>> = [sample(1), sample(2), sample(1)]
+    for stream in [false, true] {
+        for codec in [Codec.None, .Lz4, .Zstd] {
+            let data = encode(batches, IpcOptions { codec, stream })?
+            assert is_file(data) == !stream
+            let r = IpcReader.open(data)?
+            assert r.batches() == 3 && r.schema == schema_of(batches[0])
+            for i in 0..3 {
+                let all: Vec<u64> = []
+                for k in 0..batches[i].len() { all.push(k) }
+                let b = r.read(data, i, all)?
+                for k in 0..all.len() { assert b.columns[k] == batches[i][k] }
+                // Each column on its own, which has to skip the others.
+                for k in 0..all.len() {
+                    let one = r.read(data, i, [k])?
+                    assert one.len == 4 && one.columns[0] == batches[i][k]
+                }
+            }
+        }
+    }
+}
+
+test "no columns and repeated columns" {
+    let batches: Vec<Vec<col.Column>> = [sample(1)]
+    let data = encode(batches, IpcOptions {})?
+    let r = IpcReader.open(data)?
+    let none = r.read(data, 0, [])?
+    assert none.len == 4 && none.columns.is_empty()
+    let twice = r.read(data, 0, [2, 0, 2])?
+    assert twice.columns[0] == twice.columns[2] && twice.columns[1] == batches[0][0]
+}
+
+test "damaged data is refused" {
+    let batches: Vec<Vec<col.Column>> = [sample(1)]
+    for stream in [false, true] {
+        let data = encode(batches, IpcOptions { stream })?
+        for n in [0u64, 5, 20, 200, data.len() / 2] { assert (try IpcReader.open(data[..n])) is .Err(_) }
+    }
+}
+
+test "blood's arrow package reads what this writes, and the other way round" {
+    let ints = col.Column.new(.Int64, .Some(col.Bits.from_bools([true, false, true])), .I64([5, 0, -7]))
+    let mine: Vec<Vec<col.Column>> = [[ints.clone(), words(.Utf8, ["a", "", "long enough"])]]
+    for codec in [Codec.None, .Lz4, .Zstd] {
+        let data = encode(mine, IpcOptions { codec })?
+        let (_, theirs) = arrow.read_file(data)?
+        assert theirs.len() == 1 && theirs[0].num_rows() == 3
+        assert theirs[0].column(0).null_count() == 1
+        let back = arrow.write_file(theirs[0].schema(), theirs)?
+        let r = IpcReader.open(back)?
+        let b = r.read(back, 0, [0, 1])?
+        assert b.columns[0] == mine[0][0] && b.columns[1] == mine[0][1]
+    }
+}

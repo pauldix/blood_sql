@@ -1,0 +1,200 @@
+/// Finding the messages of a file or stream.
+namespace ipc_io
+
+/// Where the metadata and the body of a message are in the data.
+@derive(Copy)
+struct Part {
+    meta: u64
+    meta_len: u64
+    body: u64
+    body_len: u64
+}
+
+/// One record batch, still encoded.
+@derive(Copy)
+struct Piece {
+    part: Part
+    /// How many of `IpcReader.values` came before it.
+    dicts: u64
+}
+
+/// The values of a dictionary, from one message.
+struct DictValues {
+    id: i64
+    values: col.Column
+}
+
+/// An opened file or stream. The schema and the dictionaries are read, the batches only found: each one can
+/// be read on its own, by several threads at once. The data stays with the caller.
+///
+///     let r = IpcReader.open(data)?
+///     for i in 0..r.batches() { let b = r.read(data, i, columns)?; ... }
+pub struct IpcReader {
+    pub schema: col.Schema
+    shapes: Vec<Shape>
+    dicts: Vec<DictDef>
+    values: Vec<DictValues>
+    pieces: Vec<Piece>
+}
+
+/// The number of record batches.
+pub fn IpcReader.batches(r: IpcReader) -> u64 { r.pieces.len() }
+
+const FILE_MAGIC: str = "ARROW1"
+
+fn has_magic(d: [u8], at: u64) -> bool { d.len() >= at + 6 && col.text_of(d[at..at + 6]) == FILE_MAGIC }
+
+/// Whether the data is an Arrow file; otherwise it can only be a stream.
+pub fn is_file(data: [u8]) -> bool { has_magic(data, 0) }
+
+/// Opens an Arrow file or an Arrow stream, whichever `data` is.
+pub fn IpcReader.open(data: [u8]) -> IpcReader fails { Error } {
+    if is_file(data) { open_file(data)? } else { open_stream(data)? }
+}
+
+fn open_file(data: [u8]) -> IpcReader fails { Error } {
+    let n = data.len()
+    if n < 18 || !has_magic(data, n - 6) { fail .Bad("Arrow file does not contain correct footer") }
+    let size = u32_at(data, n - 10)?
+    if size > n - 18 { fail .Bad("the footer is larger than the file") }
+    let d = data[n - 10 - size..n - 10]
+    let footer = table_at(d, 0)?
+    let .Some(s) = footer.child(1)? else { fail .Bad("Unable to read schema from footer") }
+    let r = new_reader(s)?
+    for part in blocks(footer, 2, data)? { r.load_dictionary(data, part)? }
+    let known = r.values.len()
+    for part in blocks(footer, 3, data)? { r.pieces.push(Piece { part, dicts: known }) }
+    r
+}
+
+/// The messages that a list of blocks in the footer points to.
+fn blocks(footer: Table, k: u64, data: [u8]) -> Vec<Part> fails { Error } {
+    let (at, n) = footer.list(k, 24)?
+    let out: Vec<Part> = []
+    for i in 0..n {
+        let p = at + 24 * i
+        let from = std.bytes.load_u64_le(footer.d, p)
+        let meta = std.bytes.load_u32_le(footer.d, p + 8).to_u64()
+        let body = std.bytes.load_u64_le(footer.d, p + 16)
+        if from > data.len() || meta > data.len() - from || body > data.len() - from - meta || meta < 4 { fail .Bad("a block lies outside the file") }
+        // Before format version 0.15 there was no marker before the length.
+        let skip: u64 = if u32_at(data, from)? == 0xffff_ffff { 8 } else { 4 }
+        if meta < skip { fail .Bad("a block is too short") }
+        out.push(Part { meta: from + skip, meta_len: meta - skip, body: from + meta, body_len: body })
+    }
+    out
+}
+
+fn new_reader(s: Table) -> IpcReader fails { Error } {
+    let shapes: Vec<Shape> = []
+    let dicts: Vec<DictDef> = []
+    let schema = read_schema(s, mut shapes, mut dicts)?
+    IpcReader { schema: move schema, shapes: move shapes, dicts: move dicts, values: [], pieces: [] }
+}
+
+fn open_stream(data: [u8]) -> IpcReader fails { Error } {
+    let at: u64 = 0
+    let out: Option<IpcReader> = .None
+    while at + 4 <= data.len() {
+        let size = u32_at(data, at)?
+        at += 4
+        if size == 0xffff_ffff {
+            if at + 4 > data.len() { break }
+            size = u32_at(data, at)?
+            at += 4
+        }
+        if size == 0 { break }
+        if size > data.len() - at { fail .Bad("the stream ends inside a message") }
+        let m = table_at(data[at..at + size], 0)?
+        let body = m.int64(3, 0)?.to_u64()
+        let part = Part { meta: at, meta_len: size, body: at + size, body_len: body }
+        let kind = m.int8(1, 0)?
+        if out.is_none() {
+            let .Some(s) = m.child(2)? else { fail .Bad("Unable to read IPC message as schema") }
+            if kind != 1 { fail .Bad("Not expecting a message of kind $kind before the schema") }
+            out = .Some(new_reader(s)?)
+        } else {
+            if body > data.len() - at - size { fail .Bad("the stream ends inside a message") }
+            out = .Some(add_message(out ?? fail_open()?, data, part, kind)?)
+        }
+        at += size + body
+    }
+    out ?? fail_open()?
+}
+
+fn fail_open() -> IpcReader fails { Error } { fail .Bad("the stream has no schema") }
+
+fn add_message(move r: IpcReader, data: [u8], part: Part, kind: u8) -> IpcReader fails { Error } {
+    let x: IpcReader = move r
+    match kind {
+        2 => x.load_dictionary(data, part)?
+        3 => { let dicts = x.values.len(); x.pieces.push(Piece { part, dicts }) }
+        _ => fail .Bad("Not expecting a message of kind $kind")
+    }
+    x
+}
+
+/// The message of a part: its version, and its header, which must be of kind `kind`.
+fn message(data: [u8], p: Part, kind: u8) -> (i16, Table) from { data } fails { Error } {
+    let d = data[p.meta..p.meta + p.meta_len]
+    let m = table_at(d, 0)?
+    if m.int8(1, 0)? != kind { fail .Bad("a message has another kind than expected") }
+    let .Some(h) = child_in(d, m, 2)? else { fail .Bad("a message has no header") }
+    (m.int16(0, 0)?, h)
+}
+
+fn IpcReader.load_dictionary(mut r: IpcReader, data: [u8], p: Part) fails { Error } {
+    let (version, h) = message(data, p, 2)?
+    let id = h.int64(0, 0)?
+    let .Some(batch) = h.child(1)? else { fail .Bad("a dictionary has no values") }
+    let k: u64 = 0
+    while k < r.dicts.len() && r.dicts[k].id != id { k += 1 }
+    if k == r.dicts.len() { fail .Bad("a dictionary with the id $id, which the schema does not have") }
+    let known = r.values.len()
+    let body = Body.new(batch, data[p.body..p.body + p.body_len], version)?
+    let values = r.column(mut body, r.dicts[k].data_type, r.dicts[k].shape, known)?
+    if h.int8(2, 0)? != 0 {
+        let before = r.find_values(id, known)?
+        values = col.concat(r.dicts[k].data_type, [r.values[before].values, values]) catch { _ => fail .Bad("a dictionary cannot be extended") }
+    }
+    r.values.push(DictValues { id, values: move values })
+}
+
+/// The newest of the first `known` dictionaries with this id.
+fn IpcReader.find_values(r: IpcReader, id: i64, known: u64) -> u64 fails { Error } {
+    for i in 0..known { if r.values[known - 1 - i].id == id { return known - 1 - i } }
+    fail .Bad("Cannot find a dictionary batch with dict id: $id")
+}
+
+/// Reads record batch `i`. `columns` selects columns by position in the schema, in any order.
+pub fn IpcReader.read(r: IpcReader, data: [u8], i: u64, columns: [u64]) -> col.Batch fails { Error } {
+    let piece = r.pieces[i]
+    let (version, h) = message(data, piece.part, 3)?
+    let body = Body.new(h, data[piece.part.body..piece.part.body + piece.part.body_len], version)?
+    let rows = h.int64(0, 0)?
+    if rows < 0 { fail .Bad("a batch with $rows rows") }
+    let read: Vec<Option<col.Column>> = []
+    for k in 0..r.schema.fields.len() {
+        let t: view col.DataType = r.schema.fields[k].data_type
+        if !is_in(columns, k) { skip(mut body, t)?; read.push(.None); continue }
+        let c = r.column(mut body, t, r.shapes[k], piece.dicts)?
+        if c.len != rows.to_u64() { fail .Bad("a column has ${c.len} rows and its batch $rows") }
+        read.push(.Some(move c))
+    }
+    let out: Vec<col.Column> = []
+    for j in 0..columns.len() {
+        if columns[j] >= read.len() { fail .Bad("there is no column ${columns[j]}") }
+        // The same column twice is a copy the first time.
+        let again = is_in(columns[j + 1..], columns[j])
+        let taken: Option<col.Column> = .None
+        if again { taken = read[columns[j]].clone() } else { std.mem.swap(mut taken, mut read[columns[j]]) }
+        if taken is .None { fail .Bad("a column was read twice") }
+        out.push(taken ?? col.Column.new_null(.Null, 0))
+    }
+    col.Batch.new(move out, rows.to_u64())
+}
+
+fn is_in(xs: [u64], x: u64) -> bool {
+    for y in xs { if y == x { return true } }
+    false
+}

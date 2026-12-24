@@ -1,0 +1,396 @@
+/// Decoding the buffers of a batch into columns.
+namespace ipc_io
+
+const PLAIN: u8 = 0
+const LZ4: u8 = 1
+const ZSTD: u8 = 2
+
+/// The body of a batch and how far it is read.
+struct Body {
+    d: [u8]
+    h: Table
+    nodes: u64
+    node_count: u64
+    node: u64
+    buffers: u64
+    buffer_count: u64
+    buffer: u64
+    /// How many data buffers each column of views has.
+    views: u64
+    view_count: u64
+    view: u64
+    codec: u8
+    /// Unions had a null bitmap before format version 5.
+    old_unions: bool
+}
+
+fn Body.new(h: Table, d: [u8], version: i16) -> Body from { h, d } fails { Error } {
+    let (nodes, node_count) = h.list(1, 16)?
+    let (buffers, buffer_count) = h.list(2, 16)?
+    let (views, view_count) = h.list(4, 8)?
+    let codec: u8 = match h.child(3)? {
+        .None => PLAIN,
+        .Some(c) => match c.int8(0, 0)? { 0 => LZ4, 1 => ZSTD, x => fail .Missing("the IPC compression with number $x") },
+    }
+    Body { d, h, nodes, node_count, node: 0, buffers, buffer_count, buffer: 0, views, view_count, view: 0, codec, old_unions: version < 4 }
+}
+
+/// The length and the number of nulls of the next column.
+fn Body.next_node(mut b: Body) -> (u64, u64) fails { Error } {
+    if b.node == b.node_count { fail .Bad("a batch has too few columns") }
+    let p = b.nodes + 16 * b.node
+    b.node += 1
+    let (n, nulls) = (std.bytes.load_i64_le(b.h.d, p), std.bytes.load_i64_le(b.h.d, p + 8))
+    if n < 0 || nulls < 0 || nulls > n || n > 0xffff_ffff { fail .Bad("a column with $n rows and $nulls nulls") }
+    (n.to_u64(), nulls.to_u64())
+}
+
+/// The bytes of the next buffer as they are in the body.
+fn Body.next_raw(mut b: Body) -> (u64, u64) fails { Error } {
+    if b.buffer == b.buffer_count { fail .Bad("a batch has too few buffers") }
+    let p = b.buffers + 16 * b.buffer
+    b.buffer += 1
+    let (at, n) = (std.bytes.load_u64_le(b.h.d, p), std.bytes.load_u64_le(b.h.d, p + 8))
+    if at > b.d.len() || n > b.d.len() - at { fail .Bad("a buffer lies outside its batch") }
+    (at, n)
+}
+
+/// The next buffer, which must have at least `least` bytes. `own` holds it if it was compressed.
+fn Body.next(mut b: Body, least: u64, mut own: Vec<u8>) -> [u8] from { b, own } fails { Error } {
+    let (at, n) = b.next_raw()?
+    let raw = b.d[at..at + n]
+    if b.codec == PLAIN || n == 0 {
+        if n < least { fail .Bad("a buffer has $n bytes and not $least") }
+        return raw
+    }
+    if n < 8 { fail .Bad("a compressed buffer has no length") }
+    let size = std.bytes.load_i64_le(raw, 0)
+    let packed = raw[8..]
+    // -1: compressing did not help.
+    if size == -1 {
+        if packed.len() < least { fail .Bad("a buffer has ${packed.len()} bytes and not $least") }
+        return packed
+    }
+    if size < least.to_i64() { fail .Bad("a buffer has $size bytes and not $least") }
+    let most = size.to_u64()
+    own.clear()
+    let got = try {
+        if b.codec == LZ4 { lz4.decompress_frame_into(packed, most, mut own)? } else { std.compress.zstd.decompress_into(packed, most, mut own)? }
+    } catch { _ => fail .Bad("a buffer cannot be decompressed") }
+    if got != most { fail .Bad("a buffer has another length than it says") }
+    own
+}
+
+/// The next null bitmap for `n` rows.
+fn Body.next_nulls(mut b: Body, n: u64, nulls: u64) -> Option<col.Bits> fails { Error } {
+    let own: Vec<u8> = []
+    if nulls == 0 { let _ = b.next_raw()?; return .None }
+    .Some(load_bits(b.next((n + 7) / 8, mut own)?, n))
+}
+
+fn load_bits(x: [u8], n: u64) -> col.Bits {
+    let words: Vec<u64> = Vec.filled(col.Bits.words_for(n), 0)
+    let bytes = (n + 7) / 8
+    for w in 0..words.len() {
+        if w * 8 + 8 <= bytes { words[w] = std.bytes.load_u64_le(x, w * 8); continue }
+        for i in w * 8..bytes { words[w] |= x[i].to_u64() << (8 * (i - w * 8)).to_u32() }
+    }
+    col.Bits.from_words(move words, n)
+}
+
+/// Reads `n` values of `size` bytes with `load`.
+@inline(always)
+@overflow(wrap)
+fn load_all<T: std.Copy + std.Storable>(x: [u8], n: u64, size: u64, zero: T, load: ([u8], u64) -> T) -> Vec<T> {
+    let v: Vec<T> = Vec.filled(n, zero.clone())
+    for i in 0..n { v[i] = load(x, i * size) }
+    v
+}
+
+fn i32_at(x: [u8], i: u64) -> i64 { std.bytes.load_i32_le(x, 4 * i).to_i64() }
+
+/// `n + 1` offsets of 4 or 8 bytes, checked never to decrease.
+fn Body.next_offsets(mut b: Body, n: u64, wide: bool) -> Vec<u64> fails { Error } {
+    let own: Vec<u8> = []
+    if n == 0 { let _ = b.next_raw()?; return [0] }
+    let size: u64 = if wide { 8 } else { 4 }
+    let x = b.next((n + 1) * size, mut own)?
+    let v: Vec<u64> = if wide { load_all(x, n + 1, 8, 0u64, |d, at| std.bytes.load_u64_le(d, at)) } else { load_all(x, n + 1, 4, 0u64, |d, at| std.bytes.load_u32_le(d, at).to_u64()) }
+    // An offset below zero is a huge one here, and fails the check of the last one.
+    let bad: u64 = 0
+    for i in 0..n { bad |= if v[i] > v[i + 1] { 1 } else { 0 } }
+    if bad != 0 { fail .Bad("offsets decrease") }
+    v
+}
+
+fn IpcReader.column(r: IpcReader, mut b: Body, t: col.DataType, shape: Shape, known: u64) -> col.Column fails { Error } {
+    let (n, nulls) = b.next_node()?
+    if t is .Null { return col.Column.new_null(.Null, n) }
+    if t is .Union { fields, mode } { return r.union(mut b, t, fields, mode, shape, known, n)? }
+    if t is .RunEndEncoded { .. } { return r.runs(mut b, t, shape, known, n)? }
+    let valid = b.next_nulls(n, nulls)?
+    let own: Vec<u8> = []
+    let data: col.ColumnData = match t.layout() {
+        .Bool => .Bool(load_bits(b.next((n + 7) / 8, mut own)?, n))
+        .I8 => .I8(load_all(b.next(n, mut own)?, n, 1, 0i8, |x, at| x[at].to_i8()))
+        .U8 => .U8(load_all(b.next(n, mut own)?, n, 1, 0u8, |x, at| x[at]))
+        .I16 => .I16(load_all(b.next(2 * n, mut own)?, n, 2, 0i16, |x, at| std.bytes.load_i16_le(x, at)))
+        .U16 => .U16(load_all(b.next(2 * n, mut own)?, n, 2, 0u16, |x, at| std.bytes.load_u16_le(x, at)))
+        .F16 => .F16(load_all(b.next(2 * n, mut own)?, n, 2, std.f16.from_bits(0), |x, at| std.f16.from_bits(std.bytes.load_u16_le(x, at))))
+        .I32 => .I32(load_all(b.next(4 * n, mut own)?, n, 4, 0i32, |x, at| std.bytes.load_i32_le(x, at)))
+        .U32 => .U32(load_all(b.next(4 * n, mut own)?, n, 4, 0u32, |x, at| std.bytes.load_u32_le(x, at)))
+        .F32 => .F32(load_all(b.next(4 * n, mut own)?, n, 4, 0.0f32, |x, at| std.f32.from_bits(std.bytes.load_u32_le(x, at))))
+        .I64 => .I64(load_all(b.next(8 * n, mut own)?, n, 8, 0i64, |x, at| std.bytes.load_i64_le(x, at)))
+        .U64 => .U64(load_all(b.next(8 * n, mut own)?, n, 8, 0u64, |x, at| std.bytes.load_u64_le(x, at)))
+        .F64 => .F64(load_all(b.next(8 * n, mut own)?, n, 8, 0.0f64, |x, at| std.f64.from_bits(std.bytes.load_u64_le(x, at))))
+        .I128 => .I128(load_all(b.next(16 * n, mut own)?, n, 16, col.I128.ZERO, |x, at| col.I128 { lo: std.bytes.load_u64_le(x, at), hi: std.bytes.load_i64_le(x, at + 8) }))
+        .I256 => .I256(load_all(b.next(32 * n, mut own)?, n, 32, col.I256.ZERO, |x, at| col.I256 {
+            w0: std.bytes.load_u64_le(x, at), w1: std.bytes.load_u64_le(x, at + 8), w2: std.bytes.load_u64_le(x, at + 16), w3: std.bytes.load_i64_le(x, at + 24),
+        }))
+        .DayTime => .DayTime(load_all(b.next(8 * n, mut own)?, n, 8, col.DayTime { days: 0, millis: 0 }, |x, at| col.DayTime {
+            days: std.bytes.load_i32_le(x, at), millis: std.bytes.load_i32_le(x, at + 4),
+        }))
+        .MonthDayNano => .MonthDayNano(load_all(b.next(16 * n, mut own)?, n, 16, col.MonthDayNano { months: 0, days: 0, nanos: 0 }, |x, at| col.MonthDayNano {
+            months: std.bytes.load_i32_le(x, at), days: std.bytes.load_i32_le(x, at + 4), nanos: std.bytes.load_i64_le(x, at + 8),
+        }))
+        .Bytes => .Bytes(read_bytes(mut b, t, valid, n)?)
+        .List => .List(r.list(mut b, t, valid, shape, known, n)?)
+        .Struct => {
+            let kids: Vec<col.Column> = []
+            if t is .Struct { fields } {
+                for k in 0..fields.len() {
+                    kids.push(r.column(mut b, fields[k].data_type, shape.kids[k], known)?)
+                    if kids[k].len != n { fail .Bad("a struct with $n rows has a field with ${kids[k].len}") }
+                }
+            }
+            if kids.is_empty() { return col.Column.with_len(t.clone(), n, move valid, .Struct([])) }
+            .Struct(move kids)
+        }
+        .Dict => return r.dictionary(mut b, t, move valid, shape, known, n)?
+        _ => fail .Bad("a column of type $t")
+    }
+    col.Column.new(t.clone(), move valid, move data)
+}
+
+/// Text must be UTF-8 as a whole and at every value.
+fn check_text(x: col.BytesData) fails { Error } {
+    if !std.bytes.is_valid_utf8(x.bytes) { fail .Bad("Encountered non UTF-8 data") }
+    for at in x.offsets { if at < x.bytes.len() && x.bytes[at] & 0xc0 == 0x80 { fail .Bad("a text starts inside a character") } }
+}
+
+fn read_bytes(mut b: Body, t: col.DataType, valid: Option<col.Bits>, n: u64) -> col.BytesData fails { Error } {
+    let own: Vec<u8> = []
+    match t {
+        .FixedSizeBinary { size } => {
+            let x = b.next(n * size, mut own)?
+            let offsets: Vec<u64> = Vec.filled(n + 1, 0)
+            for i in 0..n + 1 { offsets[i] = i * size }
+            col.BytesData { offsets: move offsets, bytes: col.copy_vec(x[..n * size]) }
+        }
+        .Utf8View | .BinaryView => {
+            let out = read_views(mut b, valid, n)?
+            if t is .Utf8View { check_text(out)? }
+            out
+        }
+        _ => {
+            let offsets = b.next_offsets(n, t is .LargeUtf8 | .LargeBinary)?
+            let from = offsets[0]
+            let x = b.next(offsets[n], mut own)?
+            let bytes = col.copy_vec(x[from..offsets[n]])
+            if from != 0 { for i in 0..n + 1 { offsets[i] -= from } }
+            let out = col.BytesData { offsets: move offsets, bytes: move bytes }
+            if t.is_text() { check_text(out)? }
+            out
+        }
+    }
+}
+
+/// A view has a length, and then up to 12 bytes of text, or its first 4 bytes, a buffer and a position there.
+fn read_views(mut b: Body, valid: Option<col.Bits>, n: u64) -> col.BytesData fails { Error } {
+    let own: Vec<u8> = []
+    let views = col.copy_vec(b.next(16 * n, mut own)?)
+    if b.view == b.view_count { fail .Bad("a batch has too few counts of view buffers") }
+    let count = std.bytes.load_u64_le(b.h.d, b.views + 8 * b.view)
+    b.view += 1
+    if count > b.buffer_count { fail .Bad("a column of views has $count buffers") }
+    let parts: Vec<Vec<u8>> = []
+    for _ in 0..count { parts.push(col.copy_vec(b.next(0, mut own)?)) }
+    let offsets: Vec<u64> = Vec.filled(n + 1, 0)
+    let total: u64 = 0
+    for i in 0..n {
+        let len = i32_at(views, 4 * i)
+        if len < 0 { fail .Bad("a view with $len bytes") }
+        let null = match valid { .Some(v) => !v.get(i), .None => false }
+        if !null {
+            total += len.to_u64()
+            if len > 12 {
+                let (k, at) = (i32_at(views, 4 * i + 2), i32_at(views, 4 * i + 3))
+                if k < 0 || k.to_u64() >= parts.len() || at < 0 || (at + len).to_u64() > parts[k.to_u64()].len() { fail .Bad("a view points outside its buffers") }
+            }
+        }
+        offsets[i + 1] = total
+    }
+    let bytes: Vec<u8> = Vec.filled(total, 0)
+    let out: [u8] = bytes.slice_mut(0, total)
+    for i in 0..n {
+        let len = offsets[i + 1] - offsets[i]
+        if len == 0 { continue }
+        if len <= 12 { col.copy_bytes_loose(mut out, offsets[i], views, 16 * i + 4, len) } else {
+            col.copy_bytes_loose(mut out, offsets[i], parts[i32_at(views, 4 * i + 2).to_u64()], i32_at(views, 4 * i + 3).to_u64(), len)
+        }
+    }
+    col.BytesData { offsets: move offsets, bytes: move bytes }
+}
+
+fn IpcReader.list(r: IpcReader, mut b: Body, t: col.DataType, valid: Option<col.Bits>, shape: Shape, known: u64, n: u64) -> col.ListData fails { Error } {
+    let .Some(item) = t.item() else { fail .Bad("a list without a type") }
+    let offsets: Vec<u64> = []
+    match t {
+        .FixedSizeList { size, .. } => for i in 0..n + 1 { offsets.push(i * size) }
+        .ListView { .. } | .LargeListView { .. } => {
+            let wide = t is .LargeListView { .. }
+            let (own, more): (Vec<u8>, Vec<u8>) = ([], [])
+            let width: u64 = if wide { 8 } else { 4 }
+            let starts: Vec<u64> = load_wide(b.next(n * width, mut own)?, n, wide)
+            let sizes: Vec<u64> = load_wide(b.next(n * width, mut more)?, n, wide)
+            let items = r.column(mut b, item.view().data_type, shape.kids[0], known)?
+            let rows: Vec<u32> = []
+            offsets.push(0)
+            for i in 0..n {
+                let null = match valid { .Some(v) => !v.get(i), .None => false }
+                if !null {
+                    if starts[i] > items.len || sizes[i] > items.len - starts[i] { fail .Bad("a list lies outside its items") }
+                    if rows.len() + sizes[i] > 0xffff_ffff { fail .Bad("lists with too many items") }
+                    for k in starts[i]..starts[i] + sizes[i] { rows.push(k.to_u32()) }
+                }
+                offsets.push(rows.len())
+            }
+            return col.ListData { offsets: move offsets, items: std.Box.new(items.take(rows)) }
+        }
+        _ => offsets = b.next_offsets(n, t is .LargeList { .. })?
+    }
+    let items = r.column(mut b, item.view().data_type, shape.kids[0], known)?
+    if offsets[n] > items.len { fail .Bad("a list lies outside its items") }
+    if t is .FixedSizeList { size, .. } && valid is .Some(v) {
+        // Here a null list is empty.
+        let rows: Vec<u32> = []
+        for i in 0..n {
+            offsets[i] = rows.len()
+            if v.get(i) { for k in i * size..(i + 1) * size { rows.push(k.to_u32()) } }
+        }
+        offsets[n] = rows.len()
+        return col.ListData { offsets: move offsets, items: std.Box.new(items.take(rows)) }
+    }
+    col.ListData { offsets: move offsets, items: std.Box.new(move items) }
+}
+
+fn load_wide(x: [u8], n: u64, wide: bool) -> Vec<u64> {
+    if wide { load_all(x, n, 8, 0u64, |d, at| std.bytes.load_u64_le(d, at)) } else { load_all(x, n, 4, 0u64, |d, at| std.bytes.load_u32_le(d, at).to_u64()) }
+}
+
+fn IpcReader.dictionary(r: IpcReader, mut b: Body, t: col.DataType, move valid: Option<col.Bits>, shape: Shape, known: u64, n: u64) -> col.Column fails { Error } {
+    let .Dictionary { key, .. } = t else { fail .Bad("not a dictionary") }
+    let own: Vec<u8> = []
+    let keys: Vec<u64> = match key.view() {
+        .Int8 | .UInt8 => load_all(b.next(n, mut own)?, n, 1, 0u64, |x, at| x[at].to_u64())
+        .Int16 | .UInt16 => load_all(b.next(2 * n, mut own)?, n, 2, 0u64, |x, at| std.bytes.load_u16_le(x, at).to_u64())
+        .Int32 | .UInt32 => load_all(b.next(4 * n, mut own)?, n, 4, 0u64, |x, at| std.bytes.load_u32_le(x, at).to_u64())
+        _ => load_all(b.next(8 * n, mut own)?, n, 8, 0u64, |x, at| std.bytes.load_u64_le(x, at))
+    }
+    let .Some(id) = shape.dict else { fail .Bad("a dictionary without an id") }
+    let values: col.Column = match try r.find_values(id, known) {
+        .Ok(k) => r.values[k].values.clone()
+        .Err(e) => {
+            // Rows that are all null need no dictionary.
+            let none = n == 0 || match valid { .Some(v) => v.count() == 0, .None => false }
+            if !none { fail e }
+            let .Dictionary { value, .. } = t else { fail e }
+            col.Column.new_null(value.get(), 0)
+        }
+    }
+    let small: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..n {
+        let null = match valid { .Some(v) => !v.get(i), .None => false }
+        if null { continue }
+        if keys[i] >= values.len { fail .Bad("a dictionary key is past the ${values.len} values") }
+        small[i] = keys[i].to_u32()
+    }
+    // Every key must have a value, also under a null.
+    if values.len == 0 && n > 0 { values = col.Column.new_null(values.data_type.clone(), 1) }
+    // A null value in the dictionary makes a null row.
+    let nulls: Option<col.Bits> = if values.nulls is .Some(vn) {
+        let bits = vn.take(small)
+        .Some(match valid { .Some(v) => v.and(bits), .None => bits.clone() })
+    } else { move valid }
+    col.Column.with_len(t.clone(), n, move nulls, .Dict(col.DictData { keys: move small, values: std.Box.new(move values) }))
+}
+
+fn IpcReader.runs(r: IpcReader, mut b: Body, t: col.DataType, shape: Shape, known: u64, n: u64) -> col.Column fails { Error } {
+    let .RunEndEncoded { run_ends, values } = t else { fail .Bad("not run-end encoded") }
+    let stops = r.column(mut b, run_ends.view().data_type, shape.kids[0], known)?
+    let kid = r.column(mut b, values.view().data_type, shape.kids[1], known)?
+    if stops.len != kid.len || stops.nulls.is_some() { fail .Bad("run ends do not fit their values") }
+    let ends: Vec<u64> = []
+    let before: i64 = 0
+    for i in 0..stops.len {
+        let e: i64 = match stops.data { .I16(v) => v[i].to_i64(), .I32(v) => v[i].to_i64(), .I64(v) => v[i], _ => 0 }
+        if e <= before { fail .Bad("run ends do not increase") }
+        before = e
+        if ends.is_empty() || ends[ends.len() - 1] < n { ends.push(std.num.min(e.to_u64(), n)) }
+    }
+    if n > 0 && (ends.is_empty() || ends[ends.len() - 1] < n) { fail .Bad("runs end before the column") }
+    if n == 0 { ends = [] }
+    if ends.len() < kid.len { kid = kid.slice(0, ends.len()) }
+    let nulls: Option<col.Bits> = .None
+    if kid.nulls is .Some(v) {
+        let k: u64 = 0
+        let flags: Vec<u8> = Vec.filled(n, 1)
+        for i in 0..n {
+            if i == ends[k] { k += 1 }
+            if !v.get(k) { flags[i] = 0 }
+        }
+        nulls = .Some(col.Bits.from_bytes(flags))
+    }
+    col.Column.with_len(t.clone(), n, move nulls, .Run(col.RunData { ends: move ends, values: std.Box.new(move kid) }))
+}
+
+fn IpcReader.union(r: IpcReader, mut b: Body, t: col.DataType, fields: [col.UnionField], mode: col.UnionMode, shape: Shape, known: u64, n: u64) -> col.Column fails { Error } {
+    if b.old_unions { let _ = b.next_raw()? }
+    let own: Vec<u8> = []
+    let ids: Vec<i8> = load_all(b.next(n, mut own)?, n, 1, 0i8, |x, at| x[at].to_i8())
+    let offsets: Vec<u32> = if mode is .Dense { load_all(b.next(4 * n, mut own)?, n, 4, 0u32, |x, at| std.bytes.load_u32_le(x, at)) } else { col.identity(n) }
+    let kids: Vec<col.Column> = []
+    for k in 0..fields.len() { kids.push(r.column(mut b, fields[k].field.data_type, shape.kids[k], known)?) }
+    let places = t.union_positions()
+    let flags: Vec<u8> = Vec.filled(n, 1)
+    for i in 0..n {
+        let k: u64 = if ids[i] < 0 { 255 } else { places[ids[i].to_u64()].to_u64() }
+        if k >= kids.len() { fail .Bad("a union row with the unknown type id ${ids[i]}") }
+        if offsets[i].to_u64() >= kids[k].len { fail .Bad("a union row lies outside its field") }
+        if kids[k].is_null(offsets[i].to_u64()) { flags[i] = 0 }
+    }
+    col.Column.new(t.clone(), .Some(col.Bits.from_bytes(flags)), .Union(col.UnionData { type_ids: move ids, offsets: move offsets, children: move kids }))
+}
+
+/// Moves past a column that is not wanted.
+fn skip(mut b: Body, t: col.DataType) fails { Error } {
+    let _ = b.next_node()?
+    let buffers: u64 = match t {
+        .Null | .RunEndEncoded { .. } => 0
+        .Union { mode, .. } => (if mode is .Dense { 2 } else { 1 }) + (if b.old_unions { 1 } else { 0 })
+        .Struct { .. } | .FixedSizeList { .. } => 1
+        .ListView { .. } | .LargeListView { .. } | .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => 3
+        .Utf8View | .BinaryView => {
+            if b.view == b.view_count { fail .Bad("a batch has too few counts of view buffers") }
+            b.view += 1
+            let more = std.bytes.load_u64_le(b.h.d, b.views + 8 * (b.view - 1))
+            if more > b.buffer_count { fail .Bad("a column of views has $more buffers") }
+            2 + more
+        }
+        _ => 2
+    }
+    for _ in 0..buffers { let _ = b.next_raw()? }
+    if t is .Dictionary { .. } { return }
+    let kids = children_of(t)
+    for i in 0..kids.len() { skip(mut b, kids[i].data_type)? }
+}
