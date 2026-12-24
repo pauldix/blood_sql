@@ -1,0 +1,258 @@
+/// Reading bzip2 data. Blood's library has no decoder for it.
+namespace text_io
+
+const BLOCK_MAGIC: u64 = 0x3141_5926_5359
+const END_MAGIC: u64 = 0x1772_4538_5090
+/// The most symbols that share one code before the next selector.
+const GROUP_SYMBOLS: u64 = 50
+/// Codes up to this length are found with one look into a table.
+const FAST_BITS: u64 = 10
+
+/// Takes bits from the front, the highest of each byte first. Past the end it gives zeros and counts them.
+struct BitsIn { at: u64, held: u64, count: u64, missing: u64 }
+
+/// Makes at least 56 bits available.
+@inline
+@overflow(wrap)
+fn BitsIn.fill(mut b: BitsIn, data: [u8]) {
+    while b.count <= 56 {
+        let x: u64 = if b.at < data.len() { data[b.at].to_u64() } else { b.missing += 8; 0 }
+        b.at += 1
+        b.held |= x << (56 - b.count)
+        b.count += 8
+    }
+}
+
+/// The next `n` bits, 1 to 48.
+@inline
+@overflow(wrap)
+fn BitsIn.take(mut b: BitsIn, data: [u8], n: u64) -> u64 {
+    if b.count < n { b.fill(data) }
+    let x = b.held >> (64 - n)
+    b.held <<= n
+    b.count -= n
+    x
+}
+
+/// Whether bits were taken that the data does not have.
+fn BitsIn.ran_out(b: BitsIn) -> bool { b.missing > b.count }
+
+/// A canonical Huffman code. `fast` holds `symbol * 32 + length`, or 0 for longer codes. For those, `limit[n]` is
+/// the first code of `n` bits that is not used, and `offset[n]` leads from a code to its place in `symbols`.
+struct HuffmanCode { fast: Vec<u16>, limit: Vec<u64>, offset: Vec<u64>, symbols: Vec<u16>, longest: u64 }
+
+@overflow(wrap)
+fn HuffmanCode.new(lengths: [u64]) -> Option<HuffmanCode> {
+    let c = HuffmanCode { fast: Vec.filled(1 << FAST_BITS, 0u16), limit: Vec.filled(21, 0u64), offset: Vec.filled(21, 0u64), symbols: [], longest: 0 }
+    let code: u64 = 0
+    for n in 1..21 {
+        code <<= 1
+        c.offset[n] = c.symbols.len() - code
+        for s in 0..lengths.len() {
+            if lengths[s] != n { continue }
+            if code >> n != 0 { return .None }
+            c.symbols.push(s.to_u16())
+            c.longest = n
+            if n <= FAST_BITS {
+                let from = code << (FAST_BITS - n)
+                for k in from..from + (1 << (FAST_BITS - n)) { c.fast[k] = (s * 32 + n).to_u16() }
+            }
+            code += 1
+        }
+        c.limit[n] = code
+    }
+    .Some(move c)
+}
+
+/// The next symbol, or a number past all symbols if there is no such code.
+@inline
+@overflow(wrap)
+fn HuffmanCode.next(c: HuffmanCode, mut b: BitsIn, data: [u8]) -> u64 {
+    if b.count < 20 { b.fill(data) }
+    let hit = c.fast[b.held >> (64 - FAST_BITS)].to_u64()
+    if hit != 0 {
+        let n = hit & 31
+        b.held <<= n
+        b.count -= n
+        return hit >> 5
+    }
+    for n in FAST_BITS + 1..c.longest + 1 {
+        let code = b.held >> (64 - n)
+        if code < c.limit[n] {
+            b.held <<= n
+            b.count -= n
+            return c.symbols[code + c.offset[n]].to_u64()
+        }
+    }
+    std.u16.MAX.to_u64()
+}
+
+fn bad_bzip2(why: str) -> Error { .Invalid("cannot decompress bzip2 data: $why") }
+
+/// The contents of one or more bzip2 streams after each other.
+fn read_bzip2(data: [u8], max: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let crcs = crc_table()
+    let b = BitsIn { at: 0, held: 0, count: 0, missing: 0 }
+    if data.is_empty() { return out }
+    loop {
+        if b.take(data, 24) != 0x42_5a68 { fail bad_bzip2("it does not start with BZh") }
+        let level = b.take(data, 8)
+        if level < 0x31 || level > 0x39 { fail bad_bzip2("a wrong block size") }
+        let sum: u32 = 0
+        loop {
+            let magic = b.take(data, 48)
+            let wanted = b.take(data, 32).to_u32()
+            if b.ran_out() { fail bad_bzip2("it ends too early") }
+            if magic == END_MAGIC {
+                if wanted != sum { fail bad_bzip2("a wrong checksum") }
+                break
+            }
+            if magic != BLOCK_MAGIC { fail bad_bzip2("a block does not start as it should") }
+            let from = out.len()
+            read_block(mut b, data, (level - 0x30) * 100_000, max, mut out)?
+            if crc_of(out[from..], crcs) != wanted { fail bad_bzip2("a wrong checksum") }
+            sum = ((sum << 1) | (sum >> 31)) ^ wanted
+        }
+        // A stream ends with a whole byte.
+        let _ = if b.count % 8 != 0 { b.take(data, b.count % 8) } else { 0 }
+        if b.at - b.count / 8 >= data.len() { return out }
+    }
+}
+
+fn read_block(mut b: BitsIn, data: [u8], size: u64, max: u64, mut out: Vec<u8>) fails { Error } {
+    if b.take(data, 1) != 0 { fail .Missing("bzip2 data of versions before 0.9.5") }
+    let origin = b.take(data, 24)
+    // The bytes that occur, most recently used first.
+    let recent: Vec<u8> = []
+    let used = b.take(data, 16)
+    for i in 0..16 {
+        if (used >> (15 - i)) & 1 == 0 { continue }
+        let some = b.take(data, 16)
+        for j in 0..16 { if (some >> (15 - j)) & 1 == 1 { recent.push((i * 16 + j).to_u8()) } }
+    }
+    let codes = b.take(data, 3)
+    let selector_count = b.take(data, 15)
+    if recent.is_empty() || codes < 2 || codes > 6 || selector_count == 0 { fail bad_bzip2("a damaged block") }
+    let order: Vec<u64> = []
+    for i in 0..codes { order.push(i) }
+    let selectors: Vec<u64> = Vec.with_capacity(selector_count)
+    for _ in 0..selector_count {
+        let k: u64 = 0
+        while b.take(data, 1) == 1 {
+            k += 1
+            if k >= codes { fail bad_bzip2("a damaged block") }
+        }
+        let x = order[k]
+        for i in 0..k { order[k - i] = order[k - i - 1] }
+        order[0] = x
+        selectors.push(x)
+    }
+    let tables: Vec<HuffmanCode> = []
+    for _ in 0..codes {
+        let lengths: Vec<u64> = []
+        let n = b.take(data, 5)
+        for _ in 0..recent.len() + 2 {
+            loop {
+                if n < 1 || n > 20 { fail bad_bzip2("a damaged block") }
+                if b.take(data, 1) == 0 { break }
+                if b.take(data, 1) == 0 { n += 1 } else { n -= 1 }
+            }
+            lengths.push(n)
+        }
+        let made = HuffmanCode.new(lengths)
+        if made is .Some(t) { tables.push(t.clone()) } else { fail bad_bzip2("a damaged block") }
+    }
+    // Each item gets a byte in its low 8 bits; the rest is for the way back through the sorted rows.
+    let rows: Vec<u32> = Vec.with_capacity(size)
+    let end = recent.len() + 1
+    let run: u64 = 0
+    let digit: u64 = 1
+    let group: u64 = 0
+    let done = false
+    while !done {
+        if group >= selector_count || b.ran_out() { fail bad_bzip2("a damaged block") }
+        let t: view HuffmanCode = tables[selectors[group]]
+        group += 1
+        for _ in 0..GROUP_SYMBOLS {
+            let s = t.next(mut b, data)
+            if s <= 1 {
+                // A run of the front byte, its length in digits 1 and 2.
+                run += digit << s
+                digit <<= 1
+                if run > size { fail bad_bzip2("a damaged block") }
+                continue
+            }
+            if run > 0 {
+                if rows.len() + run > size { fail bad_bzip2("a damaged block") }
+                let x = recent[0].to_u32()
+                for _ in 0..run { rows.push(x) }
+                run = 0
+                digit = 1
+            }
+            if s == end { done = true; break }
+            if s > end || rows.len() >= size { fail bad_bzip2("a damaged block") }
+            let k = s - 1
+            let x = recent[k]
+            for i in 0..k { recent[k - i] = recent[k - i - 1] }
+            recent[0] = x
+            rows.push(x.to_u32())
+        }
+    }
+    if origin >= rows.len() { fail bad_bzip2("a damaged block") }
+    unsort(mut rows, origin, max, mut out)?
+}
+
+/// Undo the sorting of the rows, and the first step of the packing: four equal bytes are followed by the number
+/// of further ones.
+fn unsort(mut rows: Vec<u32>, origin: u64, max: u64, mut out: Vec<u8>) fails { Error } {
+    let starts: Vec<u64> = Vec.filled(256, 0u64)
+    for r in rows { starts[r.to_u64()] += 1 }
+    let sum: u64 = 0
+    for i in 0..256 {
+        let n = starts[i]
+        starts[i] = sum
+        sum += n
+    }
+    for i in 0..rows.len() {
+        let x = (rows[i] & 0xff).to_u64()
+        let to = starts[x]
+        rows[to] |= i.to_u32() << 8
+        starts[x] = to + 1
+    }
+    let at = (rows[origin] >> 8).to_u64()
+    let last: u32 = 256
+    let equal: u64 = 0
+    for _ in 0..rows.len() {
+        let r = rows[at]
+        at = (r >> 8).to_u64()
+        let x = r & 0xff
+        if equal == 4 {
+            if out.len() + x.to_u64() > max { fail bad_bzip2("more than $max bytes") }
+            for _ in 0..x { out.push(last.to_u8()) }
+            equal = 0
+            last = 256
+            continue
+        }
+        equal = if x == last { equal + 1 } else { 1 }
+        last = x
+        out.push(x.to_u8())
+    }
+    if out.len() > max { fail bad_bzip2("more than $max bytes") }
+}
+
+fn crc_table() -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..256 {
+        let x = i.to_u32() << 24
+        for _ in 0..8 { x = if x >> 31 == 1 { (x << 1) ^ 0x04c1_1db7 } else { x << 1 } }
+        out.push(x)
+    }
+    out
+}
+
+fn crc_of(bytes: [u8], table: [u32]) -> u32 {
+    let x: u32 = 0xffff_ffff
+    for y in bytes { x = (x << 8) ^ table[((x >> 24) ^ y.to_u32()).to_u64()] }
+    ~x
+}

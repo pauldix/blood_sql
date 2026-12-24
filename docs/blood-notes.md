@@ -64,7 +64,7 @@ Say so if you did not find the cause.
 - There is no unchecked way from `[u8]` to `str`. Work on `[u8]` where speed matters.
 - `std.text.push_f64_shortest` and `push_f32_shortest` change to exponents at other sizes than Rust's `ryu`.
   Use `col.push_f64`, `col.push_f32` and `col.push_f16`, which match arrow-rs.
-- There is no bzip2 decoder, and `std.compress.zstd` has one compression level.
+- There is no bzip2 (`text_io` has a decoder), and `std.compress.zstd` has one compression level.
 - When two shortest float texts are equally near, Blood takes the even digit and Rust the larger one.
 - `std.sys.argv_command` sends the output of the child to nowhere unless told otherwise.
 
