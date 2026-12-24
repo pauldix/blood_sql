@@ -50,3 +50,18 @@ Say so if you did not find the cause.
   same length (`xs[0..n]`) and index all of them with one counter. Put `@overflow(wrap)` on the function.
 - Do not `match` on an enum inside a loop over rows.
 - Lengths of short text are unpredictable, so branches on them are slow. `col.load_short` and `col.same_bytes` have none.
+
+## Slow type checking: values from recursive type cycles
+
+If `blood check` takes more than a few seconds of CPU for a package, look for this first
+(`blood check --self-profile` shows the time under `check`).
+
+For most ownership questions about a type, the compiler walks every simple path through a cycle of types that
+refer to each other, and repeats that for each function that moves, pushes or destructures such a value.
+Borrowing is cheap. Measured CPU seconds for one function that pushes the value onto a `Vec`, with the first
+version of our syntax tree: `Expr` 0.07, `Query` 0.7, `Update` 6.1, `CreateFunction` 68.
+
+- Take such values by view, and clone the leaves you need. Avoid `match move` on the big types of a cycle.
+- Move them in few places: small helper functions that wrap, take or replace a node, used everywhere.
+- Avoid edges from small types back to big ones. One edge from a query back to all statements tied every DDL type
+  into the cycle. Hold rarely used parts as text, or as an index into a list, instead.
