@@ -1,0 +1,220 @@
+/// The memory limit of a query (`datafusion.runtime.memory_limit`), and files for what does not fit.
+///
+/// The limit covers what operators keep: the groups of aggregations, and the build sides of hash joins. An aggregation
+/// that needs more writes its groups to a file by partition, as partial states, and later merges one partition after
+/// the other. What cannot be written, or does not fit even so, ends the query with "Resources exhausted".
+///
+/// Rows that wait between two pipelines, sorts, windows, and joins without a hash table are not counted yet.
+/// Without a limit nothing is counted at all.
+namespace exec
+
+/// What the operators of a query hold together. All workers use it.
+pub struct MemoryPool {
+    limit: u64
+    used: std.sync.Atomic<u64>
+    /// Where files go.
+    directory: str
+}
+
+/// The pool for a limit in bytes.
+pub fn MemoryPool.new(limit: u64, directory: Option<str>) -> MemoryPool {
+    MemoryPool { limit, used: std.sync.Atomic.new(0), directory: directory ?? "/tmp" }
+}
+
+/// Take `n` more bytes, unless that is over the limit.
+fn MemoryPool.try_grow(m: MemoryPool, n: u64) -> bool {
+    let before: u64 = m.used.fetch_add(n, .Relaxed)
+    if before + n <= m.limit { return true }
+    let _ = m.used.fetch_sub(n, .Relaxed)
+    false
+}
+
+/// Take `n` more bytes for the operator `who`.
+fn MemoryPool.grow(m: MemoryPool, who: str, n: u64) fails { expr.SqlError } {
+    if m.try_grow(n) { return }
+    let used: u64 = m.used.load(.Relaxed)
+    let left: u64 = if used < m.limit { m.limit - used } else { 0 }
+    fail expr.SqlError.ResourcesExhausted("Failed to allocate additional $n B for $who - $left B remain available for the total memory pool of ${m.limit} B")
+}
+
+/// Give `n` bytes back.
+fn MemoryPool.shrink(m: MemoryPool, n: u64) { let _ = m.used.fetch_sub(n, .Relaxed) }
+
+/// Partial results on disk: an Arrow file with a batch for each piece of a partition.
+pub struct SpillFile {
+    path: str
+    /// The partition of each batch.
+    parts: Vec<u64>
+    bytes: u64
+    rows: u64
+}
+
+/// What an aggregation wrote to disk.
+pub struct SpillCounts { files: u64 = 0, bytes: u64 = 0, rows: u64 = 0 }
+
+priv fn spill_error(e: std.sys.IoError) -> expr.SqlError { expr.SqlError.ResourcesExhausted("Failed to spill: $e") }
+
+/// Write partial results to a new file. Its last column says where each group first appeared, null if that is not
+/// known.
+fn write_parts(parts: [AggPart], m: MemoryPool) -> SpillFile needs { std.sys.Fs } fails { expr.SqlError } {
+    let fields: Vec<col.Field> = []
+    for k in parts[0].keys { fields.push(col.Field.new("", k.data_type.clone(), true)) }
+    for a in parts[0].states { for s in a { fields.push(col.Field.new("", s.data_type.clone(), true)) } }
+    fields.push(col.Field.new("", .UInt64, true))
+    let w = ipc_io.IpcWriter.new(col.Schema { fields }, ipc_io.IpcOptions {})
+    let out = std.bytes.Bytes.new()
+    w.start(mut out)
+    let of: Vec<u64> = []
+    let rows: u64 = 0
+    for d in parts {
+        let columns: Vec<col.Column> = [k.clone() for k in d.keys]
+        for a in d.states { for s in a { columns.push(s.clone()) } }
+        columns.push(if d.first.len() == d.len {
+            col.Column.new(.UInt64, .None, .U64(d.first.clone()))
+        } else { col.Column.new_null(.UInt64, d.len) })
+        w.write(col.Batch { columns, len: d.len }, mut out) catch { e => fail arrow_error(e) }
+        of.push(d.part)
+        rows += d.len
+    }
+    w.finish(mut out) catch { e => fail arrow_error(e) }
+    let (pid, seed) = std.sys.Fs.temp_seed("blood_sql")
+    let path: str = "${m.directory}/blood_sql-$pid-$seed.arrow"
+    std.sys.Fs.write_os(std.path.OsPath.from_str(path), out.view_of()) catch { e => fail spill_error(e) }
+    SpillFile { path, parts: of, bytes: out.len(), rows }
+}
+
+/// A file of partial results that is mapped into memory.
+struct OpenSpill { reader: ipc_io.IpcReader, bytes: [u8], parts: [u64] }
+
+/// The pieces of partition `q` in a file.
+fn OpenSpill.read(f: OpenSpill, p: AggPlan, q: u64, mut out: Vec<AggPart>) fails { expr.SqlError } {
+    let n_keys: u64 = p.key_types.len()
+    for i in 0..f.parts.len() {
+        if f.parts[i] != q { continue }
+        let which: Vec<u64> = [k for k in 0..f.reader.schema.fields.len()]
+        let b = f.reader.read(f.bytes, i, which) catch { e => fail arrow_error(e) }
+        let len: u64 = b.len
+        let at: u64 = 0
+        let keys: Vec<col.Column> = []
+        let states: Vec<Vec<col.Column>> = [[] for _ in p.state_len]
+        let first: Vec<u64> = []
+        for c in move b.columns {
+            if at < n_keys { keys.push(c) } else {
+                // Which aggregate the state belongs to.
+                let left: u64 = at - n_keys
+                let a: u64 = 0
+                while a < p.state_len.len() && left >= p.state_len[a] {
+                    left -= p.state_len[a]
+                    a += 1
+                }
+                if a < p.state_len.len() { states[a].push(c) } else if c.nulls.is_none() && c.data is .U64(v) { first = v.to_vec() }
+            }
+            at += 1
+        }
+        out.push(AggPart { part: q, keys, states, first, len })
+    }
+}
+
+/// Merge all partitions one after the other, each within the limit.
+fn merge_spilled(p: AggPlan, m: MemoryPool, files: [SpillFile], move out: Vec<col.Batch>) -> Vec<col.Batch>
+    needs { std.sys.Fs } fails { expr.SqlError } {
+    let maps: Vec<std.ReadMap> = []
+    for f in files { maps.push(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f.path)) catch { e => fail spill_error(e) }) }
+    {
+        let open: Vec<OpenSpill> = []
+        for i in 0..files.len() {
+            let bytes: [u8] = maps[i].view_of()
+            let parts: [u64] = files[i].parts
+            let reader = ipc_io.IpcReader.open(bytes) catch { e => fail arrow_error(e) }
+            open.push(OpenSpill { reader, bytes, parts })
+        }
+        for q in 0..PARTITIONS {
+            let table = GroupTable.for_groups(p.key_types, p.key_nullable)
+            let accs = new_accs(p.specs)?
+            let first: Vec<u64> = []
+            let held: u64 = 0
+            for i in 0..open.len() {
+                let pieces: Vec<AggPart> = []
+                open[i].read(p, q, mut pieces)?
+                for d in pieces {
+                    add_part(mut table, mut accs, mut first, d.keys, d.states, d.first, d.len)?
+                    let now: u64 = state_bytes(table, accs) + first.len() * 8
+                    if now > held {
+                        m.grow("AggregateExec", now - held)?
+                        held = now
+                    }
+                }
+            }
+            let n: u64 = table.len
+            if n > 0 {
+                let done = AggDone { keys: table.take_keys(), accs, first, len: n }
+                out.push(agg_output(p, move done, p.keep_order)?)
+            }
+            m.shrink(held)
+        }
+    }
+    for x in move maps { let _ = try x.close() }
+    out
+}
+
+/// Bytes that a table and the states of its groups take, about.
+priv fn state_bytes(table: GroupTable, accs: [func.Accumulator]) -> u64 {
+    let n: u64 = table.memory()
+    for a in accs { n += a.size() }
+    n
+}
+
+/// Stay within the limit: count what the groups take, and write them to a file if that is too much.
+fn AggLocal.settle(mut l: AggLocal, p: AggPlan, m: MemoryPool) needs { std.sys.Fs } fails { expr.SqlError } {
+    let now: u64 = state_bytes(l.table, l.accs) + l.first.len() * 8 + sum_bytes(l.raw) + parts_bytes(l.divided)
+    if now <= l.held { return }
+    if m.try_grow(now - l.held) {
+        l.held = now
+        return
+    }
+    // One group for all rows cannot be divided.
+    if p.key_types.len() == 0 { m.grow("AggregateExec", now - l.held)? }
+    l.spill(p, m)?
+}
+
+/// Write all groups to a file.
+fn AggLocal.spill(mut l: AggLocal, p: AggPlan, m: MemoryPool) needs { std.sys.Fs } fails { expr.SqlError } {
+    l.divide(p)?
+    if l.divided.len() == 0 { return }
+    let parts = std.mem.replace(mut l.divided, [])
+    l.spilled.push(write_parts(parts, m)?)
+    m.shrink(l.held)
+    l.held = 0
+}
+
+priv fn parts_bytes(parts: [AggPart]) -> u64 {
+    let n: u64 = 0
+    for d in parts {
+        n += sum_bytes(d.keys) + d.first.len() * 8
+        for s in d.states { n += sum_bytes(s) }
+    }
+    n
+}
+
+/// Remove files, whatever happened.
+fn remove_files(files: [str]) needs { std.sys.Fs } {
+    for f in files { let _ = try std.sys.Fs.remove(f) }
+}
+
+/// Add files to a list of paths and to the counts.
+fn note_files(files: [SpillFile], mut paths: Vec<str>, mut counts: SpillCounts) {
+    for f in files {
+        paths.push(f.path.clone())
+        counts.files += 1
+        counts.bytes += f.bytes
+        counts.rows += f.rows
+    }
+}
+
+/// Bytes that a build side takes, about.
+fn JoinBuild.memory(b: JoinBuild) -> u64 {
+    let n: u64 = sum_bytes(b.batch.columns)
+    for p in b.parts { n += p.table.memory() + (p.starts.len() + p.rows.len()) * 4 }
+    if b.dense is .Some(d) { n += d.slots.len() * 4 }
+    n
+}

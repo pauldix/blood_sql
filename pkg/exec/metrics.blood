@@ -17,7 +17,21 @@ pub struct NodeMetrics {
 }
 
 /// The rows of one node so far. All workers add to it.
-pub struct NodeMeter { rows: std.sync.Atomic<u64>, batches: std.sync.Atomic<u64> }
+pub struct NodeMeter {
+    rows: std.sync.Atomic<u64>
+    batches: std.sync.Atomic<u64>
+    /// What an aggregation wrote to disk.
+    spill_count: std.sync.Atomic<u64>
+    spilled_bytes: std.sync.Atomic<u64>
+    spilled_rows: std.sync.Atomic<u64>
+}
+
+/// Count files.
+fn NodeMeter.spilled(m: NodeMeter, c: SpillCounts) {
+    let _ = m.spill_count.fetch_add(c.files, .Relaxed)
+    let _ = m.spilled_bytes.fetch_add(c.bytes, .Relaxed)
+    let _ = m.spilled_rows.fetch_add(c.rows, .Relaxed)
+}
 
 /// The counters of a run, by the node's `id` minus 1.
 pub struct Meter { nodes: Vec<NodeMeter> }
@@ -35,10 +49,18 @@ pub fn collect_measured(plan: phys.PhysicalPlan, cx: ExecContext) -> (Vec<col.Ba
     let own = plan.clone()
     let n: u64 = own.number_nodes()
     let nodes: Vec<NodeMeter> = []
-    for _ in 0..n { nodes.push(NodeMeter { rows: std.sync.Atomic.new(0), batches: std.sync.Atomic.new(0) }) }
+    for _ in 0..n {
+        nodes.push(NodeMeter {
+            rows: std.sync.Atomic.new(0), batches: std.sync.Atomic.new(0), spill_count: std.sync.Atomic.new(0)
+            spilled_bytes: std.sync.Atomic.new(0), spilled_rows: std.sync.Atomic.new(0)
+        })
+    }
+    let kinds: Vec<bool> = []
+    find_aggregates(own, mut kinds)
     let meter = Meter { nodes }
     let rows: Vec<col.Batch> = {
-        let env = Env { cx, workers: worker_count(cx), subqueries: [], meter: .Some(meter) }
+        let pool = memory_pool(cx)
+        let env = Env { cx, workers: worker_count(cx), subqueries: [], meter: .Some(meter), pool: pool_of(pool) }
         rows_of(own, env, .None)?
     }
     let found: Vec<NodeMetrics> = []
@@ -46,9 +68,22 @@ pub fn collect_measured(plan: phys.PhysicalPlan, cx: ExecContext) -> (Vec<col.Ba
         let m: view NodeMeter = meter.nodes[i]
         let rows: u64 = m.rows.load(.Relaxed)
         let batches: u64 = m.batches.load(.Relaxed)
-        found.push(NodeMetrics { rows, batches })
+        let counts: Vec<(str, u64)> = []
+        if kinds[i] {
+            let files: u64 = m.spill_count.load(.Relaxed)
+            let bytes: u64 = m.spilled_bytes.load(.Relaxed)
+            let written: u64 = m.spilled_rows.load(.Relaxed)
+            counts = [("spill_count", files), ("spilled_bytes", bytes), ("spilled_rows", written)]
+        }
+        found.push(NodeMetrics { rows, batches, counts })
     }
     (rows, found)
+}
+
+/// For each node, in the order of the numbers, whether it is an aggregation.
+priv fn find_aggregates(p: phys.PhysicalPlan, mut out: Vec<bool>) {
+    out.push(p.node is .Aggregate(_))
+    for x in p.inputs { find_aggregates(x, mut out) }
 }
 
 /// Count the finished rows of a node, if this run counts.

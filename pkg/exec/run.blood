@@ -5,8 +5,24 @@ namespace exec
 /// cores; the first error, in the order a single thread would meet it, stops the query.
 pub fn collect(plan: phys.PhysicalPlan, cx: ExecContext) -> Vec<col.Batch>
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
-    let env = Env { cx, workers: worker_count(cx), subqueries: [] }
+    let pool = memory_pool(cx)
+    let env = Env { cx, workers: worker_count(cx), subqueries: [], pool: pool_of(pool) }
     rows_of(plan, env, .None)?
+}
+
+/// The pool for the limit in the options.
+fn memory_pool(cx: ExecContext) -> Option<MemoryPool> {
+    match cx.options.memory_limit {
+        .Some(n) => .Some(MemoryPool.new(n, cx.options.temp_directory))
+        .None => .None
+    }
+}
+
+fn pool_of(p: view Option<MemoryPool>) -> Option<view MemoryPool> from { p } {
+    match p {
+        .Some(m) => .Some(m)
+        .None => .None
+    }
 }
 
 fn worker_count(cx: ExecContext) -> u64 needs { std.tasks.Tasks } {
@@ -288,7 +304,7 @@ fn Env.nested(e: view Env) -> Env from { e } {
     for i in 0..e.ctes.len() { let t: NumberedBatches = e.ctes[i]; ctes.push(t) }
     let learned: Vec<Learned> = []
     for i in 0..e.learned.len() { let l: Learned = e.learned[i]; learned.push(l) }
-    Env { cx: e.cx, workers: e.workers, subqueries: e.subqueries, work_tables: work, ctes, learned, meter: e.meter }
+    Env { cx: e.cx, workers: e.workers, subqueries: e.subqueries, work_tables: work, ctes, learned, meter: e.meter, pool: e.pool }
 }
 
 /// Send finished rows on.
@@ -434,22 +450,34 @@ priv fn aggregate_node(plan: phys.PhysicalPlan, a: phys.Aggregate, env: Env) -> 
     if is_final && env.meter.is_none() {
         if partial_below(plan.inputs[0]) is .Some(below) && below.node is .Aggregate(part) {
             let p = agg_plan(part, below.inputs[0], false, false, ordered, plan.schema, env)?
-            return run_aggregate(p, below.inputs[0], env)?
+            return run_aggregate(p, below.inputs[0], plan.id, env)?
         }
     }
     let from_state = is_final || a.mode is .PartialReduce
     let p = agg_plan(a, plan.inputs[0], from_state, a.mode is .Partial | .PartialReduce, ordered, plan.schema, env)?
-    run_aggregate(p, plan.inputs[0], env)?
+    run_aggregate(p, plan.inputs[0], plan.id, env)?
 }
 
-priv fn run_aggregate(p: AggPlan, input: phys.PhysicalPlan, env: Env) -> Vec<col.Batch>
+/// `node` is the number of the aggregation in the plan.
+priv fn run_aggregate(p: AggPlan, input: phys.PhysicalPlan, node: u64, env: Env) -> Vec<col.Batch>
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let sink: Sink = .Aggregate { spec: p }
     let run = Run.new(env, sink)?
-    drive(input, env, [], sink, mut run)?
+    let ran = try drive(input, env, [], sink, mut run)
     let locals: Vec<AggLocal> = []
     for l in mut run.locals { if l.agg.try_pop() is .Some(x) { locals.push(x) } }
-    finish_agg(p, move locals, env)?
+    // Files that are there must go, also after an error.
+    let paths: Vec<str> = []
+    let counts = SpillCounts {}
+    for l in locals { note_files(l.spilled, mut paths, mut counts) }
+    if ran is .Err(e) {
+        remove_files(paths)
+        fail e.clone()
+    }
+    let done = try finish_agg(p, move locals, env, mut paths, mut counts)
+    remove_files(paths)
+    if env.meter is .Some(m) && node > 0 { m.nodes[node - 1].spilled(counts) }
+    done?
 }
 
 priv fn agg_plan(
@@ -494,6 +522,7 @@ priv fn agg_plan(
         group, aggs: a.aggs, from_state, state_at, state_len, to_state, key_types, key_nullable, specs, n_group, keep_order, schema
         local_groups: env.cx.local_groups
         alone: env.workers == 1
+        pool: env.pool
     }
 }
 
@@ -714,6 +743,7 @@ priv fn hash_join(plan: phys.PhysicalPlan, j: phys.HashJoin, env: Env, ops: [Op]
         null_equals_null: j.null_equals_null
         null_aware: j.null_aware
         value_keys: if j.null_aware_value_keys == 0 { 1 } else { j.null_aware_value_keys }
+        counted: true
         dynamic_filter: if j.dynamic_filter is .Some(id) { .Some(id) } else if aims.len() > 0 { .Some(OWN_FILTERS + plan.id) } else { .None }
         aims
         left_types: types_of(plan.inputs[0])
@@ -744,6 +774,9 @@ priv fn join_rows(
     ops: [Op], sink: Sink, mut run: Run,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let b = JoinBuild.new(move build, left_keys, spec, env)?
+    // A sort-merge join could work with less, so it is not held to the limit.
+    let held: u64 = if spec.counted && env.pool.is_some() { b.memory() } else { 0 }
+    if env.pool is .Some(m) { m.grow("HashJoinInput", held)? }
     // Without build rows most joins have no rows either.
     if b.batch.len == 0 && spec.join_type is .Inner | .Left | .LeftSemi | .LeftAnti | .LeftMark | .RightSemi { return }
     let slot = add_marks(spec, b.batch.len, mut run)
@@ -757,6 +790,7 @@ priv fn join_rows(
         drive(probe, env, with_op(ops, .Probe { join: spec, build: b, slot }), sink, mut run)?
     }
     finish_join(spec, b.batch, .Some(b), slot, env, ops, sink, mut run)?
+    if env.pool is .Some(m) { m.shrink(held) }
 }
 
 /// Give every worker a bitmap for the build rows, if the join type needs one.

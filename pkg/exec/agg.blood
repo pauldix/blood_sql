@@ -31,6 +31,8 @@ pub struct AggPlan {
     pub local_groups: u64
     /// Whether there is only one worker.
     pub alone: bool
+    /// Where memory is counted, if the query has a limit.
+    pub pool: Option<view MemoryPool>
 }
 
 const PARTITION_BITS: u64 = 6
@@ -51,6 +53,9 @@ pub struct AggLocal {
     raw_len: u64 = 0
     divided: Vec<AggPart> = []
     ids: Vec<u32> = []
+    /// Bytes taken from the pool, and groups that did not fit.
+    held: u64 = 0
+    spilled: Vec<SpillFile> = []
     last_seq: u64 = 0xffff_ffff_ffff_ffff
     row_base: u64 = 0
 }
@@ -268,9 +273,23 @@ struct AggDone {
     len: u64
 }
 
-/// Merge all workers' groups and put out the result.
-pub fn finish_agg(p: AggPlan, move locals: Vec<AggLocal>, env: Env) -> Vec<col.Batch>
-    needs { std.tasks.Tasks } fails { expr.SqlError } {
+/// Merge all workers' groups and put out the result. The files that this writes are added to `paths` and `counts`.
+pub fn finish_agg(p: AggPlan, move locals: Vec<AggLocal>, env: Env, mut paths: Vec<str>, mut counts: SpillCounts) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    if p.pool is .Some(m) && locals.any({ l => l.spilled.len() > 0 }) {
+        // The rest follows, so that there is one kind of partition.
+        let files: Vec<SpillFile> = []
+        for l in mut locals {
+            let before: u64 = l.spilled.len()
+            l.spill(p, m)?
+            let own = std.mem.replace(mut l.spilled, [])
+            note_files(own.view_of()[before..own.len()], mut paths, mut counts)
+            for f in move own { files.push(f) }
+        }
+        let out = merge_spilled(p, m, files, [])?
+        if p.keep_order { return order_batches(p, move out)? }
+        return out
+    }
     let divided = false
     let total: u64 = 0
     for l in locals {

@@ -1,0 +1,74 @@
+/// The memory limit: groups go through files and come back the same, and what cannot is an error.
+namespace exec
+
+test "groups beyond the memory limit go through files" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_spilling()? } }
+
+priv fn run_within(p: phys.PhysicalPlan, t: MemTable, limit: Option<u64>, workers: u64) -> (Vec<col.Batch>, Vec<NodeMetrics>)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions { memory_limit: limit, temp_directory: .Some("/spill") }
+    let cx = ExecContext { registry, config, options, tables: [TableRef { id: 1, table: t }], workers: .Some(workers) }
+    let (rows, _) = collect_measured(p, cx)?
+    let again = collect(p, cx)?
+    assert count_rows(rows) == count_rows(again)
+    collect_measured(p, cx)?
+}
+
+priv fn check_spilling() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    let registry = func.registry()
+    let t = numbers(200000, 70001, 5000)
+    let p = sorted_by(grouped(scan_of(t), registry), 0, false, .None)
+    let want = run_test(p, t)?
+    for workers in [1u64, 3] {
+        // Room for a part of the groups.
+        let (rows, counts) = run_within(p, t, .Some(1000000), workers)?
+        let got = concat_all(move rows)?
+        assert got.len == want.len
+        for i in 0..3 { assert values_of(got.columns[i]) == values_of(want.columns[i]) }
+        // Every group is written once at least.
+        assert counts[1].counts[0].0 == "spill_count" && counts[1].counts[0].1 > 0
+        assert counts[1].counts[2].1 >= want.len
+        // With enough room nothing is written.
+        let (_, calm) = run_within(p, t, .Some(1000000000), workers)?
+        assert calm[1].counts[0].1 == 0 && calm[0].counts.len() == 0
+        // Not even one partition fits.
+        let failed = try run_within(p, t, .Some(1000), workers)
+        assert failed is .Err(.ResourcesExhausted(_))
+    }
+    // Sets of values as states.
+    let few = numbers(60000, 60000, 3000)
+    let texts = distinct_counts(few, registry)
+    let plain = run_test(texts, few)?
+    let (rows, _) = run_within(texts, few, .Some(1500000), 2)?
+    let got = concat_all(move rows)?
+    assert got.len == plain.len
+    assert values_of(got.columns[1]).len() == plain.len
+    let sum: i64 = 0
+    for x in values_of(got.columns[1]) { sum += x ?? 0 }
+    assert sum == 60000
+    // A build side cannot be written.
+    let j = joined(scan_of(t), scan_of(t), .LeftSemi, ["k", "v"])
+    assert (try run_within(j, t, .Some(100000), 2)) is .Err(.ResourcesExhausted(_))
+    let (some, _) = run_within(j, t, .Some(100000000), 2)?
+    assert count_rows(some) > 0
+    // All files are gone.
+    let left = std.sys.Fs.list("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    assert left.len() == 0
+}
+
+/// `count(DISTINCT v)` by `k`.
+priv fn distinct_counts(t: MemTable, registry: expr.Registry) -> phys.PhysicalPlan {
+    let p = grouped(scan_of(t), registry)
+    if p.node is .Aggregate(a) {
+        let v = phys.PhysExpr.col(t.schema, 1)
+        let call = phys.AggExpr {
+            func: registry.aggregate("count") ?? expr.FuncRef { id: 0, name: "" }, distinct: true
+            arg_fields: [phys.arg_field(v)], args: [v], return_field: col.Field.new("n", .Int64, false), name: "n"
+        }
+        p.node = .Aggregate(phys.Aggregate { mode: .Single, group: a.group.clone(), aggs: [call], input_schema: t.schema.clone() })
+        p.schema = schema_of(["k", "n"], .Int64)
+    }
+    p
+}
