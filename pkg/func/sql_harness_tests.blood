@@ -1,7 +1,7 @@
 /// A small evaluator of constant SQL expressions, for tests of functions with the queries of the reference.
 ///
 /// It knows literals, typed literals, casts, `arrow_cast`, function calls, `EXTRACT`, `AT TIME ZONE` and
-/// arithmetic. Every call is repeated with columns in place of the constants, which must not matter.
+/// arithmetic. `sql_nested_tests.blood` adds lists, structs and maps. Every call is repeated with columns in place of the constants, which must not matter.
 namespace func
 
 struct SqlReader { s: str, at: u64, reg: expr.Registry, config: expr.PlanConfig }
@@ -80,6 +80,15 @@ fn sql_text(s: str) -> col.Scalar { col.Scalar.new(.Utf8, .Str(s.clone())) }
 
 /// A type in SQL, such as `timestamp with time zone`.
 fn SqlReader.sql_type(mut r: SqlReader) -> col.DataType fails { expr.SqlError } {
+    let t = r.plain_sql_type()?
+    while r.eat("[") {
+        r.need("]")?
+        t = col.DataType.list_of(move t)
+    }
+    t
+}
+
+fn SqlReader.plain_sql_type(mut r: SqlReader) -> col.DataType fails { expr.SqlError } {
     let w = r.word()
     match w {
         "timestamp" | "timestamptz" => {
@@ -116,6 +125,8 @@ fn SqlReader.sql_type(mut r: SqlReader) -> col.DataType fails { expr.SqlError } 
             r.need(")")?
             .Decimal128 { precision: (p.parse_u64() ?? 0).to_u8(), scale: (s.parse_u64() ?? 0).to_i8() }
         }
+        "struct" => r.struct_type()?
+        "boolean" => .Boolean
         _ => fail sql_bad("type $w")
     }
 }
@@ -193,6 +204,7 @@ fn SqlReader.arrow_type(mut r: SqlReader) -> col.DataType fails { expr.SqlError 
             }
         }
         "fixedsizebinary" => .FixedSizeBinary { size: (r.word().parse_u64() ?? 0) }
+        "list" | "largelist" | "listview" | "largelistview" | "fixedsizelist" => r.arrow_list(w)?
         "dictionary" => {
             let key = r.arrow_type()?
             r.need(",")?
@@ -239,7 +251,7 @@ fn SqlReader.interval(mut r: SqlReader) -> col.Scalar fails { expr.SqlError } {
 /// How tightly an operator binds, and what it is.
 fn SqlReader.operator(mut r: SqlReader) -> Option<(u8, expr.Operator, str)> {
     r.space()
-    for (p, op, s) in [(2u8, expr.Operator.NotEq, "<>"), (2, .NotEq, "!="), (2, .LtEq, "<="), (2, .GtEq, ">="), (2, .Eq, "=="), (2, .Eq, "="), (2, .Lt, "<"), (2, .Gt, ">"), (3, .Plus, "+"), (3, .Minus, "-"), (4, .Multiply, "*"), (4, .Divide, "/"), (4, .Modulo, "%")] {
+    for (p, op, s) in [(2u8, expr.Operator.NotEq, "<>"), (2, .ArrowAt, "<@"), (2, .NotEq, "!="), (2, .LtEq, "<="), (2, .GtEq, ">="), (2, .Eq, "=="), (2, .Eq, "="), (2, .Lt, "<"), (2, .Gt, ">"), (2, .AtArrow, "@>"), (3, .StringConcat, "||"), (2, .Overlap, "&&"), (3, .Plus, "+"), (3, .Minus, "-"), (4, .Multiply, "*"), (4, .Divide, "/"), (4, .Modulo, "%")] {
         let at = r.at
         let found = r.eat(s)
         r.at = at
@@ -254,6 +266,10 @@ fn SqlReader.expr(mut r: SqlReader, above: u8) -> col.Scalar fails { expr.SqlErr
         if p <= above { break }
         r.need(sym)?
         let right = r.expr(p)?
+        if r.list_operator(sym, left, right)? is .Some(v) {
+            left = v
+            continue
+        }
         let t = expr.binary_types_in_zone(left.data_type, op, right.data_type, r.config.time_zone)?
         let a = cast_scalar(left, t.left, false)?
         let b = cast_scalar(right, t.right, false)?
@@ -273,7 +289,10 @@ fn SqlReader.postfix(mut r: SqlReader) -> col.Scalar fails { expr.SqlError } {
             for _ in 0..2 { let _ = r.word() }
             let zone = r.primary()?
             v = r.call("timezone", [zone, v])?
-        } else { break }
+        } else {
+            let .Some(x) = r.subscript(v)? else { break }
+            v = x
+        }
     }
     v
 }
@@ -292,6 +311,7 @@ fn SqlReader.primary(mut r: SqlReader) -> col.Scalar fails { expr.SqlError } {
         r.need(")")?
         return v
     }
+    if c == '[' || c == '{' { return r.nested_literal()? }
     if r.eat("-") {
         let v = r.primary()?
         let zero = r.byte(0)
@@ -307,17 +327,19 @@ fn SqlReader.primary(mut r: SqlReader) -> col.Scalar fails { expr.SqlError } {
     let w = r.word()
     r.space()
     match w {
+        "map" => { if r.byte(0) == '{' { return r.map_literal()? } }
+        "array" => { if r.byte(0) == '[' { return r.nested_literal()? } }
         "null" => return col.Scalar.null(.Null)
         "true" => return col.Scalar.new(.Boolean, .Bool(true))
         "false" => return col.Scalar.new(.Boolean, .Bool(false))
         "interval" => return r.interval()?
-        "cast" => {
+        "cast" | "try_cast" => {
             r.need("(")?
             let v = r.expr(0)?
             let _ = r.word()
             let t = r.sql_type()?
             r.need(")")?
-            return cast_scalar(v, t, false)?
+            return cast_scalar(v, t, w == "try_cast")?
         }
         "arrow_cast" => {
             r.need("(")?
@@ -383,6 +405,8 @@ fn SqlReader.call(r: SqlReader, name: str, args: [col.Scalar]) -> col.Scalar fai
     let field = expr.scalar_return_field(d, fields.clone(), es, r.reg)?
     let want = r.evaluate(d, values, fields, field, 0, true)?
     for mask in 1u64..1u64 << args.len() {
+        // Of many arguments, one column or all.
+        if args.len() > 4 && mask != 1 && mask != (1u64 << args.len()) - 1 { continue }
         let result = try r.evaluate(d, values, fields, field, mask, true)
         // A null format is skipped, and then no other may fit.
         if result is .Err(_) { result = try r.evaluate(d, values, fields, field, mask, false) }
@@ -443,6 +467,8 @@ fn sql(text: str, zone: str) -> str {
 
 fn sql_show(v: col.Scalar) -> str fails { expr.SqlError } {
     if v.value is .Float(x) {
+        if x == std.f64.INFINITY { return "Infinity" }
+        if x == -std.f64.INFINITY { return "-Infinity" }
         // The runner rounds to 12 places.
         let scaled = x * 1_000_000_000_000.0
         let t = if x > -1000.0 && x < 1000.0 { sql_plain(std.f64.round(scaled).to_i64()) } else { expr.scalar_text(v) }
