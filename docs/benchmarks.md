@@ -367,6 +367,10 @@ Each query below was run in DataFusion 56.0.0 by itself.
    WHERE l.c = 1`
 10. Over a Parquet file, a join on an element of a list in a struct is refused, because a column is not found:
     `SELECT x.id FROM f AS x JOIN f AS y ON x.s['a'][2] = y.s['a'][2]`
+11. With a side of an outer join that the optimizer finds to be empty, a condition on a field of its struct is refused,
+    because a column is not found:
+    `SELECT x.s, y.id FROM (SELECT s FROM f WHERE id < 3 AND id > 5) AS x RIGHT JOIN f AS y ON x.s['a'] = y.id
+    WHERE x.s['b'] IS NULL`
 
 Sums and averages of floats over a frame that slides differ in the last digits, because both engines add and subtract, in
 another order.
@@ -395,7 +399,7 @@ The median of two decimals is -4245.93 in 56 and -4245.92 here, for an exact val
 | 2026-12-24 | f12cd7a, `--joins` | 77650 | 0 | 0 | 0 |
 | 2026-12-24 | f12cd7a, `--spill` | 7020 | 0 | 0 | 0 |
 | 2026-12-24 | f12cd7a, `--groups` | 28320 | 0 | 0 | 0 |
-| 2026-12-24 | f12cd7a with weak tags, all modes | 43605 | 124 | 3 | 1, open |
+| 2026-12-24 | f12cd7a with weak tags, all modes | 43605 | 124 | 3 | 1, now fixed |
 
 A kind is the smallest query found, without its names and constants, so one error can give several.
 Each kind was looked at:
@@ -423,22 +427,12 @@ Each kind was looked at:
   setting.
 - Weak tags (see "Hash table" in `execution.md`): both cuts of the hash.
   One is of number 6, and one is a `sum` over a join with an empty table, which is NULL here and 0.00 in DataFusion.
-  The error of ours is the one below, which has nothing to do with the hash.
+  The error of ours has nothing to do with the hash: a query with fields of a struct in the key of an outer join and in the
+  filter above it was refused if the optimizer found that one side of the join is empty, because of an unknown column.
+  It is fixed after f12cd7a.
 
 With the memory limit of the joins, 1600 queries of `--joins` and 542 of `--spill` were refused on f12cd7a.
 `bench/large.py` with the seeds 11 to 20 found no difference in its joins, groupings, `DISTINCT` and recursions there.
-
-### Known error
-
-This query over a Parquet file is refused with "No field named __datafusion_extracted_1", and should return no rows:
-
-```sql
-SELECT x.s FROM (SELECT s1 AS s FROM t0 WHERE id < 3 AND id > 5) AS x RIGHT JOIN t0 AS y ON x.s['a'] = y.id
-WHERE x.s['b']['a'] <> 'x'
-```
-
-It takes three things together: fields of a struct in the key of a join and in the filter above it, an outer join that this
-filter turns into an inner one, and a condition that contradicts itself.
 
 ### Older runs
 
