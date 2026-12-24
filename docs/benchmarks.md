@@ -304,6 +304,16 @@ With `--check`, results that differ from those of the intact file are compared w
 and Avro files with DataFusion's.
 Most of what that lists is no error: a flipped bit in a value of a file without checksums cannot be noticed, and pyarrow
 also refuses values that do not fit their type.
-DataFusion refuses a CSV file with an open quote or a last escape character, but only if it infers the schema and comes to
-that place; with the columns declared it reads such files as we do.
+Three differences to DataFusion in CSV files are known and wanted.
+All three are in the inference of the schema; with the columns declared, both read the same rows.
+DataFusion infers from pieces of the file, and what follows the last line break is a piece of its own:
+
+- It refuses a file that ends in an open quote if it comes to that place, and so do we.
+  But it counts every `"` that has no `\` before it, so it also refuses files that are whole: with an odd number of quotes
+  inside unquoted fields, as in `5" pipe`, or in comments, or with `"x\"` where `\` is no escape.
+- It refuses a file whose last byte is a `\`; we read it.
+- Dates and timestamps, or timestamps with different numbers of digits after the second, become text if they are in different pieces.
+  So the same file can have another type for want of its last line break.
+  We take the finest of the types, as DataFusion does within a piece.
+
 For `encrypted`, any difference from the intact file is a finding, because the encryption protects every byte.

@@ -45,5 +45,11 @@ The check comes before the optimizer, because optimizing and running such a plan
 A thread of Blood 0.0.21 has 8 MB of stack, and a program cannot choose another size.
 We ran 39 kinds of nested plans on a main thread with 8 MB, also with a memory limit and with `EXPLAIN ANALYZE`: none
 overflowed the stack at 500 steps.
-You can raise it if your statements run on the main thread and it has more stack, by `ulimit -s` or
+You can raise the limit if your statements run on the main thread and it has more stack, by `ulimit -s` or
 `std.os.raise_stack_limit`; without that, a plan that is too deep ends the program.
+
+Some plans within the limit are slow to make.
+In `FROM t |> WHERE x < 100 |> SELECT x + 1 AS x, y |> WHERE ..`, every condition moves down to the table and grows on
+its way, so the work grows about with the cube of the length.
+At the limit of 300 steps, which are 146 such pairs, it took 2 s, and 240 pairs took 10 s with a higher limit (release
+build, one run on a busy machine); DataFusion took 4 s and 20 s.
