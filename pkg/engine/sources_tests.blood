@@ -1,0 +1,133 @@
+namespace engine
+
+// The first part is the example of docs/table-sources.md.
+
+struct Sensors { schema: col.Schema, series: Vec<col.Batch> }
+
+layer SensorRows(data: view Sensors): exec.TableSources {
+    fn read(table: str, scan: u64, partition: u64, ask: phys.SourceScan, piece: u64) -> Option<col.Batch> fails { expr.SqlError } {
+        if piece > 0 { return .None }
+        let all: view col.Batch = data.series[partition]
+        let n: u64 = std.num.min(ask.fetch ?? all.len, all.len)
+        let columns: Vec<col.Column> = match ask.projection {
+            .Some(some) => [all.columns[i].slice(0, n) for i in some]
+            .None => [c.slice(0, n) for c in all.columns]
+        }
+        .Some(col.Batch.new(columns, n))
+    }
+}
+
+priv fn first_ticks(mut s: Session, mut registry: expr.Registry, data: Sensors) -> QueryResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let by_time = phys.SortKey { expr: phys.PhysExpr.col(data.schema, 0), options: phys.SortOptions { descending: false, nulls_first: false } }
+    s.register_source(expr.TableRef.bare("ticks"), phys.SourceTable {
+        name: "SensorScan", schema: data.schema.clone(), partitions: data.series.len(), projects: true, limit: .Exact, orderings: [[by_time]]
+    })?
+    provide { SensorRows(data) } { s.sql_with_sources(mut registry, "SELECT time FROM ticks ORDER BY time LIMIT 5")? }
+}
+
+// ---- the end of the example
+
+priv fn tick_schema() -> col.Schema { col.Schema.new([col.Field.new("time", .Int64, false), col.Field.new("value", .Int64, true)]) }
+
+/// A column with these numbers.
+priv fn numbers(xs: [i64]) -> col.Column fails { expr.SqlError } {
+    let b = col.Builder.new(.Int64, xs.len())
+    for x in xs { b.push_int(x) catch { e => fail expr.SqlError.Internal("$e") } }
+    b.finish()
+}
+
+/// Two sensors with ticks at 0, 2, 4 .. and 1, 3, 5 ..
+priv fn sensors() -> Sensors fails { expr.SqlError } {
+    let series: Vec<col.Batch> = []
+    for p in 0i64..2 {
+        let times: Vec<i64> = [p + 2 * k for k in 0i64..10]
+        let values: Vec<i64> = [100 * p + k for k in 0i64..10]
+        series.push(col.Batch.new([numbers(times)?, numbers(values)?], 10))
+    }
+    Sensors { schema: tick_schema(), series }
+}
+
+priv fn flat_cells(r: QueryResult) -> str {
+    let f = col.Formatter.new(col.FormatOptions.new())
+    let out: Vec<str> = []
+    for b in r.batches { for i in 0..b.len { for c in b.columns { out.push(f.text(c, i)) } } }
+    join_text(out, " ")
+}
+
+priv fn asks_sensors() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let s = Session.new(2, "/")
+    let r = func.registry()
+    let data = sensors()?
+    assert flat_cells(first_ticks(mut s, mut r, data)?) == "0 1 2 3 4"
+    provide { SensorRows(data) } {
+        // Both places that read the table ask for their own rows.
+        let joined = s.sql_with_sources(mut r, "SELECT a.value, b.value FROM ticks a JOIN ticks b ON a.time = b.time - 1 WHERE a.time < 2 ORDER BY 1")?
+        assert flat_cells(joined) == "0 100 100 1"
+        assert flat_cells(s.sql_with_sources(mut r, "SELECT count(*), sum(value) FROM ticks")?) == "20 1090"
+        let plan = flat_cells(s.sql_with_sources(mut r, "EXPLAIN SELECT time FROM ticks ORDER BY time LIMIT 5")?)
+        assert plan.contains("SensorScan: projection=[time], fetch=5")
+        let run = flat_cells(s.sql_with_sources(mut r, "EXPLAIN ANALYZE SELECT time FROM ticks ORDER BY time LIMIT 5")?)
+        assert run.contains("SensorScan: projection=[time], fetch=5, metrics=[output_rows=10")
+        let refused = try s.sql_with_sources(mut r, "INSERT INTO ticks VALUES (1, 1)")
+        assert refused is .Err(e) && "$e".contains("Insert into not implemented for this table")
+        s.config.set("datafusion.runtime.memory_limit", "100")?
+        let full = try s.sql_with_sources(mut r, "SELECT * FROM ticks")
+        assert full is .Err(.ResourcesExhausted(_))
+        s.config.reset("datafusion.runtime.memory_limit")?
+    }
+    let none = try s.sql(mut r, "SELECT * FROM ticks")
+    assert none is .Err(e) && "$e" == "Execution error: no table source is provided for datafusion.public.ticks"
+}
+
+test "a program supplies a table" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } { asks_sensors()? }
+}
+
+/// Numbers from 0 on in pieces of 3, or what `way` breaks.
+layer Counting(way: str): exec.TableSources {
+    fn read(table: str, scan: u64, partition: u64, ask: phys.SourceScan, piece: u64) -> Option<col.Batch> fails { expr.SqlError } {
+        counted_piece(way, ask, piece)?
+    }
+    fn filter(table: str) -> Option<fn(phys.PhysExpr) -> phys.Answer> { even_filter() }
+}
+
+/// A layer cannot give the function itself in Blood 0.0.21.
+priv fn even_filter() -> Option<fn(phys.PhysExpr) -> phys.Answer> { .Some(any_filter) }
+
+priv fn any_filter(e: phys.PhysExpr) -> phys.Answer { .Inexact }
+
+priv fn counted_piece(way: str, ask: phys.SourceScan, piece: u64) -> Option<col.Batch> fails { expr.SqlError } {
+    if way == "finite" && piece == 4 { return .None }
+    let three: Vec<i64> = [(piece * 3 + k).to_i64() for k in 0..3]
+    let made = col.Batch.new([if way == "null" { col.Column.new_null(.Int64, 3) } else { numbers(three)? }], 3)
+    let left = (ask.fetch ?? std.u64.MAX).saturating_sub(piece * 3)
+    if way != "greedy" && left < 3 { made = made.slice(0, left) }
+    if way == "type" { made.columns[0].data_type = .UInt64 }
+    if way == "width" { made.columns.push(made.columns[0].clone()) }
+    .Some(made)
+}
+
+priv fn counts(way: str, infinite: bool, sql: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let s = Session.new(2, "/")
+    let r = func.registry()
+    let schema = col.Schema.new([col.Field.new("n", .Int64, false)])
+    try {
+        s.register_source(expr.TableRef.bare("t"), phys.SourceTable { name: "Count", schema, partitions: 1, infinite, limit: .Exact })?
+        provide { Counting(way) } { flat_cells(s.sql_with_sources(mut r, sql)?) }
+    } catch { e => "$e" }
+}
+
+test "what a source gives is checked" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert counts("finite", false, "SELECT sum(n) FROM t") == "66"
+        // The engine applies an inexact condition again.
+        assert counts("finite", false, "SELECT n FROM t WHERE n % 5 = 0 ORDER BY n") == "0 5 10"
+        assert counts("endless", true, "SELECT n FROM t LIMIT 4") == "0 1 2 3"
+        assert counts("endless", true, "SELECT n FROM t") == "Execution error: table datafusion.public.t has no end, and the query wants all of it: a limit has to reach the source"
+        assert counts("greedy", true, "SELECT n FROM t LIMIT 4") == "Execution error: the source of table datafusion.public.t gave 6 rows of partition 0, but the scan wants only 4"
+        assert counts("null", true, "SELECT n FROM t LIMIT 4") == "Execution error: the source of table datafusion.public.t gave a null for column n, which has none"
+        assert counts("type", true, "SELECT n FROM t LIMIT 4") == "Execution error: the source of table datafusion.public.t gave UInt64 for column n, which is Int64"
+        assert counts("width", true, "SELECT n FROM t LIMIT 4") == "Execution error: the source of table datafusion.public.t gave 2 columns, but the scan wants 1"
+    }
+}

@@ -79,12 +79,18 @@ pub fn Session.resolve(s: Session, r: expr.TableRef) -> expr.TableRef {
 /// functions like `now` depend.
 pub fn Session.sql(mut s: Session, mut registry: expr.Registry, text: str) -> QueryResult
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    provide { exec.NoSources } { s.sql_with_sources(mut registry, text)? }
+}
+
+/// `sql` for sessions with tables of `register_source`.
+pub fn Session.sql_with_sources(mut s: Session, mut registry: expr.Registry, text: str) -> QueryResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, exec.TableSources } fails { expr.SqlError } {
     s.prepare_registry(mut registry)
     s.forget_paths()
     let logical = s.plan_sql(registry, text)?
     // `DESCRIBE 'x.csv'` is planned without a look at the table.
     if logical.node is .Show(.Columns { table, .. }) && s.source_of(s.resolve(table)).is_none() { let _ = s.open_path(s.resolve(table))? }
-    s.run_plan(registry, move logical)?
+    s.run_logical(registry, move logical)?
 }
 
 /// Give the registry the settings that planning reads from it. Do this before each statement: a setting may
@@ -155,9 +161,15 @@ fn parse_error(e: sqlparse.ParseError, limit: u64) -> expr.SqlError {
     }
 }
 
-/// Run a logical plan of any kind.
+/// Run a logical plan of any kind, over tables that need no `exec.TableSources`.
 pub fn Session.run_plan(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    provide { exec.NoSources } { s.run_logical(registry, move p)? }
+}
+
+/// Run a logical plan of any kind.
+fn Session.run_logical(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, exec.TableSources } fails { expr.SqlError } {
     match p.node {
         .Show(kind) => { return result_of(show(s.info_source(registry), kind)?) }
         .Statement(_) => { return s.run_statement(registry, move p)? }
@@ -178,7 +190,7 @@ pub fn Session.info_source(s: view Session, registry: view expr.Registry) -> Inf
 
 /// `SET`, `RESET`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, transactions.
 priv fn Session.run_statement(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, exec.TableSources } fails { expr.SqlError } {
     let node = p.take_node()
     let .Statement(st) = move node else { fail expr.SqlError.Internal("not a statement") }
     match move st {
@@ -215,7 +227,7 @@ struct Planned { plan: phys.PhysicalPlan, config: expr.PlanConfig, tables: Vec<u
 
 /// Plan and run a query over the session's tables.
 fn Session.query(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, exec.TableSources } fails { expr.SqlError } {
     let planned = s.physical(registry, move p)?
     let batches = s.collect(registry, planned, planned.plan)?
     s.evaluations = planned.config.evaluated()
@@ -224,7 +236,7 @@ fn Session.query(mut s: Session, registry: expr.Registry, move p: expr.LogicalPl
 
 /// Optimize a query, or a statement that writes rows, and make its physical plan.
 fn Session.physical(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> Planned
-    needs { std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    needs { std.sys.Fs, std.sys.Clock, exec.TableSources } fails { expr.SqlError } {
     let config = s.plan_config()
     let analyzed = opt.analyze(move p, config, registry)?
     // `MERGE` runs nowhere; without this the optimizer would complain first about what it does not know.
@@ -246,7 +258,7 @@ fn Session.lower(s: Session, p: expr.LogicalPlan, cx: phys.PlanContext) -> phys.
 
 /// What the physical planner is told about the tables that a plan reads or writes.
 fn Session.plan_tables(mut s: Session, registry: expr.Registry, p: expr.LogicalPlan) -> phys.Tables
-    needs { std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    needs { std.sys.Fs, std.sys.Clock, exec.TableSources } fails { expr.SqlError } {
     let used: Vec<u64> = []
     if p.node is .Dml(d) { used.push(d.target.id) }
     collect_tables(p, mut used)
@@ -269,7 +281,7 @@ fn Session.plan_tables(mut s: Session, registry: expr.Registry, p: expr.LogicalP
 
 /// Run `plan`, which is that of `made` or a part of it.
 fn Session.collect(s: Session, registry: expr.Registry, made: Planned, plan: phys.PhysicalPlan) -> Vec<col.Batch>
-    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } { s.collect_with(registry, made, plan, false)?.0 }
+    needs { std.tasks.Tasks, std.sys.Fs, exec.TableSources } fails { expr.SqlError } { s.collect_with(registry, made, plan, false)?.0 }
 
 /// Whether a node of the plan reads the stream with this id.
 priv fn reads_stream(p: phys.PhysicalPlan, id: u64) -> bool {
@@ -280,9 +292,10 @@ priv fn reads_stream(p: phys.PhysicalPlan, id: u64) -> bool {
 
 /// `collect` that can also measure each node of the plan, which takes longer.
 fn Session.collect_with(s: Session, registry: expr.Registry, made: Planned, plan: phys.PhysicalPlan, measure: bool)
-    -> (Vec<col.Batch>, Vec<exec.NodeMetrics>) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    -> (Vec<col.Batch>, Vec<exec.NodeMetrics>) needs { std.tasks.Tasks, std.sys.Fs, exec.TableSources } fails { expr.SqlError } {
     let options = s.config.phys_options()
     let info: Vec<(u64, exec.MemTable)> = []
+    s.read_sources(plan, options.memory_limit, mut info)?
     for id in made.tables {
         if s.info_rows(registry, id)? is .Some(t) { info.push((id, t)) }
         if s.catalog.find_id(id) is .Some(i) && s.catalog.tables[i].storage is .Stream {
@@ -296,7 +309,7 @@ fn Session.collect_with(s: Session, registry: expr.Registry, made: Planned, plan
     for id in made.tables {
         if id >= INFO_IDS { continue }
         let .Some(i) = s.catalog.find_id(id) else { fail expr.SqlError.Internal("no table with id $id") }
-        if s.catalog.tables[i].storage is .Stream { continue }
+        if s.catalog.tables[i].storage is .Stream | .Source { continue }
         rows.push(exec.TableRef { id, table: s.catalog.tables[i].rows })
     }
     let cx = exec.ExecContext { registry, config: made.config, options, tables: rows }
@@ -307,7 +320,7 @@ fn Session.collect_with(s: Session, registry: expr.Registry, made: Planned, plan
 /// The rows of `plan` as a table in memory keeps them: by partition, in batches of at most `execution.batch_size`
 /// rows. The inputs of a union are partitions; other plans run as one, and their batches are dealt out in turn.
 fn Session.collect_partitions(s: Session, registry: expr.Registry, made: Planned, plan: phys.PhysicalPlan) -> SizedBatches
-    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    needs { std.tasks.Tasks, std.sys.Fs, exec.TableSources } fails { expr.SqlError } {
     let out = SizedBatches {}
     if plan.node is .Union {
         for i in plan.inputs {

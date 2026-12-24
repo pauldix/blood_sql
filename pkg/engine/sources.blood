@@ -1,0 +1,104 @@
+/// Tables whose rows the program around the engine gives. `docs/table-sources.md` has an example.
+namespace engine
+
+/// Make a table known whose rows come from a layer of `exec.TableSources`. Statements about it go through
+/// `sql_with_sources`, `EXPLAIN` too.
+pub fn Session.register_source(mut s: Session, name: expr.TableRef, move table: phys.SourceTable) fails { expr.SqlError } {
+    let r = s.resolve(name)
+    if table.partitions == 0 { fail expr.SqlError.Plan("Table source ${table.name} has no partitions") }
+    let known = table.statistics.columns.len()
+    if known > 0 && known != table.schema.fields.len() {
+        fail expr.SqlError.Plan("Table source ${table.name} has ${table.schema.fields.len()} columns, but statistics of $known")
+    }
+    let schema: col.Schema = table.schema.clone()
+    s.catalog.add(Table {
+        catalog: r.catalog.clone() ?? ""
+        schema: r.schema.clone() ?? ""
+        name: r.table.clone()
+        source: expr.TableSource { id: s.catalog.fresh_id(), schema: schema.clone(), filter_pushdown: .Unsupported }
+        storage: .Source
+        rows: exec.MemTable { schema, partitions: [] }
+        custom: .Some(table)
+    })?
+}
+
+/// `catalog.schema.table`
+fn Table.whole_name(t: Table) -> str { "${t.catalog}.${t.schema}.${t.name}" }
+
+/// What the sources gave so far for a query, and how much they may give.
+struct SourceRoom { held: u64, limit: Option<u64> }
+
+/// Get the rows for each scan of a source in the plan, under the scan's own number.
+fn Session.read_sources(s: Session, plan: phys.PhysicalPlan, limit: Option<u64>, mut out: Vec<(u64, exec.MemTable)>)
+    needs { exec.TableSources } fails { expr.SqlError } {
+    let room = SourceRoom { held: 0, limit }
+    s.read_below(plan, mut room, mut out)?
+}
+
+priv fn Session.read_below(s: Session, p: phys.PhysicalPlan, mut room: SourceRoom, mut out: Vec<(u64, exec.MemTable)>)
+    needs { exec.TableSources } fails { expr.SqlError } {
+    if p.node is .Scan(x) && x is .Custom(c) {
+        let .Some(i) = s.catalog.find_id(c.table) else { fail expr.SqlError.Internal("no table with id ${c.table}") }
+        out.push((c.rows, read_source(s.catalog.tables[i].whole_name(), c, p.schema, mut room)?))
+    }
+    for i in p.inputs { s.read_below(i, mut room, mut out)? }
+}
+
+/// All rows that a scan of the table `name` wants. They have the columns of `schema`.
+priv fn read_source(name: str, c: phys.CustomScan, schema: col.Schema, mut room: SourceRoom) -> exec.MemTable
+    needs { exec.TableSources } fails { expr.SqlError } {
+    let ask = c.ask()
+    if c.source.infinite && ask.fetch.is_none() {
+        fail expr.SqlError.Execution("table $name has no end, and the query wants all of it: a limit has to reach the source")
+    }
+    let partitions: Vec<Vec<col.Batch>> = []
+    for p in 0..c.source.partitions {
+        let mine: Vec<col.Batch> = []
+        let rows: u64 = 0
+        let piece: u64 = 0
+        while rows < ask.fetch ?? std.u64.MAX {
+            let .Some(b) = exec.TableSources.read(name, c.rows, p, ask, piece)? else { break }
+            piece += 1
+            check_piece(name, b, schema)?
+            rows += b.len
+            if c.fetch is .Some(most) && rows > most {
+                fail expr.SqlError.Execution("the source of table $name gave $rows rows of partition $p, but the scan wants only $most")
+            }
+            room.take(name, exec.batch_bytes(b))?
+            if b.len > 0 { mine.push(b) }
+        }
+        partitions.push(mine)
+    }
+    exec.MemTable { schema: schema.clone(), partitions }
+}
+
+/// Fails unless a piece has the columns that the plan counts on.
+priv fn check_piece(name: str, b: col.Batch, schema: col.Schema) fails { expr.SqlError } {
+    if b.columns.len() != schema.fields.len() {
+        fail expr.SqlError.Execution(
+            "the source of table $name gave ${b.columns.len()} columns, but the scan wants ${schema.fields.len()}"
+        )
+    }
+    for i in 0..b.columns.len() {
+        let c: view col.Column = b.columns[i]
+        let f: view col.Field = schema.fields[i]
+        if c.data_type != f.data_type {
+            fail expr.SqlError.Execution("the source of table $name gave ${c.data_type} for column ${f.name}, which is ${f.data_type}")
+        }
+        if c.len != b.len {
+            fail expr.SqlError.Execution("the source of table $name gave ${c.len} values of column ${f.name} for ${b.len} rows")
+        }
+        if !f.nullable && c.null_count() > 0 {
+            fail expr.SqlError.Execution("the source of table $name gave a null for column ${f.name}, which has none")
+        }
+    }
+}
+
+priv fn SourceRoom.take(mut r: SourceRoom, name: str, bytes: u64) fails { expr.SqlError } {
+    if r.limit is .Some(most) && r.held + bytes > most {
+        fail expr.SqlError.ResourcesExhausted(
+            "Failed to allocate additional $bytes B for table $name - ${most.saturating_sub(r.held)} B remain available for the total memory pool of $most B"
+        )
+    }
+    r.held += bytes
+}
