@@ -278,6 +278,47 @@ Our process is stopped at 2000 MB.
 Then DataFusion runs the query in a process of its own, and the case is a difference if that has less than 500 MB, or if
 DataFusion refuses the query.
 
+### Large tables
+
+```sh
+bench/large.py                        # everything
+bench/large.py joins recursion        # some parts
+bench/large.py groups/late_last --seed 2 --shell PATH
+```
+
+Some errors only show at size: two of 400,000 keys share 32 bits of their hash, or a table of groups is divided among
+workers.
+`bench/large.py` runs 261 fixed queries over tables of 200,000 to 3 million rows, which are made from a seed, and compares
+all rows of each result with DataFusion's.
+Nearly every query puts out the numbers of the rows that it used, so a row with the values of another one is seen.
+The keys are unique and nearly unique texts, texts with equal beginnings, wide integers, decimals, floats and times, with
+and without NULLs.
+Each query runs with 1 and 8 threads, each with 1 and 8 partitions and once more with little memory.
+The tables are in `bench/large_tables.py` and the queries in `bench/large_queries.py`.
+
+| Part | Queries | Seconds of one job | Queries that 89f360e gets wrong |
+|---|---:|---:|---:|
+| joins | 52 | 144 | 22 |
+| merge_joins | 18 | 58 | 4 |
+| groups | 68 | 179 | 4 |
+| distinct | 11 | 39 | 0 |
+| sets | 28 | 71 | 1 |
+| windows | 17 | 34 | 0 |
+| sorts | 30 | 119 | 1 |
+| recursion | 6 | 13 | 4 |
+| subqueries | 14 | 23 | 2 |
+| files | 17 | 239 | 0 |
+
+All of it took 308 s with three jobs on the shared machine (89f360e, seed 1).
+In 89f360e, keys that share 32 bits of their hash were numbered in the wrong order; the last column was measured there.
+`groups/lists_threes` was wrong in some runs only, on eight threads, so one run without a difference does not rule out an
+error that depends on which worker is first.
+
+With little memory, "Resources exhausted" is allowed and counted: that was 18 of 522 runs, 8 of them recursive queries.
+378 of the 522 wrote rows to files.
+Without a memory limit we run a planned merge join as a hash join, so `merge_joins` finds the same errors as `joins`.
+Estimates such as `approx_distinct` are only checked to be within 5 % of the exact number.
+
 ### Differences where DataFusion 56 is wrong
 
 The fuzzer reports these too, because it cannot know which engine is right.
