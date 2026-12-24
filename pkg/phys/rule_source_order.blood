@@ -1,0 +1,347 @@
+/// `PushdownSort`: let files give the rows in the order that a sort above wants, or at least in one that lets
+/// a top-k finish early.
+namespace phys
+
+/// What a plan did when asked for an order. `Near`: the rows come in a better order, but still have to be sorted.
+@derive(Copy, Eq)
+priv enum OrderAnswer { No, Near, Exact }
+
+fn order_sources(mut p: PhysicalPlan, buffer: u64) {
+    if !p.order_from_below(buffer) { return }
+    for i in 0..p.inputs.len() { order_sources(mut p.inputs[i], buffer) }
+    if p.inputs.len() > 0 { p.refresh() }
+}
+
+/// Handle a sort at the top of this plan. False if its inputs are done, too.
+priv fn PhysicalPlan.order_from_below(mut p: PhysicalPlan, buffer: u64) -> bool {
+    if p.node is .SortPreservingMerge { fetch, .. } && p.inputs[0].node is .Sort(s) && s.preserve_partitioning {
+        let (outer, inner) = (fetch, s.fetch)
+        let keys = [k.clone() for k in s.keys]
+        let source = p.inputs[0].inputs[0].clone()
+        if source.any({ n => n.fetch().is_some() }) { return true }
+        let n = source.partitions()
+        match source.take_order(keys) {
+            .No => { return true }
+            .Exact => {
+                let now = source.partitions()
+                let covered = match inner {
+                    .Some(rows) => outer is .Some(o) && o <= rows
+                    .None => true
+                }
+                if now == 0 || (now != n && !covered) { return true }
+                if inner is .Some(rows) {
+                    source.put_above(.LocalLimit { fetch: rows })
+                    push_limits(mut source)
+                }
+                source.put_above(.Buffer { capacity: share_of(buffer, n, source.partitions()) })
+                p.inputs[0] = source
+                p.refresh()
+                return true
+            }
+            .Near => {
+                if source.partitions() != n { return true }
+                source.put_above(.Sort(Sort { keys, fetch: inner, preserve_partitioning: true }))
+                p.inputs[0] = source
+                p.refresh()
+                return false
+            }
+        }
+    }
+    let .Sort(s) = p.node else { return true }
+    let (rows, spread_out) = (s.fetch, s.preserve_partitioning)
+    let keys = [k.clone() for k in s.keys]
+    let source = p.inputs[0].clone()
+    if source.any({ n => n.fetch().is_some() }) { return true }
+    let n = source.partitions()
+    match source.take_order(keys) {
+        .No => true
+        .Exact => {
+            let now = source.partitions()
+            if now != n {
+                if spread_out || now == 0 { return true }
+                if rows is .Some(r) {
+                    source.put_above(.LocalLimit { fetch: r })
+                    push_limits(mut source)
+                }
+                source.put_above(.Buffer { capacity: share_of(buffer, n, source.partitions()) })
+                source.put_above(.SortPreservingMerge { keys, fetch: rows })
+            } else if rows is .Some(r) {
+                source.put_above(if spread_out { .LocalLimit { fetch: r } } else { .GlobalLimit { skip: 0, fetch: rows } })
+                push_limits(mut source)
+            }
+            p = source
+            true
+        }
+        .Near => {
+            if source.partitions() != n { return true }
+            let merge = spread_out && rows.is_some() && n > 1
+            source.put_above(.Sort(Sort { keys: [k.clone() for k in keys], fetch: rows, preserve_partitioning: spread_out }))
+            if merge { source.put_above(.SortPreservingMerge { keys, fetch: rows }) }
+            p = source
+            !merge
+        }
+    }
+}
+
+priv fn share_of(buffer: u64, before: u64, now: u64) -> u64 {
+    if now == before { return buffer }
+    let each = if now == 0 { buffer } else { buffer / now }
+    if each == 0 { 1 } else { each }
+}
+
+/// Change the plan so that each partition gives its rows in this order, if the sources can do that. After the
+/// answer `No` the plan is of no use.
+priv fn PhysicalPlan.take_order(mut p: PhysicalPlan, order: Vec<SortKey>) -> OrderAnswer {
+    match p.node {
+        .Scan(_) => p.order_scan(order)
+        .Cooperative | .Buffer { .. } => p.order_input(order)
+        .Projection { exprs } => {
+            let below: Vec<SortKey> = []
+            for k in order {
+                if k.expr.any({ x => x.as_column() is .Some(c) && exprs[c].expr.as_column().is_none() }) { return .No }
+                below.push(SortKey { expr: k.expr.inlined(exprs), options: k.options })
+            }
+            p.order_input(below)
+        }
+        .Filter { projection, fetch, .. } => {
+            if fetch.is_some() { return .No }
+            let below: Vec<SortKey> = [k.clone() for k in order]
+            if projection is .Some(ix) {
+                let shown = named_columns(p.inputs[0].schema, ix)
+                below = [SortKey { expr: k.expr.inlined(shown), options: k.options } for k in order]
+            }
+            p.order_input(below)
+        }
+        .Repartition { partitioning, preserve_order } => {
+            if !p.keeps_order(0) { return .No }
+            let how = partitioning.clone()
+            let kept = preserve_order
+            let answer = p.order_input(order)
+            if answer is .No { return .No }
+            p.set_node(.Repartition { partitioning: how, preserve_order: kept || p.inputs[0].partitions() > 1 })
+            if answer is .Exact && !p.props.eq.satisfies(order) { .No } else { answer }
+        }
+        .CoalescePartitions { fetch } => {
+            let limited = fetch.is_some()
+            let answer = p.order_input(order)
+            if answer is .Exact && p.inputs[0].partitions() > 1 {
+                if limited { return .No }
+                // The merge above takes over.
+                p.become_input(0)
+            }
+            answer
+        }
+        .Union => p.order_union(order)
+        _ => .No
+    }
+}
+
+priv fn PhysicalPlan.order_input(mut p: PhysicalPlan, order: Vec<SortKey>) -> OrderAnswer {
+    let answer = p.inputs[0].take_order(order)
+    if !(answer is .No) { p.refresh() }
+    answer
+}
+
+priv fn PhysicalPlan.order_union(mut p: PhysicalPlan, order: Vec<SortKey>) -> OrderAnswer {
+    let answers: Vec<OrderAnswer> = []
+    let made: Vec<PhysicalPlan> = []
+    for i in p.inputs {
+        let q = i.clone()
+        answers.push(q.take_order(order))
+        made.push(q)
+    }
+    if !answers.any({ a => !(a is .Exact) }) {
+        let whole = union_of([q.clone() for q in made])
+        if whole.props.eq.satisfies(order) {
+            p = whole
+            return .Exact
+        }
+    }
+    let near = false
+    for i in 0..answers.len() {
+        if !(answers[i] is .Near) { continue }
+        p.inputs[i] = made[i].clone()
+        near = true
+    }
+    if !near { return .No }
+    p.refresh()
+    .Near
+}
+
+// ---- Files
+
+priv fn PhysicalPlan.order_scan(mut p: PhysicalPlan, order: Vec<SortKey>) -> OrderAnswer {
+    let .Scan(.Files(f)) = p.node else { return .No }
+    if order.len() == 0 { return .No }
+    let g = f.clone()
+    let answer = g.take_order(order, p.schema)
+    if !(answer is .No) {
+        let schema = p.schema.clone()
+        p = PhysicalPlan.new(.Scan(.Files(g)), [], schema)
+    }
+    answer
+}
+
+priv fn FileScan.eq_for(f: FileScan, schema: col.Schema) -> EqProperties { f.properties(schema).eq }
+
+/// The order in terms of the table's schema, if all keys are columns of it.
+priv fn FileScan.table_keys(f: FileScan, order: Vec<SortKey>) -> Option<Vec<SortKey>> {
+    let out: Vec<SortKey> = []
+    for k in order {
+        let c = k.expr.as_column()?
+        let _ = f.projection[c].expr.as_column()?
+        out.push(SortKey { expr: f.projection[c].expr.clone(), options: k.options })
+    }
+    .Some(out)
+}
+
+priv fn FileScan.take_order(mut f: FileScan, order: Vec<SortKey>, schema: col.Schema) -> OrderAnswer {
+    let .Parquet(options) = f.format else { return f.order_files(order, schema) }
+    let eq = f.eq_for(schema)
+    if eq.satisfies(order) {
+        let same = f.clone()
+        f.arrange_files(order, true, schema)
+        if f.orderings.len() > 0 { return .Exact }
+        f = same
+        return f.settle(order, schema, .None, f.reverse_row_groups)
+    }
+    // A sort can use the leading keys that are in order already.
+    for n in 1..order.len() { if eq.satisfies(order[0..n]) { return f.order_files(order, schema) } }
+    let back = eq.clone()
+    back.clear_orders()
+    let turned: Vec<Vec<SortKey>> = [reversed_keys(o) for o in eq.orders]
+    back.add_orders(turned)
+    let reversed = back.satisfies(order)
+    if reversed && options.enable_exact_reverse_scan {
+        let same = f.clone()
+        f.reorder_by = .None
+        f.reverse_row_groups = !f.reverse_rows
+        f.reverse_rows = !f.reverse_rows
+        f.arrange_files(order, true, schema)
+        if f.orderings.len() > 0 { return .Exact }
+        f = same
+        return f.settle(order, schema, .None, f.reverse_row_groups)
+    }
+    let n_file: u64 = f.table_schema.fields.len() - f.n_partition_cols
+    let in_file = false
+    if order[0].expr.kind is .Column { name, .. } { for i in 0..n_file { if f.table_schema.fields[i].name == name { in_file = true } } }
+    if !in_file && !reversed { return f.order_files(order, schema) }
+    f.settle(order, schema, .Some([k.clone() for k in order]), if in_file { order[0].options.descending } else { true })
+}
+
+/// Read the files in the best order. If that is not quite the wanted one, start with the most promising row groups.
+priv fn FileScan.settle(mut f: FileScan, order: Vec<SortKey>, schema: col.Schema, move reorder: Option<Vec<SortKey>>, reverse: bool) -> OrderAnswer {
+    f.arrange_files(order, false, schema)
+    if f.orderings.len() > 0 { return .Exact }
+    f.reorder_by = reorder
+    f.reverse_row_groups = reverse
+    .Near
+}
+
+priv fn FileScan.reverse_files(mut f: FileScan) { f.groups = [[g[g.len() - 1 - i].clone() for i in 0..g.len()] for g in f.groups] }
+
+/// Put the files of each group in the best order for these keys. Afterwards `orderings` is empty unless the
+/// rows are known to come in that order.
+priv fn FileScan.arrange_files(mut f: FileScan, order: Vec<SortKey>, exact: bool, schema: col.Schema) {
+    if f.orderings.len() == 0 {
+        if f.table_keys(order) is .Some(keys) { f.groups = sorted_groups(f.groups, keys, f.table_schema).groups }
+        return
+    }
+    let opposite = f.table_keys(order) is .Some(keys) && f.orderings.any({ o => is_reverse(o, keys) })
+    if !opposite && exact && !f.eq_for(schema).satisfies(order) {
+        let g = f.clone()
+        g.reverse_files()
+        g.orderings = [reversed_keys(o) for o in f.orderings]
+        opposite = g.eq_for(schema).satisfies(order)
+    }
+    if opposite {
+        f.reverse_files()
+        f.orderings = if exact { [reversed_keys(o) for o in f.orderings] } else { [] }
+        if exact && !f.eq_for(schema).satisfies(order) { f.orderings = [] }
+        return
+    }
+    let apart = false
+    let has_nulls = true
+    if f.table_keys(order) is .Some(keys) {
+        let s = sorted_groups(f.groups, keys, f.table_schema)
+        apart = s.apart
+        f.groups = s.groups
+        has_nulls = any_nulls(f.groups, keys, f.table_schema)
+    }
+    let keep = (apart || !f.groups.any({ g => g.len() > 1 })) && (exact || !has_nulls) && f.eq_for(schema).satisfies(order)
+    if !keep { f.orderings = [] }
+}
+
+/// Whether `keys` is the start of the reverse of order `o`.
+priv fn is_reverse(o: Vec<SortKey>, keys: Vec<SortKey>) -> bool {
+    if keys.len() > o.len() { return false }
+    for i in 0..keys.len() {
+        if keys[i].expr != o[i].expr || keys[i].options != o[i].options.reversed() { return false }
+    }
+    true
+}
+
+/// For files that cannot be read in another order: only change which comes first.
+priv fn FileScan.order_files(mut f: FileScan, order: Vec<SortKey>, schema: col.Schema) -> OrderAnswer {
+    let .Some(keys) = f.table_keys(order) else { return .No }
+    let s = sorted_groups(f.groups, keys, f.table_schema)
+    if !s.moved { return .No }
+    f.groups = s.groups
+    if s.apart && f.orderings.len() > 0 && !any_nulls(f.groups, keys, f.table_schema) && f.eq_for(schema).satisfies(order) { return .Exact }
+    f.orderings = []
+    .Near
+}
+
+/// Groups with their files sorted. `moved`: some were not before. `apart`: no file starts before another ends.
+priv struct SortedGroups { groups: Vec<Vec<FilePart>>, moved: bool, apart: bool }
+
+/// Sort the files of each group by their first possible keys.
+priv fn sorted_groups(groups: Vec<Vec<FilePart>>, order: Vec<SortKey>, schema: col.Schema) -> SortedGroups {
+    let out = SortedGroups { groups: [], moved: false, apart: true }
+    for g in groups {
+        let files: Vec<u64> = [i for i in 0..g.len() if !g[i].is_empty()]
+        if files.len() <= 1 {
+            out.groups.push([x.clone() for x in g])
+            continue
+        }
+        let bounds: Vec<FileBounds> = []
+        for i in files { if g[i].bounds(order, schema) is .Some(b) { bounds.push(b) } }
+        if bounds.len() < files.len() {
+            out.apart = false
+            out.groups.push([x.clone() for x in g])
+            continue
+        }
+        let by_first: Vec<u64> = [i for i in 0..files.len()]
+        by_first.sort_by { a, b => compare_rows(bounds[a].first, bounds[b].first, order) }
+        for i in 1..by_first.len() { if compare_rows(bounds[by_first[i - 1]].last, bounds[by_first[i]].first, order) is .Greater { out.apart = false } }
+        let same = true
+        for i in 0..by_first.len() { if by_first[i] != i { same = false } }
+        if same {
+            out.groups.push([x.clone() for x in g])
+            continue
+        }
+        out.moved = true
+        let made: Vec<FilePart> = [g[files[i]].clone() for i in by_first]
+        for x in g { if x.is_empty() { made.push(x.clone()) } }
+        out.groups.push(made)
+    }
+    out
+}
+
+/// Whether a key may be null in some file.
+priv fn any_nulls(groups: Vec<Vec<FilePart>>, keys: Vec<SortKey>, schema: col.Schema) -> bool {
+    for g in groups {
+        for f in g {
+            let .Some(s) = f.statistics else { return true }
+            if f.is_empty() { continue }
+            let n_file = schema.fields.len() - f.partition_values.len()
+            for k in keys {
+                let .Some(c) = k.expr.as_column() else { return true }
+                if c >= n_file {
+                    if f.partition_values[c - n_file].is_null() { return true }
+                } else if c >= s.columns.len() || !(s.columns[c].null_count is .Exact(n) && n == 0) { return true }
+            }
+        }
+    }
+    false
+}

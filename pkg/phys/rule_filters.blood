@@ -1,0 +1,320 @@
+/// `FilterPushdown`: filters move below other nodes, and into scans that can use them. It runs twice. The second
+/// time, sorts with a limit, joins and aggregates offer filters that they fill in while the query runs.
+namespace phys
+
+/// Which of the two runs it is, and which filters it makes.
+priv struct FilterPass { post: bool, next_id: u64 = 0, selectivity: u8, topk: bool = false, joins: bool = false, aggregates: bool = false, file_partitions: bool = false }
+
+/// Move the filters of a plan down.
+fn push_filters(mut p: PhysicalPlan, cx: PlanContext) {
+    let pass = FilterPass { post: false, selectivity: cx.options.default_filter_selectivity }
+    let _ = push_filter(mut p, [], mut pass)
+}
+
+/// Make filters from what operators learn at run time, and move them to the scans.
+fn push_dynamic_filters(mut p: PhysicalPlan, cx: PlanContext) {
+    let o: view PhysOptions = cx.options
+    let pass = FilterPass {
+        post: true, selectivity: o.default_filter_selectivity, topk: o.enable_topk_dynamic_filter_pushdown
+        joins: o.enable_join_dynamic_filter_pushdown, aggregates: o.enable_aggregate_dynamic_filter_pushdown
+        file_partitions: o.preserve_file_partitions > 0
+    }
+    let _ = push_filter(mut p, [], mut pass)
+}
+
+priv fn FilterPass.make(mut f: FilterPass, move args: Vec<PhysExpr>) -> PhysExpr {
+    f.next_id += 1
+    PhysExpr { kind: .DynamicFilter { id: f.next_id }, args, data_type: .Boolean, nullable: false }
+}
+
+priv fn FilterPass.node(f: FilterPass, move conditions: Vec<PhysExpr>) -> PhysNode {
+    .Filter { predicate: PhysExpr.join_and(conditions), projection: .None, fetch: .None, selectivity: f.selectivity }
+}
+
+/// Filters that a node offers to its input `i` itself.
+priv fn PhysicalPlan.own_filters(p: PhysicalPlan, i: u64, mut pass: FilterPass) -> Vec<PhysExpr> {
+    if !pass.post {
+        if p.node is .Filter { predicate, .. } { return predicate.split_and() }
+        return []
+    }
+    match p.node {
+        .Sort(s) => if s.fetch.is_some() && pass.topk { [pass.make([k.expr.clone() for k in s.keys])] } else { [] }
+        .HashJoin(j) => if i == 1 && j.dynamic_filter.is_none() && pass.joins && p.can_filter_probe_side(j, pass) {
+            [pass.make([k.1.clone() for k in j.on])]
+        } else { [] }
+        .Aggregate(a) => {
+            if !pass.aggregates || a.group.exprs.len() > 0 || !(a.mode is .Partial) || a.aggs.len() == 0 { return [] }
+            let columns: Vec<PhysExpr> = []
+            for x in a.aggs {
+                if !(x.func.name == "min" || x.func.name == "max") || x.args.len() != 1 || x.args[0].as_column().is_none() { return [] }
+                columns.push(x.args[0].clone())
+            }
+            [pass.make(columns)]
+        }
+        _ => []
+    }
+}
+
+/// Whether rows of the right side may be dropped because they match nothing on the left, once that is known.
+priv fn PhysicalPlan.can_filter_probe_side(p: PhysicalPlan, j: HashJoin, pass: FilterPass) -> bool {
+    if j.join_type is .Right | .RightAnti | .RightMark | .Full { return false }
+    if j.null_aware && j.on.any({ k => k.0.nullable }) { return false }
+    if !(j.mode is .Partitioned) { return true }
+    let l: view Partitioning = p.inputs[0].props.partitioning
+    let r: view Partitioning = p.inputs[1].props.partitioning
+    if l is .Hash { n, .. } && r is .Hash { n: m, .. } { return n == m && !pass.file_partitions }
+    if l is .Range { .. } && r is .Range { .. } { return l.matches_layout(r) }
+    l.count() == 1 && r.count() == 1
+}
+
+/// Give a node these filters of the nodes above it, in terms of its output. The result says which ones it, or
+/// something below, applies to every row, so that nobody above has to.
+priv fn push_filter(mut p: PhysicalPlan, filters: Vec<PhysExpr>, mut pass: FilterPass) -> Vec<bool> {
+    if p.fetch().is_some() && filters.len() > 0 {
+        // A filter below a limit changes which rows the limit lets through.
+        let _ = push_filter(mut p, [], mut pass)
+        return Vec.filled(filters.len(), false)
+    }
+    if p.node is .Scan(_) { return p.scan_with_filters(filters) }
+    let n: u64 = p.inputs.len()
+    if n == 0 { return Vec.filled(filters.len(), false) }
+    let own: Vec<PhysExpr> = []
+    let own_done: Vec<bool> = []
+    // Per input, per filter.
+    let done: Vec<Vec<bool>> = []
+    for i in 0..n {
+        let mine = p.own_filters(i, mut pass)
+        let here: Vec<bool> = Vec.filled(filters.len(), false)
+        let down: Vec<PhysExpr> = []
+        let from: Vec<u64> = []
+        let first: u64 = own.len()
+        for e in move mine {
+            if !e.is_volatile() {
+                down.push(e.clone())
+                from.push(own.len())
+            }
+            own.push(e)
+            own_done.push(false)
+        }
+        let n_own = down.len()
+        for k in 0..filters.len() {
+            if filters[k].is_volatile() { continue }
+            let .Some(e) = p.filter_below(i, filters[k], pass.post) else { continue }
+            down.push(e)
+            from.push(k)
+        }
+        let took = push_filter(mut p.inputs[i], down, mut pass)
+        for k in 0..took.len() { if k < n_own { own_done[from[k]] = took[k] } else { here[from[k]] = took[k] } }
+        done.push(here)
+    }
+    p.refresh()
+    let everywhere: Vec<bool> = [!done.any({ d => !d[k] }) for k in 0..filters.len()]
+    let anywhere: Vec<bool> = [done.any({ d => d[k] }) for k in 0..filters.len()]
+    match p.node {
+        .Filter { .. } => {
+            if pass.post { return everywhere }
+            let left: Vec<PhysExpr> = []
+            for k in 0..filters.len() {
+                if everywhere[k] { continue }
+                if p.filter_below(0, filters[k], false) is .Some(e) { left.push(e.clone()) }
+            }
+            for k in 0..own.len() { if !own_done[k] { left.push(own[k].clone()) } }
+            if left.len() < own.len() || filters.len() > 0 { p.set_conjuncts(left) }
+            Vec.filled(filters.len(), true)
+        }
+        .Union => {
+            if pass.post { return everywhere }
+            for i in 0..n {
+                let left: Vec<PhysExpr> = [filters[k].clone() for k in 0..filters.len() if !done[i][k]]
+                if left.len() > 0 { p.inputs[i].put_above(pass.node(left)) }
+            }
+            p.refresh()
+            Vec.filled(filters.len(), true)
+        }
+        .Sort(s) => {
+            if s.fetch.is_some() { return everywhere }
+            // Fewer rows to sort.
+            let left: Vec<PhysExpr> = [filters[k].clone() for k in 0..filters.len() if !everywhere[k]]
+            if left.len() > 0 {
+                p.inputs[0].put_above(pass.node(left))
+                p.refresh()
+            }
+            Vec.filled(filters.len(), true)
+        }
+        .HashJoin(j) => {
+            if own.len() > 0 && own[0].kind is .DynamicFilter { id } && p.inputs[1].any({ q => q.reads_filter(id) }) {
+                let k = j.clone()
+                k.dynamic_filter = .Some(id)
+                p.set_node(.HashJoin(k))
+            }
+            anywhere
+        }
+        .Aggregate(_) | .MaterializedCte { .. } => anywhere
+        _ => everywhere
+    }
+}
+
+priv fn PhysicalPlan.reads_filter(p: PhysicalPlan, wanted: u64) -> bool {
+    match p.node {
+        .Filter { predicate, .. } => predicate.has_filter(wanted)
+        .Scan(s) => if s is .Files(f) && f.predicate is .Some(e) { e.has_filter(wanted) } else { false }
+        _ => false
+    }
+}
+
+priv fn PhysExpr.has_filter(e: PhysExpr, wanted: u64) -> bool { e.any { x => x.kind is .DynamicFilter { id } && id == wanted } }
+
+/// Make these the conditions of a filter node. Without any, the node goes away.
+priv fn PhysicalPlan.set_conjuncts(mut p: PhysicalPlan, move left: Vec<PhysExpr>) {
+    let .Filter { projection, fetch, selectivity, .. } = p.node else { return }
+    let columns: Option<Vec<u64>> = projection.clone()
+    let (rows, share) = (fetch, selectivity)
+    let predicate = PhysExpr.join_and(left)
+    if !(predicate.as_literal() is .Some(v) && v.value is .Bool(b) && b) {
+        p.set_node(.Filter { predicate, projection: columns, fetch: rows, selectivity: share })
+        return
+    }
+    p.become_input(0)
+    if rows is .Some(fetch_rows) {
+        let least = least_fetch(rows, p.fetch())
+        if !p.set_fetch(least) { p.put_above(.LocalLimit { fetch: least ?? fetch_rows }) }
+    }
+    if columns is .Some(ix) { p.put_above(.Projection { exprs: named_columns(p.schema, ix) }) }
+}
+
+/// A filter over the output in terms of input `i`, if it may be applied there.
+priv fn PhysicalPlan.filter_below(p: PhysicalPlan, i: u64, e: PhysExpr, post: bool) -> Option<PhysExpr> {
+    let input: view col.Schema = p.inputs[i].schema
+    match p.node {
+        .Filter { projection, .. } => match projection {
+            .Some(ix) => e.with_columns({ c => .Some(PhysExpr.col(input, ix[c])) })
+            .None => same_columns(e, input)
+        }
+        .Projection { exprs } => {
+            let below = e.inlined(exprs)
+            if below.is_volatile() { .None } else { .Some(below) }
+        }
+        .Union | .CoalescePartitions { .. } | .Repartition { .. } | .Buffer { .. } | .Cooperative => same_columns(e, input)
+        .Sort(s) => if s.fetch.is_none() { same_columns(e, input) } else { .None }
+        .MaterializedCte { .. } => if i == 1 { same_columns(e, input) } else { .None }
+        .Aggregate(a) => {
+            // Without any group there is a row even if there is no input.
+            if a.group.exprs.len() == 0 || a.group.sets.any({ s => s.all({ x => x }) }) { return .None }
+            let keys: Vec<Option<PhysExpr>> = [a.key_below(c) for c in 0..p.schema.fields.len()]
+            e.with_columns({ c => keys[c].clone() })
+        }
+        .HashJoin(j) => p.filter_below_join(j, i, e)
+        .NestedLoopJoin { join_type, projection, .. } => {
+            if !post || !(e.kind is .DynamicFilter { .. }) || !is_preserved(join_type, i) || (i == 1 && join_type is .LeftSemi) || (i == 0 && join_type is .RightSemi) { return .None }
+            let (n_left, n_right) = (p.inputs[0].schema.fields.len(), p.inputs[1].schema.fields.len())
+            e.with_columns({ c =>
+                let at = match projection { .Some(ix) => ix[c], .None => c }
+                match join_column(join_type, n_left, n_right, at) {
+                    .Some(s) => if s.0 == i { .Some(PhysExpr.col(input, s.1)) } else { .None }
+                    .None => .None
+                }
+            })
+        }
+        _ => .None
+    }
+}
+
+/// What group column `c` is in the input, if it is a column there and never left out of the grouping.
+priv fn Aggregate.key_below(a: Aggregate, c: u64) -> Option<PhysExpr> {
+    if c >= a.group.exprs.len() || a.group.exprs[c].expr.as_column().is_none() { return .None }
+    for s in a.group.sets { if s[c] { return .None } }
+    .Some(a.group.exprs[c].expr.clone())
+}
+
+/// The expression with its columns replaced, if `f` has something for each.
+priv fn PhysExpr.with_columns(e: PhysExpr, f: u64 -> Option<PhysExpr>) -> Option<PhysExpr> {
+    if e.as_column() is .Some(c) { return f(c) }
+    let out = e.clone()
+    for i in 0..e.args.len() { out.args[i] = e.args[i].with_columns(f)? }
+    .Some(out)
+}
+
+/// The filter itself, if its columns have the same places and names in the input.
+priv fn same_columns(e: PhysExpr, input: col.Schema) -> Option<PhysExpr> {
+    let fits = !e.any({ x => x.kind is .Column { name, index } && (index >= input.fields.len() || input.fields[index].name != name) })
+    if fits { .Some(e.clone()) } else { .None }
+}
+
+/// Whether filters above a join may be applied to input `i` before it.
+priv fn is_preserved(t: expr.JoinType, i: u64) -> bool {
+    match t {
+        .Inner | .LeftSemi | .RightSemi => true
+        .Left | .LeftAnti | .LeftMark => i == 0
+        .Right | .RightAnti | .RightMark => i == 1
+        .Full => false
+    }
+}
+
+priv fn PhysicalPlan.filter_below_join(p: PhysicalPlan, j: HashJoin, i: u64, e: PhysExpr) -> Option<PhysExpr> {
+    if !is_preserved(j.join_type, i) { return .None }
+    let inputs: [PhysicalPlan] = p.inputs
+    let direct = e.with_columns({ c =>
+        match j.source_of(c, inputs) {
+            .Some(s) => if s.0 == i { .Some(PhysExpr.col(inputs[i].schema, s.1)) } else { .None }
+            .None => .None
+        }
+    })
+    if direct.is_some() || !(j.join_type is .Inner | .LeftSemi | .RightSemi) { return direct }
+    // A filter on keys of one side holds for the equal keys of the other.
+    e.with_columns({ c =>
+        let found: Option<PhysExpr> = .None
+        if j.source_of(c, inputs) is .Some(s) && s.0 != i {
+            for o in j.on {
+                let (own, other) = if i == 0 { (o.0.clone(), o.1.clone()) } else { (o.1.clone(), o.0.clone()) }
+                if found.is_none() && other.as_column() == .Some(s.1) { found = .Some(own) }
+            }
+        }
+        found
+    })
+}
+
+/// The side and column that output column `c` comes from; none for a mark.
+priv fn HashJoin.source_of(j: HashJoin, c: u64, inputs: [PhysicalPlan]) -> Option<(u64, u64)> {
+    let at = match j.projection { .Some(ix) => ix[c], .None => c }
+    join_column(j.join_type, inputs[0].schema.fields.len(), inputs[1].schema.fields.len(), at)
+}
+
+/// Let a scan skip rows. Parquet scans use any filter to leave out row groups, and drop single rows only when
+/// that is turned on.
+priv fn PhysicalPlan.scan_with_filters(mut p: PhysicalPlan, filters: [PhysExpr]) -> Vec<bool> {
+    let taken: Vec<bool> = Vec.filled(filters.len(), false)
+    let .Scan(s) = p.node else { return taken }
+    let .Files(f) = s else { return taken }
+    let .Parquet(options) = f.format else { return taken }
+    let all: Vec<PhysExpr> = []
+    if f.predicate is .Some(old) { all.push(old.clone()) }
+    let before = all.len()
+    for k in 0..filters.len() {
+        let .Some(e) = filters[k].with_columns({ c => .Some(f.projection[c].expr.clone()) }) else { continue }
+        if !can_filter_rows(e, f.table_schema) { continue }
+        taken[k] = true
+        all.push(e)
+    }
+    if all.len() == before { return taken }
+    let exact = options.pushdown_filters
+    let g = f.clone()
+    g.predicate = .Some(PhysExpr.join_and(all))
+    g.filter_exact = exact
+    p.set_node(.Scan(.Files(g)))
+    if exact { taken } else { Vec.filled(filters.len(), false) }
+}
+
+/// Whether the Parquet reader can evaluate a filter while it decodes: not on whole nested columns, only on
+/// fields of structs.
+priv fn can_filter_rows(e: PhysExpr, s: col.Schema) -> bool {
+    if e.kind is .Column { index, .. } { return index < s.fields.len() && !is_nested(s.fields[index].data_type) }
+    if e.kind is .ScalarFn { func: f, .. } && f.name == "get_field" {
+        let base: view PhysExpr = e.args[0]
+        if base.as_column() is .Some(c) && !is_nested(e.data_type) { return c < s.fields.len() && s.fields[c].data_type is .Struct { .. } }
+    }
+    !e.args.any({ a => !can_filter_rows(a, s) })
+}
+
+priv fn is_nested(t: col.DataType) -> bool {
+    t is .Struct { .. } | .Map { .. } | .Union { .. } | .List { .. } | .LargeList { .. } | .ListView { .. } | .LargeListView { .. } | .FixedSizeList { .. }
+}

@@ -1,0 +1,544 @@
+/// `ProjectionPushdown`: projections move towards the sources and into nodes that can choose columns
+/// themselves, and disappear where they change nothing.
+namespace phys
+
+fn push_projections(mut p: PhysicalPlan) {
+    let names: u64 = 0
+    p.compute_below_joins(mut names)
+    let _ = p.rewrite_down { mut q => q.absorb_projection() }
+    p.split_projections(false)
+}
+
+/// Get rid of the projection at the top of this plan, or move it down.
+priv fn PhysicalPlan.absorb_projection(mut p: PhysicalPlan) -> bool {
+    let .Projection { exprs } = p.node else { return false }
+    if is_identity(exprs, p.inputs[0].schema) && p.schema == p.inputs[0].schema {
+        p.become_input(0)
+        return true
+    }
+    let list = exprs.clone()
+    let out = p.schema.clone()
+    if !p.inputs[0].project(list, out) { return false }
+    p.become_input(0)
+    true
+}
+
+/// Whether these expressions are all the columns of the input, in order, under their own names.
+priv fn is_identity(exprs: [NamedExpr], s: col.Schema) -> bool {
+    if exprs.len() != s.fields.len() { return false }
+    for i in 0..exprs.len() { if !(exprs[i].expr.as_column() == .Some(i) && s.fields[i].name == exprs[i].name) { return false } }
+    true
+}
+
+/// Change this plan so that it gives what a projection above it would, whose schema is `out`. Says whether
+/// that was possible; if not, nothing has changed.
+priv fn PhysicalPlan.project(mut p: PhysicalPlan, exprs: Vec<NamedExpr>, out: col.Schema) -> bool {
+    let narrower = exprs.len() < p.schema.fields.len()
+    match p.node {
+        .Projection { .. } => {
+            p.collapse_projections(exprs)
+            true
+        }
+        .Cooperative | .Buffer { .. } => p.project_input(0, exprs, out)
+        .Filter { predicate, projection, fetch, selectivity } => {
+            // The projection sees the filter's output, the predicate its input.
+            let same_columns = match projection {
+                .Some(ix) => !exprs.any({ e => e.expr.columns().any({ c => ix[c] != c }) })
+                .None => true
+            }
+            let below: Option<PhysExpr> = if narrower && same_columns { predicate.over(exprs) } else { .None }
+            if below is .Some(e) {
+                let node: PhysNode = .Filter { predicate: e.clone(), projection: .None, fetch, selectivity }
+                p.inputs[0].put_above(.Projection { exprs: exprs.clone() })
+                p.set_node(node)
+                return true
+            }
+            p.embed(exprs)
+        }
+        .CoalescePartitions { .. } | .Union => {
+            if !narrower { return false }
+            p.project_inputs(exprs)
+            true
+        }
+        .Repartition { partitioning, preserve_order } => {
+            if !narrower || exprs.any({ e => e.expr.as_column().is_none() }) { return false }
+            let .Some(moved) = partitioning.over(exprs) else { return false }
+            let node: PhysNode = .Repartition { partitioning: moved, preserve_order }
+            p.project_inputs(exprs)
+            p.set_node(node)
+            true
+        }
+        .Sort(s) => {
+            if !narrower { return false }
+            let .Some(keys) = keys_over(s.keys, exprs) else { return false }
+            let made = Sort { keys, fetch: s.fetch, preserve_partitioning: s.preserve_partitioning, dynamic_filter: s.dynamic_filter }
+            p.project_inputs(exprs)
+            p.set_node(.Sort(made))
+            true
+        }
+        .SortPreservingMerge { keys, fetch } => {
+            if !narrower { return false }
+            let .Some(moved) = keys_over(keys, exprs) else { return false }
+            let node: PhysNode = .SortPreservingMerge { keys: moved, fetch }
+            p.project_inputs(exprs)
+            p.set_node(node)
+            true
+        }
+        .OutputRequirement { order, single_partition, fetch } => {
+            if !narrower { return false }
+            let moved: Option<Vec<SortKey>> = .None
+            if order is .Some(keys) {
+                moved = keys_over(keys, exprs)
+                if moved.is_none() { return false }
+            }
+            let node: PhysNode = .OutputRequirement { order: moved, single_partition, fetch }
+            p.project_inputs(exprs)
+            p.set_node(node)
+            true
+        }
+        .HashJoin(j) => j.projection.is_none() && (p.project_join(exprs) || p.embed(exprs))
+        .SortMergeJoin(j) => j.projection.is_none() && (p.project_join(exprs) || p.embed(exprs))
+        .NestedLoopJoin { projection, .. } => projection.is_none() && (p.project_join(exprs) || p.embed(exprs))
+        .AsOfJoin { projection, .. } => projection.is_none() && p.embed(exprs)
+        .CrossJoin | .SymmetricHashJoin { .. } => p.project_join(exprs)
+        .Scan(_) => p.project_scan(exprs, out)
+        _ => false
+    }
+}
+
+priv fn PhysicalPlan.project_input(mut p: PhysicalPlan, i: u64, exprs: Vec<NamedExpr>, out: col.Schema) -> bool {
+    if !p.inputs[i].project(exprs, out) { return false }
+    p.refresh()
+    true
+}
+
+/// Put the projection on top of every input.
+priv fn PhysicalPlan.project_inputs(mut p: PhysicalPlan, exprs: Vec<NamedExpr>) {
+    for i in 0..p.inputs.len() { p.inputs[i].put_above(.Projection { exprs: exprs.clone() }) }
+    p.refresh()
+}
+
+/// The expression over the output of a projection instead of its input. None if the projection does not
+/// give all its columns.
+fn PhysExpr.over(e: PhysExpr, exprs: Vec<NamedExpr>) -> Option<PhysExpr> {
+    if e.as_column() is .Some(c) {
+        let at = place_of_column(exprs, c)?
+        return .Some(PhysExpr { kind: .Column { name: exprs[at].name.clone(), index: at }, data_type: e.data_type.clone(), nullable: e.nullable })
+    }
+    let out = e.clone()
+    for i in 0..e.args.len() { out.args[i] = e.args[i].over(exprs)? }
+    .Some(out)
+}
+
+/// Which of the expressions is just this column.
+priv fn place_of_column(exprs: [NamedExpr], c: u64) -> Option<u64> {
+    for i in 0..exprs.len() { if exprs[i].expr.as_column() == .Some(c) { return .Some(i) } }
+    .None
+}
+
+priv fn keys_over(keys: Vec<SortKey>, exprs: Vec<NamedExpr>) -> Option<Vec<SortKey>> {
+    let out: Vec<SortKey> = []
+    for k in keys { out.push(SortKey { expr: k.expr.over(exprs)?, options: k.options }) }
+    .Some(out)
+}
+
+priv fn Partitioning.over(p: Partitioning, exprs: Vec<NamedExpr>) -> Option<Partitioning> {
+    match p {
+        .Hash { exprs: by, n } => {
+            let moved: Vec<PhysExpr> = []
+            for e in by { moved.push(e.over(exprs)?) }
+            .Some(.Hash { exprs: moved, n })
+        }
+        .Range { order, splits, samples } => .Some(.Range { order: keys_over(order, exprs)?, splits: splits.clone(), samples: samples.clone() })
+        _ => .Some(p.clone())
+    }
+}
+
+/// Merge the projection with those below it. A computed column that is used more than once is not computed
+/// more than once for this.
+priv fn PhysicalPlan.collapse_projections(mut p: PhysicalPlan, exprs: Vec<NamedExpr>) {
+    let list = exprs.clone()
+    let merged = false
+    while p.node is .Projection { exprs: inner } {
+        let .Some(next) = merge_projections(list, inner) else { break }
+        list = next
+        p.become_input(0)
+        merged = true
+    }
+    p.put_above(.Projection { exprs: list })
+    if merged { let _ = p.absorb_projection() }
+}
+
+/// `outer` over the input of `inner`. None if that repeats work.
+priv fn merge_projections(outer: Vec<NamedExpr>, inner: Vec<NamedExpr>) -> Option<Vec<NamedExpr>> {
+    let uses: Vec<u64> = Vec.filled(inner.len(), 0)
+    for e in outer { e.expr.visit { x => if x.as_column() is .Some(c) { uses[c] += 1 } } }
+    for c in 0..inner.len() { if uses[c] > 1 && !inner[c].expr.is_read_only() { return .None } }
+    .Some([NamedExpr { expr: e.expr.inlined(inner), name: e.name.clone() } for e in outer])
+}
+
+/// Whether the expression is a column or a field of one: something that a source could read.
+fn PhysExpr.is_read_only(e: PhysExpr) -> bool {
+    match e.kind {
+        .Column { .. } => true
+        .ScalarFn { func: f, .. } => {
+            if f.name == "input_file_name" || f.name == "file_row_index" { return true }
+            if f.name != "get_field" || !e.args[0].is_read_only() { return false }
+            for a in e.args[1..e.args.len()] { if a.as_literal().is_none() { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// The expression with every column replaced by what a projection computes for it.
+fn PhysExpr.inlined(e: PhysExpr, inner: Vec<NamedExpr>) -> PhysExpr {
+    let out = e.clone()
+    out.rewrite_up { mut x => if x.as_column() is .Some(c) { x = inner[c].expr.clone() } }
+    out
+}
+
+/// Let a node that can choose columns do that. What else the projection computes stays above it.
+priv fn PhysicalPlan.embed(mut p: PhysicalPlan, exprs: Vec<NamedExpr>) -> bool {
+    let used: Vec<u64> = []
+    for e in exprs { e.expr.visit { x => if x.as_column() is .Some(c) && !used.contains(c) { used.push(c) } } }
+    if used.len() == 0 && exprs.len() > 0 { return false }
+    let chosen = named_columns(p.schema, used)
+    let rest: Vec<NamedExpr> = []
+    for e in exprs {
+        let .Some(x) = e.expr.over(chosen) else { return false }
+        rest.push(NamedExpr { expr: x, name: e.name.clone() })
+    }
+    let whole = rest.len() == chosen.len()
+    if whole { for i in 0..rest.len() { if !(rest[i].expr.as_column() == .Some(i) && rest[i].name == chosen[i].name) { whole = false } } }
+    if !whole && used.len() >= p.schema.fields.len() { return false }
+    p.choose_columns(used)
+    if !whole { p.put_above(.Projection { exprs: rest }) }
+    true
+}
+
+/// Reduce the output of a filter or join to these of its columns.
+priv fn PhysicalPlan.choose_columns(mut p: PhysicalPlan, columns: Vec<u64>) {
+    let made: PhysNode = match move p.take_node() {
+        .Filter { predicate, projection, fetch, selectivity } => .Filter { predicate, projection: .Some(chosen(projection, columns)), fetch, selectivity }
+        .HashJoin(j) => {
+            j.projection = .Some(chosen(j.projection, columns))
+            .HashJoin(j)
+        }
+        .SortMergeJoin(j) => {
+            j.projection = .Some(chosen(j.projection, columns))
+            .SortMergeJoin(j)
+        }
+        .NestedLoopJoin { join_type, filter, projection } => .NestedLoopJoin { join_type, filter, projection: .Some(chosen(projection, columns)) }
+        .AsOfJoin { on, match_left, match_op, match_right, projection } => .AsOfJoin { on, match_left, match_op, match_right, projection: .Some(chosen(projection, columns)) }
+        n => n
+    }
+    p.set_node(made)
+}
+
+priv fn chosen(old: Option<Vec<u64>>, columns: Vec<u64>) -> Vec<u64> {
+    match old {
+        .Some(ix) => [ix[c] for c in columns]
+        .None => columns.clone()
+    }
+}
+
+// ---- Joins
+
+/// Move a projection of plain columns below a join, if it has some of the left side and then some of the
+/// right, and all that the join itself needs.
+priv fn PhysicalPlan.project_join(mut p: PhysicalPlan, exprs: Vec<NamedExpr>) -> bool {
+    if exprs.len() >= p.schema.fields.len() { return false }
+    let t: expr.JoinType = match p.node {
+        .HashJoin(j) => j.join_type
+        .SortMergeJoin(j) => j.join_type
+        .NestedLoopJoin { join_type, .. } | .SymmetricHashJoin { join_type, .. } => join_type
+        _ => .Inner
+    }
+    let sides: Vec<Vec<NamedExpr>> = [[], []]
+    for e in exprs {
+        let .Some(c) = e.expr.as_column() else { return false }
+        let .Some((side, at)) = join_column(t, p.inputs[0].schema.fields.len(), p.inputs[1].schema.fields.len(), c) else { return false }
+        if side == 0 && sides[1].len() > 0 { return false }
+        sides[side].push(NamedExpr { expr: PhysExpr.col(p.inputs[side].schema, at), name: e.name.clone() })
+    }
+    if sides[0].len() == 0 || sides[1].len() == 0 { return false }
+    let .Some(node) = p.node.join_over(sides[0], sides[1]) else { return false }
+    for i in 0..2 { p.inputs[i].put_above(.Projection { exprs: sides[i].clone() }) }
+    p.set_node(node)
+    true
+}
+
+/// The input and column that column `c` of a join's whole output comes from; none for a mark.
+fn join_column(t: expr.JoinType, n_left: u64, n_right: u64, c: u64) -> Option<(u64, u64)> {
+    match t {
+        .LeftSemi | .LeftAnti | .LeftMark => if c < n_left { .Some((0, c)) } else { .None }
+        .RightSemi | .RightAnti | .RightMark => if c < n_right { .Some((1, c)) } else { .None }
+        _ => if c < n_left { .Some((0, c)) } else { .Some((1, c - n_left)) }
+    }
+}
+
+/// The join over inputs that have been projected.
+priv fn PhysNode.join_over(n: PhysNode, left: Vec<NamedExpr>, right: Vec<NamedExpr>) -> Option<PhysNode> {
+    match n {
+        .HashJoin(j) => {
+            let out = j.clone()
+            out.on = keyed_over(j.on, left, right)?
+            if j.filter is .Some(f) { out.filter = .Some(f.over(left, right)?) }
+            .Some(.HashJoin(out))
+        }
+        .SortMergeJoin(j) => {
+            let out = j.clone()
+            out.on = keyed_over(j.on, left, right)?
+            if j.filter is .Some(f) { out.filter = .Some(f.over(left, right)?) }
+            .Some(.SortMergeJoin(out))
+        }
+        .NestedLoopJoin { join_type, filter, .. } => {
+            let kept: Option<JoinFilter> = .None
+            if filter is .Some(f) { kept = .Some(f.over(left, right)?) }
+            .Some(.NestedLoopJoin { join_type, filter: kept, projection: .None })
+        }
+        .SymmetricHashJoin { on, filter, join_type, null_equals_null, partitioned, left_order, right_order } => {
+            let kept: Option<JoinFilter> = .None
+            if filter is .Some(f) { kept = .Some(f.over(left, right)?) }
+            let keys = keyed_over(on, left, right)?
+            let l = keys_over(left_order, left)?
+            let r = keys_over(right_order, right)?
+            .Some(.SymmetricHashJoin { on: keys, filter: kept, join_type, null_equals_null, partitioned, left_order: l, right_order: r })
+        }
+        .CrossJoin => .Some(.CrossJoin)
+        _ => .None
+    }
+}
+
+priv fn keyed_over(on: Vec<(PhysExpr, PhysExpr)>, left: Vec<NamedExpr>, right: Vec<NamedExpr>) -> Option<Vec<(PhysExpr, PhysExpr)>> {
+    let out: Vec<(PhysExpr, PhysExpr)> = []
+    for k in on { out.push((k.0.over(left)?, k.1.over(right)?)) }
+    .Some(out)
+}
+
+priv fn JoinFilter.over(f: JoinFilter, left: Vec<NamedExpr>, right: Vec<NamedExpr>) -> Option<JoinFilter> {
+    let columns: Vec<(JoinSide, u64)> = []
+    for c in f.columns {
+        let at = if c.0 is .Left { place_of_column(left, c.1) } else { place_of_column(right, c.1) }
+        columns.push((c.0, at?))
+    }
+    .Some(JoinFilter { expr: f.expr.clone(), columns, schema: f.schema.clone() })
+}
+
+// ---- Sources
+
+/// Sources in memory give plain columns; files can also compute.
+priv fn PhysicalPlan.project_scan(mut p: PhysicalPlan, exprs: Vec<NamedExpr>, out: col.Schema) -> bool {
+    let .Scan(s) = p.node else { return false }
+    let source: ScanSource = match s {
+        .Files(f) => {
+            let .Some(merged) = merge_projections(exprs, f.projection) else { return false }
+            let g = f.clone()
+            g.projection = merged
+            .Files(g)
+        }
+        _ => {
+            let columns: Vec<u64> = []
+            for e in exprs {
+                let .Some(c) = e.expr.as_column() else { return false }
+                if p.schema.fields[c].name != e.name { return false }
+                columns.push(c)
+            }
+            let .Some(made) = s.narrowed(columns, p.schema, out) else { return false }
+            made
+        }
+    }
+    p = PhysicalPlan.new(.Scan(source), [], out.clone())
+    true
+}
+
+// ---- Join conditions
+
+/// Compute the parts of the conditions of nested loop joins that read one side only before the join, once per
+/// row instead of once per pair.
+priv fn PhysicalPlan.compute_below_joins(mut p: PhysicalPlan, mut names: u64) {
+    let changed = false
+    for i in 0..p.inputs.len() { p.inputs[i].compute_below_joins(mut names) }
+    p.refresh()
+    let .NestedLoopJoin { join_type, filter: .Some(f), projection } = p.node else { return }
+    if join_type is .LeftMark | .RightMark { return }
+    let g = f.clone()
+    let extra: Vec<Vec<NamedExpr>> = [[], []]
+    for i in 0..2 {
+        let side: JoinSide = if i == 0 { .Left } else { .Right }
+        let parts = g.expr.split_and()
+        for k in 0..parts.len() { g.compute_side(side, mut parts[k], p.inputs[i].schema, mut extra[i], mut names) }
+        g.expr = PhysExpr.join_and(parts)
+    }
+    if extra[0].len() + extra[1].len() == 0 { return }
+    let (n_left, n_right) = (p.inputs[0].schema.fields.len(), p.inputs[1].schema.fields.len())
+    let shift: u64 = extra[0].len()
+    let shown: Vec<u64> = match projection {
+        .Some(ix) => [if c >= n_left { c + shift } else { c } for c in ix]
+        .None => match join_type {
+            .LeftSemi | .LeftAnti => [c for c in 0..n_left]
+            .RightSemi | .RightAnti => [c for c in 0..n_right]
+            _ => [if c >= n_left { c + shift } else { c } for c in 0..n_left + n_right]
+        }
+    }
+    let t = join_type
+    g.drop_unused()
+    for i in 0..2 {
+        if extra[i].len() == 0 { continue }
+        let all: Vec<u64> = [c for c in 0..p.inputs[i].schema.fields.len()]
+        let list = named_columns(p.inputs[i].schema, all)
+        for e in extra[i] { list.push(e.clone()) }
+        p.inputs[i].put_above(.Projection { exprs: list })
+    }
+    p.set_node(.NestedLoopJoin { join_type: t, filter: .Some(g), projection: .Some(shown) })
+}
+
+/// Replace the largest parts of `e` that read only this side by new columns of its input.
+priv fn JoinFilter.compute_side(mut f: JoinFilter, side: JoinSide, mut e: PhysExpr, input: col.Schema, mut extra: Vec<NamedExpr>, mut names: u64) {
+    if e.kind is .Lambda { .. } { return }
+    let (here, there) = (false, false)
+    for c in e.columns() { if f.columns[c].0 == side { here = true } else { there = true } }
+    if !here { return }
+    if there || e.is_volatile() {
+        // What may not be evaluated stays where it is.
+        if e.short_circuits() { return }
+        for i in 0..e.args.len() { f.compute_side(side, mut e.args[i], input, mut extra, mut names) }
+        return
+    }
+    if e.args.len() == 0 { return }
+    let below = e.clone()
+    f.to_inputs(mut below)
+    below.shift_lambdas(f.columns.len(), input.fields.len())
+    names += 1
+    let name = "join_proj_push_down_$names"
+    extra.push(NamedExpr { expr: below, name: name.clone() })
+    f.schema.fields.push(col.Field.new(name.clone(), e.data_type.clone(), e.nullable))
+    f.columns.push((side, input.fields.len() + extra.len() - 1))
+    e = PhysExpr { kind: .Column { name, index: f.columns.len() - 1 }, data_type: e.data_type.clone(), nullable: e.nullable }
+}
+
+/// Whether some arguments are evaluated only for some rows.
+priv fn PhysExpr.short_circuits(e: PhysExpr) -> bool {
+    match e.kind {
+        .Binary { op, .. } => op is .And | .Or
+        .Case { .. } => true
+        .ScalarFn { func: f, .. } => f.name == "coalesce" || f.name == "nvl" || f.name == "nvl2"
+        _ => false
+    }
+}
+
+/// Forget the columns that the condition does not read any more.
+priv fn JoinFilter.drop_unused(mut f: JoinFilter) {
+    let used = f.expr.columns()
+    let before = f.columns.len()
+    f.expr.rewrite_up { mut x => if x.kind is .Column { index, name } { x.kind = .Column { index: used.index_of(index) ?? 0, name: name.clone() } } }
+    f.columns = [f.columns[i] for i in used]
+    f.schema.fields = [f.schema.fields[i].clone() for i in used]
+    f.expr.shift_lambdas(before, used.len())
+}
+
+/// Lambda parameters are shown with a number that counts from the width of the input.
+priv fn PhysExpr.shift_lambdas(mut e: PhysExpr, old: u64, new: u64) {
+    if old == new { return }
+    e.rewrite_up { mut x => if x.kind is .LambdaVar { name, index, depth } { x.kind = .LambdaVar { name: name.clone(), index: index - old + new, depth } } }
+}
+
+// ---- Fields of structs
+
+/// Read fields of structs in the source even if an exchange is between it and the projection.
+priv fn PhysicalPlan.split_projections(mut p: PhysicalPlan, ordered: bool) {
+    if p.node is .Projection { exprs } && exprs.any({ e => e.expr.any({ x => x.is_field() }) }) { p.split_projection(ordered) }
+    for i in 0..p.inputs.len() {
+        let matters = p.order_need(i).is_some() || (ordered && p.keeps_order(i))
+        p.inputs[i].split_projections(matters)
+    }
+    p.refresh()
+}
+
+/// A field of a struct, or of a field of one.
+priv fn PhysExpr.is_field(e: PhysExpr) -> bool { e.kind is .ScalarFn { .. } && e.is_read_only() }
+
+priv fn PhysExpr.push_fields(e: PhysExpr, mut out: Vec<PhysExpr>) {
+    if e.is_field() {
+        if !has_expr(out, e) { out.push(e.clone()) }
+        return
+    }
+    for a in e.args { a.push_fields(mut out) }
+}
+
+/// The columns that an expression reads apart from the given parts of it.
+priv fn PhysExpr.push_other_columns(e: PhysExpr, parts: Vec<PhysExpr>, mut out: Vec<u64>) {
+    if has_expr(parts, e) { return }
+    if e.as_column() is .Some(c) && !out.contains(c) { out.push(c) }
+    for a in e.args { a.push_other_columns(parts, mut out) }
+}
+
+priv fn PhysicalPlan.split_projection(mut p: PhysicalPlan, ordered: bool) {
+    let .Projection { exprs } = p.node else { return }
+    if !(p.inputs[0].node is .Repartition { partitioning: .RoundRobin(_), .. }) { return }
+    let fields: Vec<PhysExpr> = []
+    let others: Vec<u64> = []
+    for e in exprs { e.expr.push_fields(mut fields) }
+    for e in exprs { e.expr.push_other_columns(fields, mut others) }
+    others.sort()
+    let q = p.split_over(exprs, fields, others)
+    let whole = if q is .Some(x) { x.keeps_facts(p, ordered) } else { false }
+    if !whole {
+        // Keep the columns that the orders and equalities of the input are about, too.
+        let eq = p.inputs[0].inputs[0].props.eq.clone()
+        for c in eq.group.classes { for x in c.exprs { if !x.any({ y => y.is_field() }) { x.push_columns(mut others) } } }
+        if ordered { for o in eq.orders { for k in o { k.expr.push_columns(mut others) } } }
+        others.sort()
+        let unique: Vec<u64> = []
+        for c in others { if !unique.contains(c) { unique.push(c) } }
+        q = p.split_over(exprs, fields, unique)
+        whole = if q is .Some(x) { x.keeps_facts(p, ordered) } else { false }
+    }
+    if whole && q is .Some(made) { p = made.clone() }
+}
+
+/// The projection as two, with the lower one inside of the exchange's input.
+priv fn PhysicalPlan.split_over(p: PhysicalPlan, exprs: Vec<NamedExpr>, fields: Vec<PhysExpr>, others: Vec<u64>) -> Option<PhysicalPlan> {
+    let source: view PhysicalPlan = p.inputs[0].inputs[0]
+    let lower = named_columns(source.schema, others)
+    for i in 0..fields.len() { lower.push(NamedExpr { expr: fields[i].clone(), name: "__datafusion_leaf_$i" }) }
+    let out = col.Schema { fields: [e.field(source.schema) for e in lower] }
+    let upper: Vec<NamedExpr> = []
+    for e in exprs {
+        let x = e.expr.replaced_by(lower)
+        x.shift_lambdas(source.schema.fields.len(), lower.len())
+        upper.push(NamedExpr { expr: x, name: e.name.clone() })
+    }
+    let made = p.clone()
+    if !made.inputs[0].inputs[0].project(lower, out) { return .None }
+    made.inputs[0].refresh()
+    made.set_node(.Projection { exprs: upper })
+    .Some(made)
+}
+
+/// The expression with every part that the projection gives replaced by its column.
+priv fn PhysExpr.replaced_by(e: PhysExpr, lower: Vec<NamedExpr>) -> PhysExpr {
+    for at in 0..lower.len() {
+        if lower[at].expr != e { continue }
+        return PhysExpr { kind: .Column { name: lower[at].name.clone(), index: at }, data_type: e.data_type.clone(), nullable: e.nullable }
+    }
+    let out = e.clone()
+    for i in 0..e.args.len() { out.args[i] = e.args[i].replaced_by(lower) }
+    out
+}
+
+/// Whether this plan has the orders and equalities that the other one has.
+priv fn PhysicalPlan.keeps_facts(p: PhysicalPlan, old: PhysicalPlan, ordered: bool) -> bool {
+    if ordered { for o in old.props.eq.orders { if !p.props.eq.satisfies(o) { return false } } }
+    for c in old.props.eq.group.classes {
+        let first: Option<PhysExpr> = .None
+        for x in c.exprs {
+            if x.any({ y => y.is_field() }) { continue }
+            if first is .Some(f) { if !p.props.eq.group.equal(f, x) { return false } } else { first = .Some(x.clone()) }
+            let was = old.props.eq.constant_of(x)
+            if was.is_some() && p.props.eq.constant_of(x) != was { return false }
+        }
+    }
+    true
+}

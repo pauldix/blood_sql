@@ -1,0 +1,104 @@
+/// `WindowTopN`: `row_number() <= n` and the like keep only the first rows of each window partition instead of
+/// sorting everything.
+namespace phys
+
+fn limit_windows(mut p: PhysicalPlan) {
+    let made = p.clone()
+    if !made.rewrite_down({ mut q => q.limit_window() }) { return }
+    // Better the old plan than one whose nodes do not get what they need.
+    if p.needs_met() && !made.needs_met() { return }
+    p = made
+}
+
+fn PhysicalPlan.needs_met(p: PhysicalPlan) -> bool { !p.any({ q => q.unmet_need().is_some() }) }
+
+priv fn PhysicalPlan.limit_window(mut p: PhysicalPlan) -> bool {
+    let .Filter { predicate, projection: .None, fetch: .None, .. } = p.node else { return false }
+    let .Some((column, rows)) = predicate.row_limit() else { return false }
+    // The window may be below projections and exchanges.
+    let depth: u64 = 0
+    let .Some(at) = p.inputs[0].column_of_window(column, mut depth) else { return false }
+    let .Some(top) = p.inputs[0].partitioned_top(depth, at, rows) else { return false }
+    p.become_input(0)
+    p.replace_window(depth, top)
+    true
+}
+
+/// The column and `n` of `column <= n`.
+priv fn PhysExpr.row_limit(e: PhysExpr) -> Option<(u64, u64)> {
+    let .Binary { op, .. } = e.kind else { return .None }
+    let (c, n, how) = match (e.args[0].as_column(), e.args[1].as_column()) {
+        (.Some(c), .None) => (c, whole_number(e.args[1])?, op)
+        (.None, .Some(c)) => (c, whole_number(e.args[0])?, mirrored(op))
+        _ => { return .None }
+    }
+    let rows = match how {
+        .LtEq => n
+        .Lt => n - 1
+        _ => 0
+    }
+    if rows == 0 { .None } else { .Some((c, rows)) }
+}
+
+/// The value of a positive integer.
+priv fn whole_number(e: PhysExpr) -> Option<u64> {
+    let v = e.as_literal()?
+    if !expr.is_integer(v.data_type) { return .None }
+    match v.value {
+        .Int(n) => if n > 0 { .Some(n.to_u64()) } else { .None }
+        .UInt(n) => if n > 0 { .Some(n) } else { .None }
+        _ => .None
+    }
+}
+
+/// Follow a column down to the window node that is `depth` levels below.
+priv fn PhysicalPlan.column_of_window(p: PhysicalPlan, column: u64, mut depth: u64) -> Option<u64> {
+    let next = match p.node {
+        .BoundedWindowAgg { .. } => { return .Some(column) }
+        .Projection { exprs } => exprs[column].expr.as_column()?
+        .Repartition { .. } => column
+        _ => { return .None }
+    }
+    depth += 1
+    p.inputs[0].column_of_window(next, mut depth)
+}
+
+priv fn WindowExpr.rank_kind(w: WindowExpr) -> Option<RankKind> {
+    let .Function { func: f, .. } = w.call else { return .None }
+    if f.name == "row_number" { .Some(.RowNumber) } else if f.name == "rank" { .Some(.Rank) } else if f.name == "dense_rank" { .Some(.DenseRank) } else { .None }
+}
+
+/// The top-k node that gives the rows which the window would number up to `rows`.
+priv fn PhysicalPlan.partitioned_top(p: PhysicalPlan, depth: u64, column: u64, rows: u64) -> Option<PartitionedTopK> {
+    if depth > 0 { return p.inputs[0].partitioned_top(depth - 1, column, rows) }
+    let .BoundedWindowAgg { exprs, .. } = p.node else { return .None }
+    let n: u64 = p.inputs[0].schema.fields.len()
+    if column < n || column - n >= exprs.len() { return .None }
+    let w: view WindowExpr = exprs[column - n]
+    let kind = w.rank_kind()?
+    for x in exprs { if x.rank_kind().is_none() || x.partition_by != w.partition_by || x.order_by != w.order_by { return .None } }
+    if w.partition_by.len() == 0 { return .None }
+    let keys: Vec<SortKey> = []
+    for e in w.partition_by { if !keys.any({ k => k.expr == e }) { keys.push(SortKey { expr: e.clone(), options: SortOptions {} }) } }
+    for k in w.order_by { if !keys.any({ x => x.expr == k.expr }) { keys.push(k.clone()) } }
+    let by = w.partition_by.len()
+    if keys.len() <= by { return .None }
+    let rank_field: Option<col.Field> = if exprs.len() == 1 { .Some(w.field.clone()) } else { .None }
+    .Some(PartitionedTopK { kind, keys, partition_len: by, fetch: rows, rank_field })
+}
+
+/// Put the top-k node into the place of the window, or below it if the window computes more than the rank.
+priv fn PhysicalPlan.replace_window(mut p: PhysicalPlan, depth: u64, move top: PartitionedTopK) {
+    if depth > 0 {
+        p.inputs[0].replace_window(depth - 1, top)
+        p.refresh()
+        return
+    }
+    if top.rank_field.is_some() {
+        p.become_input(0)
+        p.put_above(.PartitionedTopK(top))
+    } else {
+        p.inputs[0].put_above(.PartitionedTopK(top))
+        p.refresh()
+    }
+}

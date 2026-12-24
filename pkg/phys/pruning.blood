@@ -1,0 +1,469 @@
+/// Pruning predicates: a filter as a condition on the least and greatest values, the null counts and the row
+/// counts of a file or row group. When it is false, no row there passes the filter.
+///
+/// Follows DataFusion's `PruningPredicate` and `LiteralGuarantee`, whose texts `EXPLAIN` shows.
+namespace phys
+
+@derive(Copy, Eq)
+pub enum StatKind { Min, Max, NullCount, RowCount }
+
+/// A statistic that a pruning predicate reads: of a column, or of a field of a struct.
+pub struct StatColumn { pub expr: PhysExpr, pub kind: StatKind }
+
+/// The filter passes only rows whose value is one of these, or with `not` none of these.
+pub struct Guarantee { pub expr: PhysExpr, pub not: bool, pub values: Vec<col.Scalar> }
+
+pub struct PruningPredicate {
+    /// Column `i` is `columns[i]`.
+    pub predicate: PhysExpr
+    pub columns: Vec<StatColumn>
+    pub guarantees: Vec<Guarantee>
+}
+
+const MAX_IN_LIST: u64 = 20
+
+/// What statistics say about this filter over rows of `schema`. None if they never exclude anything.
+pub fn pruning_predicate(filter: PhysExpr, max_in_list: u64) -> Option<PruningPredicate> {
+    let e = filter.clone()
+    // What operators find out at run time is not known yet.
+    if e.any({ x => x.kind is .DynamicFilter { .. } }) {
+        let parts: Vec<PhysExpr> = []
+        for x in e.split_and() { if !(x.kind is .DynamicFilter { .. }) { parts.push(x.clone()) } }
+        e = PhysExpr.join_and(parts)
+    }
+    let b = PruneBuilder { max_in_list, columns: [] }
+    let predicate = b.build(e).without_not()
+    let guarantees = literal_guarantees(e)
+    if predicate.is_bool(true) && guarantees.len() == 0 { return .None }
+    .Some(PruningPredicate { predicate, columns: b.columns, guarantees })
+}
+
+impl std.Show for Guarantee {
+    fn show(g: Self, mut s: str) {
+        g.expr.push_path(mut s)
+        s.push(if g.not { " not in (" } else { " in (" })
+        let texts: Vec<str> = [expr.scalar_text(v) for v in g.values]
+        texts.sort()
+        s.push(std.text.join(texts, ", "))
+        s.push(")")
+    }
+}
+
+/// `a` or `a[b][c]`.
+priv fn PhysExpr.push_path(e: PhysExpr, mut s: str) {
+    match e.kind {
+        .Column { name, .. } => s.push(name)
+        .ScalarFn { .. } => {
+            e.args[0].push_path(mut s)
+            for k in e.args[1..e.args.len()] { if k.as_literal() is .Some(v) { s.push("[${expr.scalar_text(v)}]") } }
+        }
+        _ => {}
+    }
+}
+
+fn PhysExpr.is_bool(e: PhysExpr, b: bool) -> bool { e.as_literal() is .Some(v) && v.value is .Bool(x) && x == b }
+
+/// Whether sources have statistics of this expression: columns, and fields of structs.
+priv fn PhysExpr.has_statistics(e: PhysExpr) -> bool {
+    if e.kind is .Column { .. } { return true }
+    e.kind is .ScalarFn { func: f, .. } && f.name == "get_field" && e.is_read_only() && !is_nested(e.data_type)
+}
+
+priv struct PruneBuilder { max_in_list: u64, columns: Vec<StatColumn> }
+
+/// A comparison of something with statistics and something constant.
+priv struct PruneTerm { expr: PhysExpr, over: PhysExpr, op: expr.Operator, scalar: PhysExpr }
+
+priv fn PruneBuilder.stat(mut b: PruneBuilder, e: PhysExpr, kind: StatKind) -> PhysExpr {
+    let at: Option<u64> = .None
+    for i in 0..b.columns.len() {
+        if at.is_none() && b.columns[i].kind == kind && (kind is .RowCount || b.columns[i].expr == e) { at = .Some(i) }
+    }
+    let index = at ?? b.columns.len()
+    if at.is_none() { b.columns.push(StatColumn { expr: e.clone(), kind }) }
+    let base = if e.kind is .Column { name, .. } { name.clone() } else { "$e" }
+    let (name, t) = match kind {
+        .Min => ("${base}_min", e.data_type.clone())
+        .Max => ("${base}_max", e.data_type.clone())
+        .NullCount => ("${base}_null_count", col.DataType.UInt64)
+        .RowCount => ("row_count", col.DataType.UInt64)
+    }
+    PhysExpr { kind: .Column { name, index }, data_type: t }
+}
+
+/// The term's expression with this statistic in the place of the column.
+priv fn PruneBuilder.stat_of(mut b: PruneBuilder, t: PruneTerm, kind: StatKind) -> PhysExpr {
+    let column = b.stat(t.over, kind)
+    t.expr.with_part(t.over, column)
+}
+
+priv fn PhysExpr.with_part(e: PhysExpr, old: PhysExpr, new: PhysExpr) -> PhysExpr {
+    if e == old { return new.clone() }
+    let out = e.clone()
+    for i in 0..e.args.len() { out.args[i] = e.args[i].with_part(old, new) }
+    // Statistics may be missing.
+    if out.kind is .Cast { .. } { out.kind = .Cast { marked: true } }
+    out
+}
+
+priv fn PruneBuilder.has_nulls(mut b: PruneBuilder, e: PhysExpr) -> PhysExpr {
+    let n = b.stat(e, .NullCount)
+    PhysExpr.predicate(n, .Gt, PhysExpr.lit(col.Scalar.new(.UInt64, .UInt(0))))
+}
+
+priv fn PruneBuilder.build(mut b: PruneBuilder, e: PhysExpr) -> PhysExpr {
+    let anything = PhysExpr.bool(true)
+    if e.is_bool(false) { return e.clone() }
+    if e.as_literal() is .Some(v) { return if v.is_null() { PhysExpr.bool(false) } else { anything } }
+    if e.has_statistics() { return b.flag(e, false) ?? anything }
+    match e.kind {
+        .IsNull => b.null_check(e.args[0], false) ?? anything
+        .IsNotNull => b.null_check(e.args[0], true) ?? anything
+        .Not => if e.args[0].has_statistics() { b.flag(e.args[0], true) ?? anything } else { anything }
+        .InList { negated } => {
+            let n: u64 = e.args.len() - 1
+            if n == 0 || n > b.max_in_list { return anything }
+            let all: Option<PhysExpr> = .None
+            for x in e.args[1..e.args.len()] {
+                let one = PhysExpr.predicate(e.args[0].clone(), if negated { .NotEq } else { .Eq }, x.clone())
+                all = .Some(match all {
+                    .Some(before) => PhysExpr.predicate(before, if negated { .And } else { .Or }, one)
+                    .None => one
+                })
+            }
+            match all { .Some(x) => b.build(x), .None => anything }
+        }
+        .Case { has_base, has_else } => {
+            if !(e.data_type is .Boolean) || !has_else { return anything }
+            let first: u64 = if has_base { 1 } else { 0 }
+            let branches: Vec<PhysExpr> = []
+            let i = first + 1
+            while i + 1 < e.args.len() {
+                branches.push(b.build(e.args[i]))
+                i += 2
+            }
+            branches.push(b.build(e.args[e.args.len() - 1]))
+            let out = branches[0].clone()
+            for k in 1..branches.len() { out = PhysExpr.predicate(out, .Or, branches[k].clone()) }
+            out
+        }
+        .Binary { op, .. } => {
+            if op.is_logic() {
+                let l = b.build(e.args[0])
+                let r = b.build(e.args[1])
+                let stops = op is .Or
+                if l.is_bool(stops) || r.is_bool(stops) { return PhysExpr.bool(stops) }
+                if l.is_bool(!stops) { return r }
+                if r.is_bool(!stops) { return l }
+                return PhysExpr.predicate(l, op, r)
+            }
+            let .Some(t) = prune_term(e.args[0], op, e.args[1]) else { return anything }
+            b.comparison(t) ?? anything
+        }
+        .Like { negated, case_insensitive } => {
+            if case_insensitive || !e.args[0].has_statistics() || e.args[1].as_literal().is_none() { return anything }
+            let t = PruneTerm { expr: e.args[0].clone(), over: e.args[0].clone(), op: .Eq, scalar: e.args[1].clone() }
+            let least = b.stat_of(t, .Min)
+            let greatest = b.stat_of(t, .Max)
+            let .Some(inner) = like_bounds(least, greatest, e.args[1], negated) else { return anything }
+            b.not_only_nulls(t.over, inner)
+        }
+        _ => anything
+    }
+}
+
+/// A boolean column, or its negation, as a condition.
+priv fn PruneBuilder.flag(mut b: PruneBuilder, e: PhysExpr, not: bool) -> Option<PhysExpr> {
+    if !(e.data_type is .Boolean) { return .None }
+    let l = b.stat(e, .Min)
+    let r = b.stat(e, .Max)
+    if !not { return .Some(PhysExpr.predicate(l, .Or, r)) }
+    .Some(PhysExpr { kind: .Not, args: [PhysExpr.predicate(l, .And, r)], data_type: .Boolean })
+}
+
+priv fn PruneBuilder.null_check(mut b: PruneBuilder, e: PhysExpr, not: bool) -> Option<PhysExpr> {
+    if e.has_statistics() {
+        if !not { return .Some(b.has_nulls(e)) }
+        let rows = b.stat(e, .RowCount)
+        let nulls = b.stat(e, .NullCount)
+        return .Some(PhysExpr.predicate(nulls, .NotEq, rows))
+    }
+    if e.kind is .Cast { .. } && is_wider(e.args[0].data_type, e.data_type) { return b.null_check(e.args[0], not) }
+    .None
+}
+
+/// `inner`, unless all rows are null.
+priv fn PruneBuilder.not_only_nulls(mut b: PruneBuilder, e: PhysExpr, move inner: PhysExpr) -> PhysExpr {
+    let nulls = b.stat(e, .NullCount)
+    let rows = b.stat(e, .RowCount)
+    PhysExpr.predicate(PhysExpr.predicate(nulls, .NotEq, rows), .And, inner)
+}
+
+priv fn PruneBuilder.comparison(mut b: PruneBuilder, t: PruneTerm) -> Option<PhysExpr> {
+    let x = t.scalar.clone()
+    match t.op {
+        .Eq => {
+            let inner = b.within(t)
+            .Some(b.not_only_nulls(t.over, inner))
+        }
+        .NotEq => {
+            let inner = b.not_all(t)
+            .Some(b.not_only_nulls(t.over, inner))
+        }
+        .Gt | .GtEq => {
+            let greatest = b.stat_of(t, .Max)
+            .Some(b.not_only_nulls(t.over, PhysExpr.predicate(greatest, t.op, x)))
+        }
+        .Lt | .LtEq => {
+            let least = b.stat_of(t, .Min)
+            .Some(b.not_only_nulls(t.over, PhysExpr.predicate(least, t.op, x)))
+        }
+        .IsDistinctFrom | .IsNotDistinctFrom => {
+            // The constant is known, so only one half of DataFusion's condition is left.
+            let null = x.as_literal() is .Some(v) && v.is_null()
+            let rows_differ = (t.op is .IsDistinctFrom) == null
+            if null { return b.null_check(t.over, rows_differ) }
+            if t.op is .IsDistinctFrom {
+                let nulls = b.has_nulls(t.over)
+                let inner = b.not_all(t)
+                return .Some(PhysExpr.predicate(nulls, .Or, inner))
+            }
+            let some = b.null_check(t.over, true)?
+            let inner = b.within(t)
+            .Some(PhysExpr.predicate(some, .And, inner))
+        }
+        _ => .None
+    }
+}
+
+/// `min <= x AND x <= max`.
+priv fn PruneBuilder.within(mut b: PruneBuilder, t: PruneTerm) -> PhysExpr {
+    let least = b.stat_of(t, .Min)
+    let greatest = b.stat_of(t, .Max)
+    PhysExpr.predicate(PhysExpr.predicate(least, .LtEq, t.scalar.clone()), .And, PhysExpr.predicate(t.scalar.clone(), .LtEq, greatest))
+}
+
+/// `min != x OR x != max`.
+priv fn PruneBuilder.not_all(mut b: PruneBuilder, t: PruneTerm) -> PhysExpr {
+    let least = b.stat_of(t, .Min)
+    let greatest = b.stat_of(t, .Max)
+    PhysExpr.predicate(PhysExpr.predicate(least, .NotEq, t.scalar.clone()), .Or, PhysExpr.predicate(t.scalar.clone(), .NotEq, greatest))
+}
+
+/// The parts of an expression that have statistics, the outermost ones. False if it reads a column without.
+priv fn PhysExpr.push_known(e: PhysExpr, mut out: Vec<PhysExpr>) -> bool {
+    if e.has_statistics() {
+        if !has_expr(out, e) { out.push(e.clone()) }
+        return true
+    }
+    for a in e.args { if !a.push_known(mut out) { return false } }
+    true
+}
+
+priv fn prune_term(l: PhysExpr, op: expr.Operator, r: PhysExpr) -> Option<PruneTerm> {
+    if !(op is .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq | .IsDistinctFrom | .IsNotDistinctFrom) { return .None }
+    let left: Vec<PhysExpr> = []
+    let right: Vec<PhysExpr> = []
+    if !l.push_known(mut left) || !r.push_known(mut right) || left.len() + right.len() != 1 { return .None }
+    if left.len() == 1 { unwrapped(l, op, r, left[0]) } else { unwrapped(r, op.swap()?, l, right[0]) }
+}
+
+/// Move what can be undone from the column to the constant. Order preserving casts may stay.
+priv fn unwrapped(e: PhysExpr, op: expr.Operator, scalar: PhysExpr, over: PhysExpr) -> Option<PruneTerm> {
+    if e == over { return .Some(PruneTerm { expr: e.clone(), over: over.clone(), op, scalar: scalar.clone() }) }
+    match e.kind {
+        .Cast { .. } | .TryCast => {
+            if !is_order_preserving_cast(plain_type(e.args[0].data_type), plain_type(e.data_type)) { return .None }
+            let t = unwrapped(e.args[0], op, scalar, over)?
+            let outer = e.clone()
+            outer.args[0] = t.expr.clone()
+            t.expr = outer
+            .Some(t)
+        }
+        .Negative => {
+            let t = unwrapped(e.args[0], op, scalar, over)?
+            t.scalar = PhysExpr { kind: .Negative, args: [t.scalar.clone()], data_type: t.scalar.data_type.clone(), nullable: t.scalar.nullable }
+            t.op = t.op.swap()?
+            .Some(t)
+        }
+        .Not => {
+            if !(op is .Eq | .NotEq | .IsDistinctFrom | .IsNotDistinctFrom) || e.args[0] != over { return .None }
+            let turned = PhysExpr { kind: .Not, args: [scalar.clone()], data_type: .Boolean, nullable: scalar.nullable }
+            .Some(PruneTerm { expr: over.clone(), over: over.clone(), op, scalar: turned.without_not() })
+        }
+        _ => .None
+    }
+}
+
+priv fn plain_type(t: col.DataType) -> col.DataType { if t is .Dictionary { value, .. } { value.view().to_owned() } else { t.clone() } }
+
+/// Move `NOT` inwards, and evaluate it for constants.
+priv fn PhysExpr.without_not(e: PhysExpr) -> PhysExpr {
+    let out = e.clone()
+    for i in 0..e.args.len() { out.args[i] = e.args[i].without_not() }
+    if !(out.kind is .Not) { return out }
+    let inner = out.args[0].clone()
+    match inner.kind {
+        .Literal(l) => if l.value.value is .Bool(b) { PhysExpr.bool(!b) } else { inner }
+        .Not => inner.args[0].clone()
+        .Binary { op, .. } => {
+            if op.negate() is .Some(o) { return PhysExpr.predicate(inner.args[0].clone(), o, inner.args[1].clone()) }
+            if !op.is_logic() { return out }
+            let sides: Vec<PhysExpr> = [PhysExpr { kind: .Not, args: [a.clone()], data_type: .Boolean, nullable: a.nullable }.without_not() for a in inner.args]
+            PhysExpr.predicate(sides[0].clone(), if op is .And { .Or } else { .And }, sides[1].clone())
+        }
+        _ => out
+    }
+}
+
+// ---- LIKE
+
+/// Bounds of the strings that match a pattern with a constant start.
+priv fn like_bounds(move least: PhysExpr, move greatest: PhysExpr, pattern: PhysExpr, negated: bool) -> Option<PhysExpr> {
+    let v = pattern.as_literal()?
+    let .Str(text) = v.value else { return .None }
+    let (start, rest) = constant_prefix(text)
+    if negated {
+        if start.len() == 0 || rest != "%" { return .None }
+        let l = PhysExpr { kind: .Like { negated: true, case_insensitive: false }, args: [least, pattern.clone()], data_type: .Boolean }
+        let r = PhysExpr { kind: .Like { negated: true, case_insensitive: false }, args: [greatest, pattern.clone()], data_type: .Boolean }
+        return .Some(PhysExpr.predicate(l, .Or, r))
+    }
+    if rest.len() > 0 && start.len() == 0 { return .None }
+    let t = least.data_type.clone()
+    let end = if rest.len() > 0 { next_text(start)? } else { start.clone() }
+    let from = PhysExpr.lit(col.Scalar.new(t.clone(), .Str(start)))
+    let to = PhysExpr.lit(col.Scalar.new(t, .Str(end)))
+    .Some(PhysExpr.predicate(PhysExpr.predicate(least, .LtEq, to), .And, PhysExpr.predicate(from, .LtEq, greatest)))
+}
+
+/// The start of a `LIKE` pattern up to the first wildcard, without escapes, and the rest.
+priv fn constant_prefix(pattern: str) -> (str, str) {
+    let cs: Vec<std.text.Char> = [c for c in std.text.chars(pattern)]
+    let start: str = ""
+    let rest: str = ""
+    let i: u64 = 0
+    while i < cs.len() && cs[i] != 37 && cs[i] != 95 {
+        if cs[i] == 92 && i + 1 < cs.len() { i += 1 }
+        std.text.push_char(mut start, cs[i])
+        i += 1
+    }
+    for k in i..cs.len() { std.text.push_char(mut rest, cs[k]) }
+    (start, rest)
+}
+
+/// The least string that is greater than all that start with this one.
+priv fn next_text(text: str) -> Option<str> {
+    let all: Vec<u32> = [c + 0u32 for c in std.text.chars(text)]
+    while all.len() > 0 {
+        let last: u32 = all[all.len() - 1]
+        all.truncate(all.len() - 1)
+        let next: u32 = last + 1
+        let usable = next < 0x110000 && next != 0xFFFE && next != 0xFFFF && !(next >= 0xFDD0 && next <= 0xFDEF) && !(next >= 0xD800 && next <= 0xDFFF)
+        if !usable { continue }
+        let out: str = ""
+        for c in all { std.text.push_char(mut out, std.text.Char(c)) }
+        std.text.push_char(mut out, std.text.Char(next))
+        return .Some(out)
+    }
+    .None
+}
+
+// ---- Guarantees
+
+priv struct ValueTerm { expr: PhysExpr, not: bool, values: Vec<col.Scalar> }
+
+/// `x = 1`, `x <> 1`, `x IN (..)` and `x NOT IN (..)` for an `x` with statistics.
+priv fn value_term(e: PhysExpr) -> Option<ValueTerm> {
+    match e.kind {
+        .Binary { op, .. } => {
+            if !(op is .Eq | .NotEq) { return .None }
+            let (x, v) = if e.args[1].as_literal().is_some() { (e.args[0].clone(), e.args[1].clone()) } else { (e.args[1].clone(), e.args[0].clone()) }
+            let value: col.Scalar = v.as_literal()?.to_owned()
+            if x.has_statistics() { .Some(ValueTerm { expr: x, not: op is .NotEq, values: [value] }) } else { .None }
+        }
+        .InList { negated } => {
+            if !e.args[0].has_statistics() { return .None }
+            let values: Vec<col.Scalar> = []
+            for a in e.args[1..e.args.len()] { values.push(a.as_literal()?.to_owned()) }
+            .Some(ValueTerm { expr: e.args[0].clone(), not: negated, values })
+        }
+        _ => .None
+    }
+}
+
+priv fn has_value(all: [col.Scalar], v: col.Scalar) -> bool { all.any({ x => x == v }) }
+
+priv fn PhysExpr.push_or_parts(e: PhysExpr, mut out: Vec<PhysExpr>) {
+    if e.kind is .Binary { op, .. } && op is .Or {
+        for a in e.args { a.push_or_parts(mut out) }
+        return
+    }
+    out.push(e.clone())
+}
+
+/// A guarantee, or none left if two conditions exclude each other.
+priv struct OpenGuarantee { expr: PhysExpr, not: bool, values: Option<Vec<col.Scalar>> }
+
+priv fn combine(mut all: Vec<OpenGuarantee>, t: ValueTerm) {
+    let fresh: Vec<col.Scalar> = []
+    for v in t.values { if !has_value(fresh, v) { fresh.push(v.clone()) } }
+    for i in 0..all.len() {
+        if all[i].not != t.not || all[i].expr != t.expr { continue }
+        let .Some(old) = all[i].values else { return }
+        let next: Vec<col.Scalar> = []
+        if t.not {
+            for v in old { next.push(v.clone()) }
+            for v in fresh { if !has_value(next, v) { next.push(v.clone()) } }
+        } else {
+            for v in fresh { if has_value(old, v) { next.push(v.clone()) } }
+        }
+        all[i].values = if next.len() == 0 { .None } else { .Some(next) }
+        return
+    }
+    all.push(OpenGuarantee { expr: t.expr.clone(), not: t.not, values: .Some(fresh) })
+}
+
+/// The values that columns must have, or must not have, for a row to pass.
+fn literal_guarantees(filter: PhysExpr) -> Vec<Guarantee> {
+    let all: Vec<OpenGuarantee> = []
+    for e in filter.split_and() {
+        if value_term(e) is .Some(t) {
+            combine(mut all, t)
+            continue
+        }
+        let parts: Vec<PhysExpr> = []
+        e.push_or_parts(mut parts)
+        // `(a = 1 AND b = 2) OR (a = 3 AND ..)`: the columns that every alternative fixes.
+        let sets: Vec<Vec<ValueTerm>> = []
+        for p in parts {
+            let terms: Vec<ValueTerm> = []
+            for x in p.split_and() { if value_term(x) is .Some(t) && !t.not { terms.push(ValueTerm { expr: t.expr.clone(), not: false, values: [v.clone() for v in t.values] }) } }
+            sets.push(terms)
+        }
+        if parts.len() < 2 || sets.any({ s => s.len() == 0 || has_repeats(s) }) { continue }
+        for t in sets[0] {
+            let values: Vec<col.Scalar> = []
+            let common = true
+            for s in sets {
+                let found = false
+                for x in s {
+                    if x.expr != t.expr { continue }
+                    found = true
+                    for v in x.values { values.push(v.clone()) }
+                }
+                if !found { common = false }
+            }
+            if common { combine(mut all, ValueTerm { expr: t.expr.clone(), not: false, values }) }
+        }
+    }
+    let out: Vec<Guarantee> = []
+    for g in all { if g.values is .Some(vs) { out.push(Guarantee { expr: g.expr.clone(), not: g.not, values: [v.clone() for v in vs] }) } }
+    out
+}
+
+/// Whether two terms are about the same column.
+priv fn has_repeats(terms: [ValueTerm]) -> bool {
+    for i in 0..terms.len() { for k in 0..i { if terms[i].expr == terms[k].expr { return true } } }
+    false
+}
