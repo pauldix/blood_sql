@@ -46,7 +46,8 @@ Things that a planner should know:
 - A `fetch` or `limit` of a node with several partitions is a hint: the executor may leave it out, as the limit that
   counts is above. That of a node with one partition is exact. A scan of files applies its limit to each group.
 - `HashJoin.dynamic_filter` works for scans of files on the probe side. The dynamic filters of aggregates and of sorts
-  with a limit are ignored, and so is `Aggregate.limit`: a limit must still be above.
+  with a limit are ignored, and so is `Aggregate.limit`: a limit must still be above. (A top-k right above a scan
+  finds its own way, see Files.)
 - `FileScan.reverse_rows` turns the rows of each Parquet file around. `reverse_row_groups` alone changes nothing.
 - Workers cannot read the registry, whose function pointers are not `Shareable`. What evaluation needs is in the
   expression: `PhysKind.ScalarFn.code`.
@@ -175,13 +176,28 @@ A top-k keeps the best rows per worker and drops rows by prefix before it copies
 
 `files.blood` maps each file and cuts it into pieces: at most about 131,072 rows of a Parquet row group, or 4 MB of
 whole lines of text, or an Arrow record batch.
-A filter directly above a Parquet scan runs inside it. Row groups are ruled out by their bounds.
-Then the columns of the first condition are decoded, and each later column only for the rows that are left.
-Float bounds leave out NaN, which is the greatest value in SQL, so they do not rule out `>` and `>=`.
+A worker keeps its column readers and decoded dictionaries for the next piece of the same row group.
+
+A filter directly above a Parquet scan runs inside it, from the cheapest means to the dearest:
+
+1. Row groups, and then pages, are ruled out by their bounds (`prune.blood`, `pages.blood`).
+   Pages of different columns end at different rows, so their marks are combined for cells of 1024 rows.
+   Bounds of floats leave out NaN, which sorts before or after all numbers, so they rule out only `=`.
+2. Conditions on fixed-width columns go before those on text.
+   A condition that could fail stays in its place, and no other one passes it.
+3. The columns of the first condition are decoded, and each later column only for the rows that are left.
+   A condition on one text column is decided once for each value of the dictionary (`codes.blood`), and the column's
+   values are not looked up at all if nothing else reads them.
+4. If the rows go straight into a top-k, its first key is read before the other columns.
+   Rows, and whole pages, that come after the rows it has are left out.
+
+Text keys of an aggregation above a scan stay in dictionary codes.
+Each combination of codes in a batch is looked up in the hash table once, so grouping by a few short texts costs about
+as much as grouping by a small number.
 
 ### Not done yet
 
-Spilling of joins, dynamic filters from sorts and aggregates, pruning by page index and bloom filter, filtering on dictionary codes.
+Spilling of joins, and dynamic filters from aggregates.
 `DISTINCT ON` needs no operator: the optimizer turns it into `first_value` with an order.
 
 ### Known differences
