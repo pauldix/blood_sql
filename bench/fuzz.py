@@ -8,7 +8,8 @@ Every seed makes the same tables and queries. Tables have NULLs, repeated values
 filters, joins, subqueries, aggregates, windows, set operations and sorts. The files differ in the size of row groups and
 pages, dictionaries and bloom filters, and many are sorted by a column, so that bounds rule out parts of them.
 DataFusion runs with one partition, a batch size of 8192 and without any pruning, so that its result comes from all rows;
-blood_sql runs with 1 or 4 threads.
+blood_sql runs with 1 or 4 threads. Both matter: with one, and with several if small files are split among them, conditions
+run inside the scan, which then reads other columns only for the rows that are left.
 
 A difference is a wrong result, a trap, or an error where the other engine has none. It is made smaller, by query and by
 rows, printed as SQL that stands alone, and kept in DIR (default bench_data/fuzz). Differences with the same smallest
@@ -16,6 +17,8 @@ form of the query, apart from names and literals, count as one. Exit status 1 if
 
   --mutate A=B     test the fuzzer itself: run DataFusion in place of blood_sql, with A replaced by B in the SQL
   --types          also report columns of another type
+  --nested         only tables with structs, lists and maps, see fuzz_nested.py. Each query also runs over the same rows in
+                   the memory of blood_sql, so that it is checked even where DataFusion refuses it
   --scans          only scans with filters, the kind of query that loses rows if a file is pruned wrongly
 """
 import argparse
@@ -38,12 +41,11 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [HERE, os.environ.get("BLOOD_SQL_REF", os.path.expanduser("~/blood_sql_ref")) + "/df_site"]
 import engines  # noqa: E402
 import fuzz_gen as gen  # noqa: E402
+import fuzz_nested as nest  # noqa: E402
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 import results_cmp  # noqa: E402
 
-ARROW = {"int": pa.int64(), "small": pa.int32(), "float": pa.float64(), "dec": pa.decimal128(9, 2), "text": pa.string(),
-         "bool": pa.bool_(), "date": pa.date32(), "ts": pa.timestamp("ns"), "tz": pa.timestamp("us", "UTC")}
 BATCH = 25
 
 
@@ -128,15 +130,35 @@ class Case:
         self.setup = ["SET datafusion.execution.time_zone = '%s'" % layout["zone"]]
         # The reference copies the files into memory first, so that it cannot rule out parts of them.
         self.ref_setup = list(self.setup)
+        if layout.get("split"):
+            # Otherwise all partitions but one get their rows from an exchange, and conditions stay out of the scan.
+            self.setup.append("SET datafusion.optimizer.repartition_file_min_size = 0")
+        # Nested columns are also read from our own memory, and from files that we have written.
+        self.memory = self.broken = None
+        if isinstance(fuzz.ours, Blood) and any(nest.nested(k) for cols, _ in tables.values() for _, k in cols):
+            self.memory = list(self.setup)
         for name, (cols, rows) in tables.items():
-            t = pa.table({c: pa.array([r[i] for r in rows], ARROW[k]) for i, (c, k) in enumerate(cols)})
+            t = pa.table({c: pa.array([r[i] for r in rows], nest.arrow_type(k)) for i, (c, k) in enumerate(cols)})
             path = "%s/%s.parquet" % (self.dir, name)
-            bloom = {c: {"ndv": layout["group"], "fpp": 0.05} for c, k in cols if k != "bool"} if layout["bloom"] else None
+            bloom = {c: {"ndv": layout["group"], "fpp": 0.05} for c, k in cols if k != "bool" and not nest.nested(k)} if layout["bloom"] else None
             pq.write_table(t, path, row_group_size=layout["group"], max_rows_per_page=layout["page"], write_page_index=layout["index"],
-                           use_dictionary=layout["dictionary"], compression=layout["codec"], bloom_filter_options=bloom)
-            self.setup.append("CREATE EXTERNAL TABLE %s STORED AS PARQUET LOCATION '%s'" % (name, path))
+                           use_dictionary=layout["dictionary"], compression=layout["codec"], bloom_filter_options=bloom,
+                           data_page_version=layout.get("version", "1.0"), write_batch_size=layout.get("batch"))
+            ours = path
+            if self.memory and layout.get("writer") == "ours" and isinstance(fuzz.ours, Blood):
+                ours = "%s/%s_ours.parquet" % (self.dir, name)
+                whole = "CREATE EXTERNAL TABLE from_%s STORED AS PARQUET LOCATION '%s'" % (name, path)
+                why = fuzz.ours.run([whole], [copy_sql("from_" + name, ours, layout)], [ours + ".copy"])[0]
+                self.broken = why and ("writer", why)
+            self.setup.append("CREATE EXTERNAL TABLE %s STORED AS PARQUET LOCATION '%s'" % (name, ours))
+            if self.memory:
+                self.memory += ["CREATE EXTERNAL TABLE file_%s STORED AS PARQUET LOCATION '%s'" % (name, path),
+                                "CREATE TABLE %s AS SELECT * FROM file_%s" % (name, name)]
             self.ref_setup += ["CREATE EXTERNAL TABLE file_%s STORED AS PARQUET LOCATION '%s'" % (name, path),
                                "CREATE TABLE %s AS SELECT * FROM file_%s" % (name, name)]
+
+        if isinstance(fuzz.ours, Mutant) and any(nest.nested(k) for cols, _ in tables.values() for _, k in cols):
+            self.setup = self.ref_setup  # DataFusion's scans fail on many nested columns, which is not what is tested.
 
     def close(self):
         for f in os.listdir(self.dir):
@@ -145,11 +167,19 @@ class Case:
 
     def differences(self, sqls):
         """For each query `None`, or (class of the difference, details). Counts errors of both engines."""
+        if self.broken:
+            return [self.broken] * len(sqls)
         outs = ["%s/%d" % (self.dir, i) for i in range(len(sqls))]
         ref = self.fuzz.ref.run(self.ref_setup, sqls, [o + ".ref" for o in outs])
         got = self.fuzz.ours.run(self.setup, sqls, [o + ".ours" for o in outs])
+        mem = self.fuzz.ours.run(self.memory, sqls, [o + ".memory" for o in outs]) if self.memory else None
         found = []
-        for sql, a, b, o in zip(sqls, ref, got, outs):
+        for i, (sql, a, b, o) in enumerate(zip(sqls, ref, got, outs)):
+            if mem and (a or b or mem[i]):
+                d = self.scan_difference(sql, b, mem[i], o)
+                if d:
+                    found.append(d)
+                    continue
             self.fuzz.errors += a is not None and b is not None
             if b is not None and b.startswith("trap: "):
                 found.append(("trap", b))
@@ -160,6 +190,7 @@ class Case:
             elif a is not None:
                 # Not all errors of DataFusion are intended.
                 internal = re.search(r"crashed|panic|internal error|sanitycheckplan|not implemented|not supported|invalid comparison operation", a, re.I)
+                internal = internal or mem  # What it does with nested values has more gaps; our two results agree.
                 self.fuzz.unchecked += internal is not None
                 found.append(None if internal else ("no error", "the reference says: " + a))
             else:
@@ -167,17 +198,38 @@ class Case:
                 wrong, note = results_cmp.compare(x, y, sql)
                 if not wrong and self.fuzz.types and " is " in note:
                     wrong = "type: " + note
-                found.append((("type" if wrong.startswith("type") else "wrong"), wrong) if wrong else None)
+                # Is it the scan, or what comes after it?
+                d = self.scan_difference(sql, b, mem[i], o) if wrong and mem else None
+                found.append(d or (("type" if wrong.startswith("type") else "wrong"), wrong) if wrong else None)
         for o in outs:
-            for end in (".ref", ".ours"):
+            for end in (".ref", ".ours", ".memory"):
                 if os.path.exists(o + end):
                     os.unlink(o + end)
         return found
 
+    def scan_difference(self, sql, file, memory, out):
+        """What a scan of the files makes different from the same rows in memory. An error of both is for the comparison with DataFusion."""
+        if (file is None) != (memory is None):
+            return "scan error", "from %s: %s" % ("files" if file else "memory", file or memory)
+        if file is None:
+            wrong, _ = results_cmp.compare(results_cmp.Result(out + ".ours"), results_cmp.Result(out + ".memory"), sql)
+            if wrong:
+                return "scan", wrong.replace("reference", "from memory")
+        return None
+
+
+def copy_sql(table, path, layout):
+    """The statement with which blood_sql writes a file like the one of `Case`."""
+    o = {"max_row_group_size": layout["group"], "data_page_row_count_limit": layout["page"], "write_batch_size": layout["batch"],
+         "dictionary_enabled": str(layout["dictionary"]).lower(), "writer_version": layout["version"],
+         "compression": {"none": "uncompressed", "zstd": "zstd(3)"}.get(layout["codec"], layout["codec"]),
+         "statistics_enabled": "page" if layout["index"] else "chunk", "bloom_filter_on_write": str(layout["bloom"]).lower()}
+    return "COPY (SELECT * FROM %s) TO '%s' STORED AS PARQUET OPTIONS (%s)" % (table, path, ", ".join("'format.%s' '%s'" % x for x in o.items()))
+
 
 def error_class(d):
     """Differences are alike if their classes are, and for errors also the start of the message."""
-    return d and (d[0], re.sub(r"[\d'\"].*", "", d[1].split("\n")[0])[:40] if d[0] in ("error", "trap") else "")
+    return d and (d[0], re.sub(r"[\d'\"].*", "", d[1].split("\n")[0])[:40] if d[0] in ("error", "trap", "scan error", "writer") else "")
 
 
 class Fuzz:
@@ -188,7 +240,7 @@ class Fuzz:
         self.count = self.errors = self.unchecked = 0
         self.types = opts.types
         self.ref = Reference(1, 8192)
-        self.ours = Mutant(opts.mutate) if opts.mutate else Blood(opts.threads)
+        self.ours = Mutant(opts.mutate) if opts.mutate else Blood(opts.threads or 4)
 
     def shrink(self, tables, layout, query, want, seconds=25):
         """The smallest query and tables found that still differ in the same way."""
@@ -259,8 +311,8 @@ def as_sql(tables, sql):
     """The case as statements that need no files. The .json file also says how the files were written."""
     out = []
     for name, (cols, rows) in tables.items():
-        heads = ", ".join("CAST(column%d AS %s) AS %s" % (i + 1, gen.TYPES[k], c) for i, (c, k) in enumerate(cols))
-        body = ", ".join("(%s)" % ", ".join(gen.literal(k, v) for (_, k), v in zip(cols, r)) for r in rows[:50])
+        heads = ", ".join("CAST(column%d AS %s) AS %s" % (i + 1, nest.sql_type(k), c) for i, (c, k) in enumerate(cols))
+        body = ", ".join("(%s)" % ", ".join(nest.literal(k, v) for (_, k), v in zip(cols, r)) for r in rows[:50])
         if not rows:
             body, heads = "(%s)" % ", ".join("NULL" for _ in cols), heads + " "
         out.append("CREATE TABLE %s AS SELECT %s FROM (VALUES %s)%s;" % (name, heads, body, "" if rows else " WHERE false"))
@@ -285,26 +337,40 @@ def decode(k, v):
     return gen.D(v) if k == "dec" else gen.datetime.date.fromisoformat(v) if k == "date" else gen.datetime.datetime.fromisoformat(v)
 
 
+def random_case(opts, seed):
+    """Tables, how their files are written, and queries. The same for the same seed."""
+    r = random.Random(seed)
+    split = seed // 4 % 2 == 1  # Not from `r`, so that seeds keep their tables.
+    if opts.nested:
+        tables, layout = nest.random_tables(r), None
+        layout = nest.random_layout(r, tables)
+        layout["split"] = split
+        g = nest.Gen(r, tables)
+        return tables, layout, [g.nested_query()[0] for _ in range(opts.queries)]
+    scans = opts.scans or seed % 2 == 1  # Every other seed looks for rows that a scan loses.
+    tables, layout = gen.random_tables(r, scans), gen.random_layout(r)
+    layout["split"] = split
+    g = gen.Gen(r, tables)
+    return tables, layout, [g.scan_query() if scans else g.query()[0] for _ in range(opts.queries)]
+
+
 def main():
     ap = argparse.ArgumentParser(usage=__doc__, add_help=False)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--seconds", type=float, default=50)
     ap.add_argument("--queries", type=int, default=BATCH)
-    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--threads", type=int, help="of blood_sql; by default 1 or 4, as the seed says")
     ap.add_argument("--most", type=int, default=10)
     ap.add_argument("--out")
     ap.add_argument("--replay", nargs="+")
     ap.add_argument("--mutate")
     ap.add_argument("--types", action="store_true")
     ap.add_argument("--scans", action="store_true", help="only scans with filters, whose rows pruning may lose")
+    ap.add_argument("--nested", action="store_true", help="only tables with nested columns")
     ap.add_argument("--show", action="store_true", help="only print the queries of the seed")
     opts = ap.parse_args()
     if opts.show:
-        r = random.Random(opts.seed)
-        scans = opts.scans or opts.seed % 2 == 1
-        tables, _ = gen.random_tables(r, scans), gen.random_layout(r)
-        g = gen.Gen(r, tables)
-        print("\n".join((g.scan_query() if scans else g.query()[0]).sql() for _ in range(opts.queries)))
+        print("\n".join(q.sql() for q in random_case(opts, opts.seed)[2]))
         return 0
     f, start, seed, n = Fuzz(opts), time.time(), opts.seed, 0
     seen = {}
@@ -314,7 +380,9 @@ def main():
             for path in opts.replay:
                 with open(path) as h:
                     j = json.load(h)
-                tables = {k: ([tuple(c) for c in cols], [[decode(c[1], v) for c, v in zip(cols, r)] for r in rows]) for k, (cols, rows) in j["tables"].items()}
+                tables = {k: ([(c, nest.freeze(t)) for c, t in cols], [[nest.decode(nest.freeze(c[1]), v, decode) for c, v in zip(cols, r)] for r in rows]) for k, (cols, rows) in j["tables"].items()}
+                for k, count in j.get("repeat", {}).items():
+                    tables[k] = nest.repeated(*tables[k], count)
                 if "threads" in j and not opts.mutate:
                     f.ours.threads = j["threads"]
                 c = Case(f, tables, j.get("layout") or gen.LAYOUT)
@@ -324,11 +392,8 @@ def main():
                 print("%s: %s" % (os.path.basename(path), "%s: %s" % d if d else "no difference"))
             return 1 if bad else 0
         while time.time() - start < opts.seconds and len(seen) < opts.most:
-            r = random.Random(seed)
-            scans = opts.scans or seed % 2 == 1  # Every other seed looks for rows that a scan loses.
-            tables, layout = gen.random_tables(r, scans), gen.random_layout(r)
-            g = gen.Gen(r, tables)
-            qs = [g.scan_query() if scans else g.query()[0] for _ in range(opts.queries)]
+            tables, layout, qs = random_case(opts, seed)
+            f.ours.threads = opts.threads or (1 if seed // 2 % 2 else 4)
             case = Case(f, tables, layout)
             ds = case.differences([q.sql() for q in qs])
             case.close()
@@ -348,9 +413,9 @@ def main():
                 with open(path + ".sql", "w") as h:
                     h.write(as_sql(small, sql) + "\n")
                 with open(path + ".json", "w") as h:
-                    json.dump({"sql": sql, "threads": opts.threads, "layout": layout, "tables": {k: (c, [[encode(v) for v in r] for r in rows]) for k, (c, rows) in small.items()}}, h)
-                print("== %s, seed %d, %s.sql\n%s\n    %s: %s\n    files: %s" % (
-                    d[0], seed, path, as_sql(small, sql)[:3000], d[0], d[1][:1000], layout), flush=True)
+                    json.dump({"sql": sql, "threads": f.ours.threads, "layout": layout, "tables": {k: (c, [[nest.encode(v, encode) for v in r] for r in rows]) for k, (c, rows) in small.items()}}, h)
+                print("== %s, seed %d, %s.sql\n%s\n    %s: %s\n    files: %s, %d threads" % (
+                    d[0], seed, path, as_sql(small, sql)[:3000], d[0], d[1][:1000], layout, f.ours.threads), flush=True)
             seed += 1
     finally:
         f.finish()

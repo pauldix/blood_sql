@@ -4,6 +4,7 @@ Rows are reduced to a hash of their exact columns and the values of their float 
 of 10 million rows need little memory. Floats are compared with a tolerance, because the order of additions is open.
 """
 import re
+import zlib
 
 import numpy as np
 import pyarrow as pa
@@ -14,6 +15,7 @@ REL, ABS = 1e-9, 1e-9
 MIX = np.uint64(0x9E3779B97F4A7C15)
 P = np.uint64(0x100000001B3)
 P_INV = np.uint64(pow(0x100000001B3, -1, 1 << 64))
+DEEP_SCALE = 10  # Decimals inside nested values are compared with so many digits.
 NULL = np.uint64(0x5BD1E995AAAAAAAA)
 
 
@@ -50,6 +52,17 @@ def is_float(t):
     return pt.is_floating(t)
 
 
+def hash_runs(data, off):
+    """A hash of each run `data[off[i]:off[i + 1]]` of numbers, that depends on their order."""
+    up = np.ones(len(data) + 1, np.uint64)
+    np.multiply.accumulate(np.concatenate([up[:1], np.full(len(data), P)]), out=up)
+    sums = np.concatenate([np.zeros(1, np.uint64), np.cumsum((data + np.uint64(1)) * up[:-1])])
+    down = np.ones(len(data) + 1, np.uint64)
+    np.multiply.accumulate(np.concatenate([down[:1], np.full(len(data), P_INV)]), out=down)
+    s, e = off[:-1], off[1:]
+    return (sums[e] - sums[s]) * down[s] + (e - s).astype(np.uint64) * MIX
+
+
 def hash_bytes(a):
     """A hash of each text or binary value."""
     a = a.cast(pa.large_binary()) if not pt.is_large_binary(a.type) else a
@@ -57,13 +70,33 @@ def hash_bytes(a):
     off = np.frombuffer(a.buffers()[1], np.int64, n + 1, a.offset * 8)
     lo, hi = int(off[0]), int(off[-1])
     data = np.frombuffer(a.buffers()[2], np.uint8, hi - lo, lo) if hi > lo else np.zeros(0, np.uint8)
-    up = np.ones(len(data) + 1, np.uint64)
-    np.multiply.accumulate(np.concatenate([up[:1], np.full(len(data), P)]), out=up)
-    sums = np.concatenate([np.zeros(1, np.uint64), np.cumsum((data.astype(np.uint64) + np.uint64(1)) * up[:-1])])
-    down = np.ones(len(data) + 1, np.uint64)
-    np.multiply.accumulate(np.concatenate([down[:1], np.full(len(data), P_INV)]), out=down)
-    s, e = off[:-1] - lo, off[1:] - lo
-    return (sums[e] - sums[s]) * down[s] + (e - s).astype(np.uint64) * MIX
+    return hash_runs(data.astype(np.uint64), off - lo)
+
+
+def hash_nested(a):
+    """A hash of each struct, list or map: of the names and values of its fields, or of its items in their order."""
+    t = a.type
+    if pt.is_struct(t):
+        h = np.zeros(len(a), np.uint64)
+        for i in range(t.num_fields):
+            h = mix(h * P + np.uint64(zlib.crc32(t.field(i).name.encode())) + hash_column(a.field(i), DEEP_SCALE))
+        return h
+    if pt.is_fixed_size_list(t):
+        a = a.cast(pa.list_(t.value_type))
+    off = np.asarray(a.offsets).astype(np.int64)
+    lo, n = int(off[0]), int(off[-1] - off[0])
+    if pt.is_map(t):
+        keys, items = (hash_column(x.slice(lo, n), DEEP_SCALE) for x in (a.keys, a.items))
+        return hash_runs(mix(mix(keys) + items), off - lo)
+    return hash_runs(mix(hash_column(a.values.slice(lo, n), DEEP_SCALE)), off - lo)
+
+
+def hash_float(a):
+    """A hash of floats inside nested values, of about ten digits."""
+    m, e = np.frexp(np.asarray(a.cast(pa.float64()).fill_null(0.0)))
+    nan = np.isnan(m) | np.isinf(m)
+    m = np.round(np.where(nan, 0.0, m) * 2.0**33).astype(np.int64)
+    return mix(m.astype(np.uint64)) + np.where(m == 0, 0, e).astype(np.int64).astype(np.uint64) + nan * np.uint64(5)
 
 
 def mix(h):
@@ -99,19 +132,8 @@ def hash_column(a, scale):
         unit = 86400 * 10**9 if pt.is_date32(t) else 10**6 if pt.is_date64(t) else {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}[t.unit]
         h = np.asarray(x.fill_null(0)).astype(np.uint64) * np.uint64(unit)
     else:
-        h = np.array([hash(repr(plain(x))) & 0xFFFFFFFFFFFFFFFF for x in a.to_pylist()], np.uint64)
+        h = hash_float(a) if is_float(t) else hash_nested(a)
     return np.where(valid, h, NULL)
-
-
-def plain(x):
-    """Nested values with floats rounded, for hashing."""
-    if isinstance(x, float):
-        return "%.9g" % (x + 0.0)
-    if isinstance(x, dict):
-        return [(k, plain(v)) for k, v in x.items()]
-    if isinstance(x, (list, tuple)):
-        return [plain(v) for v in x]
-    return x
 
 
 class Rows:
@@ -247,7 +269,7 @@ def key_columns(keys, names):
 
 
 def show(r, rows, n=3):
-    return "\n".join("      " + str(r.row(i))[:300] for i in rows[:n])
+    return "\n".join("      " + str(r.row(i))[:1000] for i in rows[:n])
 
 
 def kind(t):

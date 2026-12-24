@@ -170,6 +170,7 @@ thread, and 535 MB and 550 MB on eight.
 
 ```sh
 bench/fuzz.py --seed 1 --seconds 50
+bench/fuzz.py --nested --seed 1 --seconds 50    # structs, lists and maps
 bench/fuzz.py --replay CASE.json...
 bench/fuzz.py --replay bench/fuzz_cases/*.json
 ```
@@ -183,14 +184,35 @@ sorted or nearly so and have small row groups and pages, a page index and bloom 
 Those look for rows that are lost because a part of a file was ruled out wrongly.
 DataFusion copies the files into memory first, so that its results come from all rows.
 
+With `--nested`, the tables have structs, lists and maps inside each other, with NULLs at every level, empty lists and
+long texts (`bench/fuzz_nested.py`).
+The queries read whole columns and fields, call `unnest` and the functions for arrays, and filter, join, group and sort by
+fields.
+Files are written by pyarrow or by our own `COPY`, with pages from 5 rows to several batches of a scan.
+Every query also runs over the same rows in our own memory, because DataFusion refuses about one in fifteen of them.
+A `scan` or `scan error` is a difference between our files and our memory, so it does not depend on DataFusion.
+Whole nested values are compared.
+
+A scan that passes over rows can only go wrong if a file has more rows than a batch, and if the condition runs inside the
+scan, which takes one thread or `datafusion.optimizer.repartition_file_min_size = 0`.
+So a third of the nested tables have structs only, most of them with 25,000 to 57,000 rows and with row numbers in a field,
+and the queries on them want few rows that are far apart.
+
 A seed always makes the same tables and queries, and the output names the seeds that ran.
 The binary is `target/bench_cli`, or the one that `BLOOD_SQL_CLI` names.
 Each difference is kept as `SEED_N.sql`, which needs no files, and as `SEED_N.json`, which also says how the files were
 written and can be replayed.
 Once an error is fixed, its `.json` goes to `bench/fuzz_cases`, under a name that says what was wrong.
 All of those must replay without a difference.
+A case that needs many rows can say `"repeat": {"t0": 45000}`: its rows come again and again up to that number, with the
+number of the row in `id` and in fields called `n`.
 To test the fuzzer itself, `--mutate "LEFT JOIN=INNER JOIN"` puts a bug into DataFusion and compares that with the
 original; `--mutate X=X` must find nothing.
+`--nested` was tested with an error that had really been there: a scan lost its place in a page of a struct when it passed
+over rows after it had read some.
+With that error put back, runs from the seeds 1, 5000, 6000, 7000, 8000 and 9000 found it after 325, 150, 1300, 2300, 1600
+and 1200 queries, about a minute each.
+A run of 2275 queries from seed 1000 did not.
 
 ### Differences where DataFusion 56 is wrong
 
