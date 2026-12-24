@@ -1,0 +1,155 @@
+/// Workers drop rows that cannot be among the first ranks of their partition.
+///
+/// For each partition a worker remembers the prefixes of the best rows that it has seen, as many as ranks are wanted.
+/// A row that comes after all of them has too high a rank, whatever else follows. What is left is sorted.
+namespace exec
+
+/// With more ranks than this, all rows are kept.
+const MOST_RANKS: u64 = 64
+
+/// After so many rows, look at how many were dropped.
+const RANK_TRIAL: u64 = 262144
+
+/// One worker's rows that may be among the first of their partition.
+pub struct RankLocal {
+    /// The partitions.
+    table: GroupTable
+    /// For each partition the best prefixes, as a heap with the last of them on top. All ones where there is none yet.
+    best: Vec<u64> = []
+    /// Keep all rows from here on.
+    off: bool
+    kept: Vec<RankRows> = []
+    /// Rows seen and kept since the last look.
+    seen: u64 = 0
+    left: u64 = 0
+    last_seq: u64 = 0
+    row_base: u64 = 0
+    /// Each chunk came after the ones before it in the input.
+    in_order: bool = true
+}
+
+/// Rows with their partitions and prefixes, unless the worker keeps all rows. The last column says where a row came from.
+struct RankRows { batch: col.Batch, groups: Vec<u32>, prefixes: Vec<u64> }
+
+pub fn RankLocal.new(t: phys.PartitionedTopK) -> RankLocal {
+    let types: Vec<col.DataType> = [k.expr.data_type.clone() for k in t.keys[0..t.partition_len]]
+    let nullable: Vec<bool> = [k.expr.nullable for k in t.keys[0..t.partition_len]]
+    RankLocal { table: GroupTable.for_groups(types, nullable), off: t.fetch > MOST_RANKS || t.keys.len() == t.partition_len }
+}
+
+/// Offer the rows of a chunk.
+pub fn RankLocal.push(mut r: RankLocal, t: phys.PartitionedTopK, c: Chunk, seq: u64, cx: EvalCx, mut st: EvalState)
+    fails { expr.SqlError } {
+    let n: u64 = c.len
+    if n == 0 || t.fetch == 0 { return }
+    if seq != r.last_seq {
+        if seq < r.last_seq { r.in_order = false }
+        r.last_seq = seq
+        r.row_base = 0
+    }
+    let base: u64 = (seq << 32) + r.row_base
+    r.row_base += n
+    if r.off {
+        let b = c.into_batch()
+        b.columns.push(col.Column.new(.UInt64, .None, .U64([base + i for i in 0..n])))
+        r.kept.push(RankRows { batch: b, groups: [], prefixes: [] })
+        return
+    }
+    let by: Vec<col.Column> = []
+    for k in t.keys[0..t.partition_len] { by.push(eval_column(k.expr, c, cx, mut st)?) }
+    let ids: Vec<u32> = Vec.filled(n, 0u32)
+    r.table.assign(column_refs(by), mut ids)?
+    let room: u64 = r.table.len * t.fetch
+    while r.best.len() < room { r.best.push(std.u64.MAX) }
+    let ks = SortKeys.eval(t.keys[t.partition_len..t.partition_len + 1], c, cx, mut st)?
+    let prefix = ks.prefixes()
+    // Of rows that are equal in all keys the first ones win, so later ones can go too.
+    let first_wins = t.kind is .RowNumber && ks.exact && t.keys.len() == t.partition_len + 1 && r.in_order
+    let rows: Vec<u32> = if t.fetch == 1 {
+        pick_first(mut r.best, ids, prefix, first_wins)
+    } else {
+        pick_ranks(mut r.best, t.fetch, ids, prefix, first_wins, t.kind is .DenseRank)
+    }
+    r.seen += n
+    r.left += rows.len()
+    if rows.len() > 0 {
+        let b = c.take(rows, .None).into_batch()
+        b.columns.push(col.Column.new(.UInt64, .None, .U64([base + i.to_u64() for i in rows])))
+        r.kept.push(RankRows {
+            batch: b, groups: [ids[i.to_u64()] for i in rows], prefixes: [prefix[i.to_u64()] for i in rows]
+        })
+    }
+    if r.seen >= RANK_TRIAL {
+        // Nearly every row starts a partition of its own: this costs more than it saves.
+        if r.left * 100 > r.seen * 97 { r.off = true }
+        r.seen = 0
+        r.left = 0
+    }
+}
+
+/// The rows that are not after the best one of their partition so far.
+priv fn pick_first(mut best: [u64], ids: [u32], prefix: [u64], first_wins: bool) -> Vec<u32> {
+    let rows: Vec<u32> = []
+    for i in 0..ids.len() {
+        let g: u64 = ids[i].to_u64()
+        let p: u64 = prefix[i]
+        let last: u64 = best[g]
+        if p > last || (p == last && first_wins && last != std.u64.MAX) { continue }
+        best[g] = p
+        rows.push(i.to_u32())
+    }
+    rows
+}
+
+/// The rows that are not after the best `k` of their partition so far, or, if `distinct`, after `k` different ones.
+priv fn pick_ranks(mut best: [u64], k: u64, ids: [u32], prefix: [u64], first_wins: bool, distinct: bool) -> Vec<u32> {
+    let rows: Vec<u32> = []
+    for i in 0..ids.len() {
+        let at: u64 = ids[i].to_u64() * k
+        let p: u64 = prefix[i]
+        let last: u64 = best[at]
+        if p > last || (p == last && first_wins && last != std.u64.MAX) { continue }
+        rows.push(i.to_u32())
+        if p < last { replace_last(mut best[at..at + k], p, distinct) }
+    }
+    rows
+}
+
+/// Put a prefix in the place of the greatest one of a heap. If `distinct`, not if it is there already.
+priv fn replace_last(mut heap: [u64], p: u64, distinct: bool) {
+    let k: u64 = heap.len()
+    if distinct { for x in heap { if x == p { return } } }
+    let at: u64 = 0
+    loop {
+        let down: u64 = at * 2 + 1
+        if down >= k { break }
+        if down + 1 < k && heap[down + 1] > heap[down] { down += 1 }
+        if heap[down] <= p { break }
+        heap[at] = heap[down]
+        at = down
+    }
+    heap[at] = p
+}
+
+/// The rows that a worker still has to offer when it has seen all of its input.
+priv fn RankLocal.rest(r: RankLocal, fetch: u64) -> Vec<col.Batch> {
+    let out: Vec<col.Batch> = []
+    for x in r.kept {
+        let rows: Vec<u32> = []
+        for i in 0..x.groups.len() { if x.prefixes[i] <= r.best[x.groups[i].to_u64() * fetch] { rows.push(i.to_u32()) } }
+        if x.groups.len() == 0 || rows.len() == x.batch.len { out.push(x.batch.clone()) } else if rows.len() > 0 { out.push(x.batch.take(rows)) }
+    }
+    out
+}
+
+/// The rows of all workers that may be among the first of their partition, in no order.
+fn finish_ranks(locals: [RankLocal], fetch: u64, env: Env) -> Vec<col.Batch> needs { std.tasks.Tasks } {
+    let each: Vec<Vec<col.Batch>> = if env.workers == 1 {
+        [l.rest(fetch) for l in locals]
+    } else {
+        std.tasks.par_map_dynamic(locals, 1, { l => l.rest(fetch) })
+    }
+    let out: Vec<col.Batch> = []
+    for bs in move each { for b in move bs { out.push(b) } }
+    out
+}

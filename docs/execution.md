@@ -191,6 +191,8 @@ again (`ties.blood`), until fewer than 20 are left, whose keys are compared.
 Position decides last, so sorting is stable. Prefixes are sorted with a radix sort that skips bytes all rows share.
 Large inputs are first divided by prefix, at bounds from a sample, so that workers sort parts with nothing to merge.
 A top-k keeps the best rows per worker and drops rows by prefix before it copies them.
+For the first ranks of each partition (`PartitionedTopK`) each worker keeps the best prefixes per partition and drops
+rows that come after all of them (`ranks.blood`), and only the rows that are left are sorted.
 
 ### Files
 
