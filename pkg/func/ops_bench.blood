@@ -1,0 +1,180 @@
+/// Benchmarks of casts and operators: `blood bench -k kernel_cast`, `-k kernel_op`, `-k kernel_like`. Each iteration
+/// handles 8192 rows, of which one in ten is null where the name says `nulls`.
+namespace func
+
+const OP_ROWS: u64 = 8192
+
+@overflow(wrap)
+priv fn op_ints(limit: u64, seed: u64) -> Vec<i64> {
+    let v: Vec<i64> = Vec.with_capacity(OP_ROWS)
+    let x: u64 = seed * 2654435761 + 88172645463325252
+    for _ in 0..OP_ROWS {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        v.push((x % limit).to_i64())
+    }
+    v
+}
+
+/// Numbers from 1 to 1,000,000 as `t`; the scale of decimals and the fraction of floats are 2 digits.
+priv fn op_column(t: col.DataType, seed: u64) -> col.Column {
+    let v = op_ints(1_000_000, seed)
+    for i in 0..v.len() { v[i] += 1 }
+    match t {
+        .Int32 | .Date32 => col.Column.new(t.clone(), .None, .I32([x.to_i32() for x in v]))
+        .Float64 => col.Column.new(.Float64, .None, .F64([x.to_f64() * 0.01 for x in v]))
+        .Decimal128 { .. } => col.Column.new(t.clone(), .None, .I128([col.I128.from_i64(x) for x in v]))
+        .Timestamp { .. } => col.Column.new(t.clone(), .None, .I64([1_600_000_000_000_000_000 + x * 86_399_000_000 for x in v]))
+        .Utf8 => {
+            let b = col.Builder.new(.Utf8, OP_ROWS)
+            for x in v { b.push_str("$x") catch { _ => {} } }
+            b.finish()
+        }
+        _ => col.Column.new(t.clone(), .None, .I64(v))
+    }
+}
+
+priv fn with_nulls(move c: col.Column) -> col.Column {
+    let bits = col.Bits.filled(c.len, true)
+    for i in 0..c.len { if i % 10 == 3 { bits.set(i, false) } }
+    c.nulls = .Some(bits)
+    c
+}
+
+priv fn op_texts(from: col.DataType, to: col.DataType) -> col.Column {
+    let r = try cast_column(op_column(from, 1), to, false)
+    if r is .Ok(c) { c.clone() } else { op_column(.Utf8, 1) }
+}
+
+priv fn op_phrases() -> col.Column {
+    let words: [str; 8] = ["carefully", "special", "requests", "final", "deposits", "ironic", "packages", "sleep"]
+    let b = col.Builder.new(.Utf8, OP_ROWS)
+    let v = op_ints(4096, 5)
+    for x in v {
+        let i = x.to_u64()
+        b.push_str("${words[i % 8]} ${words[i / 8 % 8]} ${words[i / 64 % 8]} ${words[i / 512 % 8]}") catch { _ => {} }
+    }
+    b.finish()
+}
+
+priv fn bench_to(mut b: std.perf.Bencher, x: col.Column, to: col.DataType, safe: bool) -> u64 {
+    let n: u64 = 0
+    while b.step() {
+        let r = try cast_column(x, to, safe)
+        if r is .Ok(c) { n += c.len }
+    }
+    n
+}
+
+priv fn bench_two(mut b: std.perf.Bencher, op: expr.Operator, l: col.Arg, r: col.Arg) -> u64 {
+    let n: u64 = 0
+    let cache = OpCache.new()
+    while b.step() {
+        let out = try eval_binary(op, l, r, OP_ROWS, false, mut cache)
+        if out is .Ok(.Column(c)) { n += c.len }
+    }
+    n
+}
+
+/// `op` for two columns of a type.
+priv fn bench_columns(mut b: std.perf.Bencher, op: expr.Operator, t: col.DataType) -> u64 {
+    let l = op_column(t, 1)
+    let r = op_column(t, 2)
+    bench_two(mut b, op, .Column(l), .Column(r))
+}
+
+/// `op` for a column and a constant from the middle of the values.
+priv fn bench_constant(mut b: std.perf.Bencher, op: expr.Operator, t: col.DataType) -> u64 {
+    let l = op_column(t, 1)
+    let r = l.scalar(17)
+    bench_two(mut b, op, .Column(l), .Scalar(r))
+}
+
+priv fn money() -> col.DataType { .Decimal128 { precision: 15, scale: 2 } }
+priv fn stamp() -> col.DataType { .Timestamp { unit: .Nanosecond, tz: .None } }
+
+pub fn bench_kernel_cast_i32_i64(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(.Int32, 1), .Int64, false) }
+pub fn bench_kernel_cast_i64_i32(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(.Int64, 1), .Int32, false) }
+pub fn bench_kernel_cast_i64_i32_nulls(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, with_nulls(op_column(.Int64, 1)), .Int32, false) }
+pub fn bench_kernel_cast_i64_f64(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(.Int64, 1), .Float64, false) }
+pub fn bench_kernel_cast_f64_i64(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(.Float64, 1), .Int64, false) }
+pub fn bench_kernel_cast_i64_text(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(.Int64, 1), .Utf8, false) }
+pub fn bench_kernel_cast_i64_view(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(.Int64, 1), .Utf8View, false) }
+pub fn bench_kernel_cast_text_i64(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(.Utf8, 1), .Int64, false) }
+pub fn bench_kernel_cast_f64_text(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(.Float64, 1), .Utf8, false) }
+pub fn bench_kernel_cast_text_f64(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_texts(.Float64, .Utf8), .Float64, false) }
+pub fn bench_kernel_cast_i64_decimal(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(.Int64, 1), money(), false) }
+pub fn bench_kernel_cast_decimal_f64(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(money(), 1), .Float64, false) }
+pub fn bench_kernel_cast_f64_decimal(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(.Float64, 1), money(), false) }
+pub fn bench_kernel_cast_decimal_wider(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(money(), 1), .Decimal128 { precision: 25, scale: 4 }, false) }
+pub fn bench_kernel_cast_decimal_narrower(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(money(), 1), .Decimal128 { precision: 12, scale: 1 }, false) }
+pub fn bench_kernel_cast_decimal_text(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(money(), 1), .Utf8, false) }
+pub fn bench_kernel_cast_text_decimal(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_texts(money(), .Utf8), money(), false) }
+pub fn bench_kernel_cast_date_text(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_dates(), .Utf8, false) }
+pub fn bench_kernel_cast_text_date(mut b: std.perf.Bencher) -> u64 {
+    let x = try cast_column(op_dates(), .Utf8, false)
+    if x is .Ok(c) { bench_to(mut b, c, .Date32, false) } else { 0 }
+}
+pub fn bench_kernel_cast_date_stamp(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_dates(), stamp(), false) }
+pub fn bench_kernel_cast_stamp_date(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(stamp(), 1), .Date32, false) }
+pub fn bench_kernel_cast_stamp_text(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_column(stamp(), 1), .Utf8, false) }
+pub fn bench_kernel_cast_text_stamp(mut b: std.perf.Bencher) -> u64 { bench_to(mut b, op_texts(stamp(), .Utf8), stamp(), false) }
+
+/// Days within 27 years.
+priv fn op_dates() -> col.Column { col.Column.new(.Date32, .None, .I32([(x % 10_000).to_i32() for x in op_ints(1_000_000, 1)])) }
+
+pub fn bench_kernel_op_add_i64(mut b: std.perf.Bencher) -> u64 { bench_columns(mut b, .Plus, .Int64) }
+pub fn bench_kernel_op_add_i64_nulls(mut b: std.perf.Bencher) -> u64 {
+    let l = with_nulls(op_column(.Int64, 1))
+    let r = with_nulls(op_column(.Int64, 2))
+    bench_two(mut b, .Plus, .Column(l), .Column(r))
+}
+pub fn bench_kernel_op_mul_i64(mut b: std.perf.Bencher) -> u64 { bench_columns(mut b, .Multiply, .Int64) }
+pub fn bench_kernel_op_div_i64(mut b: std.perf.Bencher) -> u64 { bench_columns(mut b, .Divide, .Int64) }
+pub fn bench_kernel_op_div_constant(mut b: std.perf.Bencher) -> u64 { bench_constant(mut b, .Divide, .Int64) }
+pub fn bench_kernel_op_mod_constant(mut b: std.perf.Bencher) -> u64 { bench_constant(mut b, .Modulo, .Int64) }
+pub fn bench_kernel_op_mul_f64(mut b: std.perf.Bencher) -> u64 { bench_columns(mut b, .Multiply, .Float64) }
+pub fn bench_kernel_op_div_f64(mut b: std.perf.Bencher) -> u64 { bench_columns(mut b, .Divide, .Float64) }
+pub fn bench_kernel_op_add_decimal(mut b: std.perf.Bencher) -> u64 { bench_columns(mut b, .Plus, money()) }
+pub fn bench_kernel_op_mul_decimal(mut b: std.perf.Bencher) -> u64 { bench_columns(mut b, .Multiply, money()) }
+pub fn bench_kernel_op_div_decimal(mut b: std.perf.Bencher) -> u64 { bench_columns(mut b, .Divide, money()) }
+pub fn bench_kernel_op_sub_stamp(mut b: std.perf.Bencher) -> u64 { bench_columns(mut b, .Minus, stamp()) }
+pub fn bench_kernel_op_date_interval(mut b: std.perf.Bencher) -> u64 {
+    let l = op_dates()
+    let r = col.Scalar.new(.Interval { unit: .MonthDayNano }, .MonthDayNano(col.MonthDayNano { months: 3, days: 0, nanos: 0 }))
+    bench_two(mut b, .Plus, .Column(l), .Scalar(r))
+}
+pub fn bench_kernel_op_lt_i64(mut b: std.perf.Bencher) -> u64 { bench_columns(mut b, .Lt, .Int64) }
+pub fn bench_kernel_op_lt_i64_constant(mut b: std.perf.Bencher) -> u64 { bench_constant(mut b, .Lt, .Int64) }
+pub fn bench_kernel_op_lt_f64_constant(mut b: std.perf.Bencher) -> u64 { bench_constant(mut b, .Lt, .Float64) }
+pub fn bench_kernel_op_lt_decimal_constant(mut b: std.perf.Bencher) -> u64 { bench_constant(mut b, .Lt, money()) }
+pub fn bench_kernel_op_eq_text(mut b: std.perf.Bencher) -> u64 { bench_columns(mut b, .Eq, .Utf8) }
+pub fn bench_kernel_op_eq_text_constant(mut b: std.perf.Bencher) -> u64 { bench_constant(mut b, .Eq, .Utf8) }
+pub fn bench_kernel_op_lt_text_constant(mut b: std.perf.Bencher) -> u64 { bench_constant(mut b, .Lt, .Utf8) }
+pub fn bench_kernel_op_and(mut b: std.perf.Bencher) -> u64 {
+    let l = with_nulls(op_bools(1))
+    let r = with_nulls(op_bools(2))
+    bench_two(mut b, .And, .Column(l), .Column(r))
+}
+pub fn bench_kernel_op_bit_and(mut b: std.perf.Bencher) -> u64 { bench_columns(mut b, .BitwiseAnd, .Int64) }
+
+priv fn op_bools(seed: u64) -> col.Column {
+    let bits = col.Bits.filled(OP_ROWS, false)
+    let v = op_ints(2, seed)
+    for i in 0..OP_ROWS { if v[i] == 1 { bits.set(i, true) } }
+    col.Column.new(.Boolean, .None, .Bool(bits))
+}
+
+priv fn bench_pattern(mut b: std.perf.Bencher, op: expr.Operator, p: str) -> u64 {
+    let l = op_phrases()
+    bench_two(mut b, op, .Column(l), .Scalar(col.Scalar.new(.Utf8, .Str(p.clone()))))
+}
+
+pub fn bench_kernel_like_inside(mut b: std.perf.Bencher) -> u64 { bench_pattern(mut b, .LikeMatch, "%final%") }
+pub fn bench_kernel_like_start(mut b: std.perf.Bencher) -> u64 { bench_pattern(mut b, .LikeMatch, "final%") }
+pub fn bench_kernel_like_end(mut b: std.perf.Bencher) -> u64 { bench_pattern(mut b, .LikeMatch, "%final") }
+pub fn bench_kernel_like_two(mut b: std.perf.Bencher) -> u64 { bench_pattern(mut b, .LikeMatch, "%special%requests%") }
+pub fn bench_kernel_like_one_char(mut b: std.perf.Bencher) -> u64 { bench_pattern(mut b, .LikeMatch, "%s_eep%") }
+pub fn bench_kernel_like_any_case(mut b: std.perf.Bencher) -> u64 { bench_pattern(mut b, .ILikeMatch, "%Final%") }
+pub fn bench_kernel_like_regex(mut b: std.perf.Bencher) -> u64 { bench_pattern(mut b, .RegexMatch, "special|sleep") }
