@@ -20,6 +20,7 @@ one. Exit status 1 if there were any.
   --types          also report columns of another type
   --nested         only tables with structs, lists and maps, see fuzz_nested.py. Each query also runs over the same rows in
                    the memory of blood_sql, so that it is checked even where DataFusion refuses it
+  --joins          only joins with many matches for a key, see fuzz_joins.py. Settings choose the kind of join and limit memory
   --scans          only scans with filters, the kind of query that loses rows if a file is pruned wrongly
 """
 import argparse
@@ -42,6 +43,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [HERE, os.environ.get("BLOOD_SQL_REF", os.path.expanduser("~/blood_sql_ref")) + "/df_site"]
 import engines  # noqa: E402
 import fuzz_gen as gen  # noqa: E402
+import fuzz_joins  # noqa: E402
 import fuzz_nested as nest  # noqa: E402
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
@@ -150,6 +152,7 @@ class Case:
         if layout.get("split"):
             # Otherwise all partitions but one get their rows from an exchange, and conditions stay out of the scan.
             self.setup.append("SET datafusion.optimizer.repartition_file_min_size = 0")
+        self.setup += layout.get("settings", [])
         # Nested columns are also read from our own memory, and from files that we have written.
         self.memory = self.broken = None
         if isinstance(fuzz.ours, Blood) and any(nest.nested(k) for cols, _ in tables.values() for _, k in cols):
@@ -204,6 +207,10 @@ class Case:
                 if d:
                     found.append(d)
                     continue
+            if b and "Resources exhausted" in b and any("memory_limit" in s for s in self.setup):
+                self.fuzz.exhausted += 1
+                found.append(None)
+                continue
             self.fuzz.errors += a is not None and b is not None
             if b == "trap: more than %d MB" % MEMORY:
                 mb, why = self.fuzz.ref.peak(self.ref_setup, sql, o + ".ref")
@@ -266,7 +273,7 @@ class Fuzz:
         self.out = opts.out or engines.DATA + "/fuzz"
         self.temp = "%s/tmp_%d" % (self.out, os.getpid())
         os.makedirs(self.temp)
-        self.count = self.errors = self.unchecked = 0
+        self.count = self.errors = self.unchecked = self.exhausted = 0
         self.types = opts.types
         self.ref = Reference(1, 8192)
         self.ours = Mutant(opts.mutate) if opts.mutate else Blood(opts.threads or 4)
@@ -376,6 +383,11 @@ def random_case(opts, seed):
         layout["split"] = split
         g = nest.Gen(r, tables)
         return tables, layout, [g.nested_query()[0] for _ in range(opts.queries)]
+    if opts.joins:
+        tables, layout = fuzz_joins.random_tables(r), fuzz_joins.random_layout(r)
+        layout["split"] = split
+        g = fuzz_joins.Gen(r, tables)
+        return tables, layout, [g.join_query() for _ in range(opts.queries)]
     scans = opts.scans or seed % 2 == 1  # Every other seed looks for rows that a scan loses.
     tables, layout = gen.random_tables(r, scans), gen.random_layout(r)
     layout["split"] = split
@@ -396,6 +408,7 @@ def main():
     ap.add_argument("--types", action="store_true")
     ap.add_argument("--scans", action="store_true", help="only scans with filters, whose rows pruning may lose")
     ap.add_argument("--nested", action="store_true", help="only tables with nested columns")
+    ap.add_argument("--joins", action="store_true", help="only joins with many matches for a key")
     ap.add_argument("--show", action="store_true", help="only print the queries of the seed")
     opts = ap.parse_args()
     if opts.show:
@@ -448,8 +461,8 @@ def main():
             seed += 1
     finally:
         f.finish()
-    print("%d queries, %d failed in both engines, %d only in the reference by an internal error, %d kinds of differences (%s); seeds %d to %d; %.0f s" % (
-        n, f.errors, f.unchecked, len(seen), ", ".join("%s ×%d" % (k[0][0], c) for k, c in seen.items()) or "none", opts.seed, seed - 1, time.time() - start))
+    print("%d queries, %d failed in both engines, %d only in the reference by an internal error, %s%d kinds of differences (%s); seeds %d to %d; %.0f s" % (
+        n, f.errors, f.unchecked, "%d refused for the memory limit, " % f.exhausted if opts.joins else "", len(seen), ", ".join("%s ×%d" % (k[0][0], c) for k, c in seen.items()) or "none", opts.seed, seed - 1, time.time() - start))
     return 1 if seen else 0
 
 

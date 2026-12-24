@@ -231,6 +231,14 @@ scan, which takes one thread or `datafusion.optimizer.repartition_file_min_size 
 So a third of the nested tables have structs only, most of them with 25,000 to 57,000 rows and with row numbers in a field,
 and the queries on them want few rows that are far apart.
 
+With `--joins`, the tables take their values from the same few, so that a key can have thousands of rows on both sides
+(`bench/fuzz_joins.py`).
+The queries are joins of every kind with one to three keys and with filters that most pairs fail, `IN`, `NOT IN` and
+`EXISTS`, also inside `OR`, and joins below a `LIMIT`.
+Settings choose merge joins, small batches, divided build sides and a memory limit.
+A query that we refuse because of that limit is counted, but it is no difference.
+On 557ddd1 this mode found within 750 queries that a join writes down all its pairs at once; dfe1abb changed that.
+
 A seed always makes the same tables and queries, and the output names the seeds that ran.
 The binary is `target/bench_cli`, or the one that `BLOOD_SQL_CLI` names.
 Each difference is kept as `SEED_N.sql`, which needs no files, and as `SEED_N.json`, which also says how the files were
