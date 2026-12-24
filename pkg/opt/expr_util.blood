@@ -1,0 +1,155 @@
+/// Small questions and rewrites on expressions that several rules share.
+namespace opt
+
+/// Put argument `i` in place of the expression. Always true, for rules that say whether they changed something.
+fn keep_arg(mut e: expr.Expr, i: u64) -> bool {
+    let x = e.take_arg(i)
+    e = x
+    true
+}
+
+/// Put another expression in place. Always true.
+fn put(mut e: expr.Expr, move x: expr.Expr) -> bool {
+    e = x
+    true
+}
+
+/// Whether the list has an element equal to `x`.
+fn has<T: std.Eq>(xs: [T], x: T) -> bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
+fn bool_null() -> expr.Expr { expr.Expr.null(.Boolean) }
+
+fn is_true(e: expr.Expr) -> bool { e.as_bool() is .Some(true) }
+
+fn is_false(e: expr.Expr) -> bool { e.as_bool() is .Some(false) }
+
+/// A boolean constant or a boolean null.
+fn is_bool_literal(e: expr.Expr) -> bool { e.as_literal() is .Some(v) && v.data_type is .Boolean }
+
+fn is_literal(e: expr.Expr) -> bool { e.kind is .Literal(_) }
+
+fn is_column(e: expr.Expr) -> bool { e.kind is .Column(_) }
+
+/// Nothing to do for a column or a constant.
+fn is_trivial(e: expr.Expr) -> bool { e.kind is .Column(_) | .Literal(_) }
+
+/// The operator, if the expression has one.
+fn operator_of(e: expr.Expr) -> Option<expr.Operator> { if e.kind is .Binary(op) { .Some(op) } else { .None } }
+
+/// A numeric constant 0.
+fn is_zero_literal(e: expr.Expr) -> bool {
+    if e.as_literal() is .Some(v) { return expr.is_numeric(v.data_type) && expr.is_zero(v) }
+    false
+}
+
+/// A numeric constant 1.
+fn is_one_literal(e: expr.Expr) -> bool {
+    let .Some(v) = e.as_literal() else { return false }
+    match v.value {
+        .Int(n) => {
+            if expr.is_integer(v.data_type) { return n == 1 }
+            is_decimal_one(v)
+        }
+        .UInt(n) => n == 1 && expr.is_integer(v.data_type)
+        .Float(x) => x == 1.0
+        .I128(_) | .I256(_) => is_decimal_one(v)
+        _ => false
+    }
+}
+
+priv fn is_decimal_one(v: col.Scalar) -> bool {
+    if !expr.is_decimal(v.data_type) { return false }
+    expr.scalar_text(v) == decimal_one_text(v.data_type)
+}
+
+priv fn decimal_one_text(t: col.DataType) -> str {
+    let .Some((_, scale)) = expr.decimal_parts(t) else { return "" }
+    let out: str = "1"
+    if scale > 0 {
+        out.push(".")
+        for _ in 0..scale.to_u64() { out.push("0") }
+    }
+    out
+}
+
+/// The number 0 of a numeric type.
+fn zero_of(t: col.DataType) -> expr.Expr fails { expr.SqlError } {
+    expr.Expr.literal(func.cast_scalar(col.Scalar { data_type: .Int64, value: .Int(0) }, t, false)?)
+}
+
+/// `needle` is an operand of `e`, which is an `op`, and gives the same value each time.
+fn is_operand(op: expr.Operator, e: expr.Expr, needle: expr.Expr, reg: expr.Registry) -> bool {
+    operator_of(e) == .Some(op) && (needle == e.args[0] || needle == e.args[1]) && !needle.is_volatile(reg)
+}
+
+/// `needle` is `e` or one of the operands of the chain of `op` that `e` is.
+fn chain_contains(e: expr.Expr, needle: expr.Expr, op: expr.Operator, reg: expr.Registry) -> bool {
+    in_chain(e, needle, op) && !needle.is_volatile(reg)
+}
+
+priv fn in_chain(e: expr.Expr, needle: expr.Expr, op: expr.Operator) -> bool {
+    if e.kind is .Binary(o) { if o == op { return in_chain(e.args[0], needle, op) || in_chain(e.args[1], needle, op) } }
+    same_value(e, needle)
+}
+
+/// Equal up to the order of the operands of commutative operators.
+fn same_value(a: expr.Expr, b: expr.Expr) -> bool {
+    if a.args.len() != b.args.len() || a.kind != b.kind { return false }
+    if a.kind is .Binary(op) {
+        if is_commutative(op) && same_value(a.args[0], b.args[1]) && same_value(a.args[1], b.args[0]) { return true }
+    }
+    for i in 0..a.args.len() { if !same_value(a.args[i], b.args[i]) { return false } }
+    true
+}
+
+/// Whether the operands can be exchanged.
+fn is_commutative(op: expr.Operator) -> bool {
+    op is .Plus | .Multiply | .BitwiseAnd | .BitwiseOr | .BitwiseXor | .Eq | .NotEq
+}
+
+/// `NOT e`, moved as far inwards as `AND`, `OR` and comparisons allow.
+fn negate(move e: expr.Expr) -> expr.Expr {
+    let x: expr.Expr = e
+    let k = std.mem.replace(mut x.kind, .Not)
+    match move k {
+        .Binary(op) => {
+            if op.negate() is .Some(n) {
+                x.kind = .Binary(n)
+                return x
+            }
+            if op.is_logic() {
+                x.args[0] = negate(x.take_arg(0))
+                x.args[1] = negate(x.take_arg(1))
+                x.kind = .Binary(if op is .And { .Or } else { .And })
+                return x
+            }
+            x.kind = .Binary(op)
+        }
+        .Not => return x.take_arg(0)
+        .IsNull => {
+            x.kind = .IsNotNull
+            return x
+        }
+        .IsNotNull => {
+            x.kind = .IsNull
+            return x
+        }
+        .InList { negated } => {
+            x.kind = .InList { negated: !negated }
+            return x
+        }
+        .Between { negated } => {
+            x.kind = .Between { negated: !negated }
+            return x
+        }
+        .Like { negated, case_insensitive, escape } => {
+            x.kind = .Like { negated: !negated, case_insensitive, escape }
+            return x
+        }
+        other => x.kind = other
+    }
+    expr.Expr.unary(.Not, x)
+}

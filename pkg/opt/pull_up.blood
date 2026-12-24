@@ -1,0 +1,622 @@
+/// Moves the correlated filters of a subquery up to its top, where they become the condition of a join.
+///
+/// On the way every node keeps the columns that the filters read: projections pass them on, aggregations
+/// group by them. When that would change the result, `possible` becomes false and the subquery stays as it is.
+///
+/// An aggregation without groups gives a row even for no input (`count(*)` is 0), but grouped by the pulled
+/// up columns it does not. `Pulled.on_empty` has the value of each output column for that case, and the column
+/// `MATCHED` tells the join's unmatched rows apart.
+namespace opt
+
+/// The column that is null where the join found no row.
+const MATCHED: str = "__always_true"
+
+/// The state of one pull up.
+struct PullUp {
+    /// The left side of `IN` compared with the subquery's column.
+    in_predicate: Option<expr.Expr> = .None
+    /// The subquery is that of `EXISTS`, where only the number of rows matters.
+    exists: bool = false
+    /// Fill `on_empty`.
+    count_bug: bool = false
+    /// The pulled up conditions, with the outer references marked.
+    join_filters: Vec<expr.Expr> = []
+    possible: bool = true
+    over_aggregation: bool = true
+    /// All filters are equalities whose columns may be added to `PARTITION BY`.
+    partitionable: bool = true
+    /// A `HAVING` condition that must be evaluated after the join.
+    having: Option<expr.Expr> = .None
+    /// Correlated conditions on the output of an aggregation without groups.
+    having_filters: Vec<expr.Expr> = []
+    /// An aggregation without groups is below.
+    ungrouped_aggregate: bool = false
+    /// Such an aggregation got groups.
+    regrouped: bool = false
+    /// All correlated conditions that hold for every row of the subquery.
+    row_filters: Vec<expr.Expr> = []
+    /// All columns of the subquery that some pulled up filter reads.
+    columns: Vec<expr.Column> = []
+    /// For the nodes above the current one: the columns that they read, and whether they give rows exactly
+    /// when their input has some.
+    reads_above: Vec<Vec<expr.Column>> = []
+    counts_only_above: Vec<bool> = []
+}
+
+/// What a pulled up node gives to the one above it.
+struct Pulled {
+    /// The columns that the pulled up filters read, sorted.
+    columns: Vec<expr.Column> = []
+    /// The value of the output columns when the input is empty, by name.
+    on_empty: Map<str, expr.Expr>
+}
+
+priv fn Pulled.none() -> Pulled { Pulled { on_empty: Map.new() } }
+
+fn add_column(mut cols: Vec<expr.Column>, c: expr.Column) {
+    let at: u64 = 0
+    while at < cols.len() && cols[at] < c { at += 1 }
+    if at < cols.len() && cols[at] == c { return }
+    let rest = cols.slice(at, cols.len())
+    cols.truncate(at)
+    cols.push(c.clone())
+    cols.append_move(rest)
+}
+
+/// Rewrite the subquery. The caller checks `s.possible` before it uses the result.
+fn PullUp.run(mut s: PullUp, mut p: expr.LogicalPlan, env: Env) -> Pulled fails { expr.SqlError } {
+    if s.exists && p.node is .Limit { .. } && holds_outer(p) {
+        // Whether there are rows does not depend on a limit, unless something above looks at the rows.
+        let .Limit { skip, fetch } = p.node else { return Pulled.none() }
+        let no_skip = skip is .None || skip is .Some(x) && is_int(x, 0)
+        let none = fetch is .Some(x) && is_int(x, 0)
+        let constant = fetch is .None || fetch is .Some(x) && is_literal(x)
+        if none {
+            p = expr.LogicalPlan { node: .EmptyRelation { one_row: false }, own_schema: p.schema().to_owned() }
+            return Pulled.none()
+        }
+        for only in s.counts_only_above { if !only { s.possible = false } }
+        if !no_skip || !constant { s.possible = false }
+        if !s.possible { return Pulled.none() }
+        p = p.take_input(0)
+        return s.run(mut p, env)?
+    }
+    if !can_descend(p) {
+        s.possible = false
+        return Pulled.none()
+    }
+    if p.node is .Subquery { .. } { return Pulled.none() }
+    s.reads_above.push(columns_read(p))
+    s.counts_only_above.push(p.node is .Projection { .. } | .SubqueryAlias { .. } | .Sort { .. } | .Window { .. } | .Repartition(_) | .Distinct | .Aggregate { .. } | .MaterializedCte { .. })
+    let below: Vec<Pulled> = []
+    // The body of a CTE is shared by all its scans, so only the plan that reads it can change.
+    let first: u64 = if p.node is .MaterializedCte { .. } { 1 } else { 0 }
+    for i in first..p.inputs.len() {
+        if !s.possible { break }
+        let q = s.run(mut p.inputs[i], env)?
+        below.push(q)
+    }
+    s.reads_above.truncate(s.reads_above.len() - 1)
+    s.counts_only_above.truncate(s.counts_only_above.len() - 1)
+    if s.possible { s.node(mut p, below, env)? } else { Pulled.none() }
+}
+
+/// The columns in the expressions of the node.
+priv fn columns_read(p: expr.LogicalPlan) -> Vec<expr.Column> {
+    let out: Vec<expr.Column> = []
+    p.each_expr { e => e.push_column_refs(mut out) }
+    out
+}
+
+priv fn is_int(e: expr.Expr, n: i64) -> bool { e.as_literal() is .Some(v) && v.value is .Int(k) && k == n }
+
+/// Whether a correlated filter below this node may move above it.
+priv fn can_descend(p: expr.LogicalPlan) -> bool {
+    match p.node {
+        .Filter { .. } | .Subquery { .. } => true
+        .MaterializedCte { .. } => !holds_outer(p.inputs[0])
+        .Join(j) => {
+            let (l, r) = preserved_sides(j.join_type)
+            (l || !holds_outer(p.inputs[0])) && (r || !holds_outer(p.inputs[1])) && !reads_outer(p)
+        }
+        .AsOfJoin { .. } => !holds_outer(p.inputs[1]) && !reads_outer(p)
+        .Unnest(u) => {
+            // Above, a filter on an unnested column would mean its items.
+            for c in correlated_columns(p.inputs[0]) { for x in u.exec_columns { if x.name == c.name { return false } } }
+            !reads_outer(p)
+        }
+        .Projection { .. } | .Aggregate { .. } | .Distinct | .Window { .. } | .Repartition(_) => !reads_outer(p)
+        .SubqueryAlias { .. } | .TableScan(_) | .EmptyRelation { .. } | .MaterializedCteScan { .. } | .Values { .. } => !reads_outer(p)
+        _ => !holds_outer(p)
+    }
+}
+
+/// Whether the node's own expressions have outer references.
+fn reads_outer(p: expr.LogicalPlan) -> bool {
+    let found = false
+    p.each_expr { e => if e.contains_outer() { found = true } }
+    found
+}
+
+/// Whether the plan has outer references, apart from those of subqueries inside it.
+fn holds_outer(p: expr.LogicalPlan) -> bool {
+    let found = false
+    p.visit { q =>
+        if q.node is .Subquery { .. } {
+            false
+        } else {
+            if reads_outer(q) { found = true }
+            !found
+        }
+    }
+    found
+}
+
+/// The columns that the correlated conditions of the plan's filters read.
+priv fn correlated_columns(p: expr.LogicalPlan) -> Vec<expr.Column> {
+    let out: Vec<expr.Column> = []
+    p.visit { q =>
+        if q.node is .Filter { predicate } {
+            for e in expr.split_and(predicate) { if e.contains_outer() { e.push_column_refs(mut out) } }
+        }
+        !(q.node is .Subquery { .. })
+    }
+    out
+}
+
+/// Whether a filter on the left and on the right input can move above the join.
+fn preserved_sides(t: expr.JoinType) -> (bool, bool) {
+    match t {
+        .Inner => (true, true)
+        .Left | .LeftSemi | .LeftAnti | .LeftMark => (true, false)
+        .Right | .RightSemi | .RightAnti | .RightMark => (false, true)
+        .Full => (false, false)
+    }
+}
+
+/// Rebuild one node whose inputs are done.
+priv fn PullUp.node(mut s: PullUp, mut p: expr.LogicalPlan, move below: Vec<Pulled>, env: Env) -> Pulled fails { expr.SqlError } {
+    let out = Pulled.none()
+    for b in below { for c in b.columns { add_column(mut out.columns, c) } }
+    if adds_nulls(p) { s.row_filters = [] }
+    let active = s.in_predicate.is_some() || s.join_filters.len() > 0
+    match shape(p.node) {
+        .Filter => {
+            let empty: Map<str, expr.Expr> = if below.len() > 0 { below[0].on_empty.clone() } else { Map.new() }
+            s.filter(mut p, mut out, empty, env)?
+        }
+        .Projection => if active {
+            let empty: Map<str, expr.Expr> = below[0].on_empty.clone()
+            s.projection(mut p, mut out, empty, env)?
+        }
+        .Aggregate => if active { s.aggregate(mut p, mut out, env)? }
+        .Alias(name) => {
+            let renamed: Vec<expr.Column> = []
+            for c in out.columns {
+                check_alias_keeps(p.inputs[0].schema(), c)?
+                add_column(mut renamed, expr.Column { relation: .Some(name.clone()), name: c.name.clone() })
+            }
+            if p.inputs[0].schema().len() != p.schema().len() { p = p.take_input(0).aliased(name, env.reg)? }
+            for c in renamed { add_column(mut s.columns, c) }
+            out.columns = renamed
+            out.on_empty = below[0].on_empty.clone()
+        }
+        .Limit => out.on_empty = below[0].on_empty.clone()
+        .Window => s.window(mut p, out, below[0], env)?
+        .Unnest => s.pass_through(mut p, below, env)?
+        .Join => {
+            if s.regrouped { s.possible = false }
+            s.pass_through(mut p, below, env)?
+        }
+        .Other => {}
+    }
+    out
+}
+
+priv enum PullShape { Filter, Projection, Aggregate, Alias(expr.TableRef), Limit, Window, Unnest, Join, Other }
+
+priv fn shape(n: expr.PlanNode) -> PullShape {
+    match n {
+        .Filter { .. } => .Filter
+        .Projection { .. } => .Projection
+        .Aggregate { .. } => .Aggregate
+        .SubqueryAlias { alias } => .Alias(alias.clone())
+        .Limit { .. } => .Limit
+        .Window { .. } => .Window
+        .Unnest(_) => .Unnest
+        .Join(_) | .AsOfJoin { .. } => .Join
+        _ => .Other
+    }
+}
+
+/// Whether the node can give a null for a column that a filter below keeps free of nulls.
+priv fn adds_nulls(p: expr.LogicalPlan) -> bool {
+    match p.node {
+        .Join(j) => j.join_type is .Left | .Right | .Full
+        .Union => true
+        .Aggregate { group, .. } => expr.is_grouping_set(group)
+        _ => false
+    }
+}
+
+/// A node that has all columns of its input. The values for an empty input no longer hold above it.
+priv fn PullUp.pass_through(mut s: PullUp, mut p: expr.LogicalPlan, below: [Pulled], env: Env) fails { expr.SqlError } {
+    for b in below { if b.on_empty.len() > 0 { s.possible = false } }
+    if s.possible { p.recompute_schema(env.reg)? }
+}
+
+/// Split into conditions with outer references and others. `x = x` with the same scope on both sides is dropped.
+fn split_correlated(es: [expr.Expr]) -> (Vec<expr.Expr>, Vec<expr.Expr>) {
+    let joins: Vec<expr.Expr> = []
+    let others: Vec<expr.Expr> = []
+    for e in es {
+        if !e.contains_outer() {
+            others.push(e.clone())
+        } else if !(operator_of(e) is .Some(.Eq) && e.args[0] == e.args[1]) {
+            joins.push(e.clone())
+        }
+    }
+    (joins, others)
+}
+
+priv fn PullUp.filter(mut s: PullUp, mut p: expr.LogicalPlan, mut out: Pulled, empty: Map<str, expr.Expr>, env: Env) fails { expr.SqlError } {
+    let .Filter { predicate } = p.node else { return }
+    let all = expr.split_and(predicate)
+    for e in all {
+        if !e.contains_outer() { continue }
+        if column_equality(e) is .None { s.over_aggregation = false }
+        if !is_partitionable(e, p.inputs[0].schema(), env.reg) { s.partitionable = false }
+        if !s.row_filters.contains(e) { s.row_filters.push(e.clone()) }
+    }
+    let (found, others) = split_correlated(all)
+    let joins: Vec<expr.Expr> = []
+    for e in found {
+        if s.in_predicate is .Some(i) { if says_the_same(e, i) { continue } }
+        joins.push(e.clone())
+    }
+    let schema = p.schema().to_owned()
+    if empty.len() > 0 { for e in joins { s.having_filters.push(e.clone()) } }
+    for e in joins {
+        for c in e.column_refs() {
+            if schema.has_column(c) {
+                add_column(mut out.columns, c)
+                add_column(mut s.columns, c)
+            }
+        }
+        if !s.join_filters.contains(e) { s.join_filters.push(e.clone()) }
+    }
+    let kept: Vec<expr.Expr> = [e.clone() for e in others]
+    let condition = expr.join_and(others)
+    let evaluated: Map<str, expr.Expr> = Map.new()
+    let after_join: Option<expr.Expr> = .None
+    if empty.len() > 0 { if condition is .Some(e) { after_join = filter_on_empty(e, schema, empty, mut evaluated, env)? } }
+    p = p.take_input(0)
+    if s.exists && s.having.is_some() && condition is .Some(e) {
+        let more = e.clone()
+        more.unqualify()
+        if std.mem.replace(mut s.having, .None) is .Some(old) { s.having = .Some(expr.Expr.and(old, more)) }
+        out.on_empty = if evaluated.len() > 0 { evaluated } else { empty.clone() }
+        return
+    }
+    if after_join is .Some(e) {
+        if s.having.is_some() { fail expr.SqlError.Plan("Unsupported Subquery plan") }
+        s.having = .Some(e.clone())
+        out.on_empty = empty.clone()
+        return
+    }
+    if expr.join_and(kept) is .Some(e) { p = p.take().filter(e, env.reg)? } else { out.on_empty = empty.clone() }
+}
+
+/// Whether the filter is the `IN` predicate, in either order of its operands.
+priv fn says_the_same(filter: expr.Expr, predicate: expr.Expr) -> bool {
+    let e = filter.clone()
+    e.strip_outer()
+    if e == predicate { return true }
+    if operator_of(e) != operator_of(predicate) || e.args.len() != 2 { return false }
+    e.args[0] == predicate.args[1] && e.args[1] == predicate.args[0]
+}
+
+priv fn PullUp.projection(mut s: PullUp, mut p: expr.LogicalPlan, mut out: Pulled, empty: Map<str, expr.Expr>, env: Env) fails { expr.SqlError } {
+    let .Projection { exprs } = p.node else { return }
+    let es = s.with_missing(exprs, out.columns)
+    if empty.len() > 0 {
+        projection_on_empty(es, p.inputs[0].schema(), empty, mut out.on_empty, env)?
+        if out.on_empty.len() > 0 { es.push(expr.Expr.column(expr.Column.bare(MATCHED))) }
+    }
+    p = p.take_input(0).project(es, env.reg)?
+}
+
+priv fn PullUp.aggregate(mut s: PullUp, mut p: expr.LogicalPlan, mut out: Pulled, env: Env) fails { expr.SqlError } {
+    let .Aggregate { group: g, aggr: a } = p.node else { return }
+    // The aggregation below has no row for an outer row without match, so this one would miss it.
+    if s.ungrouped_aggregate { s.possible = false }
+    // Without aggregates it is a `DISTINCT`, which never changes `IN` and `EXISTS`.
+    if a.len() > 0 && !s.over_aggregation { s.possible = false }
+    let covered = false
+    if expr.is_grouping_set(g) {
+        match s.grouping_sets(g, out.columns) {
+            .Covered => covered = true
+            .Extend => {}
+            .Unsafe => s.possible = false
+        }
+    }
+    if !s.possible { return }
+    let group: Vec<expr.Expr> = if covered { [e.clone() for e in g] } else { s.with_missing(g, out.columns) }
+    let aggr: Vec<expr.Expr> = [e.clone() for e in a]
+    let ungrouped = g.len() == 0
+    if s.count_bug && ungrouped && group.len() > 0 {
+        aggregates_on_empty(aggr, p.inputs[0].schema(), mut out.on_empty, env)?
+        if out.on_empty.len() > 0 { group.push(expr.Expr.alias(expr.Expr.bool(true), MATCHED)) }
+    }
+    if ungrouped {
+        s.ungrouped_aggregate = true
+        if out.columns.len() > 0 { s.regrouped = true }
+    }
+    p = p.take_input(0).aggregate(group, aggr, false, env.reg)?
+}
+
+priv enum SetsAnswer {
+    /// Every set has the columns.
+    Covered
+    /// The columns can be added to every set.
+    Extend
+    /// Adding them would show.
+    Unsafe
+}
+
+/// Whether the grouping sets can get the columns.
+priv fn PullUp.grouping_sets(s: PullUp, group: [expr.Expr], columns: [expr.Column]) -> SetsAnswer {
+    let need: Vec<expr.Column> = [c.clone() for c in columns]
+    if s.having is .Some(h) { for c in h.column_refs() { add_column(mut need, c) } }
+    if need.len() == 0 { return .Covered }
+    let sets = expr.grouping_sets_of(group[0])
+    let all = true
+    let has_empty = false
+    for set in sets {
+        if set.len() == 0 { has_empty = true }
+        for c in need { if !set.contains(expr.Expr.column(c.clone())) { all = false } }
+    }
+    if all && group[0].kind is .GroupingSets { .. } { return .Covered }
+    for reads in s.reads_above { for c in reads { if c.name == expr.GROUPING_ID || need.contains(c) { return .Unsafe } } }
+    if has_empty { .Unsafe } else { .Extend }
+}
+
+priv fn PullUp.window(mut s: PullUp, mut p: expr.LogicalPlan, out: Pulled, below: Pulled, env: Env) fails { expr.SqlError } {
+    let .Window { exprs } = p.node else { return }
+    let whole = true
+    for e in exprs { if !partitions_by(e, out.columns) { whole = false } }
+    if below.on_empty.len() > 0 { s.possible = false }
+    if !whole && (!s.partitionable || s.ungrouped_aggregate) { s.possible = false }
+    if !s.possible { return }
+    if whole { return p.recompute_schema(env.reg)? }
+    let es: Vec<expr.Expr> = []
+    for e in exprs {
+        let x = e.clone()
+        add_partition_by(mut x, out.columns)
+        let name = e.schema_name()
+        es.push(if x.schema_name() == name { x } else { expr.Expr.alias(x, name) })
+    }
+    p = expr.new_window(es, p.take_input(0), env.reg)?
+}
+
+priv fn partitions_by(e: expr.Expr, cols: [expr.Column]) -> bool {
+    if e.kind is .Alias(_) { return partitions_by(e.args[0], cols) }
+    if !(e.kind is .WindowFn(_)) { return false }
+    for c in cols { if !has(e.window_partition_by(), expr.Expr.column(c.clone())) { return false } }
+    true
+}
+
+priv fn add_partition_by(mut e: expr.Expr, cols: [expr.Column]) {
+    if e.kind is .Alias(_) { return add_partition_by(mut e.args[0], cols) }
+    if e.take().into_window() is .Some(w) {
+        let parts: expr.WindowParts = w
+        for c in cols {
+            let x = expr.Expr.column(c.clone())
+            if !parts.partition_by.contains(x) { parts.partition_by.push(x) }
+        }
+        e = expr.Expr.window(parts)
+    }
+}
+
+/// The expressions, each once, and the columns that are missing: those of the pulled up filters and of `having`.
+priv fn PullUp.with_missing(s: PullUp, es: [expr.Expr], columns: [expr.Column]) -> Vec<expr.Expr> {
+    let out: Vec<expr.Expr> = []
+    let names: Set<str> = Set.new()
+    for e in es {
+        if out.contains(e) { continue }
+        let _ = names.insert(e.schema_name())
+        out.push(e.clone())
+    }
+    for c in columns {
+        let x = expr.Expr.column(c.clone())
+        if names.insert(x.schema_name()) { out.push(x) }
+    }
+    if s.having is .Some(h) {
+        for c in h.column_refs() {
+            let x = expr.Expr.column(c.clone())
+            let present = names.contains(x.schema_name())
+            for e in out { if e.as_column() is .Some(k) { if k.name == c.name { present = true } } }
+            if !present {
+                let _ = names.insert(x.schema_name())
+                out.push(x)
+            }
+        }
+    }
+    out
+}
+
+/// `column = outer` as (column side, other side). The column may be cast; the other side reads no column.
+priv fn column_equality(e: expr.Expr) -> Option<(expr.Expr, expr.Expr)> {
+    if !(operator_of(e) is .Some(.Eq)) { return .None }
+    for i in 0..2u64 {
+        let side = e.args[i]
+        let is_col = is_column(side) || side.kind is .Cast(_) && is_column(side.args[0])
+        if is_col && e.args[1 - i].column_refs().len() == 0 { return .Some((side.clone(), e.args[1 - i].clone())) }
+    }
+    .None
+}
+
+/// Whether all rows that match one outer row have the same value of the column.
+priv fn is_partitionable(e: expr.Expr, s: expr.DFSchema, reg: expr.Registry) -> bool {
+    let .Some((side, other)) = column_equality(e) else { return false }
+    if other.is_volatile(reg) { return false }
+    let inner = if side.kind is .Cast(_) { side.args[0].clone() } else { side.clone() }
+    let .Ok(from) = (try inner.data_type(s, reg)) else { return false }
+    // -0.0 equals 0.0, but they are two partitions.
+    if has_float(from) { return false }
+    if side.kind is .Cast(f) { return keeps_apart(from, f.view().data_type) }
+    true
+}
+
+/// Whether the cast gives different results for different values.
+priv fn keeps_apart(from: col.DataType, to: col.DataType) -> bool {
+    match from {
+        .Utf8 => to is .LargeUtf8 | .Utf8View
+        .Binary => to is .LargeBinary | .BinaryView
+        _ => expr.is_integer(from) && expr.is_integer(to) && is_wider(from, to)
+    }
+}
+
+/// Fail if an alias over the schema would rename the column, because an earlier one has its name.
+fn check_alias_keeps(s: expr.DFSchema, c: expr.Column) fails { expr.SqlError } {
+    let .Some(at) = s.maybe_index_of(c) else { return }
+    for i in 0..at {
+        if s.field(i).name == c.name {
+            fail expr.SqlError.Plan("Unsupported correlated subquery: correlated column $c has the same name as an earlier column of the subquery output")
+        }
+    }
+}
+
+/// The pulled up filters as a join condition: the subquery's columns get its alias, outer references become
+/// plain columns.
+fn PullUp.join_condition(s: PullUp, schema: expr.DFSchema, alias: str) -> Option<expr.Expr> fails { expr.SqlError } {
+    let renamed: Map<expr.Column, expr.Expr> = Map.new()
+    for c in s.columns {
+        check_alias_keeps(schema, c)?
+        let _ = renamed.insert(c.clone(), expr.Expr.column(expr.Column { relation: .Some(expr.TableRef.bare(alias)), name: c.name.clone() }))
+    }
+    let .Some(e) = expr.join_and([f.clone() for f in s.join_filters]) else { return .None }
+    let x: expr.Expr = e
+    x.replace_columns(renamed)
+    x.strip_outer()
+    .Some(x)
+}
+
+/// Replace the columns by their values for an empty input. Returns whether there were any.
+fn fill_on_empty(mut e: expr.Expr, empty: Map<str, expr.Expr>) -> bool {
+    if e.as_column() is .Some(c) {
+        if (try empty.get(c.name)) is .Ok(v) { return put(mut e, v.clone()) }
+        return false
+    }
+    let any = false
+    for i in 0..e.args.len() { if fill_on_empty(mut e.args[i], empty) { any = true } }
+    any
+}
+
+/// Simplify an expression over the schema.
+fn simplify_over(mut e: expr.Expr, s: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let info = expr.SimplifyInfo { schema: s.clone(), config: env.config.to_owned(), registry: env.reg }
+    simplify(mut e, env, info, true)?
+}
+
+/// The result of an aggregate function over no rows.
+priv fn value_on_empty(func: expr.FuncRef, t: col.DataType, reg: expr.Registry) -> col.Scalar {
+    if reg.aggregate_def(func).default_value is .Some(f) {
+        let v: col.Scalar = f(t)
+        return v.clone()
+    }
+    col.Scalar.null(t.clone())
+}
+
+priv fn aggregates_on_empty(es: [expr.Expr], s: expr.DFSchema, mut out: Map<str, expr.Expr>, env: Env) fails { expr.SqlError } {
+    for e in es {
+        let x = e.clone().unalias()
+        x.rewrite_up<expr.SqlError>({ mut y =>
+            if y.kind is .AggregateFn(call) {
+                let t = y.data_type(s, env.reg)?
+                y = expr.Expr.literal(value_on_empty(call.func, t, env.reg))
+            }
+        })?
+        simplify_over(mut x, s, env)?
+        let _ = out.insert(e.schema_name(), x)
+    }
+}
+
+priv fn projection_on_empty(es: [expr.Expr], s: expr.DFSchema, empty: Map<str, expr.Expr>, mut out: Map<str, expr.Expr>, env: Env) fails { expr.SqlError } {
+    for e in es {
+        let x = e.clone()
+        let changed = fill_on_empty(mut x, empty)
+        // A constant keeps its value on an empty input, while the join gives null.
+        if !changed && (e.column_refs().len() > 0 || e.contains_outer()) { continue }
+        simplify_over(mut x, s, env)?
+        let _ = out.insert(output_name(e), x.unalias())
+    }
+}
+
+/// The name of the column that a projection makes of the expression.
+fn output_name(e: expr.Expr) -> str {
+    match e.kind {
+        .Alias(a) => a.name.clone()
+        .Column(c) => c.name.clone()
+        _ => e.schema_name()
+    }
+}
+
+/// Evaluate a `HAVING` condition for an empty input. Returns the condition if it holds then, because it must
+/// be evaluated after the join; otherwise the empty group gives no row.
+priv fn filter_on_empty(e: expr.Expr, s: expr.DFSchema, empty: Map<str, expr.Expr>, mut out: Map<str, expr.Expr>, env: Env) -> Option<expr.Expr> fails { expr.SqlError } {
+    let x = e.clone()
+    if fill_on_empty(mut x, empty) {
+        simplify_over(mut x, s, env)?
+        if !x.is_null_literal() && x.as_bool() is .None {
+            for k in empty.keys_view() {
+                let .Some(v) = empty.get_view(k) else { continue }
+                let y = expr.Expr.case(expr.CaseParts { base: .None, whens: [(x.clone(), v.to_owned())], otherwise: .Some(expr.Expr.null(.Null)) })
+                let _ = out.insert(y.schema_name(), y)
+            }
+            return .None
+        }
+    }
+    for k in empty.keys_view() { if empty.get_view(k) is .Some(v) { let _ = out.insert(k.clone(), v.to_owned()) } }
+    if is_true(x) { .Some(e.clone()) } else { .None }
+}
+
+/// Whether the expression is null when all its columns are.
+fn evaluates_to_null(e: expr.Expr, env: Env) -> bool fails { expr.SqlError } {
+    if is_column(e) { return true }
+    let x = e.clone()
+    x.rewrite_up<expr.SqlError>({ mut y => if is_column(y) { y = expr.Expr.null(.Null) } })
+    let _ = coerce_expr(mut x, expr.DFSchema.empty(), env, false)?
+    if (try eval_const(x, env)) is .Ok(v) { v.is_null() } else { false }
+}
+
+/// The column of an aliased subquery that holds the value of the expression.
+fn aliased_column(e: expr.Expr, alias: str) -> expr.Column {
+    expr.Column { relation: .Some(expr.TableRef.bare(alias)), name: output_name(e) }
+}
+
+/// The expression behind the first output column of a subquery, as DataFusion finds it.
+fn head_output(p: expr.LogicalPlan) -> expr.Expr fails { expr.SqlError } {
+    match p.node {
+        .Projection { exprs } => exprs[0].clone()
+        .Aggregate { group, aggr } => if group.len() == 0 { aggr[0].clone() } else { group[0].clone() }
+        .DistinctOn { select, .. } => select[0].clone()
+        .Filter { .. } | .Distinct | .Sort { .. } | .Limit { .. } | .Repartition(_) | .Window { .. } => head_output(p.inputs[0])?
+        .AsOfJoin { .. } | .RecursiveQuery { .. } => head_output(p.inputs[0])?
+        .Join(j) => match j.join_type {
+            .Inner | .Left | .Right | .Full => {
+                let side: u64 = if p.inputs[0].schema().len() == 0 { 1 } else { 0 }
+                head_output(p.inputs[side])?
+            }
+            .LeftSemi | .LeftAnti | .LeftMark => head_output(p.inputs[0])?
+            _ => head_output(p.inputs[1])?
+        }
+        .Union | .TableScan(_) => expr.Expr.column(p.schema().column(0))
+        .SubqueryAlias { alias } => {
+            let x = head_output(p.inputs[0])?
+            expr.Expr.column(expr.Column { relation: .Some(alias.clone()), name: output_name(x) })
+        }
+        .MaterializedCte { .. } => head_output(p.inputs[1])?
+        _ => fail expr.SqlError.Plan("single expression required.")
+    }
+}

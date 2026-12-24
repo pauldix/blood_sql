@@ -1,0 +1,60 @@
+/// `replace_distinct_aggregate`: `DISTINCT` is an aggregation without aggregates, and `DISTINCT ON` one with
+/// `first_value`.
+namespace opt
+
+fn replace_distinct(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    match p.node {
+        .Distinct => {
+            let keys = expr.expand_wildcard(p.inputs[0], [])?
+            if keys.len() == 0 {
+                // All rows are equal.
+                p = p.take_input(0).limit(.None, .Some(expr.Expr.int(1)))
+                return
+            }
+            if is_unique(p.inputs[0].schema()) {
+                p = p.take_input(0)
+                return
+            }
+            p = expr.new_aggregate(keys, [], p.take_input(0), env.reg)?
+        }
+        .DistinctOn { .. } => replace_distinct_on(mut p, env)?
+        _ => {}
+    }
+}
+
+/// Whether the rows differ in all columns together already.
+priv fn is_unique(s: expr.DFSchema) -> bool {
+    for d in s.fdeps {
+        if !d.single || !d.valid_across_nulls(s) || d.source.len() < s.len() { continue }
+        let all = true
+        for i in 0..s.len() { if d.source[i] != i { all = false } }
+        if all { return true }
+    }
+    false
+}
+
+priv fn replace_distinct_on(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let schema = p.schema().to_owned()
+    let .DistinctOn { on, select, sort } = p.node else { return }
+    let .Some(first) = env.reg.aggregate("first_value") else { fail expr.SqlError.Plan("There is no UDAF named \"first_value\" in the registry") }
+    let order: Vec<expr.SortExpr> = if sort is .Some(s) { [x.clone() for x in s] } else { [] }
+    let group: Vec<expr.Expr> = [e.clone() for e in on]
+    let aggr: Vec<expr.Expr> = [
+        expr.Expr.aggregate(expr.AggregateParts { func: first.clone(), args: [e.clone()], order_by: [x.clone() for x in order] }) for e in select
+    ]
+    let n = group.len()
+    let input = p.take_input(0)
+    expr.normalize_exprs(mut aggr, input)?
+    expr.normalize_exprs(mut group, input)?
+    let q = expr.new_aggregate(group, aggr, input, env.reg)?
+    if order.len() > 0 {
+        order.truncate(n)
+        q = q.take().sort(order, .None, env.reg)?
+    }
+    let out: Vec<expr.Expr> = []
+    for i in 0..schema.len() {
+        let to = schema.column(i)
+        out.push(expr.Expr.alias_qualified(expr.Expr.column(q.schema().column(n + i)), to.relation, to.name))
+    }
+    p = q.project(out, env.reg)?
+}

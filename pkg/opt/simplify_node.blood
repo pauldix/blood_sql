@@ -1,0 +1,353 @@
+/// The rewrites of single expression nodes, tried in DataFusion's order.
+namespace opt
+
+/// Simplify `e`, whose children are simplified already. Returns whether it changed.
+fn simplify_node(mut e: expr.Expr, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    match node_group(e.kind) {
+        .Leaf => false
+        .Binary(op) => simplify_binary(mut e, op, info)?
+        .Not => {
+            let before = e.args[0].kind is .Column(_)
+            if before { return false }
+            let x = negate(e.take_arg(0))
+            let same = x.kind is .Not
+            e = x
+            !same
+        }
+        .Negative => if e.args[0].kind is .Negative {
+            let x = e.args[0].take_arg(0)
+            put(mut e, x)
+        } else { false }
+        .Case(has_base) => if has_base { false } else { simplify_case(mut e, info)? }
+        .Scalar(f) => simplify_call(mut e, f, info)?
+        .Aggregate(f) => {
+            let .Some(hook) = info.registry.aggregate_def(f).simplify else { return false }
+            let out: Option<expr.Expr> = hook(e, info).clone()?
+            if out is .Some(x) { put(mut e, x) } else { false }
+        }
+        .Between(negated) => {
+            let v = e.take_arg(0)
+            let low = e.take_arg(1)
+            let high = e.take_arg(2)
+            if negated {
+                put(mut e, expr.Expr.or(expr.Expr.binary(v.clone(), .Lt, low), expr.Expr.binary(v, .Gt, high)))
+            } else {
+                put(mut e, expr.Expr.and(expr.Expr.binary(v.clone(), .GtEq, low), expr.Expr.binary(v, .LtEq, high)))
+            }
+        }
+        .Like => simplify_like(mut e, info)?
+        .IsNull(want) => if e.args[0].nullable(info.schema, info.registry)? { false } else { put(mut e, expr.Expr.bool(!want)) }
+        .InList(negated) => simplify_in_list(mut e, negated, info)?
+    }
+}
+
+priv enum NodeGroup {
+    Leaf
+    Binary(expr.Operator)
+    Not
+    Negative
+    /// Whether it has a base expression.
+    Case(bool)
+    Scalar(expr.FuncRef)
+    Aggregate(expr.FuncRef)
+    /// Whether it is negated.
+    Between(bool)
+    Like
+    /// False for `IS NOT NULL`.
+    IsNull(bool)
+    InList(bool)
+}
+
+priv fn node_group(k: expr.ExprKind) -> NodeGroup {
+    match k {
+        .Binary(op) => .Binary(op)
+        .Not => .Not
+        .Negative => .Negative
+        .Case { has_base, .. } => .Case(has_base)
+        .ScalarFn(f) => .Scalar(f.clone())
+        .AggregateFn(i) => .Aggregate(i.func.clone())
+        .Between { negated } => .Between(negated)
+        .Like { .. } => .Like
+        .IsNull | .IsUnknown => .IsNull(true)
+        .IsNotNull | .IsNotUnknown => .IsNull(false)
+        .InList { negated } => .InList(negated)
+        _ => .Leaf
+    }
+}
+
+fn may_be_null(e: expr.Expr, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } { e.nullable(info.schema, info.registry)? }
+
+fn type_in(e: expr.Expr, info: expr.SimplifyInfo) -> col.DataType fails { expr.SqlError } { e.data_type(info.schema, info.registry)? }
+
+priv fn simplify_call(mut e: expr.Expr, f: expr.FuncRef, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let .Some(hook) = info.registry.scalar_def(f).simplify else { return false }
+    let args = std.mem.replace(mut e.args, [])
+    match move hook(args, info).clone()? {
+        .Original(same) => {
+            e.args = same
+            false
+        }
+        .Expr(x) => put(mut e, x)
+    }
+}
+
+priv fn simplify_binary(mut e: expr.Expr, op: expr.Operator, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let l_null = e.args[0].is_null_literal()
+    let r_null = e.args[1].is_null_literal()
+    if op.returns_null_on_null() && (l_null || r_null) { return put(mut e, expr.Expr.null(type_in(e, info)?)) }
+    let special: bool = match op {
+        .And | .Or => {
+            if l_null && r_null { return put(mut e, bool_null()) }
+            if op is .Or { simplify_or(mut e, info)? } else { simplify_and(mut e, info)? }
+        }
+        .Eq | .NotEq => simplify_equality(mut e, op, info)?
+        .Multiply | .Divide | .Modulo => simplify_arithmetic(mut e, op, info)?
+        .BitwiseAnd | .BitwiseOr | .BitwiseXor | .BitwiseShiftLeft | .BitwiseShiftRight => simplify_bits(mut e, op, info)?
+        .RegexMatch | .RegexNotMatch | .RegexIMatch | .RegexNotIMatch => return simplify_regex(mut e, op)?
+        _ => false
+    }
+    if special { return true }
+    if op.supports_propagation() { if simplify_cast_comparison(mut e, op, info)? { return true } }
+    use_preimage(mut e, op, info)?
+}
+
+priv fn simplify_equality(mut e: expr.Expr, op: expr.Operator, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    for i in 0..2u64 {
+        let other = 1 - i
+        if is_bool_literal(e.args[i]) && type_in(e.args[other], info)? is .Boolean {
+            let .Some(b) = e.args[i].as_bool() else { return put(mut e, bool_null()) }
+            let x = e.take_arg(other)
+            return put(mut e, if b == (op is .Eq) { x } else { expr.Expr.unary(.Not, x) })
+        }
+    }
+    if op is .Eq && e.args[0] == e.args[1] && !e.args[0].is_volatile(info.registry) {
+        if !may_be_null(e.args[0], info)? { return put(mut e, expr.Expr.bool(true)) }
+        let x = e.take_arg(0)
+        return put(mut e, expr.Expr.or(expr.Expr.unary(.IsNotNull, x), bool_null()))
+    }
+    if has_literal_results(e.args[0]) && is_literal(e.args[1]) {
+        // `CASE .. END = constant`: compare each result.
+        let lit = e.take_arg(1)
+        let p = e.take_arg(0).into_case()
+        for i in 0..p.whens.len() { p.whens[i].1 = expr.Expr.binary(p.whens[i].1.take(), op, lit.clone()) }
+        if std.mem.replace(mut p.otherwise, .None) is .Some(x) { p.otherwise = .Some(expr.Expr.binary(x, op, lit)) }
+        return put(mut e, expr.Expr.case(p))
+    }
+    false
+}
+
+/// A `CASE` without a base whose results are all constants.
+priv fn has_literal_results(e: expr.Expr) -> bool {
+    let .Case { has_base, has_else } = e.kind else { return false }
+    if has_base { return false }
+    let n = e.args.len()
+    for i in 0..n { if (i % 2 == 1 || (has_else && i == n - 1)) && !is_literal(e.args[i]) { return false } }
+    true
+}
+
+priv fn simplify_or(mut e: expr.Expr, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let reg = info.registry
+    if is_true(e.args[0]) || is_false(e.args[1]) { return keep_arg(mut e, 0) }
+    if is_false(e.args[0]) || is_true(e.args[1]) { return keep_arg(mut e, 1) }
+    if excludes(e.args[0], e.args[1], info)? { return put(mut e, expr.Expr.bool(true)) }
+    if absorbs(e, .Or, .And, 0, reg) { return keep_arg(mut e, 0) }
+    if absorbs(e, .Or, .And, 1, reg) { return keep_arg(mut e, 1) }
+    if factor_common(mut e, reg) { return true }
+    if merge_equalities(mut e, reg) { return true }
+    simplify_in_lists(mut e, .Or, info)?
+}
+
+priv fn simplify_and(mut e: expr.Expr, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let reg = info.registry
+    if is_true(e.args[0]) || is_false(e.args[1]) { return keep_arg(mut e, 1) }
+    if is_false(e.args[0]) || is_true(e.args[1]) { return keep_arg(mut e, 0) }
+    if excludes(e.args[0], e.args[1], info)? { return put(mut e, expr.Expr.bool(false)) }
+    if absorbs(e, .And, .Or, 0, reg) { return keep_arg(mut e, 0) }
+    if absorbs(e, .And, .Or, 1, reg) { return keep_arg(mut e, 1) }
+    // `a >= b AND a <= b`
+    if operator_of(e.args[0]) is .Some(.GtEq) && operator_of(e.args[1]) is .Some(.LtEq) && e.args[0].args == e.args[1].args {
+        let x = e.take_arg(0)
+        x.kind = .Binary(.Eq)
+        return put(mut e, x)
+    }
+    if equal_and_other(e.args[0], e.args[1]) { return keep_arg(mut e, 0) }
+    if equal_and_other(e.args[1], e.args[0]) { return keep_arg(mut e, 1) }
+    simplify_in_lists(mut e, .And, info)?
+}
+
+/// One side is `NOT` the other, which cannot be null.
+priv fn excludes(l: expr.Expr, r: expr.Expr, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    if r.kind is .Not && r.args[0] == l { return !may_be_null(l, info)? }
+    if l.kind is .Not && l.args[0] == r { return !may_be_null(r, info)? }
+    false
+}
+
+/// Whether argument `keep` of `e` alone says as much as both: `a OR a`, `a OR (a AND b)`. The chain of
+/// `op` is looked at first, on both sides, then the operands of `inner`.
+priv fn absorbs(e: expr.Expr, op: expr.Operator, inner: expr.Operator, keep: u64, reg: expr.Registry) -> bool {
+    let kept = e.args[keep]
+    let other = e.args[1 - keep]
+    if chain_contains(kept, other, op, reg) { return true }
+    is_operand(inner, other, kept, reg) && !(keep == 0 && chain_contains(other, kept, op, reg))
+}
+
+/// `(a AND b) OR (a AND c)` becomes `a AND (b OR c)`.
+priv fn factor_common(mut e: expr.Expr, reg: expr.Registry) -> bool {
+    let left = expr.split_and(e.args[0])
+    let right = expr.split_and(e.args[1])
+    let common: Vec<expr.Expr> = []
+    let rest: Vec<expr.Expr> = []
+    for x in right { if left.contains(x) && !x.is_volatile(reg) { common.push(x.clone()) } else { rest.push(x.clone()) } }
+    if common.len() == 0 { return false }
+    let own: Vec<expr.Expr> = []
+    for x in left { if !common.contains(x) && !own.contains(x) { own.push(x.clone()) } }
+    let l = expr.join_and(own)
+    let r = expr.join_and(rest)
+    let .Some(c) = expr.join_and(common) else { return false }
+    if move l is .Some(a) { if move r is .Some(b) { return put(mut e, expr.Expr.and(c, expr.Expr.or(a, b))) } }
+    put(mut e, c)
+}
+
+/// `x = 1 AND x != 2` is `x = 1`.
+priv fn equal_and_other(eq: expr.Expr, ne: expr.Expr) -> bool {
+    if !(operator_of(eq) is .Some(.Eq)) || !(operator_of(ne) is .Some(.NotEq)) { return false }
+    let a = literal_side(eq)
+    let b = literal_side(ne)
+    if a == 2 || b == 2 { return false }
+    if eq.args[1 - a] != ne.args[1 - b] { return false }
+    let x = eq.args[a]
+    let y = ne.args[b]
+    if is_literal(x) && is_literal(y) { return x != y }
+    x != y
+}
+
+/// Which argument of a comparison is a constant; 2 for none.
+fn literal_side(e: expr.Expr) -> u64 {
+    if is_literal(e.args[0]) { return 0 }
+    if is_literal(e.args[1]) { return 1 }
+    2
+}
+
+priv fn simplify_arithmetic(mut e: expr.Expr, op: expr.Operator, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    if op is .Multiply | .Divide && is_one_literal(e.args[1]) { return drop_one(mut e, 0, op, info)? }
+    if op is .Multiply {
+        if is_one_literal(e.args[0]) { return drop_one(mut e, 1, op, info)? }
+        for i in 0..2u64 {
+            let zero = 1 - i
+            if is_zero_literal(e.args[zero]) && !may_be_null(e.args[i], info)? && !expr.is_float(type_in(e.args[i], info)?) {
+                return keep_arg(mut e, zero)
+            }
+        }
+    }
+    if op is .Modulo && is_one_literal(e.args[1]) && !may_be_null(e.args[0], info)? {
+        let t = type_in(e.args[0], info)?
+        let whole = expr.is_integer(t) || expr.decimal_parts(t) is .Some(p) && p.1 <= 0
+        if whole { return put(mut e, zero_of(t)?) }
+    }
+    false
+}
+
+/// `x * 1` or `x / 1`: `x`, cast to the type that the operator gives.
+priv fn drop_one(mut e: expr.Expr, i: u64, op: expr.Operator, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let t = type_in(e.args[i], info)?
+    let one = type_in(e.args[1 - i], info)?
+    let x = e.take_arg(i)
+    if (try expr.binary_types(t, op, one)) is .Ok(b) { if b.result != t { return put(mut e, expr.Expr.cast(x, b.result.clone())) } }
+    put(mut e, x)
+}
+
+priv fn simplify_bits(mut e: expr.Expr, op: expr.Operator, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let reg = info.registry
+    if op is .BitwiseShiftLeft | .BitwiseShiftRight { return if is_zero_literal(e.args[1]) { keep_arg(mut e, 0) } else { false } }
+    let l_zero = is_zero_literal(e.args[0])
+    let r_zero = is_zero_literal(e.args[1])
+    match op {
+        .BitwiseOr => {
+            if r_zero { return keep_arg(mut e, 0) }
+            if l_zero { return keep_arg(mut e, 1) }
+        }
+        .BitwiseAnd => {
+            if r_zero && !may_be_null(e.args[0], info)? { return keep_arg(mut e, 1) }
+            if l_zero && !may_be_null(e.args[1], info)? { return keep_arg(mut e, 0) }
+        }
+        _ => {
+            if r_zero && !may_be_null(e.args[0], info)? { return keep_arg(mut e, 0) }
+            if l_zero && !may_be_null(e.args[1], info)? { return keep_arg(mut e, 1) }
+            for i in 0..2u64 {
+                let needle = e.args[1 - i].clone()
+                if may_be_null(needle, info)? || !chain_contains(e.args[i], needle, .BitwiseXor, reg) { continue }
+                let x = without_xor(e.args[i], needle, i == 1)
+                if x == needle { return put(mut e, zero_of(type_in(needle, info)?)?) }
+                return put(mut e, x)
+            }
+            return false
+        }
+    }
+    let inner: expr.Operator = if op is .BitwiseAnd { .BitwiseOr } else { .BitwiseAnd }
+    if chain_contains(e.args[0], e.args[1], op, reg) { return keep_arg(mut e, 0) }
+    if chain_contains(e.args[1], e.args[0], op, reg) { return keep_arg(mut e, 1) }
+    if is_operand(inner, e.args[1], e.args[0], reg) && !may_be_null(e.args[1], info)? { return keep_arg(mut e, 0) }
+    if is_operand(inner, e.args[0], e.args[1], reg) && !may_be_null(e.args[0], info)? { return keep_arg(mut e, 1) }
+    false
+}
+
+/// `e # needle` without the pairs of `needle` that cancel out. `needle_left` puts a remaining one in front.
+priv fn without_xor(e: expr.Expr, needle: expr.Expr, needle_left: bool) -> expr.Expr {
+    let count: u64 = 0
+    let out = strip_xor(e, needle, mut count)
+    if same_value(out, needle) { return needle.clone() }
+    if count % 2 == 1 { return out }
+    if needle_left { expr.Expr.binary(needle.clone(), .BitwiseXor, out) } else { expr.Expr.binary(out, .BitwiseXor, needle.clone()) }
+}
+
+priv fn strip_xor(e: expr.Expr, needle: expr.Expr, mut count: u64) -> expr.Expr {
+    if !(operator_of(e) is .Some(.BitwiseXor)) { return e.clone() }
+    let l = strip_xor(e.args[0], needle, mut count)
+    let r = strip_xor(e.args[1], needle, mut count)
+    if same_value(l, needle) {
+        count += 1
+        return r
+    }
+    if same_value(r, needle) {
+        count += 1
+        return l
+    }
+    expr.Expr.binary(l, .BitwiseXor, r)
+}
+
+priv fn simplify_like(mut e: expr.Expr, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let .Like { negated, case_insensitive, escape } = e.kind else { return false }
+    let not = negated
+    let fold = case_insensitive
+    let escape_char: str = if escape == "" { "\\" } else { escape.clone() }
+    let pattern: str = match e.args[1].as_literal() {
+        .Some(v) => {
+            if !expr.is_string(v.data_type) { return false }
+            let .Str(s) = v.value else { return put(mut e, bool_null()) }
+            s.clone()
+        }
+        .None => return false
+    }
+    if pattern == "%" {
+        if !may_be_null(e.args[0], info)? { return put(mut e, expr.Expr.bool(!not)) }
+        let x = expr.Expr.unary(.IsNotNull, e.take_arg(0))
+        return put(mut e, expr.Expr.case(expr.CaseParts { base: .Some(x), whens: [(expr.Expr.bool(true), expr.Expr.bool(!not))], otherwise: .None }))
+    }
+    if pattern.contains("%%") && !pattern.contains(escape_char) {
+        let short = pattern
+        while short.contains("%%") { short = short.replace("%%", "%") }
+        e.args[1] = text_like(e.args[1], short)
+        return true
+    }
+    if !fold && !pattern.contains("%") && !pattern.contains("_") && !pattern.contains(escape_char) {
+        e.kind = .Binary(if not { .NotEq } else { .Eq })
+        return true
+    }
+    false
+}
+
+/// A constant with the text `s` and the string type of the constant `like`.
+fn text_like(like: expr.Expr, s: str) -> expr.Expr {
+    let t: col.DataType = if like.as_literal() is .Some(v) { v.data_type.clone() } else { .Utf8 }
+    expr.Expr.literal(col.Scalar { data_type: t, value: .Str(s.clone()) })
+}

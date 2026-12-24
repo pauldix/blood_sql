@@ -1,0 +1,88 @@
+/// `eliminate_duplicated_expr` and `eliminate_group_by_constant`: sort and group keys that add nothing.
+namespace opt
+
+fn eliminate_duplicated_keys(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    match p.node {
+        .Sort { exprs, fetch } => {
+            let n = exprs.len()
+            let limit = fetch
+            let unique: Vec<expr.SortExpr> = []
+            for e in exprs {
+                let seen = false
+                for u in unique { if u.expr == e.expr { seen = true } }
+                if !seen { unique.push(e.clone()) }
+            }
+            let kept: Vec<expr.SortExpr> = [unique[i].clone() for i in needed_sort_keys(unique, p.inputs[0].schema())]
+            if kept.len() < n { p.node = .Sort { exprs: kept, fetch: limit } }
+        }
+        .Aggregate { group, aggr } => {
+            let unique: Vec<expr.Expr> = []
+            for e in group { if !unique.contains(e) { unique.push(e.clone()) } }
+            if unique.len() == group.len() { return }
+            let calls: Vec<expr.Expr> = [e.clone() for e in aggr]
+            p = expr.new_aggregate(unique, calls, p.take_input(0), env.reg)?
+        }
+        _ => {}
+    }
+}
+
+/// The sort keys whose value does not follow from those before them.
+fn needed_sort_keys(keys: [expr.SortExpr], s: expr.DFSchema) -> Vec<u64> {
+    let known: Vec<u64> = []
+    let out: Vec<u64> = []
+    for i in 0..keys.len() {
+        if expr.passthrough_index(keys[i].expr, s) is .Some(at) {
+            let follows = false
+            for d in s.fdeps {
+                let all = d.target.contains(at) && d.valid_across_nulls(s)
+                for k in d.source { if !known.contains(k) { all = false } }
+                if all { follows = true }
+            }
+            if follows { continue }
+            known.push(at)
+        }
+        out.push(i)
+    }
+    out
+}
+
+fn eliminate_constant_keys(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let .Aggregate { group, aggr } = p.node else { return }
+    let columns: Vec<expr.Column> = []
+    for e in group { if e.as_column() is .Some(c) { columns.push(c.to_owned()) } }
+    let redundant: Vec<bool> = [!is_column(e) && follows_from(e, columns, env.reg) for e in group]
+    let n: u64 = 0
+    for r in redundant { if r { n += 1 } }
+    if n == 0 || n == group.len() { return }
+    let keys: Vec<expr.Expr> = [e.clone() for e in group]
+    let calls: Vec<expr.Expr> = [e.clone() for e in aggr]
+    let before = p.schema().to_owned()
+    let kept: Vec<expr.Expr> = []
+    for i in 0..keys.len() { if !redundant[i] { kept.push(keys[i].clone()) } }
+    let inner = expr.new_aggregate(kept, calls, p.take_input(0), env.reg)?
+    let out: Vec<expr.Expr> = []
+    let next: u64 = 0
+    for i in 0..keys.len() {
+        let x = keys[i].take()
+        if !redundant[i] {
+            x = expr.Expr.column(inner.schema().column(next))
+            next += 1
+        }
+        out.push(x.with_name(before.column(i)))
+    }
+    for i in next..inner.schema().len() { out.push(expr.Expr.column(inner.schema().column(i))) }
+    p = expr.new_projection(out, inner, env.reg)?
+}
+
+/// Whether the value is the same for all rows with the same values of the columns.
+priv fn follows_from(e: expr.Expr, columns: [expr.Column], reg: expr.Registry) -> bool {
+    match e.kind {
+        .Column(c) => return has(columns, c)
+        .Literal(_) => return true
+        .Alias(_) | .Binary(_) | .Cast(_) | .TryCast(_) | .Negative => {}
+        .ScalarFn(f) => if reg.scalar_def(f).signature.volatility is .Volatile { return false }
+        _ => return false
+    }
+    for a in e.args { if !follows_from(a, columns, reg) { return false } }
+    true
+}

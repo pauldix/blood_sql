@@ -1,0 +1,57 @@
+/// `rewrite_set_comparison`: `x < ALL (subquery)` in terms of `EXISTS`.
+namespace opt
+
+fn rewrite_set_comparisons(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let found = false
+    p.each_expr({ e => if e.any({ x => x.kind is .SetComparison { .. } }) { found = true } })
+    if !found { return }
+    let schema = input_schema(p, env.reg)?
+    let keep = p.node.names_matter()
+    p.map_exprs<expr.SqlError>({ mut e =>
+        let name = e.saved_name()
+        e.rewrite_up<expr.SqlError>({ mut x => rewrite_set_comparison(mut x, schema, env)? })?
+        if keep { e = e.take().with_name(name) }
+    })?
+}
+
+/// `ANY`: true if the comparison is true for a row, else null if it is null for one, else false.
+priv fn rewrite_set_comparison(mut e: expr.Expr, schema: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let .SetComparison { op: o, all: every, .. } = e.kind else { return }
+    let op = o
+    let all = every
+    let left = e.take_arg(0)
+    left.rewrite_up<expr.SqlError>({ mut x =>
+        if x.as_column() is .Some(c) {
+            let column = c.to_owned()
+            let field = schema.field_from_column(column)?.to_owned()
+            x = expr.Expr.leaf(.OuterRef { field: Box.new(field), column })
+        }
+    })?
+    let .Some(q) = e.take_subquery() else { return }
+    if q.plan.schema().len() == 0 { fail expr.SqlError.Plan("single expression required.") }
+    let right = expr.Expr.column(q.plan.schema().column(0))
+    let same = expr.Expr.binary(left, op, right)
+    let is_null = exists_where(q.plan, expr.Expr.unary(.IsNull, same.clone()), env)?
+    let decided = exists_where(q.plan, expr.Expr.unary(if all { .IsFalse } else { .IsTrue }, same), env)?
+    e = expr.Expr.case(expr.CaseParts {
+        base: .None
+        whens: [(decided, expr.Expr.bool(!all)), (is_null, bool_null())]
+        otherwise: .Some(expr.Expr.bool(all))
+    })
+}
+
+priv fn exists_where(plan: expr.LogicalPlan, move cond: expr.Expr, env: Env) -> expr.Expr fails { expr.SqlError } {
+    let q = expr.new_filter(cond, plan.clone(), env.reg)?
+    let outer_refs = outer_refs_of(q)
+    expr.Expr.leaf(.Exists { subquery: Box.new(expr.Subquery { plan: q, outer_refs }), negated: false })
+}
+
+/// The references to columns of enclosing queries, each once.
+fn outer_refs_of(p: expr.LogicalPlan) -> Vec<expr.Expr> {
+    let out: Vec<expr.Expr> = []
+    p.visit { q =>
+        for r in expr.find_outer_refs(q.exprs()) { if !out.contains(r) { out.push(r.clone()) } }
+        true
+    }
+    out
+}

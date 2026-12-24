@@ -1,0 +1,144 @@
+/// Simplification of `IN` lists, alone and combined.
+namespace opt
+
+/// Lists up to this length can become comparisons.
+const MAX_INLINE_LIST: u64 = 3
+
+fn simplify_in_list(mut e: expr.Expr, negated: bool, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    if e.args.len() == 1 { return put(mut e, expr.Expr.bool(negated)) }
+    if e.args[0].is_null_literal() { return put(mut e, bool_null()) }
+    if e.args.len() == 2 && e.args[1].kind is .ScalarSubquery(_) {
+        let x = e.take_arg(0)
+        if e.args[1].take_subquery() is .Some(q) {
+            return put(mut e, expr.Expr { kind: .InSubquery { subquery: Box.new(q), negated }, args: [x] })
+        }
+        return false
+    }
+    if simplify_cast_in_list(mut e, negated, info)? { return true }
+    if e.args.len() - 1 > MAX_INLINE_LIST { return false }
+    // A function of a column that equals a few constants can be ranges of the column.
+    let out: Option<expr.Expr> = .None
+    let op: expr.Operator = if negated { .NotEq } else { .Eq }
+    for i in 1..e.args.len() {
+        if e.args[i].is_null_literal() { return false }
+        let .Some(p) = preimage_of(e.args[0], e.args[i], info)? else { return false }
+        let x = range_test(p, op)?
+        out = .Some(if std.mem.replace(mut out, .None) is .Some(y) { expr.Expr.binary(y, if negated { .And } else { .Or }, x) } else { x })
+    }
+    if out is .Some(x) { put(mut e, x) } else { false }
+}
+
+/// The items of `x = 1` or `x IN (..)` for a column `x`, after `x` itself.
+priv fn listed(e: expr.Expr) -> Option<Vec<expr.Expr>> {
+    match e.kind {
+        .InList { negated: false } => if is_column(e.args[0]) { .Some([a.clone() for a in e.args]) } else { .None }
+        .Binary(.Eq) => {
+            if is_column(e.args[0]) && is_literal(e.args[1]) { return .Some([a.clone() for a in e.args]) }
+            if is_literal(e.args[0]) && is_column(e.args[1]) { return .Some([e.args[1].clone(), e.args[0].clone()]) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// `x = 1 OR x IN (2, 3)` becomes `x IN (1, 2, 3)`.
+fn merge_equalities(mut e: expr.Expr, reg: expr.Registry) -> bool {
+    let .Some(l) = listed(e.args[0]) else { return false }
+    let .Some(r) = listed(e.args[1]) else { return false }
+    if l[0] != r[0] { return false }
+    for i in 1..l.len() { if l[i].is_volatile(reg) { return false } }
+    for i in 1..r.len() { if r[i].is_volatile(reg) { return false } }
+    let args: Vec<expr.Expr> = [l[0].clone()]
+    let seen: Set<expr.Expr> = Set.new()
+    for i in 1..l.len() { if seen.insert(l[i].clone()) { args.push(l[i].clone()) } }
+    for i in 1..r.len() { if seen.insert(r[i].clone()) { args.push(r[i].clone()) } }
+    put(mut e, expr.Expr { kind: .InList { negated: false }, args })
+}
+
+/// Combine two `IN` lists of the same expression.
+fn simplify_in_lists(mut e: expr.Expr, op: expr.Operator, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let .InList { negated: ln } = e.args[0].kind else { return false }
+    let .InList { negated: rn } = e.args[1].kind else { return false }
+    let l_not = ln
+    let r_not = rn
+    if e.args[0].args[0] != e.args[1].args[0] || e.args[0].is_volatile(info.registry) || e.args[1].is_volatile(info.registry) { return false }
+    if op is .Or && !(l_not && r_not) { return false }
+    if op is .And && l_not && r_not {
+        // Not in one and not in the other: not in the union.
+        let x = e.take_arg(0)
+        let y = e.take_arg(1)
+        let seen: Set<expr.Expr> = Set.new()
+        for i in 1..x.args.len() { let _ = seen.insert(x.args[i].clone()) }
+        for i in 1..y.args.len() { if !seen.contains(y.args[i]) { x.args.push(y.args[i].clone()) } }
+        return put(mut e, x)
+    }
+    if !comparable_items(e.args[0]) || !comparable_items(e.args[1]) { return false }
+    // Of which list to keep items, and whether those in the other list or those that are not.
+    let from: u64 = if op is .And && l_not { 1 } else { 0 }
+    let want_in = op is .Or || l_not == r_not
+    let other: Set<expr.Expr> = Set.new()
+    for i in 1..e.args[1 - from].args.len() { let _ = other.insert(e.args[1 - from].args[i].clone()) }
+    let args: Vec<expr.Expr> = [e.args[from].args[0].clone()]
+    for i in 1..e.args[from].args.len() {
+        let x = e.args[from].args[i]
+        if other.contains(x) == want_in { args.push(x.clone()) }
+    }
+    if args.len() > 1 { return put(mut e, expr.Expr { kind: .InList { negated: op is .Or }, args }) }
+    // Nothing is left: false for `AND`, true for `OR`, and null for a null.
+    let v = args[0].clone()
+    if !may_be_null(v, info)? { return put(mut e, expr.Expr.bool(op is .Or)) }
+    if op is .Or { return put(mut e, expr.Expr.or(expr.Expr.unary(.IsNotNull, v), bool_null())) }
+    put(mut e, expr.Expr.and(expr.Expr.unary(.IsNull, v), bool_null()))
+}
+
+/// All items are constants whose equality is that of their text: no nulls and no floats.
+priv fn comparable_items(e: expr.Expr) -> bool {
+    for i in 1..e.args.len() {
+        let .Some(v) = e.args[i].as_literal() else { return false }
+        if v.value is .Null || has_float(v.data_type) { return false }
+    }
+    true
+}
+
+priv fn has_float(t: col.DataType) -> bool {
+    match t {
+        .Float16 | .Float32 | .Float64 => true
+        .Struct { fields } => {
+            for f in fields { if has_float(f.data_type) { return true } }
+            false
+        }
+        .Dictionary { value, .. } => has_float(value.view())
+        .RunEndEncoded { values, .. } => has_float(values.view().data_type)
+        .Map { entries, .. } => has_float(entries.view().data_type)
+        .Union { .. } => true
+        _ => if expr.list_item(t) is .Some(f) { has_float(f.data_type) } else { false }
+    }
+}
+
+/// Turn short lists into comparisons, unless a hash or a vectorized search is better for the type.
+fn shorten_lists(mut e: expr.Expr, info: expr.SimplifyInfo) {
+    for i in 0..e.args.len() { shorten_lists(mut e.args[i], info) }
+    let .InList { negated: n } = e.kind else { return }
+    let negated = n
+    let items = e.args.len() - 1
+    if items == 0 { return }
+    if items > 1 && (items > MAX_INLINE_LIST || !is_column(e.args[0]) || keeps_short_list(e, info)) { return }
+    let out: Option<expr.Expr> = .None
+    for i in 1..e.args.len() {
+        let x = expr.Expr.binary(e.args[0].clone(), if negated { .NotEq } else { .Eq }, e.args[i].clone())
+        out = .Some(if std.mem.replace(mut out, .None) is .Some(y) { expr.Expr.binary(y, if negated { .And } else { .Or }, x) } else { x })
+    }
+    if out is .Some(x) { e = x }
+}
+
+priv fn keeps_short_list(e: expr.Expr, info: expr.SimplifyInfo) -> bool {
+    let .Ok(t) = (try type_in(e.args[0], info)) else { return false }
+    let fast: bool = match t {
+        .Int32 | .Int64 | .UInt64 | .Float32 | .Float64 => true
+        .FixedSizeBinary { size } => size == 1 || size == 2 || size == 4 || size == 8 || size == 16
+        _ => false
+    }
+    if !fast { return false }
+    for i in 1..e.args.len() { if !is_literal(e.args[i]) { return false } }
+    true
+}

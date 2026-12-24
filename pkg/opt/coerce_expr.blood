@@ -1,0 +1,483 @@
+/// Type coercion of expressions: casts are added so that every operator and function gets types it accepts.
+///
+/// `coerce_expr` works in place, children first, and returns the type of what it left, so that no type is
+/// computed twice.
+namespace opt
+
+/// The type of an expression whose type nobody asked for.
+const UNTYPED: col.DataType = .Null
+
+/// Coerce `e`, whose columns are in `sc`. Returns its type if `typed` is set. Leave `typed` off where the type
+/// does not matter: some expressions have none yet.
+pub fn coerce_expr(mut e: expr.Expr, sc: expr.DFSchema, env: Env, typed: bool) -> col.DataType fails { expr.SqlError } {
+    match shape_of(e.kind) {
+        .Leaf => {}
+        .Alias => return coerce_expr(mut e.args[0], sc, env, typed)?
+        .Children => for i in 0..e.args.len() { coerce_expr(mut e.args[i], sc, env, false)? }
+        .Binary(op) => {
+            let l = coerce_expr(mut e.args[0], sc, env, true)?
+            let r = coerce_expr(mut e.args[1], sc, env, true)?
+            return coerce_operands(mut e, l, op, r, env)?
+        }
+        .Boolean => {
+            let t = coerce_expr(mut e.args[0], sc, env, true)?
+            let _ = expr.binary_types_in_zone(t, .IsDistinctFrom, .Boolean, .None)?
+            cast_arg(mut e, 0, t, .Boolean, env)?
+            return .Boolean
+        }
+        .Negative => {
+            let t = coerce_expr(mut e.args[0], sc, env, true)?
+            let ok = t is .Null | .Interval { .. } | .Timestamp { .. } || expr.is_signed(t) || expr.is_float(t) || expr.is_decimal(t)
+            if !ok { fail expr.SqlError.Plan("Negation only supports numeric, interval and timestamp types") }
+            return t
+        }
+        .Like(name) => {
+            coerce_like(mut e, name, sc, env)?
+            return .Boolean
+        }
+        .Between => {
+            coerce_between(mut e, sc, env)?
+            return .Boolean
+        }
+        .InList => {
+            coerce_in_list(mut e, sc, env)?
+            return .Boolean
+        }
+        .Case { has_base, has_else } => return coerce_case(mut e, has_base, has_else, sc, env)?
+        .Scalar(f) => coerce_scalar_call(mut e, f, sc, env)?
+        .Aggregate(f) => coerce_aggregate_call(mut e, f, sc, env)?
+        .Window => coerce_window_call(mut e, sc, env)?
+        .HigherOrder(f) => coerce_lambda_call(mut e, f, sc, env)?
+        .Subquery => coerce_subquery(mut e, sc, env)?
+        .Unnest => fail expr.SqlError.NotImplemented("Unnest should be rewritten to LogicalPlan::Unnest before type coercion")
+    }
+    if typed { e.data_type(sc, env.reg)? } else { UNTYPED }
+}
+
+/// How the coercion of an expression goes, without borrowing from it.
+priv enum Shape {
+    Leaf
+    Alias
+    /// Only the children are coerced.
+    Children
+    Binary(expr.Operator)
+    /// `NOT` and `IS TRUE` and so on: the operand becomes a boolean.
+    Boolean
+    Negative
+    Like(str)
+    Between
+    InList
+    Case { has_base: bool, has_else: bool }
+    Scalar(expr.FuncRef)
+    Aggregate(expr.FuncRef)
+    Window
+    HigherOrder(expr.FuncRef)
+    Subquery
+    Unnest
+}
+
+priv fn shape_of(k: expr.ExprKind) -> Shape {
+    match k {
+        .Column(_) | .Literal(_) | .ScalarVariable { .. } | .Placeholder { .. } | .OuterRef { .. } | .LambdaVar { .. } => .Leaf
+        .Alias(_) => .Alias
+        .Binary(op) => .Binary(op)
+        .Not | .IsTrue | .IsFalse | .IsUnknown | .IsNotTrue | .IsNotFalse | .IsNotUnknown => .Boolean
+        .Negative => .Negative
+        .Like { case_insensitive, .. } => .Like(if case_insensitive { "ILIKE" } else { "LIKE" })
+        .SimilarTo { .. } => .Like("SIMILAR TO")
+        .Between { .. } => .Between
+        .InList { .. } => .InList
+        .Case { has_base, has_else } => .Case { has_base, has_else }
+        .ScalarFn(f) => .Scalar(f.clone())
+        .AggregateFn(i) => .Aggregate(i.func.clone())
+        .WindowFn(_) => .Window
+        .HigherOrderFn(f) => .HigherOrder(f.clone())
+        .Exists { .. } | .InSubquery { .. } | .SetComparison { .. } | .ScalarSubquery(_) => .Subquery
+        .Unnest { .. } => .Unnest
+        .IsNull | .IsNotNull | .Cast(_) | .TryCast(_) | .Rollup | .Cube | .GroupingSets { .. } | .Lambda { .. } => .Children
+    }
+}
+
+/// Cast argument `i` from its type `from` to `to`, if they differ.
+priv fn cast_arg(mut e: expr.Expr, i: u64, from: col.DataType, to: col.DataType, env: Env) fails { expr.SqlError } {
+    if from == to { return }
+    e.args[i] = e.take_arg(i).cast_from(from, to, env.reg)?
+}
+
+/// Cast both arguments of `l op r` to types the operator takes. Returns the type of the result.
+priv fn coerce_operands(mut e: expr.Expr, l: col.DataType, op: expr.Operator, r: col.DataType, env: Env) -> col.DataType fails { expr.SqlError } {
+    let t = expr.binary_types_in_zone(l, op, r, env.config.time_zone)?
+    e.args[0] = coerce_operand(e.take_arg(0), op, l, t.left, t.right, env)?
+    e.args[1] = coerce_operand(e.take_arg(1), op, r, t.right, t.left, env)?
+    t.result
+}
+
+/// Coerce the two sides of a join condition, which have different schemas.
+pub fn coerce_pair(mut l: expr.Expr, ls: expr.DFSchema, op: expr.Operator, mut r: expr.Expr, rs: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let lt = l.data_type(ls, env.reg)?
+    let rt = r.data_type(rs, env.reg)?
+    let t = expr.binary_types_in_zone(lt, op, rt, env.config.time_zone)?
+    l = coerce_operand(l.take(), op, lt, t.left, t.right, env)?
+    r = coerce_operand(r.take(), op, rt, t.right, t.left, env)?
+}
+
+priv fn coerce_operand(move e: expr.Expr, op: expr.Operator, from: col.DataType, to: col.DataType, other: col.DataType, env: Env) -> expr.Expr fails { expr.SqlError } {
+    if from == to { return e }
+    if expr.can_cast(from, to) || (from is .Struct { .. } && to is .Struct { .. }) { return e.cast_from(from, to, env.reg)? }
+    if op is .Plus | .Minus {
+        if expr.is_integer(from) && to is .Interval { unit: .MonthDayNano } && other is .Date32 | .Date64 {
+            let days = if from is .Int64 { e } else { expr.Expr.cast(e, .Int64) }
+            let seconds = expr.Expr.binary(days, .Multiply, expr.Expr.int(86400))
+            return expr.Expr.cast(expr.Expr.cast(seconds, .Duration { unit: .Second }), .Interval { unit: .MonthDayNano })
+        }
+        let is_time = from is .Time32 { .. } | .Time64 { .. }
+        if is_time && to is .Duration { unit: .Nanosecond } && other is .Timestamp { unit: .Nanosecond, tz: .None } {
+            return expr.Expr.cast(time_as_nanos(e, from), .Duration { unit: .Nanosecond })
+        }
+        if is_time && to is .Interval { unit: .MonthDayNano } && other is .Interval { unit: .MonthDayNano } {
+            return expr.Expr.cast(expr.Expr.cast(time_as_nanos(e, from), .Duration { unit: .Nanosecond }), .Interval { unit: .MonthDayNano })
+        }
+    }
+    fail expr.SqlError.Plan("Cannot automatically convert $from to $to")
+}
+
+/// A time of day as the number of nanoseconds since midnight.
+priv fn time_as_nanos(move e: expr.Expr, t: col.DataType) -> expr.Expr {
+    let wide: expr.Expr = if t is .Time32 { .. } { expr.Expr.cast(expr.Expr.cast(e, .Int32), .Int64) } else { expr.Expr.cast(e, .Int64) }
+    let scale: i64 = match t {
+        .Time32 { unit: .Second } => 1_000_000_000
+        .Time32 { .. } => 1_000_000
+        .Time64 { unit: .Microsecond } => 1_000
+        _ => 1
+    }
+    if scale == 1 { wide } else { expr.Expr.binary(wide, .Multiply, expr.Expr.int(scale)) }
+}
+
+/// The type that values of both types are compared in.
+priv fn compared(l: col.DataType, r: col.DataType, env: Env) -> Option<col.DataType> {
+    expr.comparison_type_in_zone(l, r, env.config.time_zone)
+}
+
+priv fn coerce_like(mut e: expr.Expr, name: str, sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let l = coerce_expr(mut e.args[0], sc, env, true)?
+    let r = coerce_expr(mut e.args[1], sc, env, true)?
+    let regex = name == "SIMILAR TO"
+    let common: Option<col.DataType> = if regex { expr.regex_type(l, r) } else { expr.like_type(l, r) }
+    let .Some(t) = common else {
+        fail expr.SqlError.Plan("There isn't a common type to coerce $l and $r in $name expression")
+    }
+    if regex || !keeps_encoding(l, t) { cast_arg(mut e, 0, l, t, env)? }
+    cast_arg(mut e, 1, r, t, env)?
+}
+
+/// `LIKE` reads dictionary and run-end encoded text as it is.
+priv fn keeps_encoding(t: col.DataType, common: col.DataType) -> bool {
+    match t {
+        .Dictionary { value, .. } => value.view() is .Utf8
+        .RunEndEncoded { values, .. } => common is .Utf8 && expr.plain_type(values.view().data_type) is .Utf8
+        _ => false
+    }
+}
+
+priv fn coerce_between(mut e: expr.Expr, sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let t = coerce_expr(mut e.args[0], sc, env, true)?
+    let low = coerce_expr(mut e.args[1], sc, env, true)?
+    let .Some(half) = compared(t, low, env) else {
+        fail expr.SqlError.Internal("Failed to coerce types $t and $low in BETWEEN expression")
+    }
+    let high = coerce_expr(mut e.args[2], sc, env, true)?
+    let .Some(all) = compared(half, high, env) else {
+        fail expr.SqlError.Internal("Failed to coerce types $t, $low and $high in BETWEEN expression")
+    }
+    cast_arg(mut e, 0, t, all, env)?
+    cast_arg(mut e, 1, low, all, env)?
+    cast_arg(mut e, 2, high, all, env)?
+}
+
+priv fn coerce_in_list(mut e: expr.Expr, sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let types: Vec<col.DataType> = []
+    for i in 0..e.args.len() { types.push(coerce_expr(mut e.args[i], sc, env, true)?) }
+    let .Some(all) = fold_compared(types[0], types[1..], env) else {
+        fail expr.SqlError.Plan("Can not find compatible types to compare ${types[0]} with [${show_types(types[1..])}]")
+    }
+    for i in 0..types.len() { cast_arg(mut e, i, types[i], all, env)? }
+}
+
+priv fn fold_compared(first: col.DataType, rest: [col.DataType], env: Env) -> Option<col.DataType> {
+    let all = first.clone()
+    for t in rest {
+        if t == all { continue }
+        let .Some(next) = compared(all, t, env) else { return .None }
+        all = next
+    }
+    .Some(all)
+}
+
+priv fn show_types(ts: [col.DataType]) -> str {
+    let names: Vec<str> = ["$t" for t in ts]
+    std.text.join(names, ", ")
+}
+
+priv fn coerce_case(mut e: expr.Expr, has_base: bool, has_else: bool, sc: expr.DFSchema, env: Env) -> col.DataType fails { expr.SqlError } {
+    let n = e.args.len()
+    let types: Vec<col.DataType> = []
+    for i in 0..n { types.push(coerce_expr(mut e.args[i], sc, env, true)?) }
+    let first: u64 = if has_base { 1 } else { 0 }
+    let end: u64 = if has_else { n - 1 } else { n }
+    let whens: Vec<col.DataType> = []
+    let thens: Vec<col.DataType> = []
+    let i = first
+    while i + 1 < end {
+        whens.push(types[i].clone())
+        thens.push(types[i + 1].clone())
+        i += 2
+    }
+    let when_type: col.DataType = .Boolean
+    if has_base {
+        let .Some(t) = fold_compared(types[0], whens, env) else {
+            fail expr.SqlError.Plan("Failed to coerce case (${types[0]}) and when (${show_types(whens)}) to common types in CASE WHEN expression")
+        }
+        when_type = t
+    }
+    let results: Vec<col.DataType> = [t.clone() for t in thens]
+    if has_else { results.push(types[n - 1].clone()) }
+    let .Some(out) = expr.case_common_type(results, has_else) else {
+        let otherwise: str = if has_else { "${types[n - 1]}" } else { "None" }
+        fail expr.SqlError.Plan("Failed to coerce then (${show_types(thens)}) and else ($otherwise) to common types in CASE WHEN expression")
+    }
+    if has_base { cast_arg(mut e, 0, types[0], when_type, env)? }
+    i = first
+    while i + 1 < end {
+        cast_arg(mut e, i, types[i], when_type, env) catch {
+            x => fail x.context("WHEN expressions in CASE couldn't be converted to common type ($when_type)")
+        }
+        cast_arg(mut e, i + 1, types[i + 1], out, env)?
+        i += 2
+    }
+    if has_else { cast_arg(mut e, n - 1, types[n - 1], out, env)? }
+    out
+}
+
+priv fn coerce_scalar_call(mut e: expr.Expr, f: expr.FuncRef, sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    for i in 0..e.args.len() { coerce_expr(mut e.args[i], sc, env, false)? }
+    let d = env.reg.scalar_def(f)
+    let now = expr.arg_fields(e.args, sc, env.reg)?
+    let want = expr.resolve_args(d.name, d.signature, d.coerce_types, now)?
+    for i in 0..e.args.len() {
+        if now[i].data_type != want[i].data_type { e.args[i] = coerce_argument(e.take_arg(i), now[i], want[i], env)? }
+    }
+}
+
+/// Cast an argument of a scalar function. Constants are cast right away, so that functions whose result type
+/// depends on a constant see it. An extension type stays on the field.
+priv fn coerce_argument(move e: expr.Expr, now: col.Field, want: col.Field, env: Env) -> expr.Expr fails { expr.SqlError } {
+    if e.kind is .Literal(l) {
+        if env.reg.cast is .Some(cast) {
+            if cast(l.value, want.data_type) is .Ok(v) {
+                let metadata: Vec<col.Meta> = if now.data_type is .Null || l.metadata.len() == 0 { [] } else { [m.clone() for m in want.metadata] }
+                return expr.Expr { kind: .Literal(expr.Literal { value: v.clone(), metadata }) }
+            }
+        }
+    }
+    let subquery = e.kind is .ScalarSubquery(_)
+    let out = e.cast_from(now.data_type, want.data_type, env.reg)?
+    let extension = false
+    for m in want.metadata { if m.key == expr.EXTENSION_NAME || m.key == expr.EXTENSION_METADATA { extension = true } }
+    if !extension && !(now.data_type is .Null && now.metadata.len() > 0) { return out }
+    let field = want.clone()
+    if field.name == "" && field.metadata.len() == 0 { field.name = "null" }
+    let inner = if subquery { out } else { out.take_arg(0) }
+    expr.Expr.unary(.Cast(Box.new(field)), inner)
+}
+
+priv fn coerce_aggregate_call(mut e: expr.Expr, f: expr.FuncRef, sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let n = e.agg_args().len()
+    let has_filter = e.agg_filter().is_some()
+    for i in 0..e.args.len() {
+        if has_filter && i == n { coerce_to_boolean(mut e, i, sc, env)? } else { let _ = coerce_expr(mut e.args[i], sc, env, false)? }
+    }
+    let d = env.reg.aggregate_def(f)
+    coerce_leading_args(mut e, n, d.name, d.signature, d.coerce_types, sc, env)?
+}
+
+priv fn coerce_to_boolean(mut e: expr.Expr, i: u64, sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let t = coerce_expr(mut e.args[i], sc, env, true)?
+    cast_arg(mut e, i, t, .Boolean, env)?
+}
+
+/// Cast the first `n` arguments to what the function's signature wants.
+priv fn coerce_leading_args(
+    mut e: expr.Expr, n: u64, name: str, sig: expr.Signature
+    coerce: Option<fn([col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError>>, sc: expr.DFSchema, env: Env
+) fails { expr.SqlError } {
+    let now = expr.arg_fields(e.args[0..n], sc, env.reg)?
+    let want = expr.resolve_args(name, sig, coerce, now)?
+    for i in 0..n { cast_arg(mut e, i, now[i].data_type, want[i].data_type, env)? }
+}
+
+priv fn coerce_window_call(mut e: expr.Expr, sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let .WindowFn(b) = e.kind else { return }
+    let w = b.view().to_owned()
+    let last = e.args.len() - (if w.has_filter { 1 } else { 0 })
+    for i in 0..last { coerce_expr(mut e.args[i], sc, env, false)? }
+    if w.has_filter { coerce_to_boolean(mut e, last, sc, env)? }
+    let keys = w.n_args + w.n_partition
+    let frame = coerce_frame(w.frame, e.args[keys..last], sc, env)?
+    if w.is_aggregate {
+        let d = env.reg.aggregate_def(w.func)
+        coerce_leading_args(mut e, w.n_args, d.name, d.signature, d.coerce_types, sc, env)?
+    } else {
+        let d = env.reg.window_def(w.func)
+        coerce_leading_args(mut e, w.n_args, d.name, d.signature, d.coerce_types, sc, env)?
+    }
+    w.frame = frame
+    e.kind = .WindowFn(Box.new(w))
+}
+
+/// The bounds of `ROWS` and `GROUPS` frames become `UInt64`, those of `RANGE` what is added to the sort key.
+priv fn coerce_frame(f: expr.WindowFrame, keys: [expr.Expr], sc: expr.DFSchema, env: Env) -> expr.WindowFrame fails { expr.SqlError } {
+    let target: col.DataType = .UInt64
+    if f.units is .Range {
+        if keys.len() == 0 { fail expr.SqlError.Internal("ORDER BY column cannot be empty") }
+        let free = is_free(f.start) && is_free(f.end)
+        let t = keys[0].data_type(sc, env.reg)?
+        if range_offset_type(t) is .Some(x) {
+            target = x
+            if free { check_free_range(keys[1..], sc, env)? }
+        } else {
+            if free {
+                check_free_range(keys, sc, env)?
+                return f.clone()
+            }
+            fail expr.SqlError.Plan("RANGE window frames are not supported for ORDER BY type $t")
+        }
+        let arithmetic = !(t is .RunEndEncoded { .. }) && (expr.is_numeric(target) || target is .Interval { .. })
+        if !arithmetic && !free {
+            fail expr.SqlError.Plan("RANGE with offset PRECEDING/FOLLOWING is not supported for ORDER BY type $target")
+        }
+    }
+    let out = f.clone()
+    out.start = coerce_bound(f.start, target, env)?
+    out.end = coerce_bound(f.end, target, env)?
+    out
+}
+
+/// `UNBOUNDED` or `CURRENT ROW`.
+priv fn is_free(b: expr.FrameBound) -> bool {
+    match b {
+        .CurrentRow => true
+        .Preceding(l) | .Following(l) => expr.scalar_is_null(l.value)
+    }
+}
+
+/// The type of the offsets of a `RANGE` frame ordered by a column of type `t`.
+priv fn range_offset_type(t: col.DataType) -> Option<col.DataType> {
+    match t {
+        .Dictionary { value, .. } => return range_offset_type(value.view())
+        .RunEndEncoded { values, .. } => return range_offset_type(values.view().data_type)
+        _ => {}
+    }
+    if expr.is_numeric(t) || expr.is_string(t) || t is .Binary | .LargeBinary | .BinaryView | .FixedSizeBinary { .. } | .Null | .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Boolean | .Time32 { .. } | .Time64 { .. } {
+        return .Some(t.clone())
+    }
+    if t is .Date32 | .Date64 | .Timestamp { .. } { return .Some(.Interval { unit: .MonthDayNano }) }
+    .None
+}
+
+priv fn check_free_range(keys: [expr.Expr], sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    for k in keys {
+        let t = k.data_type(sc, env.reg)?
+        let p = expr.plain_type(t)
+        let is_list = p is .List { .. } | .LargeList { .. } | .FixedSizeList { .. }
+        if p is .Duration { .. } | .Interval { .. } || (range_offset_type(t).is_some() && !is_list) { continue }
+        fail expr.SqlError.Plan("RANGE window frames are not supported for ORDER BY type $t")
+    }
+}
+
+priv fn coerce_bound(b: expr.FrameBound, target: col.DataType, env: Env) -> expr.FrameBound fails { expr.SqlError } {
+    match b {
+        .CurrentRow => .CurrentRow
+        .Preceding(l) => .Preceding(expr.Literal { value: bound_value(l.value, target, env)? })
+        .Following(l) => .Following(expr.Literal { value: bound_value(l.value, target, env)? })
+    }
+}
+
+/// An offset too large for the type is as good as `UNBOUNDED`, which is null.
+priv fn bound_value(v: col.Scalar, target: col.DataType, env: Env) -> col.Scalar fails { expr.SqlError } {
+    let none = col.Scalar { data_type: target.clone(), value: .Null }
+    if expr.scalar_is_null(v) { return none }
+    if !(v.data_type is .Utf8) { return v.clone() }
+    let .Some(cast) = env.reg.cast else { return v.clone() }
+    match cast(v, target) {
+        .Ok(x) => x.clone()
+        .Err(e) => {
+            let widest: col.DataType = match target {
+                .UInt8 | .UInt16 | .UInt32 => .UInt64
+                .Int8 | .Int16 | .Int32 => .Int64
+                .Float16 | .Float32 => .Float64
+                _ => { fail e.clone() }
+            }
+            if cast(v, widest).is_ok() { return none }
+            fail expr.SqlError.Execution("Cannot cast ${expr.scalar_text(v)} to $target")
+        }
+    }
+}
+
+/// Coerce the plan of a subquery against the enclosing query's columns, and compare its columns in the types
+/// that the left side can have too.
+priv fn coerce_subquery(mut e: expr.Expr, sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let .Some(q) = e.take_subquery() else { return }
+    let sub: expr.Subquery = q
+    coerce_node(mut sub.plan, sc, env)?
+    if e.kind is .Exists { .. } | .ScalarSubquery(_) {
+        e.set_subquery(sub)
+        return
+    }
+    let is_in = e.kind is .InSubquery { .. }
+    let name: str = if is_in { "InSubquery" } else { "SetComparison" }
+    let columns = sub.plan.schema().len()
+    if is_in && e.args[0].kind is .ScalarFn(_) && expr.tuple_values(e.args[0], columns)?.is_some() {
+        // `(a, b) IN (SELECT x, y ..)` compares column by column.
+        coerce_expr(mut e.args[0], sc, env, false)?
+        let types: Vec<col.DataType> = []
+        for i in 0..columns {
+            let t = e.args[0].args[i].data_type(sc, env.reg)?
+            let common = compared_in(t, sub.plan.schema().field(i).data_type, name, env)?
+            cast_arg(mut e.args[0], i, t, common, env)?
+            types.push(common)
+        }
+        e.set_subquery(sub.cast_columns(types, env.reg)?)
+        return
+    }
+    let t = coerce_expr(mut e.args[0], sc, env, true)?
+    let u = sub.plan.schema().field(0).data_type.clone()
+    if !is_in && ((expr.is_numeric(t) && expr.is_string(u)) || (expr.is_numeric(u) && expr.is_string(t))) {
+        fail expr.SqlError.Plan("expr type $t can't cast to $u in $name")
+    }
+    let common = compared_in(t, u, name, env)?
+    cast_arg(mut e, 0, t, common, env)?
+    e.set_subquery(sub.cast_columns([common], env.reg)?)
+}
+
+priv fn compared_in(l: col.DataType, r: col.DataType, name: str, env: Env) -> col.DataType fails { expr.SqlError } {
+    let .Some(t) = compared(l, r, env) else { fail expr.SqlError.Plan("expr type $l can't cast to $r in $name") }
+    t
+}
+
+/// Coerce a call with lambdas. The bodies are coerced against the parameters' types, which are known by now.
+priv fn coerce_lambda_call(mut e: expr.Expr, f: expr.FuncRef, sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let now: Vec<expr.ValueOrLambda> = []
+    for i in 0..e.args.len() {
+        coerce_expr(mut e.args[i], sc, env, false)?
+        let a = e.args[i]
+        if a.kind is .Lambda { .. } {
+            now.push(.Lambda(.Some(a.args[0].to_field(sc, env.reg)?)))
+        } else {
+            now.push(.Value(a.to_field(sc, env.reg)?))
+        }
+    }
+    let want = expr.resolve_lambda_call(env.reg.higher_order_def(f), now)?
+    for i in 0..e.args.len() {
+        if now[i] is .Value(a) { if want[i] is .Value(b) { cast_arg(mut e, i, a.data_type, b.data_type, env)? } }
+    }
+}

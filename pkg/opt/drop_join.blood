@@ -1,0 +1,161 @@
+/// `eliminate_join`: joins that only filter one side become semi joins, and joins that change nothing go away.
+namespace opt
+
+/// Which columns the plan above uses, as positions in the schema.
+priv fn all_live(s: expr.DFSchema) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for i in 0..s.len() { let _ = out.insert(i) }
+    out
+}
+
+/// Add the columns that the expressions read, those of correlated subqueries included.
+fn add_live(mut live: Set<u64>, es: [expr.Expr], s: expr.DFSchema) {
+    for e in es {
+        e.visit { x =>
+            if x.as_column() is .Some(c) { if s.maybe_index_of(c) is .Some(i) { let _ = live.insert(i) } }
+            if x.subquery() is .Some(q) {
+                for o in q.outer_refs { if o.kind is .OuterRef { column, .. } { if s.maybe_index_of(column) is .Some(i) { let _ = live.insert(i) } } }
+            }
+            true
+        }
+    }
+}
+
+/// Whether evaluating the expression more or less often changes nothing.
+fn is_repeatable(e: expr.Expr, reg: expr.Registry) -> bool { !e.any { x => x.is_volatile_node(reg) || x.subquery().is_some() } }
+
+priv fn all_repeatable(es: [expr.Expr], reg: expr.Registry) -> bool {
+    for e in es { if !is_repeatable(e, reg) { return false } }
+    true
+}
+
+/// Whether repeated rows do not change the aggregate.
+fn ignores_duplicates(e: expr.Expr, reg: expr.Registry) -> bool {
+    match e.kind {
+        .Alias(_) => ignores_duplicates(e.args[0], reg)
+        .AggregateFn(c) => match reg.aggregate_def(c.func).distinct_handling {
+            .Insensitive => is_repeatable(e, reg)
+            .Sensitive => c.distinct && is_repeatable(e, reg)
+            .Unsupported => false
+        }
+        _ => false
+    }
+}
+
+fn eliminate_joins(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    drop_joins(mut p, all_live(p.schema()), false, env)?
+}
+
+/// `any_count`: the plan above gives the same result if rows are repeated.
+priv fn drop_joins(mut p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env: Env) fails { expr.SqlError } {
+    let used: Set<u64> = live.clone()
+    let es = p.exprs()
+    let again = any_count && all_repeatable(es, env.reg)
+    match p.node {
+        .Join(_) => drop_join(mut p, live, any_count, env)?
+        .Projection { .. } => {
+            used = Set.new()
+            add_live(mut used, es, p.inputs[0].schema())
+            drop_joins(mut p.inputs[0], used, again, env)?
+        }
+        .Aggregate { group, aggr } => {
+            let same = all_repeatable(group, env.reg)
+            for a in aggr { if !ignores_duplicates(a, env.reg) { same = false } }
+            used = Set.new()
+            add_live(mut used, es, p.inputs[0].schema())
+            drop_joins(mut p.inputs[0], used, same, env)?
+        }
+        .DistinctOn { .. } => {
+            used = Set.new()
+            add_live(mut used, es, p.inputs[0].schema())
+            drop_joins(mut p.inputs[0], used, all_repeatable(es, env.reg), env)?
+        }
+        .Distinct => drop_joins(mut p.inputs[0], all_live(p.inputs[0].schema()), true, env)?
+        .Filter { .. } => {
+            add_live(mut used, es, p.inputs[0].schema())
+            drop_joins(mut p.inputs[0], used, again, env)?
+        }
+        .Sort { fetch, .. } => {
+            let limited = fetch.is_some()
+            add_live(mut used, es, p.inputs[0].schema())
+            drop_joins(mut p.inputs[0], used, again && !limited, env)?
+        }
+        .Limit { .. } => drop_joins(mut p.inputs[0], used, false, env)?
+        .SubqueryAlias { .. } => drop_joins(mut p.inputs[0], used, any_count, env)?
+        .Repartition(_) => {
+            add_live(mut used, es, p.inputs[0].schema())
+            drop_joins(mut p.inputs[0], used, any_count, env)?
+        }
+        _ => for i in 0..p.inputs.len() { drop_joins(mut p.inputs[i], all_live(p.inputs[i].schema()), false, env)? }
+    }
+    let qs = p.take_subqueries()
+    for i in 0..qs.len() { eliminate_joins(mut qs[i].plan, env)? }
+    p.put_subqueries(qs)
+}
+
+priv fn drop_join(mut p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env: Env) fails { expr.SqlError } {
+    let .Join(k) = p.node else { return }
+    let j: expr.Join = k.clone()
+    if j.join_type is .Inner && j.on.len() == 0 && j.filter is .Some(f) && is_false(f) {
+        p = no_rows(p)
+        return
+    }
+    let n_left = p.inputs[0].schema().len()
+    let l: Set<u64> = Set.new()
+    let r: Set<u64> = Set.new()
+    match j.join_type {
+        .Inner | .Left | .Right | .Full => for i in live.items_view() { if i < n_left { let _ = l.insert(i) } else { let _ = r.insert(i - n_left) } }
+        .LeftSemi | .LeftAnti | .LeftMark => l = live.clone()
+        _ => r = live.clone()
+    }
+    let repeatable = all_repeatable(p.exprs(), env.reg)
+    let same = any_count && repeatable
+    let t = j.join_type
+    let l_keys: Vec<expr.Expr> = [a.clone() for (a, _) in j.on]
+    let r_keys: Vec<expr.Expr> = [b.clone() for (_, b) in j.on]
+    let no_right = r.len() == 0 && (same || unique_on(p.inputs[1].schema(), r_keys, j.null_equals_null))
+    let no_left = l.len() == 0 && (same || unique_on(p.inputs[0].schema(), l_keys, j.null_equals_null))
+    if t is .Left && no_right {
+        p = p.take_input(0)
+        return drop_joins(mut p, l, same, env)?
+    }
+    if t is .Right && no_left {
+        p = p.take_input(1)
+        return drop_joins(mut p, r, same, env)?
+    }
+    if t is .Inner && j.on.len() > 0 { if no_right { t = .LeftSemi } else if no_left { t = .RightSemi } }
+    let (l_same, r_same) = match t {
+        .Inner => (same, same)
+        .LeftSemi | .LeftAnti | .LeftMark => (same, repeatable)
+        .RightSemi | .RightAnti | .RightMark => (repeatable, same)
+        _ => (false, false)
+    }
+    add_live(mut l, l_keys, p.inputs[0].schema())
+    add_live(mut r, r_keys, p.inputs[1].schema())
+    if j.filter is .Some(f) {
+        add_live(mut l, [f.clone()], p.inputs[0].schema())
+        add_live(mut r, [f.clone()], p.inputs[1].schema())
+    }
+    drop_joins(mut p.inputs[0], l, l_same, env)?
+    drop_joins(mut p.inputs[1], r, r_same, env)?
+    if t != j.join_type {
+        j.join_type = t
+        p = expr.new_join(j, p.take_input(0), p.take_input(1))?
+    }
+}
+
+/// Whether at most one row has given values of the keys.
+priv fn unique_on(s: expr.DFSchema, keys: [expr.Expr], null_equals_null: bool) -> bool {
+    let at: Vec<u64> = []
+    for k in keys {
+        let x = if k.kind is .Alias(_) { k.args[0].clone() } else { k.clone() }
+        if x.as_column() is .Some(c) { if s.maybe_index_of(c) is .Some(i) { at.push(i) } }
+    }
+    for d in s.fdeps {
+        if !d.single || (d.nullable && null_equals_null) { continue }
+        let all = true
+        for i in d.source { if !at.contains(i) { all = false } }
+        if all { return true }
+    }
+    false
+}

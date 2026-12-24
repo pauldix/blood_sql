@@ -1,0 +1,337 @@
+/// `optimize_projections`: read, compute and pass on only the columns that are used.
+///
+/// The walk goes down with the output columns that the plan above needs, as sorted positions.
+namespace opt
+
+/// All columns of the plan.
+priv fn all_of(p: expr.LogicalPlan) -> Vec<u64> { [i for i in 0..p.schema().len()] }
+
+priv fn sorted_set(move xs: Vec<u64>) -> Vec<u64> {
+    let ys: Vec<u64> = xs
+    ys.sort()
+    let out: Vec<u64> = []
+    for y in ys { if out.len() == 0 || out[out.len() - 1] != y { out.push(y) } }
+    out
+}
+
+/// Add the positions in the schema of the columns that the expression reads, also from inside its subqueries.
+priv fn push_reads(mut out: Vec<u64>, e: expr.Expr, s: expr.DFSchema) {
+    e.visit { x =>
+        if x.as_column() is .Some(c) { if s.maybe_index_of(c) is .Some(i) { out.push(i) } }
+        if x.subquery() is .Some(q) {
+            for o in q.outer_refs { if o.kind is .OuterRef { column, .. } { if s.maybe_index_of(column) is .Some(i) { out.push(i) } } }
+        }
+        true
+    }
+}
+
+/// `have` and what the expressions read.
+priv fn reads_of(move have: Vec<u64>, es: [expr.Expr], s: expr.DFSchema) -> Vec<u64> {
+    let out: Vec<u64> = have
+    for e in es { push_reads(mut out, e, s) }
+    sorted_set(out)
+}
+
+priv fn pick(es: [expr.Expr], at: [u64]) -> Vec<expr.Expr> { [es[i].clone() for i in at] }
+
+priv fn columns_at(s: expr.DFSchema, at: [u64]) -> Vec<expr.Expr> { [expr.Expr.column(s.column(i)) for i in at] }
+
+/// The positions below `n`, and the others counted from there.
+priv fn split_at(xs: [u64], n: u64) -> (Vec<u64>, Vec<u64>) {
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    for x in xs { if x < n { a.push(x) } else { b.push(x - n) } }
+    (a, b)
+}
+
+/// The rule, for the whole plan.
+fn optimize_projections(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let need = all_of(p)
+    prune(mut p, need, env)?
+}
+
+priv fn prune(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fails { expr.SqlError } {
+    let used: Vec<u64> = need
+    match p.node {
+        .Projection { .. } => prune_projection(mut p, used, env)?
+        .Aggregate { .. } => prune_aggregate(mut p, used, env)?
+        .Window { .. } => prune_window(mut p, used, env)?
+        .TableScan(t) => {
+            let s = t.clone()
+            s.projection = .Some(if t.projection is .Some(cols) { [cols[i] for i in used] } else { used })
+            p = expr.new_table_scan(s)?
+        }
+        .MaterializedCteScan { .. } => project_cte_scan(mut p, used)?
+        .MaterializedCte { .. } => {
+            prune(mut p.inputs[1], used, env)?
+            prune_cte_body(mut p, env)?
+            let all = all_of(p.inputs[0])
+            prune(mut p.inputs[0], all, env)?
+            return
+        }
+        .EmptyRelation { .. } | .Values { .. } | .Show(_) => return
+        .RecursiveQuery { .. } => {
+            for i in 0..p.inputs.len() {
+                let all = all_of(p.inputs[i])
+                prune(mut p.inputs[i], all, env)?
+            }
+            return
+        }
+        _ => {
+            prune_inputs(mut p, used, env)?
+            p.recompute_schema(env.reg)?
+        }
+    }
+    let qs = p.take_subqueries()
+    for i in 0..qs.len() {
+        if qs[i].outer_refs.len() > 0 { continue }
+        let all = all_of(qs[i].plan)
+        prune(mut qs[i].plan, all, env)?
+    }
+    p.put_subqueries(qs)
+}
+
+/// What each input has to give, and whether a projection is worth it where the input gives more.
+priv fn prune_inputs(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fails { expr.SqlError } {
+    let es = p.exprs()
+    let needs: Vec<Vec<u64>> = []
+    let project = true
+    match p.node {
+        .Sort { .. } | .Filter { .. } | .Repartition(_) | .Union | .SubqueryAlias { .. } | .DistinctOn { .. } =>
+            for q in p.inputs { needs.push(reads_of(need.clone(), es, q.schema())) }
+        .Limit { .. } => {
+            project = false
+            needs.push(reads_of(need, es, p.inputs[0].schema()))
+        }
+        .Join(j) => {
+            let l = p.inputs[0].schema()
+            let r = p.inputs[1].schema()
+            let (a, b): (Vec<u64>, Vec<u64>) = match j.join_type {
+                .Inner | .Left | .Right | .Full => split_at(need, l.len())
+                .LeftMark => (split_at(need, l.len()).0, [])
+                .RightMark => ([], split_at(need, r.len()).0)
+                .LeftSemi | .LeftAnti => (need, [])
+                .RightSemi | .RightAnti => ([], need)
+            }
+            let x = reads_of(a, es, l)
+            let y = reads_of(b, es, r)
+            if j.join_type is .LeftMark && y.len() == 0 { y.push(0) }
+            if j.join_type is .RightMark && x.len() == 0 { x.push(0) }
+            needs.push(x)
+            needs.push(y)
+        }
+        .AsOfJoin { .. } => {
+            let (a, b) = split_at(need, p.inputs[0].schema().len())
+            needs.push(reads_of(a, es, p.inputs[0].schema()))
+            needs.push(reads_of(b, es, p.inputs[1].schema()))
+        }
+        .Unnest(u) => {
+            project = false
+            let from: Vec<u64> = []
+            for i in need { if i < u.dependency_indices.len() { from.push(u.dependency_indices[i]) } }
+            let read: Vec<expr.Expr> = [expr.Expr.column(c.clone()) for c in u.exec_columns]
+            needs.push(reads_of(from, read, p.inputs[0].schema()))
+        }
+        _ => {
+            project = false
+            for q in p.inputs { needs.push(all_of(q)) }
+        }
+    }
+    for i in 0..needs.len() {
+        let columns = columns_at(p.inputs[i].schema(), needs[i])
+        prune(mut p.inputs[i], std.mem.take(mut needs[i]), env)?
+        if project { project_if_smaller(mut p.inputs[i], columns, env.reg)? }
+    }
+}
+
+priv fn project_if_smaller(mut p: expr.LogicalPlan, move exprs: Vec<expr.Expr>, reg: expr.Registry) fails { expr.SqlError } {
+    if exprs.len() < p.schema().len() { p = expr.new_projection(exprs, p.take(), reg)? }
+}
+
+priv fn prune_aggregate(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fails { expr.SqlError } {
+    let .Aggregate { group, aggr } = p.node else { return }
+    let (keys, calls) = split_at(need, expr.group_column_count(group)?)
+    let input = p.inputs[0].schema().to_owned()
+    let new_group: Vec<expr.Expr> = [e.clone() for e in group]
+    if input.fdeps.len() > 0 {
+        let at: Vec<Option<u64>> = [expr.passthrough_index(e, input) for e in group]
+        if expr.required_group_indices(input, at) is .Some(more) {
+            for i in more { keys.push(i) }
+            new_group = pick(group, sorted_set(keys))
+        }
+    }
+    let new_aggr = pick(aggr, calls)
+    if new_group.len() == 0 && new_aggr.len() == 0 {
+        p = expr.LogicalPlan.empty(true)
+        return
+    }
+    let below = reads_of(reads_of([], new_group, input), new_aggr, input)
+    let columns = columns_at(input, below)
+    let q = p.take_input(0)
+    prune(mut q, below, env)?
+    project_if_smaller(mut q, columns, env.reg)?
+    p = expr.new_aggregate(new_group, new_aggr, q, env.reg)?
+}
+
+priv fn prune_window(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fails { expr.SqlError } {
+    let .Window { exprs } = p.node else { return }
+    let input = p.inputs[0].schema().to_owned()
+    let (passed, made) = split_at(need, input.len())
+    let calls = pick(exprs, made)
+    let below = reads_of(passed, calls, input)
+    let columns = columns_at(input, below)
+    let q = p.take_input(0)
+    prune(mut q, below, env)?
+    if calls.len() == 0 {
+        p = q
+        return
+    }
+    project_if_smaller(mut q, columns, env.reg)?
+    p = expr.new_window(calls, q, env.reg)?
+}
+
+priv fn prune_projection(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fails { expr.SqlError } {
+    while merge_projections(mut p, env)? {}
+    let .Projection { exprs } = p.node else { return }
+    let used = pick(exprs, need)
+    let below = reads_of([], used, p.inputs[0].schema())
+    let q = p.take_input(0)
+    prune(mut q, below, env)?
+    p = if passes_all_on(used, q.schema()) { q } else { expr.new_projection(used, q, env.reg)? }
+}
+
+/// Whether the expressions are just the columns of the schema in order.
+priv fn passes_all_on(es: [expr.Expr], s: expr.DFSchema) -> bool {
+    if es.len() != s.len() { return false }
+    for i in 0..es.len() { if !(es[i].as_column() is .Some(c) && c == s.column(i)) { return false } }
+    true
+}
+
+/// Put the definitions of a projection below into the expressions of this one, unless something would be
+/// computed twice.
+priv fn merge_projections(mut p: expr.LogicalPlan, env: Env) -> bool fails { expr.SqlError } {
+    let .Projection { exprs } = p.node else { return false }
+    let .Projection { exprs: below } = p.inputs[0].node else { return false }
+    if !can_merge(exprs, below, p.inputs[0].schema(), env.reg) { return false }
+    let out = merged_exprs(exprs, below, p.inputs[0].schema())
+    let q = p.take_input(0)
+    p = expr.new_projection(out, q.take_input(0), env.reg)?
+    true
+}
+
+priv fn can_merge(exprs: [expr.Expr], below: [expr.Expr], s: expr.DFSchema, reg: expr.Registry) -> bool {
+    let changes = false
+    for e in exprs { if !reads_plainly(e) { return false } }
+    for e in exprs { if would_change(e) { changes = true } }
+    if !changes { return false }
+    let counts = count_reads(exprs, s)
+    for i in 0..counts.len() { if counts[i] > 1 && !costs_nothing(below[i], reg) { return false } }
+    true
+}
+
+/// No correlated subquery reads the columns.
+priv fn reads_plainly(e: expr.Expr) -> bool {
+    if e.subquery() is .Some(q) { if q.outer_refs.len() > 0 { return false } }
+    for a in e.args { if !reads_plainly(a) { return false } }
+    true
+}
+
+/// Whether replacing columns and dropping aliases below the top changes the expression.
+priv fn would_change(e: expr.Expr) -> bool {
+    let top = if e.kind is .Alias(_) { e.args[0].clone() } else { e.clone() }
+    top.any({ x => is_column(x) || is_plain_alias(x) })
+}
+
+priv fn is_plain_alias(e: expr.Expr) -> bool { if e.kind is .Alias(a) { a.metadata.len() == 0 } else { false } }
+
+/// How often the expressions read each column.
+priv fn count_reads(exprs: [expr.Expr], s: expr.DFSchema) -> Vec<u64> {
+    let reads: Vec<u64> = []
+    for e in exprs { push_reads(mut reads, e, s) }
+    let counts: Vec<u64> = [0 for _ in 0..s.len()]
+    for i in reads { counts[i] += 1 }
+    counts
+}
+
+/// Computing it twice costs nothing.
+priv fn costs_nothing(e: expr.Expr, reg: expr.Registry) -> bool {
+    let at = placement_of(e, reg)
+    at is .Column | .MoveTowardsLeafNodes
+}
+
+priv fn merged_exprs(exprs: [expr.Expr], below: [expr.Expr], s: expr.DFSchema) -> Vec<expr.Expr> {
+    let map: Map<expr.Column, expr.Expr> = Map.new()
+    for i in 0..below.len() {
+        let x = below[i].clone()
+        x.unalias_nested()
+        let _ = map.insert(s.column(i), x)
+    }
+    [merged(e, map) for e in exprs]
+}
+
+priv fn merged(e: expr.Expr, map: Map<expr.Column, expr.Expr>) -> expr.Expr {
+    if e.kind is .Alias(a) {
+        let inner = e.args[0].clone()
+        substitute(mut inner, map)
+        if a.metadata.len() > 0 || inner.schema_name() != a.name { inner = expr.Expr { kind: .Alias(a.clone()), args: [inner.take()] } }
+        return inner.with_name(e.saved_name())
+    }
+    let x = e.clone()
+    substitute(mut x, map)
+    x.with_name(e.saved_name())
+}
+
+/// Replace columns, and drop aliases inside the expression.
+priv fn substitute(mut e: expr.Expr, map: Map<expr.Column, expr.Expr>) {
+    e.rewrite_up<expr.SqlError>({ mut x =>
+        if x.kind is .Alias(a) {
+            if a.metadata.len() == 0 { let _ = keep_arg(mut x, 0) }
+        } else if x.as_column() is .Some(c) {
+            if map.get_view(c) is .Some(v) { x = v.to_owned() }
+        }
+    })
+}
+
+/// Keep only the columns at `at` of a scan of a common table expression.
+priv fn project_cte_scan(mut p: expr.LogicalPlan, at: [u64]) fails { expr.SqlError } {
+    let .MaterializedCteScan { id, name, projection } = p.node else { return }
+    if at.len() == p.schema().len() { return }
+    let from: Vec<u64> = if projection is .Some(cols) { [cols[i] for i in at] } else { [i for i in at] }
+    let fields: Vec<expr.QField> = [p.schema().qfield(i) for i in at]
+    let schema = expr.DFSchema.new(fields, p.schema().schema.metadata.clone())?
+    p = expr.LogicalPlan { node: .MaterializedCteScan { id, name: name.clone(), projection: .Some(from) }, own_schema: schema }
+}
+
+/// Drop the columns of a common table expression that no scan reads.
+priv fn prune_cte_body(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let .MaterializedCte { id: k, .. } = p.node else { return }
+    let id = k
+    let n = p.inputs[0].schema().len()
+    let read: Vec<bool> = [false for _ in 0..n]
+    let scans = false
+    p.inputs[1].rewrite_up_all<expr.SqlError>({ mut q =>
+        if q.node is .MaterializedCteScan { id: i, projection, .. } && i == id {
+            scans = true
+            if projection is .Some(cols) { for c in cols { read[c] = true } } else { for c in 0..n { read[c] = true } }
+        }
+    })
+    if n > 0 && !read.contains(true) { read[0] = true }
+    let kept: Vec<u64> = []
+    let place: Vec<u64> = []
+    for i in 0..n {
+        place.push(kept.len())
+        if read[i] { kept.push(i) }
+    }
+    if !scans || kept.len() == n { return }
+    let columns = columns_at(p.inputs[0].schema(), kept)
+    p.inputs[0] = expr.new_projection(columns, p.take_input(0), env.reg)?
+    let left = kept.len()
+    p.inputs[1].rewrite_up_all<expr.SqlError>({ mut q =>
+        if q.node is .MaterializedCteScan { id: i, name, projection: .Some(cols) } && i == id {
+            let to: Vec<u64> = [place[c] for c in cols]
+            let whole = to.len() == left
+            for c in 0..to.len() { if to[c] != c { whole = false } }
+            q.node = .MaterializedCteScan { id: i, name: name.clone(), projection: if whole { .None } else { .Some(to) } }
+        }
+    })
+}

@@ -1,0 +1,318 @@
+/// `extract_leaf_expressions` and `push_down_leaf_projections`: field accesses move down to the scans.
+///
+/// The first rule gives every field access in a filter, sort, aggregation or join a name in a projection below
+/// the node. The second one moves such projections down, through everything that passes their columns on.
+namespace opt
+
+const EXTRACTED: str = "__datafusion_extracted"
+
+/// Whether a projection only passes on columns and computes extracted expressions, at least one.
+fn is_pure_extraction(es: [expr.Expr]) -> bool {
+    let any = false
+    for e in es { if is_extracted(e) { any = true } else if !is_column(e) { return false } }
+    any
+}
+
+priv fn is_extracted(e: expr.Expr) -> bool { if e.kind is .Alias(a) { a.name.starts_with(EXTRACTED) } else { false } }
+
+/// What one input has to compute, under which name, and the other columns that are read from it.
+priv struct Leaves { pairs: Vec<(expr.Expr, str)> = [], columns: Vec<expr.Column> = [] }
+
+priv fn Leaves.add_column(mut s: Leaves, c: expr.Column) { if !s.columns.contains(c) { s.columns.push(c.clone()) } }
+
+/// The column for the expression, which gets a name if it is new.
+priv fn Leaves.add(mut s: Leaves, e: expr.Expr, mut ids: u64) -> expr.Expr {
+    for (x, name) in s.pairs { if x == e { return expr.Expr.column(expr.Column.bare(name)) } }
+    for c in e.column_refs() { s.add_column(c) }
+    let name = next_name(mut ids, EXTRACTED)
+    s.pairs.push((e.clone(), name.clone()))
+    expr.Expr.column(expr.Column.bare(name))
+}
+
+/// The one schema that has all columns of the expression.
+priv fn owner_of(e: expr.Expr, schemas: [expr.DFSchema]) -> Option<u64> {
+    let cols = e.column_refs()
+    let out: Option<u64> = .None
+    for i in 0..schemas.len() {
+        if !expr.all_columns_in(cols, schemas[i]) { continue }
+        if out.is_some() { return .None }
+        out = .Some(i)
+    }
+    out
+}
+
+/// Replace field accesses by columns. Says whether there were any.
+priv fn extract(mut e: expr.Expr, schemas: [expr.DFSchema], mut out: Vec<Leaves>, reg: expr.Registry, mut ids: u64) -> bool {
+    if is_extracted(e) { return false }
+    if !(e.kind is .Alias(_)) {
+        let at = placement_of(e, reg)
+        if at is .MoveTowardsLeafNodes {
+            if owner_of(e, schemas) is .Some(i) {
+                let c = out[i].add(e, mut ids)
+                e = c
+                return true
+            }
+        }
+        if e.as_column() is .Some(c) { if owner_of(e, schemas) is .Some(i) { out[i].add_column(c) } }
+    }
+    let any = false
+    for i in 0..e.args.len() { if extract(mut e.args[i], schemas, mut out, reg, mut ids) { any = true } }
+    any
+}
+
+priv fn any_leaf(es: [expr.Expr], reg: expr.Registry) -> bool {
+    for e in es { if e.any({ x => is_leaf(x, reg) }) { return true } }
+    false
+}
+
+priv fn is_leaf(e: expr.Expr, reg: expr.Registry) -> bool {
+    let at = placement_of(e, reg)
+    at is .MoveTowardsLeafNodes
+}
+
+/// Whether an expression reads a volatile column of the projection `p`, which would be computed again.
+priv fn reads_volatile(es: [expr.Expr], p: expr.LogicalPlan, reg: expr.Registry) -> bool {
+    let .Projection { exprs } = p.node else { return false }
+    for i in 0..exprs.len() {
+        if !exprs[i].is_volatile(reg) { continue }
+        for e in es { if e.column_refs().contains(p.schema().column(i)) { return true } }
+    }
+    false
+}
+
+/// `extract_leaf_expressions`, for one node.
+fn extract_leaves(mut p: expr.LogicalPlan, env: Env, mut ids: u64) fails { expr.SqlError } {
+    if !env.config.enable_leaf_expression_pushdown { return }
+    if !(p.node is .Aggregate { .. } | .Filter { .. } | .Sort { .. } | .Limit { .. } | .Join(_)) { return }
+    let es = p.exprs()
+    if !any_leaf(es, env.reg) { return }
+    for q in p.inputs { if reads_volatile(es, q, env.reg) { return } }
+    let before = p.schema().to_owned()
+    let schemas: Vec<expr.DFSchema> = [q.schema().to_owned() for q in p.inputs]
+    let out: Vec<Leaves> = [Leaves {} for _ in schemas]
+    let any = false
+    let n = ids
+    p.map_exprs<expr.SqlError>({ mut e => if extract(mut e, schemas, mut out, env.reg, mut n) { any = true } })
+    ids = n
+    if !any { return }
+    for i in 0..p.inputs.len() { if out[i].pairs.len() > 0 { p.inputs[i] = compute_leaves(p.take_input(i), out[i], env.reg)? } }
+    p.recompute_schema(env.reg)?
+    p = with_columns_of(p.take(), before, env.reg)?
+}
+
+/// Give back the columns from before the rewrite, which has changed names or added columns.
+priv fn with_columns_of(move p: expr.LogicalPlan, before: expr.DFSchema, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    let now = p.schema()
+    let out: Vec<expr.Expr> = []
+    let same = now.len() == before.len()
+    for i in 0..before.len() {
+        let c = before.column(i)
+        if now.len() != before.len() || now.column(i) == c {
+            out.push(expr.Expr.column(c))
+        } else {
+            same = false
+            out.push(expr.Expr.alias_qualified(expr.Expr.column(now.column(i)), c.relation, c.name))
+        }
+    }
+    if same { return p }
+    expr.new_projection(out, p, reg)?
+}
+
+/// The column that the expression passes on under the same name.
+priv fn same_named_column(e: expr.Expr) -> Option<expr.Column> {
+    if e.as_column() is .Some(c) { return .Some(c.to_owned()) }
+    if e.kind is .Alias(a) { if e.args[0].as_column() is .Some(c) { if c.name == a.name { return .Some(c.to_owned()) } } }
+    .None
+}
+
+priv fn resolved(c: expr.Column, s: expr.DFSchema) -> Option<expr.Column> {
+    if (try s.resolve(c.relation, c.name)) is .Ok(i) { .Some(s.column(i)) } else { .None }
+}
+
+/// A projection above `p` that computes the leaves. If `p` is a projection, they go into it.
+priv fn compute_leaves(move p: expr.LogicalPlan, leaves: Leaves, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    let input: expr.LogicalPlan = p
+    let .Projection { exprs } = input.node else {
+        let out: Vec<expr.Expr> = [expr.Expr.alias(e.clone(), name) for (e, name) in leaves.pairs]
+        for c in input.schema().columns() { out.push(expr.Expr.column(c.clone())) }
+        return expr.new_projection(out, input, reg)?
+    }
+    let s = input.schema()
+    let below = input.inputs[0].schema()
+    let out: Vec<expr.Expr> = [e.clone() for e in exprs]
+    let map: Map<expr.Column, expr.Expr> = Map.new()
+    let names: Set<str> = Set.new()
+    let passed: Vec<expr.Column> = []
+    for i in 0..exprs.len() {
+        let _ = map.insert(s.column(i), exprs[i].clone().unalias())
+        let _ = names.insert(s.field(i).name.clone())
+        if same_named_column(exprs[i]) is .Some(c) { if resolved(c, below) is .Some(x) { passed.push(x) } }
+    }
+    for (e, name) in leaves.pairs {
+        let x = e.clone()
+        x.replace_columns(map)
+        let y = expr.Expr.alias(x, name)
+        if !has(exprs, y) { out.push(y) }
+    }
+    for c in leaves.columns {
+        if names.contains(c.name) { continue }
+        let x = expr.Expr.column(c.clone())
+        x.replace_columns(map)
+        let .Some(r) = x.as_column() else { continue }
+        if resolved(r, below) is .Some(y) { if !passed.contains(y) && !names.contains(y.name) { out.push(expr.Expr.column(y)) } }
+    }
+    expr.new_projection(out, input.take_input(0), reg)?
+}
+
+/// `push_down_leaf_projections`, for one node.
+fn push_down_leaves(mut p: expr.LogicalPlan, env: Env, mut ids: u64) fails { expr.SqlError } {
+    if !env.config.enable_leaf_expression_pushdown { return }
+    if pushed_down(p, env, mut ids)? is .Some(q) { p = q.clone() }
+}
+
+/// The plan with the leaves of the projection `p` further down, or `.None` if they cannot move.
+priv fn pushed_down(p: expr.LogicalPlan, env: Env, mut ids: u64) -> Option<expr.LogicalPlan> fails { expr.SqlError } {
+    let .Projection { exprs } = p.node else { return .None }
+    let extracted = false
+    for e in exprs { if is_extracted(e) { extracted = true } }
+    if !extracted && !any_leaf(exprs, env.reg) { return .None }
+    let input = p.inputs[0]
+    let schemas: Vec<expr.DFSchema> = [input.schema().to_owned()]
+    let found: Vec<Leaves> = [Leaves {}]
+    let results: Vec<expr.Expr> = []
+    let is_new = false
+    let captured: u64 = 0
+    for i in 0..exprs.len() {
+        if same_named_column(exprs[i]) is .Some(c) {
+            found[0].add_column(c)
+            results.push(exprs[i].clone())
+            captured += 1
+            continue
+        }
+        if exprs[i].kind is .Alias(a) && a.name.starts_with(EXTRACTED) {
+            for c in exprs[i].column_refs() { found[0].add_column(c) }
+            found[0].pairs.push((exprs[i].args[0].clone(), a.name.clone()))
+            results.push(expr.Expr.column(expr.Column.bare(a.name)))
+            captured += 1
+            continue
+        }
+        let x = exprs[i].clone()
+        if extract(mut x, schemas, mut found, env.reg, mut ids) { is_new = true }
+        results.push(named(x, p.schema().column(i)))
+    }
+    let leaves = found[0].clone()
+    if leaves.pairs.len() == 0 { return .None }
+    let values: Vec<expr.Expr> = [e.clone() for (e, _) in leaves.pairs]
+    if reads_volatile(values, input, env.reg) || computes_twice(leaves, input, env.reg) { return .None }
+    let base = push_leaves(leaves, input, captured == exprs.len(), env, mut ids)?
+    if base is .None {
+        if !is_new { return .None }
+        base = pushed_down(compute_leaves(input.clone(), leaves, env.reg)?, env, mut ids)?
+    }
+    let .Some(q) = base else { return .None }
+    let same = q.schema().len() == p.schema().len()
+    for i in 0..p.schema().len() { if q.schema().indices_named(p.schema().field(i).name).len() == 0 { same = false } }
+    for i in 0..q.schema().len() { if p.schema().indices_named(q.schema().field(i).name).len() == 0 { same = false } }
+    for e in results { if same_named_column(e) is .None { same = false } }
+    if same { return .Some(q.clone()) }
+    .Some(expr.new_projection(results, q.clone(), env.reg)?)
+}
+
+/// `e` under the name that the projection gave it.
+priv fn named(move e: expr.Expr, c: expr.Column) -> expr.Expr {
+    let same = if e.as_column() is .Some(x) { x.name == c.name } else { e.schema_name() == c.name }
+    if same { return e }
+    expr.Expr.alias_qualified(e, c.relation, c.name)
+}
+
+/// Whether merging into the projection `p` would compute one of its expressions more than once.
+priv fn computes_twice(leaves: Leaves, p: expr.LogicalPlan, reg: expr.Registry) -> bool {
+    let .Projection { exprs } = p.node else { return false }
+    for i in 0..exprs.len() {
+        let at = placement_of(exprs[i], reg)
+        if !(at is .KeepInPlace) { continue }
+        let c = p.schema().column(i)
+        let n: u64 = 0
+        for (e, _) in leaves.pairs { if e.column_refs().contains(c) { n += 1 } }
+        if leaves.columns.contains(c) { n += 1 }
+        if n > 1 { return true }
+    }
+    false
+}
+
+/// Compute the leaves in `node` or below it. `all`: the projection above has nothing else.
+priv fn push_leaves(leaves: Leaves, node: expr.LogicalPlan, all: bool, env: Env, mut ids: u64) -> Option<expr.LogicalPlan> fails { expr.SqlError } {
+    if node.node is .Projection { .. } && all {
+        let merged = compute_leaves(node.clone(), leaves, env.reg)?
+        let pure = if merged.node is .Projection { exprs } { is_pure_extraction(exprs) } else { false }
+        if pure {
+            let further = pushed_down(merged, env, mut ids)?
+            if further.is_some() { return further }
+        }
+        return .Some(merged)
+    }
+    if node.inputs.len() == 0 || node.node is .Unnest(_) { return .None }
+    let targets = route(leaves, node)
+    if targets.len() == 0 { return .None }
+    let is_union = node.node is .Union
+    let out = node.clone()
+    for i in 0..targets.len() {
+        if targets[i].pairs.len() == 0 { continue }
+        let values: Vec<expr.Expr> = [e.clone() for (e, _) in targets[i].pairs]
+        if reads_volatile(values, node.inputs[i], env.reg) { return .None }
+        let q = compute_leaves(out.take_input(i), targets[i], env.reg)?
+        if !has_leaves(q.schema(), targets[i]) { return .None }
+        let further = pushed_down(q, env, mut ids)?
+        if further is .Some(r) { q = r.clone() }
+        out.inputs[i] = if is_union { aligned(q, targets[i], env.reg)? } else { q }
+    }
+    out.recompute_schema(env.reg)?
+    if has_leaves(out.schema(), leaves) { .Some(out) } else { .None }
+}
+
+priv fn has_leaves(s: expr.DFSchema, leaves: Leaves) -> bool {
+    for (_, name) in leaves.pairs { if s.indices_named(name).len() == 0 { return false } }
+    true
+}
+
+/// Which input of the node computes what, in terms of its columns. Empty if that is not clear.
+priv fn route(leaves: Leaves, node: expr.LogicalPlan) -> Vec<Leaves> {
+    if node.node is .SubqueryAlias { .. } | .Union { return [renamed(leaves, node.schema(), q.schema()) for q in node.inputs] }
+    let schemas: Vec<expr.DFSchema> = [q.schema().to_owned() for q in node.inputs]
+    let out: Vec<Leaves> = [Leaves {} for _ in schemas]
+    for (e, name) in leaves.pairs {
+        let .Some(i) = owner_of(e, schemas) else { return [] }
+        out[i].pairs.push((e.clone(), name.clone()))
+    }
+    for c in leaves.columns {
+        let .Some(i) = owner_of(expr.Expr.column(c.clone()), schemas) else { return [] }
+        out[i].add_column(c)
+    }
+    out
+}
+
+priv fn renamed(leaves: Leaves, from: expr.DFSchema, to: expr.DFSchema) -> Leaves {
+    let map = column_map(from, to)
+    let out = Leaves {}
+    for (e, name) in leaves.pairs {
+        let x = e.clone()
+        x.replace_columns(map)
+        out.pairs.push((x, name.clone()))
+    }
+    for c in leaves.columns {
+        let x = expr.Expr.column(c.clone())
+        x.replace_columns(map)
+        if x.as_column() is .Some(y) { out.add_column(y) }
+    }
+    out
+}
+
+/// The inputs of a union are matched by position: first the leaves, then the other columns.
+priv fn aligned(move p: expr.LogicalPlan, leaves: Leaves, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    let out: Vec<expr.Expr> = [expr.Expr.column(expr.Column.bare(name)) for (_, name) in leaves.pairs]
+    for c in leaves.columns { out.push(expr.Expr.column(c.clone())) }
+    let same = out.len() == p.schema().len()
+    for i in 0..out.len() { if same { if out[i].as_column() is .Some(c) { if c.name != p.schema().field(i).name { same = false } } } }
+    if same { return p }
+    expr.new_projection(out, p, reg)?
+}

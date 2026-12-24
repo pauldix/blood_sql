@@ -1,0 +1,174 @@
+/// `eliminate_filter`, `eliminate_limit` and `propagate_empty_relation`: parts of the plan that give no rows, or
+/// all of them.
+namespace opt
+
+/// A plan without rows that has the schema of `p`.
+fn no_rows(p: expr.LogicalPlan) -> expr.LogicalPlan {
+    expr.LogicalPlan { node: .EmptyRelation { one_row: false }, own_schema: p.schema().to_owned() }
+}
+
+fn is_empty(p: expr.LogicalPlan) -> bool { p.node is .EmptyRelation { one_row: false } }
+
+/// What a filter condition does with every row.
+priv enum Verdict {
+    All
+    /// Nothing, because of this constant.
+    Nothing(expr.Expr)
+    Depends(expr.Expr)
+}
+
+fn eliminate_filter(mut p: expr.LogicalPlan) {
+    let .Filter { predicate } = p.node else { return }
+    match judge(predicate) {
+        .All => p = p.take_input(0)
+        .Nothing(_) => p = no_rows(p.inputs[0])
+        .Depends(e) => p.node = .Filter { predicate: e.clone() }
+    }
+}
+
+/// Null counts as false here.
+priv fn judge(e: expr.Expr) -> Verdict {
+    if is_bool_literal(e) { return if is_true(e) { .All } else { .Nothing(e.clone()) } }
+    match e.kind {
+        .Binary(.And) => judge_and(judge(e.args[0]), judge(e.args[1]))
+        .Binary(.Or) => match (judge(e.args[0]), judge(e.args[1])) {
+            (.All, _) | (_, .All) => .All
+            (.Nothing(_), .Nothing(x)) => .Nothing(x.clone())
+            (.Nothing(_), .Depends(x)) => .Depends(x.clone())
+            (.Depends(x), .Nothing(_)) => .Depends(x.clone())
+            (.Depends(x), .Depends(y)) => .Depends(expr.Expr.or(x.clone(), y.clone()))
+        }
+        .InList { negated } => {
+            let args: Vec<expr.Expr> = [e.args[0].clone()]
+            for i in 1..e.args.len() { if !e.args[i].is_null_literal() { args.push(e.args[i].clone()) } }
+            if args.len() == e.args.len() { return .Depends(e.clone()) }
+            if negated || args.len() == 1 { return .Nothing(bool_null()) }
+            .Depends(expr.Expr { kind: .InList { negated }, args })
+        }
+        _ => .Depends(e.clone())
+    }
+}
+
+priv fn judge_and(a: Verdict, b: Verdict) -> Verdict {
+    match (a, b) {
+        (.All, .All) => .All
+        (.All, .Nothing(x)) | (.Nothing(x), .All) | (.Nothing(x), .Nothing(_)) => .Nothing(x.clone())
+        (.All, .Depends(x)) | (.Depends(x), .All) => .Depends(x.clone())
+        (.Nothing(n), .Depends(x)) => if cannot_fail(x) { .Nothing(n.clone()) } else { .Depends(expr.Expr.and(n.clone(), x.clone())) }
+        (.Depends(x), .Nothing(n)) => if cannot_fail(x) { .Nothing(n.clone()) } else { .Depends(expr.Expr.and(x.clone(), n.clone())) }
+        (.Depends(x), .Depends(y)) => .Depends(expr.Expr.and(x.clone(), y.clone()))
+    }
+}
+
+/// Whether evaluating the condition cannot give an error that the user should see.
+priv fn cannot_fail(e: expr.Expr) -> bool {
+    match e.kind {
+        .Column(_) | .Literal(_) => return true
+        .Binary(op) => if !(op is .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq | .And | .Or | .IsDistinctFrom | .IsNotDistinctFrom) { return false }
+        .Not | .IsNull | .IsNotNull | .IsTrue | .IsFalse | .IsUnknown | .IsNotTrue | .IsNotFalse | .IsNotUnknown => {}
+        _ => return false
+    }
+    for a in e.args { if !cannot_fail(a) { return false } }
+    true
+}
+
+fn eliminate_limit(mut p: expr.LogicalPlan) {
+    let .Limit { skip, fetch } = p.node else { return }
+    match fetch {
+        .Some(f) => if count_of(f) is .Some(0) { p = no_rows(p) }
+        .None => {
+            let all = skip is .None || skip is .Some(s) && count_of(s) is .Some(0)
+            if all { p = p.take_input(0) }
+        }
+    }
+}
+
+/// The number of a constant row count.
+fn count_of(e: expr.Expr) -> Option<u64> {
+    let .Some(v) = e.as_literal() else { return .None }
+    match v.value {
+        .Int(n) => if n >= 0 { .Some(n.to_u64()) } else { .None }
+        .UInt(n) => .Some(n)
+        _ => .None
+    }
+}
+
+fn propagate_empty(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    match p.node {
+        .Projection { .. } | .Filter { .. } | .Window { .. } | .Sort { .. } | .SubqueryAlias { .. } | .Repartition(_) | .Limit { .. } =>
+            if is_empty(p.inputs[0]) { p = no_rows(p) }
+        .Aggregate { group, .. } => if !has_grand_total(group) && is_empty(p.inputs[0]) { p = no_rows(p) }
+        .Join(j) => {
+            let t = j.join_type
+            empty_join(mut p, t)
+        }
+        .Union => empty_union(mut p, env)?
+        _ => {}
+    }
+}
+
+/// Whether the aggregation gives a row even for no input.
+fn has_grand_total(group: [expr.Expr]) -> bool {
+    if group.len() == 0 { return true }
+    match group[0].kind {
+        .Rollup | .Cube => true
+        .GroupingSets { sizes } => sizes.contains(0)
+        _ => false
+    }
+}
+
+priv fn empty_join(mut p: expr.LogicalPlan, t: expr.JoinType) {
+    let l = is_empty(p.inputs[0])
+    let r = is_empty(p.inputs[1])
+    if !l && !r { return }
+    match t {
+        .Inner | .LeftSemi | .RightSemi => p = no_rows(p)
+        .Left => if l { p = no_rows(p) } else { pad_with_nulls(mut p, 0) }
+        .Right => if r { p = no_rows(p) } else { pad_with_nulls(mut p, 1) }
+        .Full => if l && r { p = no_rows(p) } else { pad_with_nulls(mut p, if r { 0 } else { 1 }) }
+        .LeftAnti => if l { p = no_rows(p) } else { p = p.take_input(0) }
+        .RightAnti => if r { p = no_rows(p) } else { p = p.take_input(1) }
+        _ => {}
+    }
+}
+
+/// Keep input `side` of an outer join, with nulls for the columns of the other.
+priv fn pad_with_nulls(mut p: expr.LogicalPlan, side: u64) {
+    let s = p.schema().to_owned()
+    let n_left = p.inputs[0].schema().len()
+    let exprs: Vec<expr.Expr> = []
+    for i in 0..s.len() {
+        let c = s.column(i)
+        if (i < n_left) == (side == 0) {
+            exprs.push(expr.Expr.column(c))
+        } else {
+            exprs.push(expr.Expr.alias_qualified(expr.Expr.cast(expr.Expr.null(.Null), s.field(i).data_type.clone()), c.relation, c.name))
+        }
+    }
+    p = expr.plan1(.Projection { exprs }, p.take_input(side), s)
+}
+
+priv fn empty_union(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let kept: Vec<u64> = []
+    for i in 0..p.inputs.len() { if !is_empty(p.inputs[i]) { kept.push(i) } }
+    if kept.len() == p.inputs.len() { return }
+    if kept.len() == 0 {
+        p = no_rows(p)
+        return
+    }
+    if kept.len() > 1 {
+        p.inputs = [p.take_input(i) for i in kept]
+        return
+    }
+    let one = p.take_input(kept[0])
+    if one.schema() == p.schema() {
+        p = one
+        return
+    }
+    let exprs: Vec<expr.Expr> = []
+    for i in 0..p.schema().len() {
+        let to = p.schema().column(i)
+        exprs.push(expr.Expr.alias_qualified(expr.Expr.column(one.schema().column(i)), to.relation, to.name))
+    }
+    p = expr.new_projection(exprs, one, env.reg)?
+}

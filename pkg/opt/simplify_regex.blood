@@ -1,0 +1,170 @@
+/// Regular expressions that are only text with anchors, as `LIKE`, `=` or `IN`.
+///
+/// `parse_simple` reads just this kind of pattern. Everything else stays a regular expression, so what
+/// it does not know costs speed but not correctness.
+namespace opt
+
+/// One part of a pattern.
+@derive(Eq)
+enum Piece {
+    Text(str)
+    Start
+    End
+    /// `(a|b)`.
+    Group(Vec<str>)
+}
+
+/// With more alternatives than this, one regular expression is faster than many `LIKE`s.
+const MAX_ALTERNATIVES: u64 = 4
+
+fn simplify_regex(mut e: expr.Expr, op: expr.Operator) -> bool fails { expr.SqlError } {
+    let pattern: str = match e.args[1].as_literal() {
+        .Some(v) => {
+            if !expr.is_string(v.data_type) { return false }
+            let .Str(s) = v.value else { return false }
+            s.clone()
+        }
+        .None => return false
+    }
+    let not = op is .RegexNotMatch | .RegexNotIMatch
+    let fold = op is .RegexIMatch | .RegexNotIMatch
+    if pattern == ".*" {
+        let x = e.take_arg(0)
+        return put(mut e, if not {
+            expr.Expr.and(expr.Expr.unary(.IsNull, x), bool_null())
+        } else {
+            expr.Expr.or(expr.Expr.unary(.IsNotNull, x), bool_null())
+        })
+    }
+    if (try func.compile_regex(pattern)) is .Err(x) {
+        if x is .Execution(m) { fail expr.SqlError.Plan(m.clone()) }
+        fail x
+    }
+    let .Some(alternatives) = parse_simple(pattern) else { return false }
+    if alternatives.len() > MAX_ALTERNATIVES { return false }
+    let tests: Vec<expr.Expr> = []
+    for a in alternatives {
+        let .Some(t) = lower_pieces(e, a, not, fold) else { return false }
+        tests.push(t)
+    }
+    let out = if not { expr.join_and(tests) } else { expr.join_or(tests) }
+    if out is .Some(x) { put(mut e, x) } else { false }
+}
+
+/// A test of the first argument of `e` that says the same as the pieces.
+priv fn lower_pieces(e: expr.Expr, pieces: [Piece], not: bool, fold: bool) -> Option<expr.Expr> {
+    let n = pieces.len()
+    let from_start = n > 0 && pieces[0] is .Start
+    let to_end = n > 0 && pieces[n - 1] is .End
+    if from_start && to_end && n == 3 && pieces[1] is .Group(items) {
+        if fold { return .None }
+        let args: Vec<expr.Expr> = [e.args[0].clone()]
+        for s in items { args.push(text_like(e.args[1], s)) }
+        return .Some(expr.Expr { kind: .InList { negated: not }, args })
+    }
+    let body: str = ""
+    for i in 0..n {
+        match pieces[i] {
+            .Text(s) => body.push(s)
+            .Start => if i != 0 { return .None }
+            .End => if i != n - 1 { return .None }
+            .Group(_) => return .None
+        }
+    }
+    if n == 1 && (from_start || to_end) { return .None }
+    if body.contains("%") || body.contains("_") { return .None }
+    if from_start && to_end && !fold {
+        return .Some(expr.Expr.binary(e.args[0].clone(), if not { .NotEq } else { .Eq }, text_like(e.args[1], body)))
+    }
+    let like: str = ""
+    if !from_start { like.push("%") }
+    like.push(body)
+    if !to_end && (n > 0 || from_start) { like.push("%") }
+    .Some(expr.Expr {
+        kind: .Like { negated: not, case_insensitive: fold, escape: "" }
+        args: [e.args[0].clone(), text_like(e.args[1], like)]
+    })
+}
+
+/// The alternatives of a pattern made of plain characters, `^`, `$`, `|` and one level of groups.
+/// `.None` for all other patterns.
+fn parse_simple(pattern: str) -> Option<Vec<Vec<Piece>>> {
+    let out: Vec<Vec<Piece>> = []
+    let pieces: Vec<Piece> = []
+    let plain: str = ""
+    let group: Option<Vec<str>> = .None
+    let escaped = false
+    for c in std.text.chars(pattern) {
+        if escaped {
+            if !is_regex_symbol(c) { return .None }
+            std.text.push_char(mut plain, c)
+            escaped = false
+            continue
+        }
+        match c {
+            '\\' => escaped = true
+            '.' | '*' | '+' | '?' | '[' | ']' | '{' | '}' => return .None
+            '^' | '$' => {
+                if group.is_some() { return .None }
+                push_text(mut pieces, mut plain)
+                pieces.push(if c == '^' { .Start } else { .End })
+            }
+            '(' => {
+                if group.is_some() { return .None }
+                push_text(mut pieces, mut plain)
+                group = .Some([])
+            }
+            ')' => {
+                let .Some(items) = std.mem.replace(mut group, .None) else { return .None }
+                items.push(std.mem.replace(mut plain, ""))
+                for s in items { if s == "" { return .None } }
+                pieces.push(.Group(items))
+            }
+            '|' => {
+                if group is .Some(items) {
+                    let more: Vec<str> = items.clone()
+                    more.push(std.mem.replace(mut plain, ""))
+                    group = .Some(more)
+                } else {
+                    push_text(mut pieces, mut plain)
+                    out.push(std.mem.replace(mut pieces, []))
+                }
+            }
+            _ => std.text.push_char(mut plain, c)
+        }
+    }
+    if escaped || group.is_some() { return .None }
+    push_text(mut pieces, mut plain)
+    out.push(pieces)
+    if out.len() > 1 && !stays_alternation(out) { return .None }
+    for a in out { for p in a { if p is .Group(items) { if !group_stays(items) { return .None } } } }
+    .Some(out)
+}
+
+priv fn push_text(mut pieces: Vec<Piece>, mut plain: str) { if plain != "" { pieces.push(.Text(std.mem.replace(mut plain, ""))) } }
+
+priv fn is_regex_symbol(c: std.text.Char) -> bool {
+    match c {
+        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~' | '/' | '%' | '_' => true
+        _ => false
+    }
+}
+
+/// Single characters become a class, and a common first piece is factored out, as Rust's parser does. Then
+/// DataFusion keeps the regular expression, so plans have to show it.
+priv fn stays_alternation(all: [Vec<Piece>]) -> bool {
+    let single = true
+    for a in all {
+        let one = a.len() == 1 && a[0] is .Text(s) && std.text.char_count(s) == 1
+        if !one { single = false }
+    }
+    if single { return false }
+    for a in all { if a.len() < 2 || a[0] != all[0][0] { return true } }
+    false
+}
+
+priv fn group_stays(items: [str]) -> bool {
+    if items.len() == 1 { return true }
+    for s in items { if std.text.char_count(s) != 1 { return true } }
+    false
+}

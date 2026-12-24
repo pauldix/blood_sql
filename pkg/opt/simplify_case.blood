@@ -1,0 +1,119 @@
+/// Simplification of `CASE` without a base expression.
+namespace opt
+
+fn simplify_case(mut e: expr.Expr, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let p = e.clone().into_case()
+    if p.whens.len() == 0 { return false }
+    let decided = false
+    for w in p.whens { if is_true(w.0) || is_false(w.0) { decided = true } }
+    if decided { return drop_decided(mut e, p, info)? }
+    let plain = lowers_to_boolean(p) && type_in(p.whens[0].1, info)? is .Boolean && !results_have_metadata(p, info)?
+    if plain {
+        let all_literal = true
+        let trues: u64 = 0
+        let falses: u64 = 0
+        for w in p.whens {
+            if !is_bool_literal(w.1) { all_literal = false }
+            if is_true(w.1) { trues += 1 }
+            if is_false(w.1) { falses += 1 }
+        }
+        if p.whens.len() < 3 || (all_literal && trues < 3) { return put(mut e, case_as_logic(p, info)?) }
+        let else_literal = p.otherwise is .None || p.otherwise is .Some(x) && is_bool_literal(x)
+        if all_literal && falses < 3 && else_literal {
+            for i in 0..p.whens.len() { p.whens[i].1 = expr.Expr.unary(.Not, p.whens[i].1.take()) }
+            if std.mem.replace(mut p.otherwise, .None) is .Some(x) { p.otherwise = .Some(expr.Expr.unary(.Not, x)) }
+            return put(mut e, expr.Expr.unary(.Not, expr.Expr.case(p)))
+        }
+    }
+    if p.whens.len() < 2 { return false }
+    // `CASE WHEN x = 1 THEN .. WHEN x = 2 THEN ..` is `CASE x WHEN 1 THEN .. WHEN 2 THEN ..`.
+    let .Some(head) = compared_with_literal(p.whens[0].0) else { return false }
+    if head.is_volatile(info.registry) { return false }
+    for w in p.whens { if compared_with_literal(w.0) is .Some(x) { if x != head { return false } } else { return false } }
+    for i in 0..p.whens.len() {
+        let at: u64 = if is_literal(p.whens[i].0.args[1]) { 1 } else { 0 }
+        p.whens[i].0 = p.whens[i].0.take_arg(at)
+    }
+    p.base = .Some(head)
+    put(mut e, expr.Expr.case(p))
+}
+
+/// The other side of `x = constant`.
+priv fn compared_with_literal(e: expr.Expr) -> Option<expr.Expr> {
+    if !(operator_of(e) is .Some(.Eq)) { return .None }
+    if is_literal(e.args[1]) { return .Some(e.args[0].clone()) }
+    if is_literal(e.args[0]) { return .Some(e.args[1].clone()) }
+    .None
+}
+
+/// Remove branches whose condition is constant.
+priv fn drop_decided(mut e: expr.Expr, move p: expr.CaseParts, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let results: Vec<expr.Expr> = [w.1.clone() for w in p.whens]
+    if p.otherwise is .Some(x) { results.push(x.clone()) }
+    let fields = expr.arg_fields(results, info.schema, info.registry)?
+    let metadata = expr.coerced_metadata(fields)?
+    let n = p.whens.len()
+    let kept: Vec<u64> = []
+    let last: Option<u64> = if p.otherwise.is_some() { .Some(n) } else { .None }
+    for i in 0..n {
+        if is_true(p.whens[i].0) {
+            last = .Some(i)
+            break
+        }
+        if !is_false(p.whens[i].0) { kept.push(i) }
+    }
+    // The metadata of a result that goes away is still part of the field, so it must be the same without it.
+    let keeps_metadata = true
+    if kept.len() == 0 {
+        if last is .Some(i) { keeps_metadata = is_literal(results[i]) || fields[i].metadata == metadata }
+    } else {
+        let left: Vec<col.Field> = [fields[i].clone() for i in kept]
+        if last is .Some(i) { left.push(fields[i].clone()) }
+        keeps_metadata = expr.coerced_metadata(left)? == metadata
+    }
+    if !keeps_metadata { return false }
+    let out: expr.Expr = if kept.len() == 0 {
+        if last is .Some(i) { results[i].clone() } else {
+            let t: col.DataType = .Null
+            for f in fields { if t is .Null { t = f.data_type.clone() } }
+            expr.Expr.null(t)
+        }
+    } else {
+        let whens: Vec<(expr.Expr, expr.Expr)> = [(p.whens[i].0.clone(), p.whens[i].1.clone()) for i in kept]
+        let otherwise: Option<expr.Expr> = if last is .Some(i) { .Some(results[i].clone()) } else { .None }
+        expr.Expr.case(expr.CaseParts { base: .None, whens, otherwise })
+    }
+    if out.as_literal() is .Some(v) {
+        return put(mut e, expr.Expr { kind: .Literal(expr.Literal { value: v.to_owned(), metadata }) })
+    }
+    put(mut e, out)
+}
+
+/// All conditions and results are columns or constants, so that repeating them costs nothing.
+priv fn lowers_to_boolean(p: expr.CaseParts) -> bool {
+    for w in p.whens { if !is_trivial(w.0) || !is_trivial(w.1) { return false } }
+    if p.otherwise is .Some(x) { return is_trivial(x) }
+    true
+}
+
+priv fn results_have_metadata(p: expr.CaseParts, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    for w in p.whens { if w.1.to_field(info.schema, info.registry)?.metadata.len() > 0 { return true } }
+    if p.otherwise is .Some(x) { return x.to_field(info.schema, info.registry)?.metadata.len() > 0 }
+    false
+}
+
+/// `CASE WHEN a THEN b ELSE c END` as `(a AND b) OR (NOT a AND c)`.
+priv fn case_as_logic(move p: expr.CaseParts, info: expr.SimplifyInfo) -> expr.Expr fails { expr.SqlError } {
+    let before = expr.Expr.bool(false)
+    let out = expr.Expr.bool(false)
+    for w in p.whens {
+        let when = if may_be_null(w.0, info)? { expr.Expr.binary(w.0.clone(), .IsNotDistinctFrom, expr.Expr.bool(true)) } else { w.0.clone() }
+        let taken = expr.Expr.and(expr.Expr.and(when.clone(), expr.Expr.unary(.Not, before.clone())), w.1.clone())
+        out = expr.Expr.or(out, taken)
+        before = expr.Expr.or(before, when)
+    }
+    let otherwise = if p.otherwise is .Some(x) { x.clone() } else { bool_null() }
+    out = expr.Expr.or(out, expr.Expr.and(expr.Expr.unary(.Not, before), otherwise))
+    let _ = simplify_tree(mut out, info)?
+    out
+}

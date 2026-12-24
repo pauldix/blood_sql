@@ -1,0 +1,153 @@
+/// `simplify_expressions`: evaluate constants and simplify every expression of a node.
+namespace opt
+
+/// Rounds of evaluating constants and simplifying. Most expressions need one, and one to see that it is done.
+const MAX_SIMPLIFY_ROUNDS: u64 = 3
+
+/// Simplify one expression as far as possible.
+fn simplify(mut e: expr.Expr, env: Env, info: expr.SimplifyInfo, reorder: bool) fails { expr.SqlError } {
+    if is_trivial(e) { return }
+    if reorder { put_columns_first(mut e) }
+    for _ in 0..MAX_SIMPLIFY_ROUNDS {
+        let changed = false
+        let _ = fold_constants(mut e, env, mut changed)?
+        if simplify_tree(mut e, info)? { changed = true }
+        if !changed { break }
+    }
+    shorten_lists(mut e, info)
+}
+
+/// One pass of `simplify_node` from the leaves up. Returns whether something changed.
+fn simplify_tree(mut e: expr.Expr, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let changed = false
+    for i in 0..e.args.len() { if simplify_tree(mut e.args[i], info)? { changed = true } }
+    if simplify_node(mut e, info)? { changed = true }
+    changed
+}
+
+/// Write comparisons of columns in one order, and constants on the right, so that equal ones look equal.
+priv fn put_columns_first(mut e: expr.Expr) {
+    for i in 0..e.args.len() { put_columns_first(mut e.args[i]) }
+    let .Binary(op) = e.kind else { return }
+    let .Some(swapped) = op.swap() else { return }
+    let turn: bool = match e.args[0].kind {
+        .Column(a) => if e.args[1].kind is .Column(b) { b > a } else { false }
+        .Literal(_) => is_column(e.args[1])
+        _ => false
+    }
+    if !turn { return }
+    let l = e.take_arg(0)
+    let r = e.take_arg(1)
+    e = expr.Expr.binary(r, swapped, l)
+}
+
+/// The columns that the expressions of a node can use.
+fn input_schema(p: expr.LogicalPlan, reg: expr.Registry) -> expr.DFSchema fails { expr.SqlError } {
+    let out = expr.DFSchema.empty()
+    match p.node {
+        // The filters of a scan can use columns that it does not return.
+        .TableScan(s) => return expr.DFSchema.from_schema(s.source.schema, .Some(s.name.clone()))
+        _ => {}
+    }
+    for i in p.inputs { out.merge(i.schema()) }
+    out
+}
+
+/// The rule.
+fn simplify_plan(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let work = false
+    p.each_expr { e => if !is_trivial(e) { work = true } }
+    if !work { return }
+    let info = expr.SimplifyInfo { schema: input_schema(p, env.reg)?, config: env.config.to_owned(), registry: env.reg }
+    let reorder = !(p.node is .Join(_))
+    // The names of some expressions, such as those of filters, do not show.
+    let named = p.node.names_matter()
+    p.map_exprs<expr.SqlError>({ mut e =>
+        if e.kind is .GroupingSets { .. } | .Rollup | .Cube {
+            for i in 0..e.args.len() { simplify_named(mut e.args[i], named, reorder, env, info)? }
+        } else {
+            simplify_named(mut e, named, reorder, env, info)?
+        }
+    })?
+    if p.node is .Aggregate { .. } { split_aggregate(mut p, env.reg)? }
+}
+
+priv fn simplify_named(mut e: expr.Expr, named: bool, reorder: bool, env: Env, info: expr.SimplifyInfo) fails { expr.SqlError } {
+    if is_trivial(e) { return }
+    if !named { return simplify(mut e, env, info, reorder)? }
+    let name = e.saved_name()
+    simplify(mut e, env, info, reorder)?
+    e = e.take().with_name(name)
+}
+
+/// Simplifying can leave more than aggregates in the list of an aggregation. Compute the rest above it.
+priv fn split_aggregate(mut p: expr.LogicalPlan, reg: expr.Registry) fails { expr.SqlError } {
+    let .Aggregate { group: g, aggr: a } = p.node else { return }
+    let group: Vec<expr.Expr> = [x.clone() for x in g]
+    let aggr: Vec<expr.Expr> = [x.clone() for x in a]
+    let rewritten = split_linear(mut aggr, reg)?
+    let plain = true
+    for x in aggr { if !is_aggregate(x) { plain = false } }
+    if plain {
+        if rewritten { p.node = .Aggregate { group, aggr } }
+        return
+    }
+    let outputs = expr.aggregate_outputs(group, aggr)?
+    let inner = expr.new_aggregate(group, expr.find_aggregates(aggr), p.take_input(0), reg)?
+    let exprs: Vec<expr.Expr> = []
+    for x in move outputs { exprs.push(expr.columnize_expr(x, inner)?) }
+    p = expr.new_projection(exprs, inner, reg)?
+}
+
+/// An aggregate call, under any number of names.
+fn is_aggregate(e: expr.Expr) -> bool {
+    match e.kind {
+        .Alias(_) => is_aggregate(e.args[0])
+        .AggregateFn(_) => true
+        _ => false
+    }
+}
+
+/// `sum(x + 1), sum(x + 2)` as `sum(x) + 1 * count(x), sum(x) + 2 * count(x)`, for functions that allow it.
+priv fn split_linear(mut aggr: Vec<expr.Expr>, reg: expr.Registry) -> bool fails { expr.SqlError } {
+    let uses: Map<expr.Expr, u64> = Map.new()
+    for x in aggr {
+        if linear_part(x, reg) is .Some(at) {
+            let key = x.args[0].args[at].clone()
+            let n: u64 = if (try uses.get(key)) is .Ok(k) { k + 1 } else { 1 }
+            let _ = uses.insert(key, n)
+        }
+    }
+    let changed = false
+    for i in 0..aggr.len() {
+        let .Some(at) = linear_part(aggr[i], reg) else { continue }
+        let x = aggr[i].args[0].args[at].clone()
+        if (try uses.get(x)) is .Ok(n) { if n < 2 { continue } } else { continue }
+        if !(operator_of(aggr[i].args[0]) is .Some(.Plus)) { continue }
+        let lit = aggr[i].args[0].args[1 - at].clone()
+        let .Some(v) = lit.as_literal() else { continue }
+        if !(expr.is_integer(v.data_type) || expr.is_float(v.data_type)) { continue }
+        let t = v.data_type.clone()
+        let .AggregateFn(call) = aggr[i].kind else { continue }
+        if !reg.aggregate_def(call.func).is_linear { continue }
+        let name = aggr[i].saved_name()
+        let sum = aggr[i].clone()
+        sum.args[0] = x.clone()
+        let .Some(count) = reg.aggregate("count") else { continue }
+        let counted = expr.Expr.cast(expr.Expr.aggregate(expr.AggregateParts { func: count, args: [x] }), t)
+        aggr[i] = expr.Expr.binary(sum, .Plus, expr.Expr.binary(lit, .Multiply, counted)).with_name(name)
+        changed = true
+    }
+    changed
+}
+
+/// Which operand of the one argument is not a constant, for a plain aggregate of `x op constant`.
+priv fn linear_part(e: expr.Expr, reg: expr.Registry) -> Option<u64> {
+    let .AggregateFn(c) = e.kind else { return .None }
+    if c.distinct || c.has_filter || c.order.len() > 0 || c.null_treatment.is_some() || c.n_args != 1 { return .None }
+    let a = e.args[0]
+    if !(a.kind is .Binary(_)) || a.is_volatile(reg) { return .None }
+    if is_literal(a.args[0]) { return .Some(1) }
+    if is_literal(a.args[1]) { return .Some(0) }
+    .None
+}

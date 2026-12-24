@@ -1,0 +1,93 @@
+/// `scalar_subquery_to_join`: a scalar subquery with outer references becomes an outer join.
+namespace opt
+
+/// A scalar subquery taken out of an expression, and the name of its join.
+priv struct TakenScalar { query: expr.Subquery, alias: str }
+
+priv fn is_wanted(e: expr.Expr, env: Env) -> bool {
+    if e.kind is .ScalarSubquery(q) { return !env.config.enable_physical_uncorrelated_scalar_subquery || q.view().outer_refs.len() > 0 }
+    false
+}
+
+/// The rule for one node.
+fn join_scalar_subqueries(mut p: expr.LogicalPlan, env: Env, mut ids: u64) fails { expr.SqlError } {
+    let before: Vec<expr.Expr> = match p.node {
+        .Filter { predicate } => [predicate.clone()]
+        .Projection { exprs } => [e.clone() for e in exprs]
+        _ => return
+    }
+    let any = false
+    for e in before { if e.any({ x => is_wanted(x, env) }) { any = true } }
+    if !any { return }
+    let input = p.inputs[0].clone()
+    let out: Vec<expr.Expr> = []
+    let taken: Vec<(u64, TakenScalar)> = []
+    for i in 0..before.len() {
+        let x = before[i].clone()
+        let own: Vec<TakenScalar> = []
+        take_scalars(mut x, mut own, env, mut ids)?
+        for t in move own { taken.push((i, t)) }
+        out.push(x)
+    }
+    for (i, t) in taken { if !join_scalar(mut input, mut out[i], t.query, t.alias, env)? { return } }
+    if p.node is .Filter { .. } {
+        let columns: Vec<expr.Expr> = [expr.Expr.column(c.clone()) for c in p.inputs[0].schema().columns()]
+        let condition = out[0].take()
+        p = input.filter(condition, env.reg)?.project(columns, env.reg)?
+        return
+    }
+    let named: Vec<expr.Expr> = []
+    for i in 0..out.len() {
+        let name = before[i].schema_name()
+        let x = out[i].take()
+        named.push(if x.schema_name() == name { x } else { expr.Expr.alias(x, name) })
+    }
+    p = input.project(named, env.reg)?
+}
+
+/// Replace the subqueries by the columns that will hold their values.
+priv fn take_scalars(mut e: expr.Expr, mut out: Vec<TakenScalar>, env: Env, mut ids: u64) fails { expr.SqlError } {
+    if is_wanted(e, env) {
+        if e.take_subquery() is .Some(q) {
+            let alias = next_name(mut ids, "__scalar_sq")
+            e = expr.Expr.column(aliased_column(head_output(q.plan)?, alias))
+            out.push(TakenScalar { query: q, alias })
+        }
+        return
+    }
+    for i in 0..e.args.len() { take_scalars(mut e.args[i], mut out, env, mut ids)? }
+}
+
+/// Add the join to `input`. In `e`, which uses the value, give rows without a match the value for an empty
+/// input. Returns false when the subquery must stay as it is.
+priv fn join_scalar(mut input: expr.LogicalPlan, mut e: expr.Expr, q: expr.Subquery, alias: str, env: Env) -> bool fails { expr.SqlError } {
+    let s = PullUp { count_bug: true }
+    let plan = q.plan.clone()
+    let out = s.run(mut plan, env)?
+    if !s.possible { return false }
+    let condition = s.join_condition(plan.schema(), alias)?
+    let needs_default = false
+    if (try out.on_empty.get(q.plan.schema().field(0).name)) is .Ok(v) { needs_default = !evaluates_to_null(v, env)? }
+    if s.having.is_some() && !needs_default { return false }
+    if needs_default && s.having_filters.len() > 0 {
+        fail expr.SqlError.Plan("Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns, and this rewrite cannot evaluate it against both the group and the empty input without risking wrong results. Move the condition outside the subquery")
+    }
+    let table = expr.TableRef.bare(alias)
+    let right = plan.aliased(table, env.reg)?
+    let filter = if condition is .Some(c) { c.clone() } else { expr.Expr.bool(true) }
+    input = expr.new_join(expr.Join { filter: .Some(filter), join_type: .Left }, input.take(), right)?
+    let values: Map<expr.Column, expr.Expr> = Map.new()
+    for name in out.on_empty.keys_view() {
+        let .Some(v) = out.on_empty.get_view(name) else { continue }
+        if evaluates_to_null(v, env)? { continue }
+        let c = expr.Column { relation: .Some(table.clone()), name: name.clone() }
+        let unmatched = expr.Expr.unary(.IsNull, expr.Expr.column(expr.Column { relation: .Some(table.clone()), name: MATCHED }))
+        let whens: Vec<(expr.Expr, expr.Expr)> = [(unmatched, v.to_owned())]
+        if s.having is .Some(h) { whens.push((expr.Expr.unary(.IsNotTrue, h.clone()), expr.Expr.null(.Null))) }
+        let x = expr.Expr.case(expr.CaseParts { base: .None, whens, otherwise: .Some(expr.Expr.column(c.clone())) })
+        let _ = coerce_expr(mut x, input.schema(), env, false)?
+        let _ = values.insert(c, x)
+    }
+    if values.len() > 0 { e.replace_columns(values) }
+    true
+}

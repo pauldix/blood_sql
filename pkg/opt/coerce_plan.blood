@@ -1,0 +1,304 @@
+/// Type coercion of plans.
+namespace opt
+
+/// Coerce every node, from the leaves up, plans in subqueries included.
+fn coerce_types(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    type_row_counts(mut p)
+    coerce_plan(mut p, env)?
+    if env.config.expand_views_at_output { widen_views(mut p, env)? }
+}
+
+priv fn coerce_plan(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    if p.node is .MaterializedCte { id, .. } {
+        // The scans in the continuation get the types that the body has after coercion.
+        let which = id
+        coerce_plan(mut p.inputs[0], env)?
+        let body = p.inputs[0].schema().to_owned()
+        p.inputs[1].rewrite_up_all<expr.SqlError> { mut q => retype_cte_scan(mut q, which, body) }
+        coerce_plan(mut p.inputs[1], env)?
+        return
+    }
+    let qs = p.take_subqueries()
+    for i in 0..qs.len() { coerce_plan(mut qs[i].plan, env)? }
+    p.put_subqueries(qs)
+    for i in 0..p.inputs.len() { coerce_plan(mut p.inputs[i], env)? }
+    coerce_node(mut p, expr.DFSchema.empty(), env)?
+}
+
+/// Give a scan of the CTE `which` the types of `body`.
+fn retype_cte_scan(mut p: expr.LogicalPlan, which: u64, body: expr.DFSchema) {
+    let .MaterializedCteScan { id, projection, .. } = p.node else { return }
+    if id != which { return }
+    let picked: Vec<u64> = if projection is .Some(at) { [i for i in at] } else { [i for i in 0..body.len()] }
+    for k in 0..picked.len() {
+        if k < p.own_schema.len() && picked[k] < body.len() { p.own_schema.schema.fields[k] = body.field(picked[k]).to_owned() }
+    }
+}
+
+/// Coerce the expressions of one node whose inputs are done. `outer` has the columns of the enclosing query.
+fn coerce_node(mut p: expr.LogicalPlan, outer: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let sc = visible_schema(p)?
+    sc.merge(outer)
+    let keep_names = p.node.names_matter()
+    p.map_exprs<expr.SqlError>({ mut e => coerce_root(mut e, sc, keep_names, env)? })?
+    coerce_special(mut p, sc, env)?
+    p.recompute_schema(env.reg)?
+}
+
+/// The columns that expressions of the node can read, besides those of an enclosing query.
+fn visible_schema(p: expr.LogicalPlan) -> expr.DFSchema fails { expr.SqlError } {
+    if p.node is .TableScan(t) { return expr.DFSchema.from_schema(t.source.schema, .Some(t.name.clone())) }
+    if p.node is .Dml(d) { if d.op is .MergeInto(m) { return merge_target_schema(d, m, p.inputs[0].schema())? } }
+    if p.inputs.len() == 0 { return expr.DFSchema.empty() }
+    let out = p.inputs[0].schema().to_owned()
+    for i in 1..p.inputs.len() { out.merge(p.inputs[i].schema()) }
+    out
+}
+
+priv fn merge_target_schema(d: expr.DmlStatement, m: expr.MergeInto, source: expr.DFSchema) -> expr.DFSchema fails { expr.SqlError } {
+    for i in 0..source.len() {
+        if source.qualifier(i) is .Some(q) {
+            if q == m.target { fail expr.SqlError.Plan("MERGE target qualifier '${m.target}' conflicts with a source qualifier") }
+        }
+    }
+    expr.DFSchema.from_schema(d.target.schema, .Some(m.target.clone())).join(source)?
+}
+
+/// Coerce an expression of a node and keep the name of its output column.
+priv fn coerce_root(mut e: expr.Expr, sc: expr.DFSchema, keep_name: bool, env: Env) fails { expr.SqlError } {
+    if e.kind is .Column(_) | .Literal(_) { return }
+    if e.kind is .GroupingSets { .. } | .Rollup | .Cube {
+        // The members keep their names. An alias would hide the grouping set.
+        for i in 0..e.args.len() { coerce_root(mut e.args[i], sc, keep_name, env)? }
+        return
+    }
+    let name: Option<expr.Column> = if keep_name { .Some(e.saved_name()) } else { .None }
+    e.resolve_lambda_vars(sc, env.reg)?
+    coerce_expr(mut e, sc, env, false)?
+    if name is .Some(n) { e = e.take().with_name(n) }
+}
+
+/// What a node needs besides the coercion of its expressions.
+priv fn coerce_special(mut p: expr.LogicalPlan, sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    match p.node {
+        .Filter { .. } => p.map_exprs<expr.SqlError>({ mut e => e = e.take().cast_to(.Boolean, sc, env.reg)? })?
+        .Join(_) | .AsOfJoin { .. } => coerce_join(mut p, sc, env)?
+        .Union => coerce_union(mut p, env)?
+        .Limit { .. } => coerce_limit(mut p, env)?
+        .Dml(_) => coerce_merge(mut p, sc, env)?
+        _ => {}
+    }
+}
+
+priv fn coerce_join(mut p: expr.LogicalPlan, sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let node = p.take_node()
+    let l = p.inputs[0].schema()
+    let r = p.inputs[1].schema()
+    p.node = match move node {
+        .Join(j) => {
+            for i in 0..j.on.len() { coerce_key(mut j.on[i], l, r, env)? }
+            if std.mem.replace(mut j.filter, .None) is .Some(f) { j.filter = .Some(coerce_condition(f, "Join condition", sc, env)?) }
+            .Join(j)
+        }
+        .AsOfJoin { on, match_left, match_op, match_right, using } => {
+            for i in 0..on.len() { coerce_key(mut on[i], l, r, env)? }
+            coerce_pair(mut match_left, l, match_op, mut match_right, r, env)?
+            .AsOfJoin { on, match_left, match_op, match_right, using }
+        }
+        other => other
+    }
+}
+
+priv fn coerce_key(mut pair: (expr.Expr, expr.Expr), l: expr.DFSchema, r: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let a = pair.0.take()
+    let b = pair.1.take()
+    coerce_pair(mut a, l, .Eq, mut b, r, env)?
+    pair = (a, b)
+}
+
+/// A condition must be boolean, or a null of no type.
+priv fn coerce_condition(move e: expr.Expr, what: str, sc: expr.DFSchema, env: Env) -> expr.Expr fails { expr.SqlError } {
+    let t = e.data_type(sc, env.reg)?
+    match t {
+        .Boolean => e
+        .Null => e.cast_from(t, .Boolean, env.reg)?
+        _ => fail expr.SqlError.Plan("$what must be boolean type, but got $t")
+    }
+}
+
+/// Cast the inputs of a union to common types, and give their columns the names of the union.
+priv fn coerce_union(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let schema = common_schema(p.inputs, p.own_schema)?
+    for i in 0..p.inputs.len() {
+        let q = p.inputs[i].take().coerce_to(schema, env.reg)?
+        let same_names = true
+        let s = q.schema()
+        for k in 0..s.len() { if s.field(k).name != schema.field(k).name { same_names = false } }
+        let own: Option<Vec<expr.Expr>> = if q.node is .Projection { exprs } { .Some([e.clone() for e in exprs]) } else { .None }
+        if own is .Some(es) {
+            p.inputs[i] = named_projection(es, q.take_input(0), schema)
+        } else if !same_names {
+            let columns: Vec<expr.Expr> = [expr.Expr.column(c.clone()) for c in s.columns()]
+            p.inputs[i] = named_projection(columns, q, schema)
+        } else {
+            p.inputs[i] = q
+        }
+    }
+    p.own_schema = schema
+}
+
+/// A projection whose columns have the names of `schema`, which becomes its schema.
+priv fn named_projection(move es: Vec<expr.Expr>, move input: expr.LogicalPlan, schema: expr.DFSchema) -> expr.LogicalPlan {
+    let list: Vec<expr.Expr> = es
+    for i in 0..list.len() {
+        let want = schema.field(i).name
+        let renamed: bool = match list[i].kind {
+            .Alias(a) => a.name != want
+            .Column(c) => c.name != want
+            _ => true
+        }
+        if renamed { list[i] = list[i].take().unalias().alias(want) }
+    }
+    expr.plan1(.Projection { exprs: list }, input, schema.clone())
+}
+
+/// The schema of a union of `inputs`. `base` has the names, and what the union was known to be before.
+fn common_schema(inputs: [expr.LogicalPlan], base: expr.DFSchema) -> expr.DFSchema fails { expr.SqlError } {
+    let n = base.len()
+    for k in 0..inputs.len() {
+        let m = inputs[k].schema().len()
+        if m != n {
+            fail expr.SqlError.Plan("Union schemas have different number of fields: query 1 has $n fields whereas query ${k + 1} has $m fields")
+        }
+    }
+    let out: Vec<expr.QField> = []
+    for i in 0..n {
+        let fields: Vec<col.Field> = [q.schema().field(i).to_owned() for q in inputs]
+        let f = base.field(i).to_owned()
+        f.data_type = expr.union_field_type(fields)?
+        for g in fields {
+            if g.nullable { f.nullable = true }
+            f.metadata = expr.merge_metadata(f.metadata, g.metadata)
+        }
+        // A cast drops the extension type, so only inputs that already have the type can give it.
+        let metadata = expr.without_extension(f.metadata)
+        for g in fields {
+            if g.data_type != f.data_type { continue }
+            let own: Vec<col.Meta> = [m.clone() for m in g.metadata if m.key == expr.EXTENSION_NAME || m.key == expr.EXTENSION_METADATA]
+            metadata = expr.merge_metadata(metadata, own)
+        }
+        f.metadata = metadata
+        out.push(expr.QField { qualifier: .None, field: f })
+    }
+    let metadata: Vec<col.Meta> = [m.clone() for m in base.schema.metadata]
+    for q in inputs { metadata = expr.merge_metadata(metadata, q.schema().schema.metadata) }
+    expr.DFSchema.new(out, metadata)?
+}
+
+priv fn coerce_limit(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let node = p.take_node()
+    let .Limit { skip, fetch } = move node else { return }
+    p.node = .Limit { skip: coerce_count(skip, "OFFSET", env)?, fetch: coerce_count(fetch, "LIMIT", env)? }
+}
+
+priv fn coerce_count(move e: Option<expr.Expr>, what: str, env: Env) -> Option<expr.Expr> fails { expr.SqlError } {
+    let .Some(x) = e else { return .None }
+    let t = x.data_type(expr.DFSchema.empty(), env.reg)?
+    if !(expr.is_integer(t) || t is .Null) { fail expr.SqlError.Plan("Expected $what to be an integer or null, but got $t") }
+    .Some(x.cast_from(t, .Int64, env.reg)?)
+}
+
+/// A parameter used as a row count takes the type that it has elsewhere in the plan.
+priv fn type_row_counts(mut p: expr.LogicalPlan) {
+    let known: Map<str, col.Field> = Map.new()
+    let found = false
+    p.visit { q =>
+        q.each_expr { e =>
+            let bare_count = q.node is .Limit { .. }
+            e.visit { x =>
+                if x.kind is .Placeholder { id, field } {
+                    if field is .Some(f) { let _ = known.insert(id.clone(), f.view().to_owned()) } else if bare_count { found = true }
+                }
+                true
+            }
+        }
+        true
+    }
+    if !found { return }
+    p.rewrite_up<expr.SqlError> { mut q =>
+        if q.node is .Limit { .. } {
+            q.map_exprs<expr.SqlError> { mut e =>
+                let id: Option<str> = if e.kind is .Placeholder { id, field: .None } { .Some(id.clone()) } else { .None }
+                if id is .Some(name) {
+                    if known.get_cloned(name) is .Some(f) { e.kind = .Placeholder { id: name.clone(), field: .Some(Box.new(f)) } }
+                }
+            }
+        }
+    }
+}
+
+/// Conditions of `MERGE` must be boolean, and new values get the types of their columns.
+priv fn coerce_merge(mut p: expr.LogicalPlan, sc: expr.DFSchema, env: Env) fails { expr.SqlError } {
+    let node = p.take_node()
+    let .Dml(d) = move node else { return }
+    let op = std.mem.replace(mut d.op, .Delete)
+    d.op = match move op {
+        .MergeInto(m) => {
+            m.on = coerce_condition(m.on.take(), "MERGE ON condition", sc, env)?
+            for i in 0..m.clauses.len() {
+                if std.mem.replace(mut m.clauses[i].predicate, .None) is .Some(e) {
+                    m.clauses[i].predicate = .Some(coerce_condition(e, "MERGE WHEN condition", sc, env)?)
+                }
+                let action = std.mem.replace(mut m.clauses[i].action, .Delete)
+                m.clauses[i].action = coerce_action(action, d.target.schema, sc, env)?
+            }
+            .MergeInto(m)
+        }
+        other => other
+    }
+    p.node = .Dml(d)
+}
+
+priv fn coerce_action(move a: expr.MergeAction, target: col.Schema, sc: expr.DFSchema, env: Env) -> expr.MergeAction fails { expr.SqlError } {
+    match move a {
+        .Update(set) => {
+            for i in 0..set.len() {
+                let t = target_type(target, set[i].0)?
+                set[i].1 = set[i].1.take().cast_to(t, sc, env.reg)?
+            }
+            .Update(set)
+        }
+        .Insert { columns, values } => {
+            for i in 0..values.len() {
+                let t = if columns.len() == 0 { target.fields[i].data_type.clone() } else { target_type(target, columns[i])? }
+                values[i] = values[i].take().cast_to(t, sc, env.reg)?
+            }
+            .Insert { columns, values }
+        }
+        .Delete => .Delete
+    }
+}
+
+priv fn target_type(target: col.Schema, name: str) -> col.DataType fails { expr.SqlError } {
+    for f in target.fields { if f.name == name { return f.data_type.clone() } }
+    fail expr.field_not_found(.None, name, expr.DFSchema.from_schema(target, .None))
+}
+
+/// Cast view types in the output to the types with 64 bit offsets.
+priv fn widen_views(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    if p.exprs().len() == 0 { return }
+    let s = p.schema().to_owned()
+    let any = false
+    for i in 0..s.len() {
+        let t: Option<col.DataType> = match s.schema.fields[i].data_type {
+            .Utf8View => .Some(.LargeUtf8)
+            .BinaryView => .Some(.LargeBinary)
+            _ => .None
+        }
+        if t is .Some(x) {
+            s.schema.fields[i].data_type = x
+            any = true
+        }
+    }
+    if any { p = p.take().coerce_to(s, env.reg)? }
+}

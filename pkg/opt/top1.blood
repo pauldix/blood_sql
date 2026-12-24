@@ -1,0 +1,71 @@
+/// `replace_filter_top1`, which is off by default: a filter for the first row of each partition is an
+/// aggregation with `first_value`.
+namespace opt
+
+fn replace_filter_top1(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    if !env.config.enable_row_number_to_aggregate { return }
+    let .Filter { predicate } = p.node else { return }
+    let q = p.inputs[0]
+    let has_projection = q.node is .Projection { .. }
+    let w = if has_projection { q.inputs[0] } else { q }
+    let .Window { exprs } = w.node else { return }
+    if exprs.len() != 1 || w.schema().len() == 0 { return }
+    let .WindowFn(info) = exprs[0].kind else { return }
+    if info.view().func.name != "row_number" || exprs[0].window_partition_by().len() == 0 { return }
+    let number = w.schema().column(w.schema().len() - 1)
+    let shown: Option<expr.Column> = if has_projection { passed_on(q, number) } else { .Some(number.clone()) }
+    let .Some(tested) = shown else { return }
+    if !is_first(predicate, tested) { return }
+    let .Some(first) = env.reg.aggregate("first_value") else { return }
+    let keys: Vec<expr.Expr> = [e.clone() for e in exprs[0].window_partition_by()]
+    let order = exprs[0].agg_order_by()
+    let one = expr.Expr.literal(col.Scalar { data_type: .UInt64, value: .UInt(1) })
+    let out: Vec<expr.Expr> = []
+    for i in 0..q.schema().len() {
+        let c = q.schema().column(i)
+        if q.node is .Projection { exprs: es } {
+            let same = es[i].clone().unalias().as_column() is .Some(x) && x == number
+            out.push(if same { expr.Expr.alias_qualified(one.clone(), c.relation, c.name) } else { es[i].clone() })
+        } else {
+            out.push(if c == number { expr.Expr.alias(one.clone(), c.name) } else { expr.Expr.column(c) })
+        }
+    }
+    let aggr: Vec<expr.Expr> = []
+    for c in w.inputs[0].schema().columns() {
+        let x = expr.Expr.column(c.clone())
+        if keys.contains(x) { continue }
+        let call = expr.Expr.aggregate(expr.AggregateParts { func: first.clone(), args: [x], order_by: [k.clone() for k in order] })
+        aggr.push(expr.Expr.alias_qualified(call, c.relation, c.name))
+    }
+    let below = w.inputs[0].clone()
+    p = expr.new_aggregate(keys, aggr, below, env.reg)?.project(out, env.reg)?
+}
+
+/// The one output column of the projection that is the given input column, if nothing else reads that.
+priv fn passed_on(p: expr.LogicalPlan, c: expr.Column) -> Option<expr.Column> {
+    let .Projection { exprs } = p.node else { return .None }
+    let out: Option<expr.Column> = .None
+    for i in 0..exprs.len() {
+        if exprs[i].clone().unalias().as_column() is .Some(x) && x == c {
+            if out.is_some() { return .None }
+            out = .Some(p.schema().column(i))
+        } else if exprs[i].column_refs().contains(c) {
+            return .None
+        }
+    }
+    out
+}
+
+/// `c < 2`, `c <= 1` or `c = 1`, in either direction.
+priv fn is_first(e: expr.Expr, c: expr.Column) -> bool {
+    let .Binary(o) = e.kind else { return false }
+    let at: u64 = if is_column(e.args[0]) { 0 } else { 1 }
+    let op: expr.Operator = if at == 0 { o } else if o.swap() is .Some(s) { s } else { return false }
+    let same = e.args[at].as_column() is .Some(x) && x == c
+    let .Some(v) = e.args[1 - at].as_literal() else { return false }
+    if !same { return false }
+    match v.value {
+        .UInt(n) => (op is .Lt && n == 2) || (op is .Eq | .LtEq && n == 1)
+        _ => false
+    }
+}

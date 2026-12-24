@@ -1,0 +1,140 @@
+/// `eliminate_aggregate_distinct` and `single_distinct_aggregation_to_group_by`: aggregates of distinct values.
+namespace opt
+
+/// `min(DISTINCT x)` is `min(x)`.
+fn eliminate_aggregate_distinct(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let .Aggregate { aggr, .. } = p.node else { return }
+    let any = false
+    for a in aggr {
+        let harmful = a.any { x =>
+            if x.kind is .AggregateFn(i) && i.distinct {
+                any = true
+                !(env.reg.aggregate_def(i.func).distinct_handling is .Insensitive)
+            } else {
+                false
+            }
+        }
+        if harmful { return }
+    }
+    if !any { return }
+    p.map_exprs<expr.SqlError>({ mut e =>
+        let name = e.saved_name()
+        e.rewrite_down<expr.SqlError>({ mut x =>
+            if x.kind is .AggregateFn(i) && i.distinct {
+                let plain = i.clone()
+                plain.distinct = false
+                x.kind = .AggregateFn(plain)
+            }
+            true
+        })
+        e = e.take().with_name(name)
+    })
+}
+
+/// `count(DISTINCT x)` next to aggregates that can be computed in two steps: group by `x` first.
+fn single_distinct_to_group_by(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let .Aggregate { group, aggr } = p.node else { return }
+    let native = group.len() > 0 && env.config.target_partitions == 1 && env.config.single_distinct_prefer_native
+    if expr.is_grouping_set(group) || !has_single_distinct(aggr, p.inputs[0].schema(), native, env)? { return }
+    let keys: Vec<expr.Expr> = [e.clone() for e in group]
+    let calls: Vec<expr.Expr> = [e.clone() for e in aggr]
+    let schema = p.schema().to_owned()
+    let n = keys.len()
+    let inner_group: Vec<expr.Expr> = []
+    let outer_group: Vec<expr.Expr> = []
+    let out: Vec<expr.Expr> = []
+    for i in 0..n {
+        if is_column(keys[i]) {
+            inner_group.push(keys[i].clone())
+            outer_group.push(keys[i].clone())
+            out.push(keys[i].clone())
+            continue
+        }
+        let name = "group_alias_$i"
+        let to = schema.column(i)
+        inner_group.push(expr.Expr.alias(keys[i].clone(), name))
+        outer_group.push(expr.Expr.column(expr.Column.bare(name)))
+        out.push(expr.Expr.alias_qualified(expr.Expr.column(expr.Column.bare(name)), to.relation, to.name))
+    }
+    let value = expr.Expr.column(expr.Column.bare("alias1"))
+    let inner_aggr: Vec<expr.Expr> = []
+    let outer_aggr: Vec<expr.Expr> = []
+    let results: Vec<expr.Expr> = []
+    let grouped = false
+    for call in move calls {
+        let .Some(a) = call.into_aggregate() else { fail expr.SqlError.Internal("not an aggregate function") }
+        if a.distinct {
+            if !grouped { inner_group.push(expr.Expr.alias(a.args[0].clone(), "alias1")) }
+            grouped = true
+            a.args = [value.clone() for _ in a.args]
+            a.distinct = false
+            let outer = expr.Expr.aggregate(a)
+            outer_aggr.push(outer.clone())
+            results.push(outer)
+            continue
+        }
+        let name = "alias${inner_aggr.len() + 2}"
+        let is_count = a.func.name == "count"
+        let func = a.func.clone()
+        inner_aggr.push(expr.Expr.alias(expr.Expr.aggregate(a), name))
+        if is_count { if env.reg.aggregate("sum") is .Some(s) { func = s.clone() } }
+        let outer = expr.Expr.aggregate(expr.AggregateParts { func, args: [expr.Expr.column(expr.Column.bare(name))] })
+        outer_aggr.push(outer.clone())
+        if !is_count {
+            results.push(outer)
+            continue
+        }
+        // The sum of no counts is null.
+        let known = expr.Expr.unary(.IsNotNull, outer.clone())
+        results.push(expr.Expr.case(expr.CaseParts { base: .None, whens: [(known, outer)], otherwise: .Some(expr.Expr.int(0)) }))
+    }
+    let inner = expr.new_aggregate(inner_group, inner_aggr, p.take_input(0), env.reg)?
+    let q = expr.new_aggregate(outer_group, outer_aggr, inner, env.reg)?
+    let i = n
+    for r in move results {
+        let to = schema.column(i)
+        let x: expr.Expr = r
+        if q.schema().field(i).data_type != schema.field(i).data_type { x = expr.Expr.cast(x, schema.field(i).data_type.clone()) }
+        out.push(expr.Expr.alias_qualified(x, to.relation, to.name))
+        i += 1
+    }
+    p = q.project(out, env.reg)?
+}
+
+/// Whether all distinct aggregates have the same argument and the others can be computed in two steps, and
+/// whether that is faster.
+priv fn has_single_distinct(aggr: [expr.Expr], s: expr.DFSchema, native: bool, env: Env) -> bool fails { expr.SqlError } {
+    let value: Option<expr.Expr> = .None
+    let n_distinct: u64 = 0
+    let has_count = false
+    // What the engine can do itself for a distinct aggregate: `.Some` only where that is known.
+    let direct: Vec<Option<bool>> = []
+    let unsupported = false
+    for a in aggr {
+        let .AggregateFn(i) = a.kind else { return false }
+        if i.has_filter || i.order.len() > 0 { return false }
+        if !i.distinct {
+            if i.func.name == "count" { has_count = true } else if !(i.func.name == "sum" || i.func.name == "min" || i.func.name == "max") { return false }
+            continue
+        }
+        n_distinct += 1
+        for x in a.agg_args() {
+            match value {
+                .Some(v) => if v != x { return false }
+                .None => value = .Some(x.clone())
+            }
+        }
+        if env.reg.aggregate_def(i.func).distinct_handling is .Unsupported { unsupported = true }
+        let known: Option<bool> = .None
+        if i.func.name == "count" { known = .Some(a.agg_args().len() == 1 && expr.is_integer(a.agg_args()[0].data_type(s, env.reg)?)) }
+        direct.push(known)
+    }
+    if value is .None { return false }
+    if unsupported { return true }
+    if native && n_distinct == aggr.len() {
+        let all = true
+        for d in direct { if !(d is .Some(true)) { all = false } }
+        if all { return false }
+    }
+    !has_count || direct.contains(.Some(false))
+}

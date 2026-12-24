@@ -1,0 +1,125 @@
+/// Tests of expression simplification. `c1` is text, `c2` a number, `c3` a big integer and `c4` a boolean;
+/// the names with `_non_null` cannot be null.
+namespace opt
+
+priv fn simplify_schema() -> expr.LogicalPlan fails { expr.SqlError } {
+    let fields: Vec<col.Field> = [
+        col.Field.new("c1", .Utf8, true), col.Field.new("c2", .Boolean, true), col.Field.new("c3", .Int64, true)
+        col.Field.new("c4", .UInt32, true), col.Field.new("d", .Date32, true), col.Field.new("f", .Float64, true)
+        col.Field.new("c1_non_null", .Utf8, false), col.Field.new("c2_non_null", .Boolean, false)
+        col.Field.new("c3_non_null", .Int64, false), col.Field.new("c4_non_null", .UInt32, false)
+        col.Field.new("ts", .Timestamp { unit: .Nanosecond, tz: .None }, true)
+    ]
+    let s = col.Schema { fields, metadata: [] }
+    expr.LogicalPlan { node: .EmptyRelation { one_row: false }, own_schema: expr.DFSchema.from_schema(s, .None) }
+}
+
+/// The text of the expression after simplifying.
+priv fn simplified(move e: expr.Expr) -> str fails { expr.SqlError } {
+    let reg = func.registry()
+    let config = expr.PlanConfig {}
+    let env = Env { reg, config }
+    let p = simplify_schema()?
+    let info = expr.SimplifyInfo { schema: p.schema().to_owned(), config: expr.PlanConfig {}, registry: reg }
+    let x: expr.Expr = e
+    simplify(mut x, env, info, true)?
+    "$x"
+}
+
+priv fn not(move e: expr.Expr) -> expr.Expr { expr.Expr.unary(.Not, e) }
+priv fn yes() -> expr.Expr { expr.Expr.bool(true) }
+priv fn no() -> expr.Expr { expr.Expr.bool(false) }
+
+test "constants" {
+    assert simplified(bin(int(1), .Plus, int(2)))? == "Int64(3)"
+    assert simplified(bin(bin(int(1), .Plus, int(2)), .Plus, c("c3")))? == "Int64(3) + c3"
+    assert simplified(bin(c("c3"), .Eq, bin(int(1), .Plus, int(2))))? == "c3 = Int64(3)"
+    // A division by zero stays, to fail only if it is computed.
+    assert simplified(bin(int(1), .Divide, int(0)))? == "Int64(1) / Int64(0)"
+}
+
+test "boolean operators" {
+    assert simplified(expr.Expr.or(c("c2"), yes()))? == "Boolean(true)"
+    assert simplified(expr.Expr.or(no(), c("c2")))? == "c2"
+    assert simplified(expr.Expr.and(c("c2"), no()))? == "Boolean(false)"
+    assert simplified(expr.Expr.and(yes(), c("c2")))? == "c2"
+    assert simplified(expr.Expr.or(c("c2"), c("c2")))? == "c2"
+    assert simplified(expr.Expr.or(c("c2_non_null"), not(c("c2_non_null"))))? == "Boolean(true)"
+    assert simplified(expr.Expr.or(c("c2"), not(c("c2"))))? == "c2 OR NOT c2"
+    let a = bin(c("c3"), .Gt, int(5))
+    let b = bin(c("c3"), .Lt, int(8))
+    let d = bin(c("c4"), .Gt, c("c3"))
+    assert simplified(expr.Expr.or(a.clone(), expr.Expr.and(a.clone(), b.clone())))? == "c3 > Int64(5)"
+    assert simplified(expr.Expr.and(a.clone(), expr.Expr.or(b.clone(), a.clone())))? == "c3 > Int64(5)"
+    assert simplified(expr.Expr.or(expr.Expr.and(a.clone(), b), expr.Expr.and(a, d)))? == "c3 > Int64(5) AND (c3 < Int64(8) OR c4 > c3)"
+}
+
+test "comparisons" {
+    assert simplified(bin(c("c2"), .Eq, yes()))? == "c2"
+    assert simplified(bin(c("c2"), .NotEq, yes()))? == "NOT c2"
+    assert simplified(bin(c("c3_non_null"), .Eq, c("c3_non_null")))? == "Boolean(true)"
+    assert simplified(bin(c("c3"), .Eq, c("c3")))? == "c3 IS NOT NULL OR Boolean(NULL)"
+    assert simplified(bin(int(3), .Lt, c("c3")))? == "c3 > Int64(3)"
+    assert simplified(not(bin(c("c3"), .Lt, int(3))))? == "c3 >= Int64(3)"
+    assert simplified(expr.Expr.and(bin(c("c3"), .GtEq, int(3)), bin(c("c3"), .LtEq, int(3))))? == "c3 = Int64(3)"
+    assert simplified(expr.Expr.unary(.IsNull, c("c3_non_null")))? == "Boolean(false)"
+}
+
+test "arithmetic" {
+    assert simplified(bin(c("c3"), .Multiply, int(1)))? == "c3"
+    assert simplified(bin(c("c3"), .Multiply, int(0)))? == "c3 * Int64(0)"
+    assert simplified(bin(c("c3_non_null"), .Multiply, int(0)))? == "Int64(0)"
+    assert simplified(bin(c("c3"), .Divide, int(1)))? == "c3"
+    assert simplified(bin(c("c3_non_null"), .Modulo, int(1)))? == "Int64(0)"
+    assert simplified(bin(c("c3"), .Plus, expr.Expr.null(.Int64)))? == "Int64(NULL)"
+    assert simplified(bin(c("c3_non_null"), .BitwiseXor, c("c3_non_null")))? == "Int64(0)"
+}
+
+test "casts and functions of columns" {
+    assert simplified(bin(expr.Expr.cast(c("c4"), .Int64), .Lt, int(16)))? == "c4 < UInt32(16)"
+    // No such value of the column's type.
+    assert simplified(bin(expr.Expr.cast(c("c4"), .Int64), .Lt, int(-1)))? == "CAST(c4 AS Int64) < Int64(-1)"
+    assert simplified(bin(expr.Expr.cast(c("c3"), .Utf8), .Eq, text("123")))? == "c3 = Int64(123)"
+    assert simplified(bin(expr.Expr.cast(c("c3"), .Utf8), .Eq, text("0123")))? == "CAST(c3 AS Utf8) = Utf8(\"0123\")"
+    let reg = func.registry()
+    let year = call(reg, "date_part", [text("year"), c("d")])?
+    assert simplified(bin(year, .Eq, scalar(.Int32, .Int(2024))))? == "d >= Date32(\"2024-01-01\") AND d < Date32(\"2025-01-01\")"
+}
+
+priv fn matches(p: str) -> expr.Expr { bin(c("c1"), .RegexMatch, text(p)) }
+
+test "patterns" {
+    assert simplified(matches(""))? == "CASE c1 IS NOT NULL WHEN Boolean(true) THEN Boolean(true) END"
+    assert simplified(matches("foo"))? == "c1 LIKE Utf8(\"%foo%\")"
+    assert simplified(matches("^foo$"))? == "c1 = Utf8(\"foo\")"
+    assert simplified(matches("^foo"))? == "c1 LIKE Utf8(\"foo%\")"
+    assert simplified(matches("foo|bar"))? == "c1 LIKE Utf8(\"%foo%\") OR c1 LIKE Utf8(\"%bar%\")"
+    assert simplified(matches("fo_o"))? == "c1 ~ Utf8(\"fo_o\")"
+    assert simplified(matches(".*"))? == "c1 IS NOT NULL OR Boolean(NULL)"
+    assert simplified(matches("a|b"))? == "c1 ~ Utf8(\"a|b\")"
+    assert simplified(matches("^(foo|bar)$"))? == "c1 = Utf8(\"foo\") OR c1 = Utf8(\"bar\")"
+}
+
+priv fn within(negated: bool, ns: [i64]) -> expr.Expr {
+    let args: Vec<expr.Expr> = [c("c3")]
+    for n in ns { args.push(int(n)) }
+    expr.Expr { kind: .InList { negated }, args }
+}
+
+test "lists" {
+    assert simplified(within(false, []))? == "Boolean(false)"
+    assert simplified(within(false, [1]))? == "c3 = Int64(1)"
+    assert simplified(within(true, [1]))? == "c3 != Int64(1)"
+    assert simplified(expr.Expr.and(within(false, [1, 2, 3, 4]), within(false, [3, 4, 5, 6])))? == "c3 IN ([Int64(3), Int64(4)])"
+    assert simplified(expr.Expr.or(bin(c("c3"), .Eq, int(1)), bin(c("c3"), .Eq, int(2))))? == "c3 IN ([Int64(1), Int64(2)])"
+}
+
+priv fn when(move w: expr.Expr, move t: expr.Expr, move e: expr.Expr) -> expr.Expr {
+    expr.Expr.case(expr.CaseParts { base: .None, whens: [(w, t)], otherwise: .Some(e) })
+}
+
+test "simplified case" {
+    assert simplified(when(yes(), int(1), int(2)))? == "Int64(1)"
+    assert simplified(when(no(), int(1), int(2)))? == "Int64(2)"
+    assert simplified(when(c("c2_non_null"), yes(), no()))? == "c2_non_null"
+}

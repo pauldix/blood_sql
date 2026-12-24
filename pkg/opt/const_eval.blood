@@ -1,0 +1,182 @@
+/// Evaluation of constant expressions with the kernels that queries run with.
+namespace opt
+
+/// Whether a node can be computed while planning if its children can.
+fn can_fold(e: expr.Expr, reg: expr.Registry) -> bool {
+    match e.kind {
+        .AggregateFn(_) | .ScalarVariable { .. } | .Column(_) | .OuterRef { .. } | .Exists { .. } | .InSubquery { .. } => false
+        .SetComparison { .. } | .ScalarSubquery(_) | .WindowFn(_) | .Rollup | .Cube | .GroupingSets { .. } | .Placeholder { .. } => false
+        .HigherOrderFn(_) | .Lambda { .. } | .LambdaVar { .. } | .Unnest { .. } => false
+        .ScalarFn(f) => !(reg.scalar_def(f).signature.volatility is .Volatile)
+        .Cast(f) => struct_cast_can_fold(e.args[0], f.view().data_type, reg)
+        .TryCast(f) => struct_cast_can_fold(e.args[0], f.view().data_type, reg)
+        _ => true
+    }
+}
+
+/// Casts between structs match fields by name, and are left for run time when that is not possible.
+priv fn struct_cast_can_fold(e: expr.Expr, to: col.DataType, reg: expr.Registry) -> bool {
+    let .Struct { fields: want } = to else { return true }
+    let .Ok(from) = (try e.data_type(expr.DFSchema.empty(), reg)) else { return true }
+    let .Struct { fields: have } = from else { return true }
+    if have.len() != want.len() { return false }
+    for a in have { for b in want { if a.name == b.name { return true } } }
+    false
+}
+
+/// The value of an expression without columns. Like at run time, `AND`, `OR` and `CASE` skip what does not
+/// matter, so an error there does not count.
+fn eval_const(e: expr.Expr, env: Env) -> col.Scalar fails { expr.SqlError } {
+    match e.kind {
+        .Literal(l) => l.value.clone()
+        .Alias(_) => eval_const(e.args[0], env)?
+        .Binary(op) => {
+            let l = eval_const(e.args[0], env)?
+            if op.is_logic() && l.value is .Bool(b) { if b == (op is .Or) { return l } }
+            eval_op(op, l, eval_const(e.args[1], env)?, env)?
+        }
+        .Like { negated, case_insensitive, escape } => {
+            if escape.len() > 0 && escape != "\\" {
+                fail expr.SqlError.Execution("LIKE does not support escape_char other than the backslash (\\)")
+            }
+            let op: expr.Operator = match (negated, case_insensitive) {
+                (false, false) => .LikeMatch
+                (false, true) => .ILikeMatch
+                (true, false) => .NotLikeMatch
+                (true, true) => .NotILikeMatch
+            }
+            eval_op(op, eval_const(e.args[0], env)?, eval_const(e.args[1], env)?, env)?
+        }
+        .SimilarTo { negated, escape } => {
+            if escape.len() > 0 { fail expr.SqlError.Execution("SIMILAR TO does not support escape_char yet") }
+            eval_op(if negated { .RegexNotMatch } else { .RegexMatch }, eval_const(e.args[0], env)?, eval_const(e.args[1], env)?, env)?
+        }
+        .Not => eval_one(.Not, e, env)?
+        .Negative => eval_one(.Negative, e, env)?
+        .IsNull => eval_one(.IsNull, e, env)?
+        .IsNotNull => eval_one(.IsNotNull, e, env)?
+        .IsTrue => eval_one(.IsTrue, e, env)?
+        .IsNotTrue => eval_one(.IsNotTrue, e, env)?
+        .IsFalse => eval_one(.IsFalse, e, env)?
+        .IsNotFalse => eval_one(.IsNotFalse, e, env)?
+        .IsUnknown => eval_one(.IsUnknown, e, env)?
+        .IsNotUnknown => eval_one(.IsNotUnknown, e, env)?
+        .Between { negated } => {
+            let v = eval_const(e.args[0], env)?
+            let low = eval_op(if negated { .Lt } else { .GtEq }, v.clone(), eval_const(e.args[1], env)?, env)?
+            let high = eval_op(if negated { .Gt } else { .LtEq }, v, eval_const(e.args[2], env)?, env)?
+            eval_op(if negated { .Or } else { .And }, low, high, env)?
+        }
+        .InList { negated } => eval_in_list(e, negated, env)?
+        .Case { has_base, has_else } => eval_case(e, has_base, has_else, env)?
+        .Cast(f) => func.cast_scalar(eval_const(e.args[0], env)?, f.view().data_type, false)?
+        .TryCast(f) => func.cast_scalar(eval_const(e.args[0], env)?, f.view().data_type, true)?
+        .ScalarFn(f) => eval_call(e, f, env)?
+        _ => fail expr.SqlError.NotImplemented("Physical plan does not support logical expression $e")
+    }
+}
+
+priv fn eval_op(op: expr.Operator, l: col.Scalar, r: col.Scalar, env: Env) -> col.Scalar fails { expr.SqlError } {
+    let cache = func.OpCache.new()
+    only(func.eval_binary(op, .Scalar(l), .Scalar(r), 1, env.config.enable_ansi_mode, mut cache)?)?
+}
+
+priv fn eval_one(op: func.UnaryOp, e: expr.Expr, env: Env) -> col.Scalar fails { expr.SqlError } {
+    let v = eval_const(e.args[0], env)?
+    only(func.eval_unary(op, .Scalar(v))?)?
+}
+
+/// The one value of a result.
+priv fn only(move d: col.Datum) -> col.Scalar fails { expr.SqlError } {
+    match move d {
+        .Scalar(s) => s
+        .Column(c) => {
+            if c.len != 1 { fail expr.SqlError.Execution("Could not evaluate the expression, found a result of length ${c.len}") }
+            c.scalar(0)
+        }
+        .Input(_) => fail expr.SqlError.Internal("a constant refers to a column")
+    }
+}
+
+priv fn eval_in_list(e: expr.Expr, negated: bool, env: Env) -> col.Scalar fails { expr.SqlError } {
+    let v = eval_const(e.args[0], env)?
+    let unknown = v.is_null()
+    let found = false
+    for i in 1..e.args.len() {
+        let x = eval_const(e.args[i], env)?
+        let same = eval_op(.Eq, v, x, env)?
+        if same.value is .Bool(b) { if b { found = true } } else { unknown = true }
+    }
+    if e.args.len() == 1 { unknown = false }
+    if found { return col.Scalar { data_type: .Boolean, value: .Bool(!negated) } }
+    if unknown { return col.Scalar.null(.Boolean) }
+    col.Scalar { data_type: .Boolean, value: .Bool(negated) }
+}
+
+priv fn eval_case(e: expr.Expr, has_base: bool, has_else: bool, env: Env) -> col.Scalar fails { expr.SqlError } {
+    let i: u64 = if has_base { 1 } else { 0 }
+    let base = if has_base { eval_const(e.args[0], env)? } else { col.Scalar { data_type: .Boolean, value: .Bool(true) } }
+    let end = e.args.len() - (if has_else { 1 } else { 0 })
+    while i + 1 < end {
+        let when = eval_const(e.args[i], env)?
+        let hit = if has_base { eval_op(.Eq, base, when, env)? } else { when }
+        if hit.value is .Bool(true) { return typed_result(eval_const(e.args[i + 1], env)?, e, env)? }
+        i += 2
+    }
+    if has_else { return typed_result(eval_const(e.args[end], env)?, e, env)? }
+    col.Scalar.null(e.data_type(expr.DFSchema.empty(), env.reg)?)
+}
+
+/// A null result has the type of the whole expression.
+priv fn typed_result(move v: col.Scalar, e: expr.Expr, env: Env) -> col.Scalar fails { expr.SqlError } {
+    if v.data_type is .Null { col.Scalar.null(e.data_type(expr.DFSchema.empty(), env.reg)?) } else { v }
+}
+
+priv fn eval_call(e: expr.Expr, f: expr.FuncRef, env: Env) -> col.Scalar fails { expr.SqlError } {
+    let vals: Vec<col.Scalar> = []
+    let fields: Vec<col.Field> = []
+    for a in e.args {
+        let v = eval_const(a, env)?
+        let metadata: Vec<col.Meta> = if a.kind is .Literal(l) { [m.clone() for m in l.metadata] } else { [] }
+        fields.push(col.Field { name: a.physical_name(), data_type: v.data_type.clone(), nullable: v.is_null(), metadata })
+        vals.push(v)
+    }
+    let consts: Vec<expr.Expr> = [expr.Expr.literal(v.clone()) for v in vals]
+    let d = env.reg.scalar_def(f)
+    let out = expr.scalar_return_field(d, fields.clone(), consts, env.reg)?
+    let args: Vec<col.Arg> = [.Scalar(v) for v in vals]
+    only(func.eval_scalar(d, func.EvalArgs { args, rows: 1, arg_fields: fields, return_field: out, config: env.config })?)?
+}
+
+/// Replace the constant parts of `e` by their values, from the leaves up. Returns whether all of `e` is
+/// constant. A part that fails stays as it is, to fail at run time if it is needed, except for a failing cast
+/// of a constant. Sets `changed` if something was replaced.
+fn fold_constants(mut e: expr.Expr, env: Env, mut changed: bool) -> bool fails { expr.SqlError } {
+    let constant = can_fold(e, env.reg)
+    for i in 0..e.args.len() { if !fold_constants(mut e.args[i], env, mut changed)? { constant = false } }
+    if !constant { return false }
+    if e.kind is .Literal(_) { return true }
+    match try eval_const(e, env) {
+        .Ok(v) => {
+            let metadata = result_metadata(e, env)
+            e = expr.Expr { kind: .Literal(expr.Literal { value: v, metadata }) }
+            changed = true
+        }
+        .Err(x) => {
+            if e.kind is .Cast(_) | .TryCast(_) { if e.args[0].kind is .Literal(_) { fail x } }
+        }
+    }
+    true
+}
+
+/// The metadata of the field that a constant expression gives. Looks only where there can be some.
+priv fn result_metadata(e: expr.Expr, env: Env) -> Vec<col.Meta> {
+    let any = e.kind is .ScalarFn(_)
+    if e.kind is .Cast(f) { if f.view().metadata.len() > 0 { any = true } }
+    for a in e.args { if a.kind is .Literal(l) { if l.metadata.len() > 0 { any = true } } }
+    if !any { return [] }
+    match try e.to_field(expr.DFSchema.empty(), env.reg) {
+        .Ok(f) => f.metadata
+        .Err(_) => []
+    }
+}

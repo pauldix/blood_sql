@@ -1,0 +1,368 @@
+/// Comparisons of a cast or a function call with a constant, rewritten to compare the argument itself:
+/// `CAST(x AS BIGINT) = 5` becomes `x = 5`, and `date_part('year', x) = 2024` a range of `x`.
+/// Scans can use such predicates to skip data.
+namespace opt
+
+/// The values of the source for which a comparison holds.
+enum CastPreimage {
+    /// The same comparison with this constant.
+    Exact(col.Scalar)
+    /// The source values from the first up to but not including the second equal the constant. No value does
+    /// when both are the same; then the comparison is only for `<`, `<=`, `>` and `>=`.
+    Range(col.Scalar, col.Scalar)
+}
+
+/// `x op constant`, where `x = constant` is `lower <= x < upper`.
+fn range_test(p: expr.Preimage, op: expr.Operator) -> expr.Expr fails { expr.SqlError } { compare_range(p.expr, p.lower, p.upper, op)? }
+
+priv fn compare_range(x: expr.Expr, lower: col.Scalar, upper: col.Scalar, op: expr.Operator) -> expr.Expr fails { expr.SqlError } {
+    let below = expr.Expr.binary(x.clone(), .Lt, expr.Expr.literal(lower.clone()))
+    let from = expr.Expr.binary(x.clone(), .GtEq, expr.Expr.literal(lower.clone()))
+    let until = expr.Expr.binary(x.clone(), .Lt, expr.Expr.literal(upper.clone()))
+    let above = expr.Expr.binary(x.clone(), .GtEq, expr.Expr.literal(upper.clone()))
+    match op {
+        .Lt => below
+        .GtEq => from
+        .Gt => above
+        .LtEq => until
+        .Eq => expr.Expr.and(from, until)
+        .NotEq => expr.Expr.or(below, above)
+        .IsNotDistinctFrom => expr.Expr.and(expr.Expr.and(expr.Expr.unary(.IsNotNull, x.clone()), from), until)
+        .IsDistinctFrom => expr.Expr.or(expr.Expr.or(below, above), expr.Expr.unary(.IsNull, x.clone()))
+        _ => fail expr.SqlError.Internal("Expect comparison operators")
+    }
+}
+
+priv fn is_order(op: expr.Operator) -> bool { op is .Lt | .LtEq | .Gt | .GtEq }
+
+/// Move the cast of `CAST(x AS t) op constant` to the constant.
+fn simplify_cast_comparison(mut e: expr.Expr, op: expr.Operator, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let sides: [(u64, expr.Operator); 2] = [(0, op), (1, if op.swap() is .Some(o) { o } else { return false })]
+    for (at, o) in sides {
+        let target: col.DataType = match e.args[at].kind {
+            .Cast(f) => f.view().data_type.clone()
+            .TryCast(f) => f.view().data_type.clone()
+            _ => continue
+        }
+        let .Some(v) = e.args[1 - at].as_literal() else { continue }
+        let .Ok(source) = (try type_in(e.args[at].args[0], info)) else { continue }
+        let .Some(p) = cast_preimage(source, target, o, v) else { continue }
+        match p {
+            .Exact(s) => {
+                let x = e.args[at].take_arg(0)
+                return put(mut e, expr.Expr.binary(x, o, expr.Expr.literal(s.clone())))
+            }
+            .Range(lower, upper) => {
+                if !is_order(o) && e.args[at].args[0].is_volatile(info.registry) { continue }
+                let x = e.args[at].take_arg(0)
+                return put(mut e, compare_range(x, lower, upper, o)?)
+            }
+        }
+    }
+    false
+}
+
+/// The same for `CAST(x AS t) IN (..)`, when every constant has exactly one source value.
+fn simplify_cast_in_list(mut e: expr.Expr, negated: bool, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let target: col.DataType = match e.args[0].kind {
+        .Cast(f) => f.view().data_type.clone()
+        .TryCast(f) => f.view().data_type.clone()
+        _ => return false
+    }
+    let .Ok(source) = (try type_in(e.args[0].args[0], info)) else { return false }
+    let items: Vec<expr.Expr> = []
+    for i in 1..e.args.len() {
+        let .Some(v) = e.args[i].as_literal() else { return false }
+        let .Some(s) = exact_preimage(source, target, v) else { return false }
+        items.push(expr.Expr.literal(s))
+    }
+    let args: Vec<expr.Expr> = [e.args[0].take_arg(0)]
+    for x in move items { args.push(x) }
+    put(mut e, expr.Expr { kind: .InList { negated }, args })
+}
+
+/// Ask the function on either side for the range of its argument.
+fn use_preimage(mut e: expr.Expr, op: expr.Operator, info: expr.SimplifyInfo) -> bool fails { expr.SqlError } {
+    let applies = is_order(op) || op is .Eq | .NotEq | .IsDistinctFrom | .IsNotDistinctFrom
+    if !applies || e.args[1].is_null_literal() { return false }
+    if preimage_of(e.args[0], e.args[1], info)? is .Some(p) { return put(mut e, range_test(p, op)?) }
+    let .Some(o) = op.swap() else { return false }
+    if preimage_of(e.args[1], e.args[0], info)? is .Some(p) { return put(mut e, range_test(p, o)?) }
+    false
+}
+
+/// For which arguments a call equals a constant.
+fn preimage_of(call: expr.Expr, constant: expr.Expr, info: expr.SimplifyInfo) -> Option<expr.Preimage> fails { expr.SqlError } {
+    let .ScalarFn(f) = call.kind else { return .None }
+    let fixed = is_literal(constant) || constant.kind is .Cast(_) | .TryCast(_) && is_literal(constant.args[0])
+    if !fixed { return .None }
+    let d = info.registry.scalar_def(f)
+    let .Some(hook) = d.preimage else { return .None }
+    if !(d.signature.volatility is .Immutable) { return .None }
+    for a in call.args { if a.is_volatile(info.registry) { return .None } }
+    hook(call.args.clone(), constant, info).clone()?
+}
+
+/// The source values for which `CAST(x AS target) op v` holds, if that is known.
+fn cast_preimage(source: col.DataType, target: col.DataType, op: expr.Operator, v: col.Scalar) -> Option<CastPreimage> {
+    if is_time_cast(source, target) { return time_preimage(source, target, op, v) }
+    // An integer as text: only if the constant is how that integer is written.
+    if expr.is_string(target) && op is .Eq | .NotEq | .IsDistinctFrom | .IsNotDistinctFrom && v.value is .Str(_) && expr.is_integer(source) {
+        if (try func.cast_scalar(v, source, false)) is .Ok(n) {
+            if (try func.cast_scalar(n, v.data_type, false)) is .Ok(back) { if back == v { return .Some(.Exact(n.clone())) } }
+        }
+    }
+    let .Some(s) = exact_preimage(source, target, v) else { return .None }
+    .Some(.Exact(s))
+}
+
+/// The one source value whose cast to `target` gives `v`.
+fn exact_preimage(source: col.DataType, target: col.DataType, v: col.Scalar) -> Option<col.Scalar> {
+    if is_time_cast(source, target) {
+        if time_preimage(source, target, .Eq, v) is .Some(p) { if p is .Exact(s) { return .Some(s.clone()) } }
+        return .None
+    }
+    if !keeps_values(source, target) { return .None }
+    exact_cast(v, source)
+}
+
+/// The type of the values of a dictionary, and other types as they are.
+fn plain_type(t: col.DataType) -> col.DataType {
+    if t is .Dictionary { value, .. } { return value.view().to_owned() }
+    t.clone()
+}
+
+priv fn is_time_cast(source: col.DataType, target: col.DataType) -> bool {
+    let to = plain_type(target)
+    let from = plain_type(source)
+    let .Timestamp { tz, .. } = to else { return false }
+    match from {
+        .Timestamp { .. } => true
+        .Date32 | .Date64 => tz is .None
+        _ => false
+    }
+}
+
+priv fn time_preimage(source: col.DataType, target: col.DataType, op: expr.Operator, v: col.Scalar) -> Option<CastPreimage> {
+    let to = plain_type(target)
+    let from = plain_type(source)
+    let .Timestamp { unit, tz } = to else { return .None }
+    let target_zone = tz
+    if plain_type(v.data_type) != to { return .None }
+    let value: Option<i64> = match v.value {
+        .Int(n) => .Some(n)
+        .Null => .None
+        _ => return .None
+    }
+    // Ticks per second; for dates per day.
+    let target_scale = unit.per_second()
+    match from {
+        .Date32 => {
+            if unit is .Microsecond | .Nanosecond { return .None }
+            let .Some(n) = value else { return .Some(.Exact(col.Scalar.null(source.clone()))) }
+            let day = target_scale * cal.SECS_PER_DAY
+            let floor = cal.floor_div(n, day)
+            if cal.floor_mod(n, day) == 0 { return time_exact(source, wide(floor)) }
+            if !is_order(op) { return .None }
+            time_range(source, wide(floor + 1), wide(floor + 1))
+        }
+        .Date64 => {
+            if unit is .Microsecond | .Nanosecond { return .None }
+            if unit is .Millisecond { return .Some(.Exact(col.Scalar { data_type: source.clone(), value: v.value.clone() })) }
+            let .Some(n) = value else { return .None }
+            let .Some((lower, upper)) = truncated_from(n, 1000) else { return .None }
+            time_range(source, lower, upper)
+        }
+        .Timestamp { unit: source_unit, tz: source_zone } => {
+            // The cast reads the value as a local time of the target zone.
+            if source_zone is .None && target_zone is .Some(_) { return .None }
+            let source_scale = source_unit.per_second()
+            let .Some(n) = value else {
+                return if source_scale <= target_scale { .Some(.Exact(col.Scalar.null(source.clone()))) } else { .None }
+            }
+            if source_scale > target_scale {
+                let .Some((lower, upper)) = truncated_from(n, source_scale / target_scale) else { return .None }
+                return time_range(source, lower, upper)
+            }
+            let ratio = target_scale / source_scale
+            let floor = cal.floor_div(n, ratio)
+            if cal.floor_mod(n, ratio) == 0 { return time_exact(source, wide(floor)) }
+            if source_zone != target_zone || !is_order(op) { return .None }
+            time_range(source, wide(floor + 1), wide(floor + 1))
+        }
+        _ => .None
+    }
+}
+
+fn wide(n: i64) -> col.I128 { col.I128 { lo: n.to_u64(), hi: n >> 63 } }
+
+priv fn time_scalar(source: col.DataType, n: col.I128) -> Option<col.Scalar> {
+    let .Some(x) = n.to_i64() else { return .None }
+    if plain_type(source) is .Date32 && (x < -2_147_483_648 || x > 2_147_483_647) { return .None }
+    .Some(col.Scalar { data_type: source.clone(), value: .Int(x) })
+}
+
+priv fn time_exact(source: col.DataType, n: col.I128) -> Option<CastPreimage> {
+    let .Some(s) = time_scalar(source, n) else { return .None }
+    .Some(.Exact(s))
+}
+
+priv fn time_range(source: col.DataType, lower: col.I128, upper: col.I128) -> Option<CastPreimage> {
+    let .Some(a) = time_scalar(source, lower) else { return .None }
+    let .Some(b) = time_scalar(source, upper) else { return .None }
+    .Some(.Range(a, b))
+}
+
+/// The values from the first up to the second that give `n` when divided by `width`, rounding towards zero.
+priv fn truncated_from(n: i64, width: i64) -> Option<(col.I128, col.I128)> {
+    let w = wide(width)
+    let one = col.I128.ONE
+    let x = wide(n)
+    if n > 0 { return .Some((x.wrapping_mul(w), x.wrapping_add(one).wrapping_mul(w))) }
+    if n == 0 { return .Some((one.wrapping_sub(w), w)) }
+    .Some((x.wrapping_sub(one).wrapping_mul(w).wrapping_add(one), x.wrapping_mul(w).wrapping_add(one)))
+}
+
+/// Whether a cast that succeeds keeps the value and the order of all source values.
+priv fn keeps_values(source: col.DataType, target: col.DataType) -> bool {
+    let from = plain_type(source)
+    let to = plain_type(target)
+    if expr.decimal_parts(to) is .Some((_, scale)) {
+        if expr.is_integer(from) { return scale >= 0 }
+        if expr.decimal_parts(from) is .Some((_, own)) { return own >= 0 && scale >= own }
+    }
+    if from == to { return true }
+    if expr.is_integer(from) && expr.is_integer(to) { return is_wider(from, to) }
+    match from {
+        .Date32 => to is .Int32 | .Date64
+        .Int32 => to is .Date32
+        .Date64 => to is .Int64
+        .Int64 => to is .Date64
+        .FixedSizeBinary { .. } => to is .Binary
+        _ => expr.is_string(from) && expr.is_string(to)
+    }
+}
+
+/// Bits and whether the type is signed.
+priv fn int_shape(t: col.DataType) -> (u64, bool) {
+    match t {
+        .Int8 => (8, true)
+        .Int16 => (16, true)
+        .Int32 => (32, true)
+        .Int64 => (64, true)
+        .UInt8 => (8, false)
+        .UInt16 => (16, false)
+        .UInt32 => (32, false)
+        _ => (64, false)
+    }
+}
+
+fn is_wider(from: col.DataType, to: col.DataType) -> bool {
+    let (a, a_signed) = int_shape(from)
+    let (b, b_signed) = int_shape(to)
+    b > a && (!a_signed || b_signed)
+}
+
+priv fn is_number_like(t: col.DataType) -> bool {
+    expr.is_integer(t) || expr.decimal_parts(t).is_some() || t is .Date32 | .Date64 | .Timestamp { .. }
+}
+
+priv fn can_unwrap(t: col.DataType) -> bool {
+    let p = plain_type(t)
+    is_number_like(p) || expr.is_string(p) || p is .Binary | .FixedSizeBinary { .. }
+}
+
+/// The constant in another type, if it has exactly that value there.
+fn exact_cast(v: col.Scalar, to: col.DataType) -> Option<col.Scalar> {
+    if !can_unwrap(v.data_type) || !can_unwrap(to) { return .None }
+    if v.is_null() { return .Some(col.Scalar.null(to.clone())) }
+    if is_number_like(v.data_type) && is_number_like(to) { if exact_number(v, to) is .Some(s) { return .Some(s) } }
+    if expr.is_string(v.data_type) && expr.is_string(to) { return .Some(col.Scalar { data_type: to.clone(), value: v.value.clone() }) }
+    // In or out of a dictionary.
+    if v.data_type is .Dictionary { value, .. } { if value.view() == to { return .Some(col.Scalar { data_type: to.clone(), value: v.value.clone() }) } }
+    if to is .Dictionary { value, .. } { if value.view() == v.data_type { return .Some(col.Scalar { data_type: to.clone(), value: v.value.clone() }) } }
+    if v.data_type is .Binary && to is .FixedSizeBinary { size } {
+        if v.value is .Bytes(b) { if b.len() == size { return .Some(col.Scalar { data_type: to.clone(), value: v.value.clone() }) } }
+    }
+    .None
+}
+
+priv fn is_date(t: col.DataType) -> bool { t is .Date32 | .Date64 }
+
+priv fn is_temporal(t: col.DataType) -> bool {
+    is_date(t) || t is .Timestamp { .. } | .Time32 { .. } | .Time64 { .. } | .Duration { .. } | .Interval { .. }
+}
+
+priv fn exact_number(v: col.Scalar, to: col.DataType) -> Option<col.Scalar> {
+    let from = v.data_type
+    if from != to && !(is_date(from) && is_date(to)) && ((is_date(from) && is_temporal(to)) || (is_date(to) && is_temporal(from))) { return .None }
+    let digits: col.I128 = match v.value {
+        .Int(n) => wide(n)
+        .UInt(n) => col.I128 { lo: n, hi: 0 }
+        .I128(n) => n
+        .I256(n) => if n.to_i128() is .Some(x) { x } else { return .None }
+        _ => return .None
+    }
+    let have: i8 = if expr.decimal_parts(from) is .Some(p) { p.1 } else { 0 }
+    let want: i8 = if expr.decimal_parts(to) is .Some(p) { p.1 } else { 0 }
+    if have < 0 || want < 0 || to is .Decimal256 { .. } { return .None }
+    let .Some(scaled) = rescaled(digits, have, want) else { return .None }
+    let x = scaled
+    if from is .Date32 && to is .Date64 { x = x.wrapping_mul(wide(86_400_000)) }
+    if from is .Date64 && to is .Date32 {
+        let .Ok((days, rest)) = (try x.checked_div_rem(wide(86_400_000))) else { return .None }
+        if !rest.is_zero() { return .None }
+        x = days
+    }
+    if from is .Timestamp { unit, .. } {
+        let a = unit.per_second()
+        if to is .Timestamp { unit: u, .. } {
+            let b = u.per_second()
+            if b > a {
+                let .Ok(y) = (try x.checked_mul(wide(b / a))) else { return .None }
+                x = y
+            } else if a > b {
+                let .Ok(y) = (try x.checked_div(wide(a / b))) else { return .None }
+                x = y
+            }
+        }
+    }
+    number_scalar(x, to)
+}
+
+/// Digits with `have` decimal places as digits with `want` places, if nothing is lost.
+priv fn rescaled(n: col.I128, have: i8, want: i8) -> Option<col.I128> {
+    if want >= have {
+        let .Ok(x) = (try n.checked_mul(col.I128.pow10((want - have).to_u64()))) else { return .None }
+        return .Some(x)
+    }
+    let .Ok((q, r)) = (try n.checked_div_rem(col.I128.pow10((have - want).to_u64()))) else { return .None }
+    if r.is_zero() { .Some(q) } else { .None }
+}
+
+/// The number as a scalar of the type, if it is in range.
+priv fn number_scalar(n: col.I128, to: col.DataType) -> Option<col.Scalar> {
+    if expr.decimal_parts(to) is .Some((precision, _)) {
+        let limit = col.I128.pow10(precision.to_u64())
+        if n >= limit || n <= limit.wrapping_neg() { return .None }
+        if to is .Decimal128 { .. } { return .Some(col.Scalar { data_type: to.clone(), value: .I128(n) }) }
+        let .Some(x) = n.to_i64() else { return .None }
+        return .Some(col.Scalar { data_type: to.clone(), value: .Int(x) })
+    }
+    if expr.is_integer(to) {
+        let (bits, signed) = int_shape(to)
+        if !signed {
+            if n.hi != 0 || (bits < 64 && n.lo >> bits != 0) { return .None }
+            return .Some(col.Scalar { data_type: to.clone(), value: .UInt(n.lo) })
+        }
+        let .Some(x) = n.to_i64() else { return .None }
+        if bits < 64 {
+            let top: i64 = 1i64 << (bits - 1).to_i64()
+            if x >= top || x < -top { return .None }
+        }
+        return .Some(col.Scalar { data_type: to.clone(), value: .Int(x) })
+    }
+    let .Some(x) = n.to_i64() else { return .None }
+    if to is .Date32 && (x < -2_147_483_648 || x > 2_147_483_647) { return .None }
+    .Some(col.Scalar { data_type: to.clone(), value: .Int(x) })
+}

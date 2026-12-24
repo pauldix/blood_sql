@@ -1,0 +1,146 @@
+/// `push_down_limit`: do not make rows that a limit drops.
+namespace opt
+
+priv fn count(n: u64) -> Option<expr.Expr> { .Some(expr.Expr.int(n.to_i64())) }
+
+/// Put a limit above input `i`.
+priv fn limit_input(mut p: expr.LogicalPlan, i: u64, n: u64) { p.inputs[i] = p.take_input(i).limit(count(0), count(n)) }
+
+fn push_down_limit(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    match p.node {
+        .Limit { skip, fetch } => {
+            let .Some(s) = expr.literal_skip(skip) else { return }
+            let .Some(f) = expr.literal_fetch(fetch) else { return }
+            limit_plan(mut p, s, f, env)?
+        }
+        .Sort { fetch, .. } => if fetch is .Some(n) { push_top_k(mut p, n, env)? }
+        _ => {}
+    }
+}
+
+priv fn limit_plan(mut p: expr.LogicalPlan, skip: u64, limit: Option<u64>, env: Env) fails { expr.SqlError } {
+    if p.inputs[0].node is .Limit { skip: s, fetch: f } {
+        let .Some(inner_skip) = expr.literal_skip(s) else { return }
+        let .Some(inner_fetch) = expr.literal_fetch(f) else { return }
+        let n: Option<u64> = match (limit, inner_fetch) {
+            (.Some(a), .Some(b)) => .Some(std.num.min(a, if b > skip { b - skip } else { 0 }))
+            (.Some(a), .None) => .Some(a)
+            (.None, .Some(b)) => .Some(if b > skip { b - skip } else { 0 })
+            (.None, .None) => .None
+        }
+        let both = skip + inner_skip
+        let q = p.take_input(0)
+        p = q.take_input(0).limit(count(both), if n is .Some(x) { count(x) } else { .None })
+        return limit_plan(mut p, both, n, env)?
+    }
+    let .Some(n) = limit else { return }
+    let needed = n + skip
+    match p.inputs[0].node {
+        .TableScan(t) => {
+            let s = t.clone()
+            if skip > 0 && t.source.skips_rows {
+                s.skip = .Some((t.skip ?? 0) + skip)
+                s.fetch = if n == 0 { .Some(0) } else if t.fetch is .Some(x) { .Some(std.num.min(if x > skip { x - skip } else { 0 }, n)) } else { .Some(n) }
+                p.inputs[0].node = .TableScan(s)
+                p = p.take_input(0).limit(count(0), count(n))
+                return
+            }
+            let rows: u64 = if n == 0 { 0 } else { needed }
+            s.fetch = .Some(if t.fetch is .Some(x) { std.num.min(x, rows) } else { rows })
+            p.inputs[0].node = .TableScan(s)
+        }
+        .Union => {
+            for i in 0..p.inputs[0].inputs.len() { limit_input(mut p.inputs[0], i, needed) }
+        }
+        .Join(j) => {
+            let all = j.join_type is .Inner && j.on.len() == 0 && j.filter is .None
+            let t = j.join_type
+            if all || t is .Left { limit_input(mut p.inputs[0], 0, needed) }
+            if all || t is .Right { limit_input(mut p.inputs[0], 1, needed) }
+        }
+        .Sort { exprs, fetch } => {
+            let rows: u64 = if fetch is .Some(x) { std.num.min(x, needed) } else { needed }
+            p.inputs[0].node = .Sort { exprs: [e.clone() for e in exprs], fetch: .Some(rows) }
+            if skip == 0 {
+                p = p.take_input(0)
+                push_top_k(mut p, rows, env)?
+            }
+        }
+        .Projection { .. } | .SubqueryAlias { .. } => {
+            let q = p.take_input(0)
+            q.inputs[0] = expr.pass1(p.take_node(), q.take_input(0))
+            p = q
+        }
+        _ => {}
+    }
+}
+
+/// The first rows of an outer join in an order given by the preserved side are among the first rows of that
+/// side: sort it too, and keep only as many rows.
+priv fn push_top_k(mut p: expr.LogicalPlan, fetch: u64, env: Env) fails { expr.SqlError } {
+    let .Sort { exprs, .. } = p.node else { return }
+    let keys: Vec<expr.SortExpr> = [e.clone() for e in exprs]
+    if any_volatile(keys, env.reg) { return }
+    sort_join_side(mut p.inputs[0], keys, fetch, env)?
+}
+
+priv fn any_volatile(keys: [expr.SortExpr], reg: expr.Registry) -> bool {
+    for k in keys { if k.expr.is_volatile(reg) { return true } }
+    false
+}
+
+/// The sort keys in terms of the input, for nodes that only rename or compute columns.
+priv fn keys_below(p: expr.LogicalPlan, keys: [expr.SortExpr]) -> Option<Vec<expr.SortExpr>> {
+    let map: Map<expr.Column, expr.Expr> = match p.node {
+        .Projection { exprs } => {
+            let m: Map<expr.Column, expr.Expr> = Map.new()
+            for i in 0..exprs.len() { let _ = m.insert(p.schema().column(i), exprs[i].clone().unalias()) }
+            m
+        }
+        .SubqueryAlias { .. } => column_map(p.schema(), p.inputs[0].schema())
+        _ => return .None
+    }
+    let out: Vec<expr.SortExpr> = []
+    for k in keys {
+        let x = k.expr.clone()
+        x.replace_columns(map)
+        out.push(expr.SortExpr.new(x, k.asc, k.nulls_first))
+    }
+    .Some(out)
+}
+
+priv fn sort_join_side(mut p: expr.LogicalPlan, move keys: Vec<expr.SortExpr>, fetch: u64, env: Env) fails { expr.SqlError } {
+    if keys_below(p, keys) is .Some(below) { return sort_join_side(mut p.inputs[0], below, fetch, env)? }
+    let .Join(j) = p.node else { return }
+    let side: u64 = match j.join_type {
+        .Left | .LeftMark => 0
+        .Right | .RightMark => 1
+        _ => return
+    }
+    if any_volatile(keys, env.reg) { return }
+    let any = false
+    for k in keys {
+        let cols = k.expr.column_refs()
+        if cols.len() > 0 { any = true }
+        if !expr.all_columns_in(cols, p.inputs[side].schema()) { return }
+    }
+    if !any { return }
+    if tighten_sort(mut p.inputs[side], keys, fetch, env.reg) { return }
+    p.inputs[side] = expr.pass1(.Sort { exprs: keys, fetch: .Some(fetch) }, p.take_input(side))
+}
+
+/// Whether the plan needs no other sort: it is limited already, or has the same sort, which gets the limit.
+priv fn tighten_sort(mut p: expr.LogicalPlan, keys: [expr.SortExpr], fetch: u64, reg: expr.Registry) -> bool {
+    if keys_below(p, keys) is .Some(below) { return tighten_sort(mut p.inputs[0], below, fetch, reg) }
+    match p.node {
+        .Limit { .. } => true
+        .Sort { exprs, fetch: old } => {
+            if any_volatile(keys, reg) || exprs.len() != keys.len() { return false }
+            for i in 0..keys.len() { if exprs[i] != keys[i] { return false } }
+            let n: u64 = if old is .Some(x) { std.num.min(x, fetch) } else { fetch }
+            p.node = .Sort { exprs: [e.clone() for e in exprs], fetch: .Some(n) }
+            true
+        }
+        _ => false
+    }
+}

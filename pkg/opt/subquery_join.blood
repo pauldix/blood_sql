@@ -1,0 +1,394 @@
+/// `decorrelate_predicate_subquery`: `IN` and `EXISTS` become semi, anti and mark joins.
+///
+/// A mark join adds a boolean column that says whether the row has a match. It serves subqueries that are only
+/// a part of a condition, or stand in a projection.
+namespace opt
+
+/// The next name for a generated table or column.
+fn next_name(mut ids: u64, prefix: str) -> str {
+    ids += 1
+    "${prefix}_$ids"
+}
+
+/// The rule, top down. Subqueries come before the node that holds them.
+fn join_subqueries(mut p: expr.LogicalPlan, env: Env, mut ids: u64) fails { expr.SqlError } {
+    let qs = p.take_subqueries()
+    for i in 0..qs.len() { join_subqueries(mut qs[i].plan, env, mut ids)? }
+    p.put_subqueries(qs)
+    match p.node {
+        .Projection { exprs: es } => {
+            let any = false
+            for e in es { if has_predicate_subquery(e) { any = true } }
+            if any { join_in_projection(mut p, env, mut ids)? }
+        }
+        .Filter { predicate } => if has_predicate_subquery(predicate) { join_in_filter(mut p, env, mut ids)? }
+        _ => {}
+    }
+    for i in 0..p.inputs.len() { join_subqueries(mut p.inputs[i], env, mut ids)? }
+}
+
+priv fn has_predicate_subquery(e: expr.Expr) -> bool { e.any { x => x.kind is .InSubquery { .. } | .Exists { .. } } }
+
+priv fn join_in_projection(mut p: expr.LogicalPlan, env: Env, mut ids: u64) fails { expr.SqlError } {
+    let .Projection { exprs } = p.node else { return }
+    let input = p.inputs[0].clone()
+    let out: Vec<expr.Expr> = []
+    for e in exprs {
+        let x = e.clone()
+        replace_subqueries(mut input, mut x, true, true, env, mut ids)?
+        if has_predicate_subquery(x) { return }
+        let name = e.schema_name()
+        out.push(if x.schema_name() == name { x } else { expr.Expr.alias(x, name) })
+    }
+    p = input.project(out, env.reg)?
+}
+
+priv fn join_in_filter(mut p: expr.LogicalPlan, env: Env, mut ids: u64) fails { expr.SqlError } {
+    let .Filter { predicate } = p.node else { return }
+    let all = expr.split_and(predicate)
+    let input = p.take_input(0)
+    let columns = input.schema().columns()
+    let rest: Vec<expr.Expr> = []
+    for e in all { if !has_predicate_subquery(e) { rest.push(e.clone()) } }
+    for e in all {
+        if !has_predicate_subquery(e) { continue }
+        let x = e.clone()
+        if top_subquery(e) is .Some(t) {
+            let kind: expr.JoinType = if t.negated { .LeftAnti } else { .LeftSemi }
+            let alias = next_name(mut ids, "__correlated_sq")
+            if build_join(input, t.plan, t.value, kind, alias, true, env)? is .Some(b) {
+                input = b.plan
+                continue
+            }
+            x = t.expr()
+            if t.negated && t.value.is_some() { replace_subqueries(mut input, mut x, true, true, env, mut ids)? }
+        } else {
+            replace_in_condition(mut input, mut x, env, mut ids)?
+        }
+        rest.push(x)
+    }
+    if expr.join_and(rest) is .Some(e) { input = input.take().filter(e, env.reg)? }
+    if input.schema().len() != columns.len() {
+        input = input.take().project([expr.Expr.column(c.clone()) for c in columns], env.reg)?
+    }
+    p = input
+}
+
+/// A condition that is just `[NOT] IN (SELECT ..)` or `[NOT] EXISTS (..)`.
+priv struct TopSubquery {
+    query: expr.Subquery
+    plan: expr.LogicalPlan
+    /// The left side of `IN`.
+    value: Option<expr.Expr>
+    negated: bool
+}
+
+priv fn top_subquery(e: expr.Expr) -> Option<TopSubquery> {
+    let flip = e.kind is .Not
+    let x = if flip { e.args[0].clone() } else { e.clone() }
+    match x.kind {
+        .InSubquery { subquery, negated } => .Some(TopSubquery {
+            query: subquery.view().to_owned(), plan: subquery.view().plan.clone(), value: .Some(x.args[0].clone()), negated: negated != flip
+        })
+        .Exists { subquery, negated } => .Some(TopSubquery {
+            query: subquery.view().to_owned(), plan: subquery.view().plan.clone(), value: .None, negated: negated != flip
+        })
+        _ => .None
+    }
+}
+
+priv fn TopSubquery.expr(t: TopSubquery) -> expr.Expr {
+    match t.value {
+        .Some(v) => expr.Expr { kind: .InSubquery { subquery: Box.new(t.query.clone()), negated: t.negated }, args: [v.clone()] }
+        .None => expr.Expr { kind: .Exists { subquery: Box.new(t.query.clone()), negated: t.negated } }
+    }
+}
+
+/// Replace the subqueries of a filter condition. Below `AND` and `OR` only, a mark that is null instead of
+/// false makes no difference.
+priv fn replace_in_condition(mut input: expr.LogicalPlan, mut e: expr.Expr, env: Env, mut ids: u64) fails { expr.SqlError } {
+    if operator_of(e) is .Some(.And) | .Some(.Or) {
+        replace_in_condition(mut input, mut e.args[0], env, mut ids)?
+        return replace_in_condition(mut input, mut e.args[1], env, mut ids)?
+    }
+    let exact = if e.kind is .InSubquery { negated, .. } { negated || has_predicate_subquery(e.args[0]) } else { true }
+    replace_subqueries(mut input, mut e, false, exact, env, mut ids)?
+}
+
+/// Replace each subquery in the expression by the mark of a join that is added to `input`. `as_value` is for
+/// places that see whether an `IN` is null; `exact` asks for a mark with the null rules of `IN`.
+priv fn replace_subqueries(mut input: expr.LogicalPlan, mut e: expr.Expr, as_value: bool, exact: bool, env: Env, mut ids: u64) fails { expr.SqlError } {
+    for i in 0..e.args.len() { replace_subqueries(mut input, mut e.args[i], as_value, exact, env, mut ids)? }
+    if e.kind is .Not { return }
+    let .Some(t) = top_subquery(e) else { return }
+    if as_value && t.value is .Some(v) {
+        if in_as_value(input, t.plan, v, env, mut ids)? is .Some((plan, mark)) {
+            input = plan
+            e = if t.negated { expr.Expr.unary(.Not, mark) } else { mark }
+        }
+        return
+    }
+    let alias = next_name(mut ids, "__correlated_sq")
+    if build_join(input, t.plan, t.value, .LeftMark, alias, exact, env)? is .Some(b) {
+        input = b.plan
+        let mark = mark_column(alias)
+        e = if t.negated { expr.Expr.unary(.Not, mark) } else { mark }
+    }
+}
+
+priv fn mark_column(alias: str) -> expr.Expr {
+    expr.Expr.column(expr.Column { relation: .Some(expr.TableRef.bare(alias)), name: "mark" })
+}
+
+/// `v IN (SELECT ..)` with its exact value: true, false or null.
+priv fn in_as_value(left: expr.LogicalPlan, subquery: expr.LogicalPlan, v: expr.Expr, env: Env, mut ids: u64) -> Option<(expr.LogicalPlan, expr.Expr)> fails { expr.SqlError } {
+    let output = head_output(subquery)?
+    let alias = next_name(mut ids, "__correlated_sq")
+    let .Some(first) = build_join(left, subquery, .Some(v.clone()), .LeftMark, alias, true, env)? else { return .None }
+    let matched = mark_column(alias)
+    if first.exact_mark { return .Some((first.plan, matched)) }
+    if expr.tuple_values(v, subquery.schema().len())?.is_some() {
+        fail expr.SqlError.Internal("a multi-column IN subquery needs a three-valued exact mark join")
+    }
+    // Without a match the result is null if the subquery has a null, or if `v` is null and there is any row.
+    let nulls = subquery.clone().filter(expr.Expr.unary(.IsNull, output), env.reg)?
+    let null_alias = next_name(mut ids, "__correlated_sq")
+    let .Some(second) = build_join(first.plan, nulls, .None, .LeftMark, null_alias, true, env)? else { return .None }
+    let any_alias = next_name(mut ids, "__correlated_sq")
+    let .Some(third) = build_join(second.plan, subquery, .None, .LeftMark, any_alias, true, env)? else { return .None }
+    let unknown = expr.Expr.or(mark_column(null_alias), expr.Expr.and(expr.Expr.unary(.IsNull, v.clone()), mark_column(any_alias)))
+    let result = expr.Expr.case(expr.CaseParts {
+        base: .None, whens: [(matched, expr.Expr.bool(true)), (unknown, bool_null())], otherwise: .Some(expr.Expr.bool(false))
+    })
+    .Some((third.plan, result))
+}
+
+/// A join in place of a subquery.
+priv struct SubqueryJoin {
+    plan: expr.LogicalPlan
+    /// The mark is true, false and null exactly when `IN` is.
+    exact_mark: bool
+}
+
+/// One value of the left side of `IN` and the subquery column it is compared with.
+priv struct InValue {
+    value: expr.Expr
+    column: expr.Expr
+    as_written: expr.Expr
+    /// What the subquery computes for the column.
+    output: expr.Expr
+    may_be_null: bool
+}
+
+/// Run the pull up on a copy of the subquery.
+priv fn pulled_up(subquery: expr.LogicalPlan, predicate: Option<expr.Expr>, count_bug: bool, env: Env) -> (expr.LogicalPlan, PullUp, Pulled) fails { expr.SqlError } {
+    let s = PullUp { in_predicate: predicate.clone(), exists: predicate.is_none(), count_bug }
+    let q = subquery.clone()
+    let out = s.run(mut q, env)?
+    (q, s, out)
+}
+
+/// Join `left` with the subquery. `.None` when the subquery must stay correlated.
+priv fn build_join(left: expr.LogicalPlan, subquery: expr.LogicalPlan, value: Option<expr.Expr>, kind: expr.JoinType, alias: str, exact: bool, env: Env) -> Option<SubqueryJoin> fails { expr.SqlError } {
+    let predicate: Option<expr.Expr> = if value is .Some(v) { .Some(expr.Expr.equals(v.clone(), head_output(subquery)?)) } else { .None }
+    let exists = value.is_none()
+    let (plan, s, out) = pulled_up(subquery, predicate, exists, env)?
+    let compensate = out.on_empty.len() > 0
+    if exists {
+        let reads_aggregate = false
+        if compensate { for f in s.join_filters { for c in f.column_refs() { if out.on_empty.contains(c.name) { reads_aggregate = true } } } }
+        let usable = s.possible && !reads_aggregate && (!compensate || reads_bare_columns(s.join_filters, s.columns)) && (compensate || s.having.is_none())
+        if !usable {
+            let (p2, s2, o2) = pulled_up(subquery, predicate, false, env)?
+            plan = p2
+            s = s2
+            out = o2
+            compensate = false
+        }
+    }
+    if !s.possible { return .None }
+    if !exists && s.ungrouped_aggregate && !empty_is_harmless(subquery, predicate, kind is .LeftSemi || kind is .LeftMark && !exact, env)? { return .None }
+    let condition = s.join_condition(plan.schema(), alias)?
+    let right = plan.aliased(expr.TableRef.bare(alias), env.reg)?
+    if compensate {
+        let joined = join_with_defaults(left, right, condition, kind, alias, out.on_empty, s.having, env)?
+        return .Some(SubqueryJoin { plan: joined, exact_mark: false })
+    }
+    let values: Vec<InValue> = []
+    if value is .Some(v) { values = in_values(v, left, subquery, right, alias, s.row_filters, env)? }
+    let nullable = false
+    for x in values { if x.may_be_null { nullable = true } }
+    let null_aware = nullable && (kind is .LeftAnti || kind is .LeftMark && exact)
+    let input = left.clone()
+    if null_aware { input = name_constants(input, mut values, alias, env)? }
+    let n_keys = std.num.max(values.len(), 1)
+    if null_aware && values.len() > 1 {
+        // Keys that can be null come first.
+        let ordered: Vec<InValue> = []
+        let plain: Vec<InValue> = []
+        for x in move values { if x.may_be_null || hides_null(x, input, subquery, right.schema(), env)? { ordered.push(x) } else { plain.push(x) } }
+        n_keys = ordered.len()
+        for x in move plain { ordered.push(x) }
+        values = ordered
+    }
+    let parts: Vec<expr.Expr> = [expr.Expr.equals(x.value.clone(), x.column.clone()) for x in values]
+    if condition is .Some(c) { parts.push(c.clone()) }
+    let filter = if expr.join_and(parts) is .Some(e) { e } else { expr.Expr.bool(true) }
+    let first_keys = false
+    if null_aware {
+        let (keys, _) = split_join_keys(filter, input.schema(), right.schema(), .Eq, env.reg)?
+        first_keys = keys.len() >= n_keys
+        if first_keys { for i in 0..n_keys { if keys[i].0 != values[i].value || keys[i].1 != values[i].column { first_keys = false } } }
+        if !first_keys && values.len() > 1 {
+            fail expr.SqlError.NotImplemented("Multi-column NOT IN subquery is not supported when a tuple element is not a hashable equi-join key: $filter")
+        }
+        if !first_keys && kind is .LeftAnti { return .None }
+    }
+    let exact_mark = kind is .LeftMark && values.len() > 0 && (!nullable || null_aware && first_keys)
+    if kind is .LeftMark {
+        let used: Vec<u64> = []
+        for i in 0..right.schema().len() { if filter.column_refs().contains(right.schema().column(i)) { used.push(i) } }
+        if used.len() > 0 {
+            let es: Vec<expr.Expr> = [expr.Expr.column(right.schema().column(i)) for i in used]
+            right = right.take().project(es, env.reg)?
+        }
+    }
+    let join = expr.Join { filter: .Some(filter), join_type: kind, null_aware, null_aware_value_keys: if null_aware { n_keys } else { 0 } }
+    .Some(SubqueryJoin { plan: expr.new_join(join, input, right)?, exact_mark })
+}
+
+/// Whether an aggregation without groups in an `IN` subquery may lose its row for an empty input: only if that
+/// row is null and null counts as false.
+priv fn empty_is_harmless(subquery: expr.LogicalPlan, predicate: Option<expr.Expr>, null_is_false: bool, env: Env) -> bool fails { expr.SqlError } {
+    let .Ok((_, _, out)) = (try pulled_up(subquery, predicate, true, env)) else { return false }
+    if out.on_empty.len() == 0 { return true }
+    if !null_is_false { return false }
+    if (try out.on_empty.get(subquery.schema().field(0).name)) is .Ok(v) { return v.is_null_literal() }
+    false
+}
+
+/// The largest parts of the conditions that read only the subquery are plain columns.
+priv fn reads_bare_columns(filters: [expr.Expr], columns: [expr.Column]) -> bool {
+    for f in filters { if !is_bare(f, columns) { return false } }
+    true
+}
+
+priv fn is_bare(e: expr.Expr, columns: [expr.Column]) -> bool {
+    let refs = e.column_refs()
+    let own = refs.len() > 0 && !e.contains_outer()
+    for c in refs { if !has(columns, c) { own = false } }
+    if own { return is_column(e) }
+    for a in e.args { if !is_bare(a, columns) { return false } }
+    true
+}
+
+priv fn in_values(v: expr.Expr, left: expr.LogicalPlan, subquery: expr.LogicalPlan, right: expr.LogicalPlan, alias: str, scope: [expr.Expr], env: Env) -> Vec<InValue> fails { expr.SqlError } {
+    let values: Vec<expr.Expr> = if expr.tuple_values(v, subquery.schema().len())? is .Some(vs) { vs } else { [v.clone()] }
+    let out: Vec<InValue> = []
+    for i in 0..values.len() {
+        let output: expr.Expr = if i == 0 { head_output(subquery)? } else if subquery.node is .Projection { exprs } { exprs[i].clone() } else { expr.Expr.column(subquery.schema().column(i)) }
+        let column = expr.Expr.column(aliased_column(output, alias))
+        let l_null = values[i].nullable(left.schema(), env.reg)? && !scope_rejects_null(values[i], true, scope, env.reg)
+        let r_null = column.nullable(right.schema(), env.reg)? && !scope_rejects_null(output, false, scope, env.reg)
+        out.push(InValue { value: values[i].clone(), column, as_written: values[i].clone(), output, may_be_null: l_null || r_null })
+    }
+    out
+}
+
+/// Whether the correlated conditions keep out rows for which the key is null.
+priv fn scope_rejects_null(key: expr.Expr, outer: bool, scope: [expr.Expr], reg: expr.Registry) -> bool {
+    if key.is_volatile(reg) { return false }
+    let k = without_casts(key)
+    for f in scope {
+        match f.kind {
+            .Binary(op) => {
+                let compares = op is .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq
+                if compares && (is_key(f.args[0], k, outer) || is_key(f.args[1], k, outer)) { return true }
+            }
+            .IsNotNull => if is_key(f.args[0], k, outer) { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn is_key(side: expr.Expr, key: expr.Expr, outer: bool) -> bool {
+    let x = without_casts(side)
+    if !outer { return !x.contains_outer() && x == key }
+    if !x.contains_outer() || x.column_refs().len() > 0 { return false }
+    x.strip_outer()
+    x == key
+}
+
+priv fn without_casts(e: expr.Expr) -> expr.Expr { if e.kind is .Cast(_) { without_casts(e.args[0]) } else { e.clone() } }
+
+/// Whether a value can be null although its type or field says otherwise, as in dictionaries.
+priv fn hides_null(x: InValue, left: expr.LogicalPlan, subquery: expr.LogicalPlan, right: expr.DFSchema, env: Env) -> bool fails { expr.SqlError } {
+    if type_hides_null(x.value.data_type(left.schema(), env.reg)?) || type_hides_null(x.column.data_type(right, env.reg)?) { return true }
+    reads_hidden_null(x.value, left) || reads_hidden_null(x.output, subquery)
+}
+
+priv fn reads_hidden_null(e: expr.Expr, p: expr.LogicalPlan) -> bool {
+    for c in e.column_refs() {
+        let found = false
+        let hidden = false
+        p.visit { q =>
+            if (try q.schema().field_from_column(c)) is .Ok(f) {
+                found = true
+                if type_hides_null(f.data_type) { hidden = true }
+            }
+            true
+        }
+        if hidden || !found { return true }
+    }
+    false
+}
+
+priv fn type_hides_null(t: col.DataType) -> bool { t is .Null | .Dictionary { .. } | .RunEndEncoded { .. } | .Union { .. } }
+
+/// Null-aware joins need columns as keys, so give names to the values that are constants.
+priv fn name_constants(move left: expr.LogicalPlan, mut values: Vec<InValue>, alias: str, env: Env) -> expr.LogicalPlan fails { expr.SqlError } {
+    let any = false
+    for x in values { if x.value.column_refs().len() == 0 { any = true } }
+    if !any { return left }
+    let names = left.schema().field_names()
+    let es: Vec<expr.Expr> = [expr.Expr.column(c.clone()) for c in left.schema().columns()]
+    let tuple = values.len() > 1
+    for i in 0..values.len() {
+        if values[i].value.column_refs().len() > 0 { continue }
+        let name: str = if tuple { "${alias}_value_$i" } else { "${alias}_value" }
+        while names.contains(name) { name.push("_") }
+        es.push(expr.Expr.alias(values[i].value.clone(), name))
+        values[i].value = expr.Expr.column(expr.Column.bare(name))
+    }
+    left.project(es, env.reg)?
+}
+
+/// `EXISTS` over an aggregation that has a row even for no input: an outer join, then a test of `HAVING`.
+priv fn join_with_defaults(left: expr.LogicalPlan, right: expr.LogicalPlan, condition: Option<expr.Expr>, kind: expr.JoinType, alias: str, on_empty: Map<str, expr.Expr>, having: Option<expr.Expr>, env: Env) -> expr.LogicalPlan fails { expr.SqlError } {
+    let table = expr.TableRef.bare(alias)
+    let joined = expr.new_join(expr.Join { filter: condition.clone(), join_type: .Left }, left.clone(), right.clone())?
+    let columns: Vec<expr.Expr> = [expr.Expr.column(c.clone()) for c in left.schema().columns()]
+    let cond = if having is .Some(h) { having_holds(h, table, joined.schema(), on_empty, env)? } else { expr.Expr.bool(true) }
+    if kind is .LeftMark {
+        columns.push(expr.Expr.alias_qualified(cond, .Some(table), "mark"))
+        return joined.take().project(columns, env.reg)?
+    }
+    let keep = if kind is .LeftAnti { expr.Expr.unary(.Not, cond) } else { cond }
+    joined.take().filter(keep, env.reg)?.project(columns, env.reg)?
+}
+
+/// The `HAVING` condition after the join; where the join found nothing, its value for an empty group.
+priv fn having_holds(h: expr.Expr, table: expr.TableRef, s: expr.DFSchema, on_empty: Map<str, expr.Expr>, env: Env) -> expr.Expr fails { expr.SqlError } {
+    let f = h.clone()
+    f.rewrite_up<expr.SqlError>({ mut x => if x.as_column() is .Some(c) { x = expr.Expr.column(expr.Column { relation: .Some(table.clone()), name: c.name.clone() }) } })
+    let defaults = f.clone()
+    let _ = fill_on_empty(mut defaults, on_empty)
+    let _ = coerce_expr(mut defaults, s, env, false)?
+    let unmatched = expr.Expr.unary(.IsNull, expr.Expr.column(expr.Column { relation: .Some(table.clone()), name: MATCHED }))
+    let whens: Vec<(expr.Expr, expr.Expr)> = [(unmatched, expr.Expr.unary(.IsTrue, defaults))]
+    whens.push((expr.Expr.unary(.IsNotTrue, f), expr.Expr.bool(false)))
+    let out = expr.Expr.case(expr.CaseParts { base: .None, whens, otherwise: .Some(expr.Expr.bool(true)) })
+    let _ = coerce_expr(mut out, s, env, false)?
+    out
+}

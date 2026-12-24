@@ -1,0 +1,94 @@
+/// `eliminate_outer_join`: a filter that rejects nulls of one side drops the rows an outer join adds there.
+namespace opt
+
+/// Sides of a join.
+@derive(Copy)
+priv struct Sides { left: bool = false, right: bool = false }
+
+priv fn Sides.or(a: Sides, b: Sides) -> Sides { Sides { left: a.left || b.left, right: a.right || b.right } }
+
+priv fn Sides.and(a: Sides, b: Sides) -> Sides { Sides { left: a.left && b.left, right: a.right && b.right } }
+
+fn eliminate_outer_join(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let .Filter { predicate } = p.node else { return }
+    let e = predicate.clone()
+    narrow_join(mut p.inputs[0], mut e, env)
+}
+
+/// Look for the join through projections, with the condition in terms of their input.
+priv fn narrow_join(mut p: expr.LogicalPlan, mut e: expr.Expr, env: Env) {
+    match p.node {
+        .Projection { exprs } => {
+            let map: Map<expr.Column, expr.Expr> = Map.new()
+            for i in 0..exprs.len() { let _ = map.insert(p.schema().column(i), exprs[i].clone().unalias()) }
+            e.replace_columns(map)
+            narrow_join(mut p.inputs[0], mut e, env)
+        }
+        .Join(j) => {
+            let s = rejects_nulls(e, p.inputs[0].schema(), p.inputs[1].schema(), true, env.reg)
+            let t: expr.JoinType = match j.join_type {
+                .Left => if s.right { .Inner } else { return }
+                .Right => if s.left { .Inner } else { return }
+                .Full => if s.left && s.right { .Inner } else if s.left { .Left } else if s.right { .Right } else { return }
+                _ => return
+            }
+            // The schema keeps saying that the columns can be null.
+            let k = j.clone()
+            k.join_type = t
+            p.node = .Join(k)
+        }
+        _ => {}
+    }
+}
+
+/// The sides for which the condition is not true when all their columns are null. Below the top, the sides for
+/// which it is null.
+priv fn rejects_nulls(e: expr.Expr, l: expr.DFSchema, r: expr.DFSchema, top: bool, reg: expr.Registry) -> Sides {
+    match e.kind {
+        .Column(c) => Sides { left: l.has_column(c), right: r.has_column(c) }
+        .Binary(op) => {
+            let both = op.is_logic()
+            if !both && !op.returns_null_on_null() { return Sides {} }
+            let a = rejects_nulls(e.args[0], l, r, both && top, reg)
+            let b = rejects_nulls(e.args[1], l, r, both && top, reg)
+            if both && !(top && op is .And) { a.and(b) } else { a.or(b) }
+        }
+        .Not | .Negative | .Cast(_) | .TryCast(_) | .InList { .. } | .Between { .. } => rejects_nulls(e.args[0], l, r, false, reg)
+        .IsNotNull | .IsTrue | .IsFalse | .IsNotUnknown => if top { rejects_nulls(e.args[0], l, r, false, reg) } else { Sides {} }
+        .Like { .. } => rejects_nulls(e.args[0], l, r, false, reg).or(rejects_nulls(e.args[1], l, r, false, reg))
+        .ScalarFn(f) => {
+            let out = Sides {}
+            if reg.scalar_def(f).strict { for a in e.args { out = out.or(rejects_nulls(a, l, r, false, reg)) } }
+            out
+        }
+        _ => Sides {}
+    }
+}
+
+/// `filter_null_join_keys`, which is off by default: rows with a null key have no match.
+fn filter_null_keys(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    if !env.config.filter_null_join_keys { return }
+    let .Join(j) = p.node else { return }
+    if j.on.len() == 0 || j.null_aware || j.null_equals_null { return }
+    let (l, r) = condition_sides(j.join_type)
+    let pairs: Vec<(expr.Expr, expr.Expr)> = j.on.clone()
+    for side in 0..2u64 {
+        if !(if side == 0 { l } else { r }) { continue }
+        let tests: Vec<expr.Expr> = []
+        for (a, b) in pairs {
+            let k = if side == 0 { a.clone() } else { b.clone() }
+            if k.nullable(p.inputs[side].schema(), env.reg)? { tests.push(expr.Expr.unary(.IsNotNull, k)) }
+        }
+        if expr.join_and(tests) is .Some(t) { p.inputs[side] = expr.new_filter(t, p.take_input(side), env.reg)? }
+    }
+}
+
+/// Whether a part of the join condition that reads only the left or the right side can be a filter on it.
+fn condition_sides(t: expr.JoinType) -> (bool, bool) {
+    match t {
+        .Inner | .LeftSemi | .RightSemi => (true, true)
+        .Left | .LeftAnti | .LeftMark => (false, true)
+        .Right | .RightAnti | .RightMark => (true, false)
+        .Full => (false, false)
+    }
+}

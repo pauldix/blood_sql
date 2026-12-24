@@ -1,0 +1,77 @@
+/// `resolve_grouping_function`: `grouping(a, b)` reads bits of the hidden column `__grouping_id`.
+namespace opt
+
+/// Compute the `grouping` calls of an aggregation in a projection above it.
+fn resolve_grouping(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let .Aggregate { group: g, aggr: a } = p.node else { return }
+    let any = false
+    for e in a { if is_grouping_call(e, env.reg) { any = true } }
+    if !any { return }
+    let group: Vec<expr.Expr> = [e.clone() for e in g]
+    let aggr: Vec<expr.Expr> = [e.clone() for e in a]
+    let keys = expr.group_columns(group)?
+    let columns = p.schema().columns()
+    let sets = expr.is_grouping_set(group)
+    let n_keys = columns.len() - aggr.len() - (if sets { 1 } else { 0 })
+    let id_type: Option<col.DataType> = if sets { .Some(p.schema().schema.fields[n_keys].data_type.clone()) } else { .None }
+    let out: Vec<expr.Expr> = [expr.Expr.column(columns[i].clone()) for i in 0..n_keys]
+    let rest: Vec<expr.Expr> = []
+    for i in 0..aggr.len() {
+        let column = columns[columns.len() - aggr.len() + i].clone()
+        if is_grouping_call(aggr[i], env.reg) {
+            let x = grouping_bits(aggr[i], keys, id_type)?
+            out.push(expr.Expr.alias_qualified(x, column.relation, column.name))
+        } else {
+            out.push(expr.Expr.column(column))
+            rest.push(aggr[i].clone())
+        }
+    }
+    let inner = expr.new_aggregate(group, rest, p.take_input(0), env.reg)?
+    p = expr.new_projection(out, inner, env.reg)?
+}
+
+priv fn is_grouping_call(e: expr.Expr, reg: expr.Registry) -> bool {
+    match e.kind {
+        .Alias(_) => is_grouping_call(e.args[0], reg)
+        .AggregateFn(c) => reg.aggregate_def(c.func).name == "grouping"
+        _ => false
+    }
+}
+
+/// The value of one call. The last group key has the lowest bit of the id, and a bit is set for a key that
+/// is not part of the row's set. Bits above the keys number repeated sets.
+priv fn grouping_bits(e: expr.Expr, keys: [expr.Expr], id_type: Option<col.DataType>) -> expr.Expr fails { expr.SqlError } {
+    if e.kind is .Alias(_) { return grouping_bits(e.args[0], keys, id_type)? }
+    let n = e.args.len()
+    let places: Vec<u64> = []
+    for i in 0..n {
+        let at = keys.len()
+        for k in 0..keys.len() { if keys[k] == e.args[i] { at = k } }
+        if at == keys.len() {
+            let names: Vec<str> = ["$k" for k in keys]
+            fail expr.SqlError.Plan("Argument ${e.args[i]} to grouping function is not in grouping columns ${std.text.join(names, ", ")}")
+        }
+        places.push(keys.len() - 1 - at)
+    }
+    let .Some(t) = id_type else { return expr.Expr.literal(col.Scalar { data_type: .Int32, value: .Int(0) }) }
+    let id = expr.Expr.column(expr.Column.bare(expr.GROUPING_ID))
+    let in_order = n == keys.len()
+    for i in 0..n { if places[i] != n - 1 - i { in_order = false } }
+    if in_order {
+        let mask: u64 = if n >= 64 { 0xffff_ffff_ffff_ffff } else { (1 << n) - 1 }
+        return expr.Expr.cast(expr.Expr.binary(id, .BitwiseAnd, number(t, mask)), .Int32)
+    }
+    let out: Option<expr.Expr> = .None
+    for i in 0..n {
+        // From the last argument on, which gives the lowest bit of the result.
+        let place = places[n - 1 - i]
+        let bit = expr.Expr.binary(id.clone(), .BitwiseAnd, number(t, 1 << place))
+        if place < i { bit = expr.Expr.binary(bit, .BitwiseShiftLeft, number(t, i - place)) }
+        if place > i { bit = expr.Expr.binary(bit, .BitwiseShiftRight, number(t, place - i)) }
+        out = .Some(if std.mem.replace(mut out, .None) is .Some(y) { expr.Expr.binary(y, .BitwiseOr, bit) } else { bit })
+    }
+    let .Some(x) = out else { fail expr.SqlError.Internal("Grouping sets should contains at least one element") }
+    expr.Expr.cast(x, .Int32)
+}
+
+priv fn number(t: col.DataType, v: u64) -> expr.Expr { expr.Expr.literal(col.Scalar { data_type: t.clone(), value: .UInt(v) }) }

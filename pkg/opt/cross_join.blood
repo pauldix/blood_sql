@@ -1,0 +1,150 @@
+/// `eliminate_cross_join`: inner joins get the equalities of the filter above them as keys, and an order in
+/// which every join has some.
+namespace opt
+
+/// Equal pairs, each once in either order.
+priv struct JoinKeys { pairs: Vec<(expr.Expr, expr.Expr)> = [] }
+
+priv fn JoinKeys.contains(k: JoinKeys, a: expr.Expr, b: expr.Expr) -> bool {
+    for p in k.pairs { if (p.0 == a && p.1 == b) || (p.0 == b && p.1 == a) { return true } }
+    false
+}
+
+priv fn JoinKeys.add(mut k: JoinKeys, a: expr.Expr, b: expr.Expr) { if !k.contains(a, b) { k.pairs.push((a.clone(), b.clone())) } }
+
+/// A tree of inner joins taken apart. `equal` pairs come from `=`, `same` pairs treat nulls as equal.
+priv struct FlatJoin {
+    inputs: Vec<expr.LogicalPlan> = []
+    filters: Vec<expr.Expr> = []
+    equal: JoinKeys = JoinKeys {}
+    same: JoinKeys = JoinKeys {}
+}
+
+/// The rule, for the whole plan.
+fn eliminate_cross_joins(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    if !has_joins(p) { return }
+    let over_join = p.node is .Filter { .. } && is_inner_join(p.inputs[0])
+    if !over_join && !is_inner_join(p) {
+        reorder_in_subqueries(mut p, env)?
+        for i in 0..p.inputs.len() { eliminate_cross_joins(mut p.inputs[i], env)? }
+        return p.recompute_schema(env.reg)?
+    }
+    let schema = p.schema().to_owned()
+    let flat = FlatJoin {}
+    let predicate: Option<expr.Expr> = .None
+    if over_join {
+        if p.node is .Filter { predicate: e } { predicate = .Some(e.clone()) }
+        flatten_join(p.take_input(0), mut flat)
+        if predicate is .Some(e) { collect_keys(e, mut flat.equal) }
+    } else {
+        flatten_join(p.take(), mut flat)
+    }
+    for i in 0..flat.inputs.len() { eliminate_cross_joins(mut flat.inputs[i], env)? }
+    let used = JoinKeys {}
+    let used_same = JoinKeys {}
+    let left = take_at(mut flat.inputs, 0)
+    while flat.inputs.len() > 0 { left = next_join(left.take(), mut flat, mut used, mut used_same, env)? }
+    if left.schema() != schema {
+        let exprs: Vec<expr.Expr> = [expr.Expr.column(c.clone()) for c in schema.columns()]
+        left = expr.plan1(.Projection { exprs }, left.take(), schema)
+    }
+    if predicate is .Some(e) { flat.filters.push(e.clone()) }
+    let rest: Vec<expr.Expr> = []
+    for f in flat.filters { if without_keys(f, used, used_same) is .Some(e) { rest.push(e) } }
+    if expr.join_and(rest) is .Some(e) { left = expr.new_filter(e, left.take(), env.reg)? }
+    p = left
+}
+
+/// Remove a plan from the list.
+priv fn take_at(mut ps: Vec<expr.LogicalPlan>, i: u64) -> expr.LogicalPlan { (try ps.remove(i)).ok() ?? expr.LogicalPlan.empty(false) }
+
+priv fn is_inner_join(p: expr.LogicalPlan) -> bool { p.node is .Join(j) && j.join_type is .Inner }
+
+/// Whether the plan or a subquery in it has a join.
+priv fn has_joins(p: expr.LogicalPlan) -> bool {
+    p.any { q =>
+        let found = q.node is .Join(_)
+        if !found { for e in q.exprs() { if e.any({ x => if x.subquery() is .Some(s) { has_joins(s.plan) } else { false } }) { found = true } } }
+        found
+    }
+}
+
+priv fn reorder_in_subqueries(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let qs = p.take_subqueries()
+    for i in 0..qs.len() { if qs[i].outer_refs.len() == 0 { eliminate_cross_joins(mut qs[i].plan, env)? } }
+    p.put_subqueries(qs)
+}
+
+priv fn flatten_join(move p: expr.LogicalPlan, mut flat: FlatJoin) {
+    let q: expr.LogicalPlan = p
+    if !is_inner_join(q) {
+        flat.inputs.push(q)
+        return
+    }
+    if q.take_node() is .Join(j) {
+        if j.filter is .Some(f) { flat.filters.push(f.clone()) }
+        for (l, r) in j.on { flat.filters.push(expr.Expr.binary(l.clone(), if j.null_equals_null { .IsNotDistinctFrom } else { .Eq }, r.clone())) }
+        for (l, r) in j.on { if j.null_equals_null { flat.same.add(l, r) } else { flat.equal.add(l, r) } }
+    }
+    flatten_join(q.take_input(0), mut flat)
+    flatten_join(q.take_input(1), mut flat)
+}
+
+/// Equalities that hold for every row that passes the condition.
+priv fn collect_keys(e: expr.Expr, mut out: JoinKeys) {
+    match operator_of(e) {
+        .Some(.Eq) => out.add(e.args[0], e.args[1])
+        .Some(.And) => {
+            collect_keys(e.args[0], mut out)
+            collect_keys(e.args[1], mut out)
+        }
+        .Some(.Or) => {
+            let l = JoinKeys {}
+            let r = JoinKeys {}
+            collect_keys(e.args[0], mut l)
+            collect_keys(e.args[1], mut r)
+            for (a, b) in l.pairs { if r.contains(a, b) { out.add(a, b) } }
+        }
+        _ => {}
+    }
+}
+
+/// Join `left` with the first input that shares a key with it, or else the first one.
+priv fn next_join(move left: expr.LogicalPlan, mut flat: FlatJoin, mut used: JoinKeys, mut used_same: JoinKeys, env: Env) -> expr.LogicalPlan fails { expr.SqlError } {
+    for i in 0..flat.inputs.len() {
+        let on = keys_between(flat.equal, left.schema(), flat.inputs[i].schema(), env.reg)?
+        let nulls = on.len() == 0
+        if nulls { on = keys_between(flat.same, left.schema(), flat.inputs[i].schema(), env.reg)? }
+        if on.len() == 0 { continue }
+        for (l, r) in on { if nulls { used_same.add(l, r) } else { used.add(l, r) } }
+        return expr.new_join(expr.Join { on, join_type: .Inner, null_equals_null: nulls }, left, take_at(mut flat.inputs, i))?
+    }
+    expr.cross_join(left, take_at(mut flat.inputs, 0))?
+}
+
+priv fn keys_between(keys: JoinKeys, l: expr.DFSchema, r: expr.DFSchema, reg: expr.Registry) -> Vec<(expr.Expr, expr.Expr)> fails { expr.SqlError } {
+    let out: Vec<(expr.Expr, expr.Expr)> = []
+    for (a, b) in keys.pairs {
+        if expr.equijoin_pair(a, b, l, r) is .Some((x, y)) { if expr.can_hash(x.data_type(l, reg)?) { out.push((x.clone(), y.clone())) } }
+    }
+    out
+}
+
+/// The condition without the equalities that joins check now.
+priv fn without_keys(e: expr.Expr, used: JoinKeys, used_same: JoinKeys) -> Option<expr.Expr> {
+    match operator_of(e) {
+        .Some(.Eq) => if used.contains(e.args[0], e.args[1]) { .None } else { .Some(e.clone()) }
+        .Some(.IsNotDistinctFrom) => if used_same.contains(e.args[0], e.args[1]) { .None } else { .Some(e.clone()) }
+        .Some(.And) => {
+            let parts: Vec<expr.Expr> = []
+            for a in e.args { if without_keys(a, used, used_same) is .Some(x) { parts.push(x) } }
+            expr.join_and(parts)
+        }
+        .Some(.Or) => {
+            let .Some(l) = without_keys(e.args[0], used, used_same) else { return .None }
+            let .Some(r) = without_keys(e.args[1], used, used_same) else { return .None }
+            .Some(expr.Expr.or(l, r))
+        }
+        _ => .Some(e.clone())
+    }
+}

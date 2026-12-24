@@ -1,0 +1,266 @@
+/// `push_down_filter`: test rows as early as possible.
+namespace opt
+
+/// `p` with a filter above it, if there are any conditions.
+fn with_filters(move p: expr.LogicalPlan, move preds: Vec<expr.Expr>) -> expr.LogicalPlan {
+    let q: expr.LogicalPlan = p
+    if expr.join_and(preds) is .Some(e) { return expr.pass1(.Filter { predicate: e }, q) }
+    q
+}
+
+priv fn add_filter(mut p: expr.LogicalPlan, move preds: Vec<expr.Expr>) { p = with_filters(p.take(), preds) }
+
+/// The value that an expression has for a filter below it: no alias.
+priv fn defined_as(e: expr.Expr) -> expr.Expr { e.clone().unalias() }
+
+fn push_down_filter(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    if p.node is .Join(_) { return filter_join(mut p, [], env)? }
+    let .Filter { predicate } = p.node else { return }
+    let old = expr.split_and(predicate)
+    let preds = simplify_predicates([e.clone() for e in old], env)
+    let moved = reorder_predicates(mut preds, env.reg)
+    let differs = moved || preds.len() != old.len()
+    if !differs { for e in old { if !preds.contains(e) { differs = true } } }
+    if differs {
+        let .Some(e) = expr.join_and([x.clone() for x in preds]) else {
+            p = p.take_input(0)
+            return
+        }
+        p.node = .Filter { predicate: e }
+    }
+    if p.node is .Filter { predicate: e } {
+        if is_false(e) {
+            p = no_rows(p.inputs[0])
+            return
+        }
+        preds = expr.split_and(e)
+    }
+    push_through(mut p, preds, env)?
+}
+
+/// Move the filter `p`, whose parts are `preds`, below its input.
+priv fn push_through(mut p: expr.LogicalPlan, move parts: Vec<expr.Expr>, env: Env) fails { expr.SqlError } {
+    let preds: Vec<expr.Expr> = parts
+    let none: Vec<expr.Expr> = []
+    match p.inputs[0].node {
+        .Filter { predicate } => {
+            let all = distinct_exprs(expr.split_and(predicate), preds)
+            let .Some(e) = expr.join_and(all) else { return }
+            let q = p.take_input(0)
+            p = expr.pass1(.Filter { predicate: e }, q.take_input(0))
+            push_down_filter(mut p, env)?
+        }
+        .Sort { fetch, .. } => if fetch is .None { swap_filter(mut p, preds, none) }
+        .Repartition(_) | .Distinct | .DistinctOn { .. } => swap_filter(mut p, preds, none)
+        .SubqueryAlias { .. } => {
+            let to = column_map(p.inputs[0].schema(), p.inputs[0].inputs[0].schema())
+            swap_filter(mut p, replaced(preds, to), none)
+        }
+        .Projection { exprs } => {
+            if is_pure_extraction(exprs) { return filter_below_extraction(mut p, preds, env) }
+            let fixed: Set<expr.Column> = Set.new()
+            let map: Map<expr.Column, expr.Expr> = Map.new()
+            for i in 0..exprs.len() {
+                let name = p.inputs[0].schema().column(i)
+                if exprs[i].is_volatile(env.reg) || placement_of(exprs[i], env.reg) is .MoveTowardsLeafNodes {
+                    let _ = fixed.insert(name)
+                } else {
+                    let _ = map.insert(name, defined_as(exprs[i]))
+                }
+            }
+            let (below, above) = split_by(preds, { e => !e.any({ x => x.as_column() is .Some(c) && fixed.contains(c) }) })
+            if below.len() > 0 { swap_filter(mut p, replaced(below, map), above) }
+        }
+        .Unnest(u) => {
+            let made: Vec<expr.Column> = [l.output.clone() for l in u.list_columns]
+            let from = p.inputs[0].inputs[0].schema()
+            for i in u.struct_columns {
+                let c = from.column(i)
+                if from.field(i).data_type is .Struct(children) {
+                    for f in children { made.push(expr.Column { relation: c.relation.clone(), name: "${c.name}.${f.name}" }) }
+                }
+            }
+            let (below, above) = split_by(preds, { e => !e.any({ x => x.as_column() is .Some(c) && made.contains(c) }) })
+            if below.len() > 0 { swap_filter(mut p, below, above) }
+        }
+        .Union => {
+            let q = p.take_input(0)
+            for i in 0..q.inputs.len() {
+                let to = column_map(q.schema(), q.inputs[i].schema())
+                add_filter(mut q.inputs[i], replaced(preds, to))
+            }
+            p = q
+        }
+        .Aggregate { group, .. } => {
+            let known: Set<expr.Column> = Set.new()
+            let map: Map<expr.Column, expr.Expr> = Map.new()
+            for g in group {
+                if !g.is_volatile(env.reg) { let _ = known.insert(g.qualified_name()) }
+                let _ = map.insert(g.qualified_name(), defined_as(g))
+            }
+            let total = has_grand_total(group)
+            let (below, above) = split_by(preds, { e => !total && !e.is_volatile(env.reg) && reads_only(e, known) })
+            if below.len() > 0 { swap_filter(mut p, replaced(below, map), above) }
+        }
+        .Window { exprs } => {
+            let keys = shared_partition_keys(exprs)
+            let (below, above) = split_by(preds, { e => !e.is_volatile(env.reg) && reads_only_keys(e, keys) })
+            if below.len() > 0 { swap_filter(mut p, below, above) }
+        }
+        .Join(_) => {
+            p = p.take_input(0)
+            filter_join(mut p, preds, env)?
+        }
+        .AsOfJoin { .. } => filter_asof_join(mut p, preds, env)
+        .TableScan(_) => {
+            let rest: Vec<expr.Expr> = preds
+            if filter_scan(mut p.inputs[0], mut rest, [], env.reg) { p = with_filters(p.take_input(0), rest) }
+        }
+        .MaterializedCte { .. } => {
+            let q = p.take_input(0)
+            add_filter(mut q.inputs[1], preds)
+            q.own_schema = p.schema().to_owned()
+            p = q
+        }
+        _ => {}
+    }
+}
+
+/// Exchange the filter `p` with its input: `below` go under the input's node, `above` stay over it.
+priv fn swap_filter(mut p: expr.LogicalPlan, move below: Vec<expr.Expr>, move above: Vec<expr.Expr>) {
+    let q = p.take_input(0)
+    add_filter(mut q.inputs[0], below)
+    p = with_filters(q, above)
+}
+
+/// The conditions for which `f` holds, and the others.
+priv fn split_by(move ps: Vec<expr.Expr>, f: expr.Expr -> bool) -> (Vec<expr.Expr>, Vec<expr.Expr>) {
+    let yes: Vec<expr.Expr> = []
+    let no: Vec<expr.Expr> = []
+    for p in move ps { if f(p) { yes.push(p) } else { no.push(p) } }
+    (yes, no)
+}
+
+priv fn distinct_exprs(a: [expr.Expr], b: [expr.Expr]) -> Vec<expr.Expr> {
+    let out: Vec<expr.Expr> = []
+    for es in [a, b] { for e in es { if !out.contains(e) { out.push(e.clone()) } } }
+    out
+}
+
+/// From the columns of one schema to those at the same positions of another.
+fn column_map(from: expr.DFSchema, to: expr.DFSchema) -> Map<expr.Column, expr.Expr> {
+    let out: Map<expr.Column, expr.Expr> = Map.new()
+    for i in 0..from.len() { let _ = out.insert(from.column(i), expr.Expr.column(to.column(i))) }
+    out
+}
+
+fn replaced(es: [expr.Expr], map: Map<expr.Column, expr.Expr>) -> Vec<expr.Expr> {
+    let out: Vec<expr.Expr> = []
+    for e in es {
+        let x = e.clone()
+        x.replace_columns(map)
+        out.push(x)
+    }
+    out
+}
+
+fn reads_only(e: expr.Expr, known: Set<expr.Column>) -> bool {
+    for c in e.column_refs() { if !known.contains(c) { return false } }
+    true
+}
+
+/// How early the expression should be computed.
+fn placement_of(e: expr.Expr, reg: expr.Registry) -> expr.Placement {
+    match e.kind {
+        .Column(_) => .Column
+        .Literal(_) => .Literal
+        .Alias(_) => placement_of(e.args[0], reg)
+        .ScalarFn(f) => match reg.scalar_def(f).placement {
+            .Some(rule) => {
+                let below: Vec<expr.Placement> = [placement_of(a, reg) for a in e.args]
+                rule(below)
+            }
+            .None => .KeepInPlace
+        }
+        _ => .KeepInPlace
+    }
+}
+
+/// `PARTITION BY` expressions that all the window functions have.
+priv fn shared_partition_keys(exprs: [expr.Expr]) -> Vec<expr.Expr> {
+    let out: Vec<expr.Expr> = []
+    if exprs.len() == 0 { return out }
+    let first = exprs[0].clone().unalias()
+    for k in first.window_partition_by() {
+        let everywhere = true
+        for e in exprs {
+            let w = e.clone().unalias()
+            if !has(w.window_partition_by(), k) { everywhere = false }
+        }
+        if everywhere { out.push(k.clone()) }
+    }
+    out
+}
+
+/// Whether the value depends only on the given expressions.
+priv fn reads_only_keys(e: expr.Expr, keys: [expr.Expr]) -> bool {
+    if has(keys, e) { return true }
+    if e.kind is .Column(_) | .OuterRef { .. } || e.subquery().is_some() { return false }
+    for a in e.args { if !reads_only_keys(a, keys) { return false } }
+    true
+}
+
+/// Give conditions to the scan that `p` is. Those that it applies exactly are taken out of `preds`. `visible`
+/// limits the columns, if not empty. False if the scan takes nothing new.
+priv fn filter_scan(mut p: expr.LogicalPlan, mut preds: Vec<expr.Expr>, visible: [expr.Column], reg: expr.Registry) -> bool {
+    let .TableScan(t) = p.node else { return false }
+    if t.fetch.is_some() || t.skip is .Some(n) && n > 0 { return false }
+    let filters: Vec<expr.Expr> = t.filters.clone()
+    let rest: Vec<expr.Expr> = []
+    let took = false
+    for e in preds {
+        let fits = !e.any({ x => x.kind is .ScalarSubquery(_) }) && !e.is_volatile(reg)
+        if fits && visible.len() > 0 { for c in e.column_refs() { if !has(visible, c) { fits = false } } }
+        let how: expr.FilterPushdown = if fits { t.source.supports_filter(e) } else { .Unsupported }
+        if !(how is .Unsupported) && !filters.contains(e) {
+            filters.push(e.clone())
+            took = true
+        }
+        if how is .Exact { took = true } else { rest.push(e.clone()) }
+    }
+    if !took { return false }
+    let s = t.clone()
+    s.filters = filters
+    p.node = .TableScan(s)
+    preds = rest
+    true
+}
+
+/// Conditions over a projection that only computes extracted expressions go past it into a scan, but not between.
+priv fn filter_below_extraction(mut p: expr.LogicalPlan, move preds: Vec<expr.Expr>, env: Env) {
+    let columns: Vec<expr.Column> = []
+    if p.inputs[0].node is .Projection { exprs } { for e in exprs { if e.as_column() is .Some(c) { columns.push(c.to_owned()) } } }
+    if columns.len() == 0 { return }
+    let rest: Vec<expr.Expr> = preds
+    if filter_scan(mut p.inputs[0].inputs[0], mut rest, columns, env.reg) { p = with_filters(p.take_input(0), rest) }
+}
+
+priv fn filter_asof_join(mut p: expr.LogicalPlan, move preds: Vec<expr.Expr>, env: Env) {
+    let q = p.take_input(0)
+    let s = q.inputs[0].schema().to_owned()
+    let (below, above) = split_by(preds, { e => !e.is_volatile(env.reg) && expr.all_columns_in(e.column_refs(), s) })
+    let keys: Map<expr.Column, expr.Expr> = Map.new()
+    if q.node is .AsOfJoin { on, .. } {
+        for (l, r) in on { if l.as_column() is .Some(a) && r.as_column() is .Some(_) { let _ = keys.insert(a.to_owned(), r.clone()) } }
+    }
+    let right: Vec<expr.Expr> = []
+    for e in below {
+        let cols = e.column_refs()
+        let all = cols.len() > 0
+        for c in cols { if !keys.contains(c) { all = false } }
+        if all { right.push(e.clone()) }
+    }
+    add_filter(mut q.inputs[1], replaced(right, keys))
+    add_filter(mut q.inputs[0], below)
+    p = with_filters(q, above)
+}

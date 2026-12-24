@@ -1,0 +1,152 @@
+/// Filters and joins: conditions go to the side they read, and through equal keys to the other side.
+namespace opt
+
+/// Move the conditions `above` the join `p`, and those in it, as far down as the kind of join allows.
+fn filter_join(mut p: expr.LogicalPlan, move above: Vec<expr.Expr>, env: Env) fails { expr.SqlError } {
+    let .Join(k) = p.node else { return }
+    let j: expr.Join = k.clone()
+    let inside: Vec<expr.Expr> = if j.filter is .Some(f) { expr.split_and(f) } else { [] }
+    let implied = implied_by_keys(j, above, inside, env)
+    if above.len() == 0 && inside.len() == 0 && implied.len() == 0 { return }
+    let l = p.inputs[0].schema().to_owned()
+    let r = p.inputs[1].schema().to_owned()
+    let (keeps_left, keeps_right) = preserved_sides(j.join_type)
+    let (on_left, on_right) = condition_sides(j.join_type)
+    if j.null_aware {
+        keeps_right = false
+        on_right = false
+    }
+    let inner = j.join_type is .Inner
+    let to_left: Vec<expr.Expr> = []
+    let to_right: Vec<expr.Expr> = []
+    let stay: Vec<expr.Expr> = []
+    let on: Vec<expr.Expr> = []
+    for e in move above {
+        let cols = e.column_refs()
+        if keeps_left && expr.all_columns_in(cols, l) {
+            to_left.push(e)
+        } else if keeps_right && expr.all_columns_in(cols, r) {
+            to_right.push(e)
+        } else if inner && !e.any({ x => x.subquery().is_some() || x.kind is .OuterRef { .. } | .Unnest { .. } }) {
+            on.push(e)
+        } else {
+            stay.push(e)
+        }
+    }
+    for e in move implied {
+        let cols = e.column_refs()
+        if expr.all_columns_in(cols, l) { to_left.push(e) } else if expr.all_columns_in(cols, r) { to_right.push(e) }
+    }
+    let kept: Vec<expr.Expr> = []
+    for e in move inside {
+        let cols = e.column_refs()
+        if on_left && expr.all_columns_in(cols, l) {
+            to_left.push(e)
+        } else if on_right && expr.all_columns_in(cols, r) {
+            to_right.push(e)
+        } else {
+            kept.push(e)
+        }
+    }
+    if keeps_left {
+        push_or_parts(stay, l, mut to_left, env.reg)
+        push_or_parts(on, l, mut to_left, env.reg)
+    }
+    if keeps_right {
+        push_or_parts(stay, r, mut to_right, env.reg)
+        push_or_parts(on, r, mut to_right, env.reg)
+    }
+    if on_left { push_or_parts(kept, l, mut to_left, env.reg) }
+    if on_right { push_or_parts(kept, r, mut to_right, env.reg) }
+    on.append_move(kept)
+    j.filter = expr.join_and(on)
+    p.node = .Join(j)
+    p.inputs[0] = with_filters(p.take_input(0), to_left)
+    p.inputs[1] = with_filters(p.take_input(1), to_right)
+    p = with_filters(p.take(), stay)
+}
+
+/// From `(a.x = 1 AND b.y = 2) OR a.x = 3`, for side `a`: `a.x = 1 OR a.x = 3`.
+priv fn push_or_parts(es: [expr.Expr], side: expr.DFSchema, mut out: Vec<expr.Expr>, reg: expr.Registry) {
+    for e in es { if operator_of(e) is .Some(.Or) { if part_for_side(e, side, reg) is .Some(x) { out.push(x) } } }
+}
+
+/// A condition on one side only that follows from `e`.
+priv fn part_for_side(e: expr.Expr, side: expr.DFSchema, reg: expr.Registry) -> Option<expr.Expr> {
+    match operator_of(e) {
+        .Some(.Or) => {
+            let .Some(a) = part_for_side(e.args[0], side, reg) else { return .None }
+            let .Some(b) = part_for_side(e.args[1], side, reg) else { return .None }
+            .Some(expr.Expr.or(a, b))
+        }
+        .Some(.And) => {
+            let parts: Vec<expr.Expr> = []
+            for a in e.args { if part_for_side(a, side, reg) is .Some(x) { parts.push(x) } }
+            expr.join_and(parts)
+        }
+        _ => {
+            if e.is_volatile(reg) || !expr.all_columns_in(e.column_refs(), side) { return .None }
+            .Some(e.clone())
+        }
+    }
+}
+
+/// Conditions on the other side of the join that follow from equal key columns.
+priv fn implied_by_keys(j: expr.Join, above: [expr.Expr], inside: [expr.Expr], env: Env) -> Vec<expr.Expr> {
+    let out: Vec<expr.Expr> = []
+    if j.null_aware { return out }
+    let keys: Vec<(expr.Column, expr.Column)> = []
+    for (l, r) in j.on { if l.as_column() is .Some(a) { if r.as_column() is .Some(b) { keys.push((a.to_owned(), b.to_owned())) } } }
+    if keys.len() == 0 { return out }
+    let inner = j.join_type is .Inner
+    push_implied(keys, true, true, above, inner, mut out, env)
+    match j.join_type {
+        .Inner => push_implied(keys, true, true, inside, inner, mut out, env)
+        .Left | .LeftSemi | .LeftMark => push_implied(keys, true, false, inside, inner, mut out, env)
+        .Right | .RightSemi | .RightMark => push_implied(keys, false, true, inside, inner, mut out, env)
+        _ => {}
+    }
+    out
+}
+
+priv fn push_implied(
+    keys: [(expr.Column, expr.Column)], to_right: bool, to_left: bool, from: [expr.Expr], inner: bool, mut out: Vec<expr.Expr>, env: Env
+) {
+    for e in from {
+        let map: Map<expr.Column, expr.Expr> = Map.new()
+        for c in e.column_refs() {
+            for (l, r) in keys {
+                if to_right && c == l {
+                    let _ = map.insert(c.clone(), expr.Expr.column(r.clone()))
+                    break
+                }
+                if to_left && c == r {
+                    let _ = map.insert(c.clone(), expr.Expr.column(l.clone()))
+                    break
+                }
+            }
+        }
+        if map.len() == 0 || !(inner || fails_on_null(e, map, env)) { continue }
+        let x = e.clone()
+        x.replace_columns(map)
+        out.push(x)
+    }
+}
+
+/// Whether the condition is false or null when the columns in `map` are null, whatever the others are.
+priv fn fails_on_null(e: expr.Expr, map: Map<expr.Column, expr.Expr>, env: Env) -> bool {
+    if is_column(e) { return true }
+    let x = e.clone()
+    let rest = false
+    x.rewrite_up<expr.SqlError>({ mut y =>
+        let hit = false
+        if y.as_column() is .Some(c) { if map.contains(c) { hit = true } else { rest = true } }
+        if hit { y = expr.Expr.null(.Null) }
+    })
+    if rest { return false }
+    if (try coerce_expr(mut x, expr.DFSchema.empty(), env, false)) is .Err(_) { return false }
+    match try eval_const(x, env) {
+        .Ok(v) => v.is_null() || v.value is .Bool(false)
+        .Err(_) => false
+    }
+}

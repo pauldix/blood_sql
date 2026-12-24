@@ -1,0 +1,133 @@
+/// `decorrelate_lateral_join`: a lateral subquery whose outer references are all in filters becomes a plain
+/// join.
+namespace opt
+
+fn join_lateral(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    let .Join(j) = p.node else { return }
+    let kind = j.join_type
+    if !(kind is .Inner | .Left) { return }
+    let written: Option<expr.Expr> = j.filter.clone()
+    let alias: Option<expr.TableRef> = if p.inputs[1].node is .SubqueryAlias { alias: a } { .Some(a.clone()) } else { .None }
+    let query: expr.LogicalPlan = if p.inputs[1].node is .Subquery { .. } {
+        p.inputs[1].inputs[0].clone()
+    } else if alias.is_some() && p.inputs[1].inputs[0].node is .Subquery { .. } {
+        p.inputs[1].inputs[0].inputs[0].clone()
+    } else { return }
+    if !any_outer(query) { return }
+    let s = PullUp { count_bug: true }
+    let plan = query.clone()
+    let out = s.run(mut plan, env)?
+    if !s.possible || s.having.is_some() { return }
+    if s.ungrouped_aggregate {
+        // `HAVING` can drop the only row, which the join could not tell from no match.
+        if having_condition(query) is .Some(h) { if kind is .Inner || h.contains_outer() { return } }
+    }
+    let condition = expr.join_and([f.clone() for f in s.join_filters])
+    let right = plan
+    if alias is .Some(a) {
+        let inner = right.schema().to_owned()
+        condition = requalify(condition, inner, a)?
+        written = requalify(written, inner, a)?
+        right = right.take().aliased(a, env.reg)?
+    }
+    if std.mem.replace(mut condition, .None) is .Some(c) {
+        let x: expr.Expr = c
+        x.strip_outer()
+        if kind is .Left {
+            // A reference to a query further out has no place in the condition of an outer join.
+            for r in x.column_refs() { if !p.inputs[0].schema().has_column(r) && !right.schema().has_column(r) { return } }
+        }
+        condition = .Some(x)
+    }
+    let own_row = s.ungrouped_aggregate
+    let after: Option<expr.Expr> = .None
+    let on: Option<expr.Expr> = .None
+    if kind is .Inner {
+        after = written
+    } else if own_row {
+        on = written
+    } else {
+        let parts: Vec<expr.Expr> = []
+        if condition is .Some(c) { parts.push(c.clone()) }
+        if written is .Some(w) { parts.push(w.clone()) }
+        condition = expr.join_and(parts)
+    }
+    let n_left = p.inputs[0].schema().len()
+    let join_type: expr.JoinType = if kind is .Left || own_row { .Left } else { .Inner }
+    let q = expr.new_join(expr.Join { filter: condition, join_type }, p.take_input(0), right)?
+    if out.on_empty.len() > 0 {
+        let unmatched = expr.Expr.unary(.IsNull, expr.Expr.column(expr.Column { relation: alias.clone(), name: MATCHED }))
+        let es: Vec<expr.Expr> = []
+        for i in 0..q.schema().len() {
+            let c = q.schema().column(i)
+            let x = expr.Expr.column(c.clone())
+            if i >= n_left {
+                if (try out.on_empty.get(c.name)) is .Ok(v) {
+                    if !evaluates_to_null(v, env)? { x = either(unmatched.clone(), v.clone(), x, c) }
+                }
+            }
+            es.push(x)
+        }
+        q = q.take().project(es, env.reg)?
+    }
+    if on is .Some(o) {
+        // The row of the aggregation is there, but the join condition may reject it.
+        let es: Vec<expr.Expr> = []
+        for i in 0..q.schema().len() {
+            let c = q.schema().column(i)
+            let x = expr.Expr.column(c.clone())
+            es.push(if i < n_left { x } else { either(expr.Expr.unary(.IsNotTrue, o.clone()), expr.Expr.null(q.schema().field(i).data_type.clone()), x, c) })
+        }
+        q = q.take().project(es, env.reg)?
+    }
+    if after is .Some(f) { q = q.take().filter(f, env.reg)? }
+    p = q
+}
+
+/// `CASE WHEN cond THEN a ELSE b END` under the name of the column.
+priv fn either(move cond: expr.Expr, move a: expr.Expr, move b: expr.Expr, c: expr.Column) -> expr.Expr {
+    let x = expr.Expr.case(expr.CaseParts { base: .None, whens: [(cond, a)], otherwise: .Some(b) })
+    expr.Expr.alias_qualified(x, c.relation.clone(), c.name)
+}
+
+/// Whether some node, those of nested subqueries included, has outer references.
+priv fn any_outer(p: expr.LogicalPlan) -> bool {
+    p.any { q =>
+        let found = reads_outer(q)
+        for e in q.exprs() {
+            if e.any({ x => if x.subquery() is .Some(s) { any_outer(s.plan) } else { false } }) { found = true }
+        }
+        found
+    }
+}
+
+/// The columns of `inner` get the alias.
+priv fn requalify(e: Option<expr.Expr>, inner: expr.DFSchema, alias: expr.TableRef) -> Option<expr.Expr> fails { expr.SqlError } {
+    let .Some(f) = e else { return .None }
+    let map: Map<expr.Column, expr.Expr> = Map.new()
+    for c in f.column_refs() {
+        if !inner.has_column(c) { continue }
+        check_alias_keeps(inner, c)?
+        let _ = map.insert(c.clone(), expr.Expr.column(expr.Column { relation: .Some(alias.clone()), name: c.name.clone() }))
+    }
+    let x = f.clone()
+    x.replace_columns(map)
+    .Some(x)
+}
+
+/// The condition of a filter over an aggregation without groups.
+priv fn having_condition(p: expr.LogicalPlan) -> Option<expr.Expr> {
+    match p.node {
+        .Projection { .. } | .SubqueryAlias { .. } => having_condition(p.inputs[0])
+        .Filter { predicate } => if over_ungrouped(p.inputs[0]) { .Some(predicate.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn over_ungrouped(p: expr.LogicalPlan) -> bool {
+    match p.node {
+        .Aggregate { group, .. } => group.len() == 0
+        .Projection { .. } | .SubqueryAlias { .. } | .Filter { .. } => over_ungrouped(p.inputs[0])
+        _ => false
+    }
+}
