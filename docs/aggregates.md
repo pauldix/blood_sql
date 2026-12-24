@@ -36,7 +36,7 @@ let result = a.evaluate(0, a.len())?
 | `drop_first(n)` | Forgets groups `0..n` and renumbers the rest, for input sorted by a group key. |
 | `clear()` | Forgets all groups. |
 | `retract(input)` | Takes rows out again. Only if `can_retract()`. Window evaluation uses it; the executor need not. |
-| `size()` | Bytes in use. |
+| `size()` | About how many bytes are in use, collected values included. Cheap enough to ask after every batch. |
 
 Rules for `update`:
 
@@ -63,7 +63,10 @@ passes the flags and the extra key columns:
 - `distinct`: rows are deduplicated per group, and the state column is a list of the distinct values.
 - `order`: the accumulator keeps the rows and sorts them per group in `seal`. When the input of every group is
   known to be sorted already, set `input_ordered` and it does not sort.
-- `first_value` and `last_value` keep only the best row per group.
+- `first_value` and `last_value` keep only the best row per group. With `source_ordered`, `last_value` takes the last
+  of the rows with equal keys, as DataFusion does when the input is already sorted.
+- `reversed`: the planner turned the call around; `order` is the order of the rows, and the result is that of the call
+  as written.
 - `order_is_arg`: false if the first sort key is not the first argument, which `array_agg` and `string_agg` refuse
   together with `DISTINCT`.
 - `corr`, `covar_*` and `regr_*` refuse `DISTINCT` here, as in DataFusion, where an optimizer rule turns a query
@@ -71,8 +74,8 @@ passes the flags and the extra key columns:
   `DistinctHandling.Unsupported`.
 
 The estimates of `approx_percentile_cont` and `approx_median` change a little when a digest is merged, even into an
-empty one. Where the plan has a partial and a final aggregation, merge also when there is a single partial state,
-or the last digits differ from DataFusion's.
+empty one. Where the plan has a partial and a final aggregation, set `two_phase`: `evaluate` then makes up for a merge
+that did not take place, so that the last digits agree with DataFusion's.
 
 ## Inside
 
