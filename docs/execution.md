@@ -180,8 +180,9 @@ Other counts depend on the node: what it wrote to disk, how many rows of a hash 
 
 With `datafusion.runtime.memory_limit` the workers share a `MemoryPool` (`spill.blood`).
 After each chunk an aggregation takes what its groups have grown by, and what it takes to enlarge the table soon.
-If that is over the limit, the worker writes its partial states to an Arrow file, with one batch per partition, and
-starts again.
+If that is over the limit, a table by key with few groups far apart first becomes a hash table, which is smaller.
+If that does not help, the worker writes its partial states to an Arrow file, with one batch per partition, and starts
+again.
 At the end all workers write the rest, and each merges one partition at a time, as many together as fit.
 Their results go on right away.
 Without a limit, keys that are close together come into the same partition, which saves hashing.

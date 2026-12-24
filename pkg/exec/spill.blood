@@ -34,9 +34,18 @@ pub fn MemoryPool.new(limit: u64, directory: Option<str>, workers: u64) -> Memor
 
 /// Take `n` more bytes, unless that is over the limit.
 fn MemoryPool.try_grow(m: MemoryPool, n: u64) -> bool {
-    let before: u64 = m.used.fetch_add(n, .Relaxed)
-    if before + n <= m.limit { return true }
-    let _ = m.used.fetch_sub(n, .Relaxed)
+    take_within(m.used, n, m.limit)
+}
+
+/// Add `n` if the sum is at most `limit`. A sum that is too large is never visible, or a request that fails would make
+/// the requests of others fail.
+priv fn take_within(used: std.sync.Atomic<u64>, n: u64, limit: u64) -> bool {
+    let now: u64 = used.load(.Relaxed)
+    while now + n <= limit {
+        let (seen, ok) = used.compare_exchange(now, now + n, .Relaxed, .Relaxed)
+        if ok { return true }
+        now = seen
+    }
     false
 }
 
@@ -98,9 +107,7 @@ fn MemoryPool.grow_apart(m: MemoryPool, n: u64) fails { expr.SqlError } {
 
 /// `grow_apart`, or false if the bytes do not fit.
 fn MemoryPool.try_grow_apart(m: MemoryPool, n: u64) -> bool {
-    if m.apart.fetch_add(n, .Relaxed) + n <= m.most_apart() { return true }
-    m.shrink_apart(n)
-    false
+    take_within(m.apart, n, m.most_apart())
 }
 
 /// What all users of `grow_apart` may take together.
@@ -364,14 +371,27 @@ priv fn state_bytes(table: GroupTable, accs: [func.Accumulator]) -> u64 {
     n
 }
 
+/// Bytes of all groups that a worker has.
+priv fn AggLocal.memory(l: AggLocal) -> u64 {
+    state_bytes(l.table, l.accs) + l.first.len() * 8 + sum_bytes(l.raw) + parts_bytes(l.divided)
+}
+
+/// Count these bytes for the worker's groups instead of those before. False if they do not fit.
+priv fn AggLocal.hold(mut l: AggLocal, m: MemoryPool, now: u64) -> bool {
+    if now > l.held {
+        if !m.try_grow_share(l.held, now - l.held) { return false }
+    } else { m.shrink(l.held - now) }
+    l.held = now
+    true
+}
+
 /// Stay within the limit: count what the groups take, and write them to a file if that is too much.
 fn AggLocal.settle(mut l: AggLocal, p: AggPlan, m: MemoryPool) needs { std.sys.Fs } fails { expr.SqlError } {
-    let now: u64 = state_bytes(l.table, l.accs) + l.first.len() * 8 + sum_bytes(l.raw) + parts_bytes(l.divided)
-    if now <= l.held { return }
-    if m.try_grow_share(l.held, now - l.held) {
-        l.held = now
-        return
-    }
+    let now: u64 = l.memory()
+    if now <= l.held || l.hold(m, now) { return }
+    // A few groups with keys far apart take little without the array by key. Sorted input leaves just such ones, the first
+    // and the last of each chunk.
+    if l.table.compact() && l.hold(m, l.memory()) { return }
     // One group for all rows cannot be divided.
     if p.key_types.len() == 0 { m.grow("AggregateExec", now - l.held)? }
     l.spill(p, m)?
