@@ -1,19 +1,20 @@
 /// The memory limit of a query (`datafusion.runtime.memory_limit`), and files for what does not fit.
 ///
-/// The limit covers what operators keep: the groups of aggregations, the rows of sorts and windows, the build sides of
-/// hash joins, and the buffered sides of nested-loop and sort-merge joins. An aggregation that needs more writes its groups
-/// to a file by partition, as partial states, and later merges one partition after the other. `runs.blood`, `spool.blood`,
-/// `late.blood` and `window_files.blood` have the files of sorts, joins and windows. What cannot be written, or does not
-/// fit even so, ends the query with "Resources exhausted".
+/// The limit covers what operators keep. An aggregation that needs more writes its groups to a file by partition, as
+/// partial states, and later merges one partition after the other. `runs.blood` has the files of sorts, `spool.blood`,
+/// `join_files.blood` and `late.blood` those of joins and materialized CTEs, and `window_files.blood` those of windows.
+/// What cannot be written, or does not fit even so, ends the query with "Resources exhausted".
 ///
-/// Rows that wait between two pipelines, the results of sorts and windows, materialized CTEs, and the keys of sort-merge
-/// joins are not counted. Without a limit nothing is counted at all.
+/// Rows of the final result, and rows on their way from one operator to the next, are not counted. Without a limit nothing
+/// is counted at all.
 namespace exec
 
 /// What the operators of a query hold together. All workers use it.
 pub struct MemoryPool {
     limit: u64
     used: std.sync.Atomic<u64>
+    /// What sort-merge joins keep in memory although they have files. It may take as much as the limit again.
+    apart: std.sync.Atomic<u64>
     /// Where files go, and how many there were.
     directory: str
     files: std.sync.Atomic<u64>
@@ -25,7 +26,7 @@ pub fn MemoryPool.new(limit: u64, directory: Option<str>) -> MemoryPool {
         .Some(d) => d.clone()
         .None => "/tmp"
     }
-    MemoryPool { limit, used: std.sync.Atomic.new(0), directory: at, files: std.sync.Atomic.new(0) }
+    MemoryPool { limit, used: std.sync.Atomic.new(0), apart: std.sync.Atomic.new(0), directory: at, files: std.sync.Atomic.new(0) }
 }
 
 /// Take `n` more bytes, unless that is over the limit.
@@ -46,6 +47,19 @@ fn MemoryPool.grow(m: MemoryPool, who: str, n: u64) fails { expr.SqlError } {
     let left: u64 = if used < m.limit { m.limit - used } else { 0 }
     fail expr.SqlError.ResourcesExhausted("Failed to allocate additional $n B for $who - $left B remain available for the total memory pool of ${m.limit} B")
 }
+
+/// Under a tighter limit than this, sort-merge joins may still keep so much of their build sides.
+const LEAST_APART: u64 = 1 << 20
+
+/// Take `n` more bytes from a second budget of the same size, for the keys of a sort-merge join and the table on them.
+fn MemoryPool.grow_apart(m: MemoryPool, n: u64) fails { expr.SqlError } {
+    let before: u64 = m.apart.fetch_add(n, .Relaxed)
+    if before + n <= std.num.max(m.limit, LEAST_APART) { return }
+    fail expr.SqlError.ResourcesExhausted("Failed to allocate additional $n B for SortMergeJoinExec - its keys do not fit into the memory pool of ${m.limit} B in total")
+}
+
+/// Give bytes of `grow_apart` back.
+fn MemoryPool.shrink_apart(m: MemoryPool, n: u64) { let _ = m.apart.fetch_sub(n, .Relaxed) }
 
 /// A path for a new file.
 fn MemoryPool.new_path(m: MemoryPool) -> str needs { std.sys.Fs } {

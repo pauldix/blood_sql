@@ -136,6 +136,10 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
             }
             drive(plan.inputs[0], env, with_op(ops, .Filter { predicate, projection }), sink, mut run)?
         }
+        .Sort(s) if s.fetch is .None && s.keys.len() > 0 && env.pool.is_some() && !collects_all(ops, sink) => {
+            let .Some(m) = env.pool else { return }
+            sort_onward(plan, s.keys, m, env, ops, sink, mut run)?
+        }
         .Sort(_) | .Aggregate(_) | .GlobalLimit { .. } => send(rows_of(plan, env, passed_need(ops, sink, env))?, env, ops, sink, mut run)?
         .PartialSort { keys, fetch, .. } => send(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
         .SortPreservingMerge { keys, fetch } => {
@@ -309,7 +313,7 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
                     .None => .None
                 }
             }
-            let (rows, held) = counted_rows(plan.inputs[1], "AsOfJoinInput", env)?
+            let (rows, held) = counted_rows(plan.inputs[1], .Must { who: "AsOfJoinInput" }, env)?
             let build = AsOfBuild.new(one_batch(plan.inputs[1].schema, move rows)?, right, match_right, env)?
             drive(plan.inputs[0], env, with_op(ops, .AsOf { join, build }), sink, mut run)?
             if env.pool is .Some(m) { m.shrink(held) }
@@ -317,6 +321,12 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
         .DataSink { .. } | .MemDelete { .. } | .MemUpdate { .. } | .Analyze { .. } =>
             { fail expr.SqlError.Internal("the engine runs this statement itself") }
     }
+}
+
+/// Whether all rows that come in are kept in memory in any case.
+priv fn collects_all(ops: [Op], sink: Sink) -> bool {
+    for o in ops { if !(o is .Project { .. } | .Select { .. } | .Count { .. }) { return false } }
+    sink is .Collect { .. }
 }
 
 /// How many rows the sink wants, if each row that comes in reaches it. A measured run counts all rows.
@@ -694,24 +704,34 @@ priv fn recursive_query(plan: phys.PhysicalPlan, name: str, distinct: bool, env:
     let types = types_of(plan)
     let nullable: Vec<bool> = Vec.filled(types.len(), true)
     let seen = GroupTable.new(types, nullable)
-    let last = rows_of(plan.inputs[0], env, .None)?
+    let (last, held) = counted_rows(plan.inputs[0], .Must { who: "RecursiveQuery" }, env)?
     if distinct { last = new_rows(mut seen, move last)? }
+    // What the table of all rows so far takes from the memory pool.
+    let table: u64 = 0
     loop {
+        if env.pool is .Some(m) && distinct {
+            let now: u64 = seen.memory()
+            if now > table { m.grow("RecursiveQueryHashTable", now - table)? }
+            table = std.num.max(table, now)
+        }
         let n: u64 = 0
         for b in last { n += b.len }
         if n == 0 { break }
         send(last, env, ops, sink, mut run)?
         if run.finished { break }
-        let next = recursive_step(plan.inputs[1], name, move last, env)?
+        let (next, more) = recursive_step(plan.inputs[1], name, move last, env)?
+        if env.pool is .Some(m) { m.shrink(held) }
+        held = more
         last = if distinct { new_rows(mut seen, move next)? } else { next }
     }
+    if env.pool is .Some(m) { m.shrink(held + table) }
 }
 
-priv fn recursive_step(term: phys.PhysicalPlan, name: str, move last: Vec<col.Batch>, env: Env) -> Vec<col.Batch>
+priv fn recursive_step(term: phys.PhysicalPlan, name: str, move last: Vec<col.Batch>, env: Env) -> (Vec<col.Batch>, u64)
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let inner = env.nested()
     inner.work_tables.push(NamedBatches { name, batches: last })
-    rows_of(term, inner, .None)?
+    counted_rows(term, .Must { who: "RecursiveQuery" }, inner)?
 }
 
 /// The rows that the table does not have yet, which are added to it.
@@ -797,16 +817,21 @@ priv fn equi_join(
     build: phys.PhysicalPlan, probe: phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec, env: Env,
     ops: [Op], sink: Sink, mut run: Run,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
-    join_rows(build_batch(build, env)?, probe, left_keys, spec, env, ops, sink, mut run)?
+    let (rows, held) = counted_rows(build, .Apart, env)?
+    join_rows(one_batch(build.schema, move rows)?, held, probe, left_keys, spec, env, ops, sink, mut run)?
 }
 
-/// `equi_join` with a finished build side.
-priv fn join_rows(
-    move build: col.Batch, probe: phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec, env: Env,
+/// `equi_join` with a finished build side, for which `held` bytes are counted apart.
+fn join_rows(
+    move build: col.Batch, held: u64, probe: phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec, env: Env,
     ops: [Op], sink: Sink, mut run: Run,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let b = JoinBuild.new(move build, left_keys, spec, env)?
+    // Only sort-merge joins come here with a limit.
+    let more: u64 = if env.pool is .Some(m) { b.memory().saturating_sub(held) } else { 0 }
+    if env.pool is .Some(m) { m.grow_apart(more)? }
     join_built(b, probe, left_keys, spec, env, ops, sink, mut run)?
+    if env.pool is .Some(m) { m.shrink_apart(held + more) }
 }
 
 /// Send the probe side through a finished table.

@@ -16,7 +16,7 @@ test "materialized rows beyond the memory limit are read from a file" {
 }
 
 /// All rows in the order of all their columns.
-priv fn in_order(move rows: Vec<col.Batch>) -> col.Batch fails { expr.SqlError } {
+fn in_order(move rows: Vec<col.Batch>) -> col.Batch fails { expr.SqlError } {
     let all = concat_all(move rows)?
     let columns: Vec<col.Column> = [c.clone() for c in all.columns]
     let options: Vec<col.SortOptions> = [col.SortOptions {} for _ in columns]
@@ -24,7 +24,8 @@ priv fn in_order(move rows: Vec<col.Batch>) -> col.Batch fails { expr.SqlError }
     all.take(order)
 }
 
-priv fn same_batch(a: col.Batch, b: col.Batch) -> bool {
+/// Whether two batches have the same rows in the same order.
+fn same_batch(a: col.Batch, b: col.Batch) -> bool {
     if a.len != b.len || a.columns.len() != b.columns.len() { return false }
     for i in 0..a.columns.len() { if !a.columns[i].same_rows(b.columns[i]) { return false } }
     true
@@ -57,6 +58,44 @@ priv fn check_join_files() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.Sq
     // The order of a sorted probe side must stay, so such a join is not divided.
     let sorted = joined(low.clone(), sorted_by(high.clone(), 1, false, .None), .Inner, ["a", "b", "c", "d"])
     assert (try run_within(sorted, t, .Some(300000), 2)) is .Err(.ResourcesExhausted(_))
+    let left = std.sys.Fs.list("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    assert left.len() == 0
+}
+
+test "what must stay in memory counts for the limit" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        let said: str = match try check_counted() { .Ok(_) => "", .Err(e) => e.message() }
+        assert said == ""
+    }
+}
+
+/// The first rows of each partition, and a sort whose rows go on into an aggregation.
+priv fn check_counted() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    let registry = func.registry()
+    let t = numbers(60000, 97, 5000)
+    let s = t.schema.clone()
+    let keys: Vec<phys.SortKey> = [
+        phys.SortKey { expr: phys.PhysExpr.col(s, 0), options: phys.SortOptions { descending: false, nulls_first: false } }
+        phys.SortKey { expr: phys.PhysExpr.col(s, 1), options: phys.SortOptions { descending: true, nulls_first: false } }
+    ]
+    // Later rows are better, so that all pass at first and most are dropped again.
+    let top = phys.PhysicalPlan.new(
+        .PartitionedTopK(phys.PartitionedTopK { keys, partition_len: 1, fetch: 2, kind: .RowNumber }), [scan_of(t)], s.clone(),
+    )
+    let want = in_order([run_test(top, t)?])?
+    assert want.len == 98 * 2
+    for workers in [1u64, 4] {
+        let (rows, _) = run_within(top, t, .Some(400000), workers)?
+        assert same_batch(in_order(move rows)?, want)
+    }
+    assert (try run_within(top, t, .Some(1000), 2)) is .Err(.ResourcesExhausted(_))
+    let p = sorted_by(grouped(sorted_by(scan_of(t), 0, false, .None), registry), 0, false, .None)
+    let sums = run_test(p, t)?
+    for workers in [1u64, 4] {
+        let (rows, _) = run_within(p, t, .Some(400000), workers)?
+        assert same_batch(concat_all(move rows)?, sums)
+    }
     let left = std.sys.Fs.list("/spill") catch { e => fail expr.SqlError.Io("$e") }
     assert left.len() == 0
 }

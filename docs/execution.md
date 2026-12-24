@@ -171,8 +171,16 @@ starts again.
 At the end all workers write the rest, and the partitions are merged one after the other within the limit.
 Without a limit, keys that are close together come into the same partition, which saves hashing.
 With one, the partitions come from a hash of the keys, because otherwise a few groups with much state can all be in one.
-The query fails with "Resources exhausted" if one partition does not fit, if an aggregation has no keys, or if the
-build side of a hash join does not fit.
+The query fails with "Resources exhausted" if one partition does not fit, or if an aggregation has no keys.
+A hash join keeps its build side while the rows take no more than half of the limit and its table fits as well
+(`join_files.blood`).
+Otherwise both sides go to a file each, divided into 64 parts by a hash of their keys, and the parts are joined one
+after the other.
+That changes the order of the rows, so it is not done if the plan says that the probe side is sorted, and `NOT IN`
+cannot be divided at all: these joins fail if the build side does not fit, and so does any join with one part that is
+too large.
+DataFusion does not write hash joins to disk.
+A materialized CTE that takes more than half of the limit goes to one file, which every reference reads.
 A sort takes what each worker has collected after a morsel.
 If that is over the limit, the worker sorts its rows and writes them to a file as a run (`runs.blood`).
 The runs are merged a chunk of each at a time, as many together as fit, and if that is not all, into a new run.
@@ -193,8 +201,23 @@ Running totals, the first row and the rows that frames look back to are carried 
 All other calls must see their partition whole: if it does not fit, the query fails with "Resources exhausted" for
 `WindowAggExec`.
 DataFusion does not count the memory of windows, so it runs such a query beyond its limit.
-Not counted are the results of sorts and windows, materialized CTEs, the keys of sort-merge joins, and rows that wait
-between two pipelines.
+The keys of a sort-merge join and the hash table on them are counted apart, and may take as much as the limit again, or 1 MB
+if the limit is less.
+The kept rows of `PartitionedTopK`, the rows of a recursive query and the build side of an `ASOF` join count too, and
+the query fails if they do not fit.
+Not counted are the rows of the final result, the results of windows and aggregations on their way to the next operator,
+the rows of a `LIMIT`, the at most 100,000 rows of a sort with a `LIMIT`, and the morsels that workers have in hand.
+
+| Operator | What does not fit |
+|---|---|
+| Aggregation with keys, sort | goes to files |
+| Hash join | goes to files, unless the probe side is sorted or for `NOT IN` |
+| Nested-loop and cross join | goes to files |
+| Sort-merge join | goes to files, but not the keys |
+| Window | goes to files, but one partition must fit if a call needs all of it |
+| Materialized CTE | goes to a file |
+| Aggregation without keys, `PartitionedTopK`, recursive query, `ASOF` join | ends the query |
+
 Without a limit nothing is counted.
 Files with spilled rows are not synced to the disk, as nobody reads them after the query.
 Files that `COPY` and `INSERT` write are.
@@ -264,7 +287,7 @@ Among them are sums and averages of floats, which carry rounding errors along th
 
 ### Not done yet
 
-Spilling of hash joins and materialized CTEs, and dynamic filters from aggregates.
+Dynamic filters from aggregates.
 `DISTINCT ON` needs no operator: the optimizer turns it into `first_value` with an order.
 
 ### Known differences
@@ -278,7 +301,7 @@ A few records of `EXPLAIN ANALYZE` show how DataFusion works through data that d
 
 - `nested_loop_join_spill.slt:297`, `312`, `343` and `356` count the batches of its passes over the right side.
 - `nested_loop_join_spill.slt:154` and `sort_merge_join_spill.slt:252` expect a spill where our rows fit.
-- `cte_materialized.slt:459` expects a CTE to be written to disk.
+- `cte_materialized.slt:459` expects a CTE to be written to two files, where ours has one.
 - `ordered_aggregate_spill.slt:155` expects the first step of an aggregation not to spill, where a run of our groups with
   texts is just too large for the limit.
 
