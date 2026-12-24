@@ -61,8 +61,7 @@ gives the group in `main` of each group of `a`.
 passes the flags and the extra key columns:
 
 - `distinct`: rows are deduplicated per group, and the state column is a list of the distinct values.
-- `order`: the accumulator keeps the rows and sorts them per group in `seal`. When the input of every group is
-  known to be sorted already, set `input_ordered` and it does not sort.
+- `order`: the accumulator keeps the rows and sorts them per group in `seal`.
 - `first_value` and `last_value` keep only the best row per group. With `source_ordered`, `last_value` takes the last
   of the rows with equal keys, as DataFusion does when the input is already sorted.
 - `reversed`: the planner turned the call around; `order` is the order of the rows, and the result is that of the call
