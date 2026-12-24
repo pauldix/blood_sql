@@ -21,6 +21,7 @@ import os
 import random
 import re
 import select
+import shutil
 import subprocess
 import sys
 import time
@@ -241,7 +242,7 @@ class Fuzz:
     def finish(self):
         if self.ref.p:
             self.ref.p.kill()
-        os.rmdir(self.temp)
+        shutil.rmtree(self.temp, ignore_errors=True)
 
 
 def as_sql(tables, sql):
