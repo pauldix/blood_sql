@@ -84,6 +84,15 @@ Say so if you did not find the cause.
 - `vec[i].fetch_add(..)` on a vector of `Atomic` is refused ("not_copyable"), and so is a view of the element
   ("invalid_bir"). Put the `Atomic` into a struct of its own, bind a view of that, and call a function on it.
 - `if x is .Some(mut v)` does not exist: a pattern binds a copy. Keep the value in a `let` and change that.
+- In a `catch` of several error types, a type alone is no pattern ("a bare `expr.SqlError` is no variant"). Name a
+  variant, or bind the rest: `e => ..`. An array literal has no `contains` either, unless it is bound to a `Vec`.
+- A package that is fetched with Git may do nothing unless each `Dep` on the way to it has `caps`, and the program's own
+  manifest has a `Grant` for each package behind the first. Builds in this workspace do not notice when `caps` are
+  missing. So a `Dep` on `engine`, `exec` or `parquet_io` here always has them.
+- The main thread has a stack of 8 MB, or whatever `ulimit -s` says. On Linux `std.os.raise_stack_limit` lets it grow
+  further from then on: `provide { std.os.Libc } { let _ = std.os.raise_stack_limit(bytes) }` in `main`.
+- An `extern service` can be provided only in `main` or a test ("which the enclosing definition does not hold"). Other
+  functions that call it say `needs`.
 
 ## Library
 
