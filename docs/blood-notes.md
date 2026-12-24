@@ -5,6 +5,8 @@ Say so if you did not find the cause.
 
 ## Compiler problems
 
+- `blood test` checks everything again for each refused test (8 to 20 s each for `exec`), so one lowering error can
+  make a run of 30 s take 10 minutes. After an error run a single test: `blood test FILE -k NAME`.
 - `blood check` does not report lowering errors. Code that no test or program reaches can still fail to compile,
   so cover it with a test.
 - Generic code is only checked where it is used, so test each type that matters.
