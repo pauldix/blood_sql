@@ -3,6 +3,18 @@
 Pass counts of DataFusion's test files, without the sqlite corpus: `scripts/slt.sh --save NAME`.
 Newest first.
 
+## 2026-12-24: SET, SHOW, EXPLAIN, DROP, EXECUTE, information_schema
+
+`CREATE TABLE` and `INSERT` still do not run.
+The runner was built without optimizations and ran while the machine was busy.
+
+| Kind | Passed | Total | Loose |
+|---|---|---|---|
+| statement | 2792 | 14539 | 0 |
+| query | 3268 | 16040 | 0 |
+| error | 703 | 1748 | 165 |
+| explain | 102 | 2749 | 0 |
+
 ## 2026-12-24: queries run (149a481)
 
 Queries are planned, optimized and executed.
