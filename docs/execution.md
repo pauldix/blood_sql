@@ -150,7 +150,11 @@ starts again.
 At the end all workers write the rest, and the partitions are merged one after the other within the limit.
 The query fails with "Resources exhausted" if one partition does not fit, if an aggregation has no keys, or if the
 build side of a hash join does not fit.
-Not counted are sorts, windows, sort-merge and nested-loop joins, and rows that wait between two pipelines.
+A sort takes what each worker has collected after a morsel.
+If that is over the limit, the worker sorts its rows and writes them to a file as a run (`runs.blood`).
+The runs are merged a chunk of each at a time, as many together as fit, and if that is not all, into a new run.
+The query fails if not even two chunks fit.
+Not counted are the results of sorts, windows, sort-merge and nested-loop joins, and rows that wait between two pipelines.
 Without a limit nothing is counted.
 
 ### Scalar subqueries and materialized CTEs
@@ -177,8 +181,15 @@ Float bounds leave out NaN, which is the greatest value in SQL, so they do not r
 
 ### Not done yet
 
-Spilling of sorts and joins, dynamic filters from sorts and aggregates, pruning by page index and bloom filter, filtering on dictionary codes.
+Spilling of joins, dynamic filters from sorts and aggregates, pruning by page index and bloom filter, filtering on dictionary codes.
 `DISTINCT ON` needs no operator: the optimizer turns it into `first_value` with an order.
+
+### Known differences
+
+SQL leaves open which of several equal rows `ORDER BY .. LIMIT` keeps, and in what order.
+DataFusion gives what the binary heap of its top-k leaves behind; ours gives the first ones of the input, in its order.
+The records `limit.slt:891` and `918`, `window.slt:4618` and `4637`, and `clickbench_extended.slt:66` depend on that.
+Copying it would mean one heap for all rows instead of one per worker.
 
 ### Speed
 

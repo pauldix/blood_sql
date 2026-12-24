@@ -1,6 +1,7 @@
 /// The memory limit of a query (`datafusion.runtime.memory_limit`), and files for what does not fit.
 ///
-/// The limit covers what operators keep: the groups of aggregations, and the build sides of hash joins. An aggregation
+/// The limit covers what operators keep: the groups of aggregations, the rows of sorts, and the build sides of hash
+/// joins. An aggregation
 /// that needs more writes its groups to a file by partition, as partial states, and later merges one partition after
 /// the other. What cannot be written, or does not fit even so, ends the query with "Resources exhausted".
 ///
@@ -42,14 +43,25 @@ fn MemoryPool.grow(m: MemoryPool, who: str, n: u64) fails { expr.SqlError } {
     fail expr.SqlError.ResourcesExhausted("Failed to allocate additional $n B for $who - $left B remain available for the total memory pool of ${m.limit} B")
 }
 
+/// A path for a new file.
+fn MemoryPool.new_path(m: MemoryPool) -> str needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed("blood_sql")
+    // The seed can be the same for two files.
+    let number: u64 = m.files.fetch_add(1, .Relaxed) + 0
+    "${m.directory}/blood_sql-$pid-$seed-$number.arrow"
+}
+
 /// Give `n` bytes back.
 fn MemoryPool.shrink(m: MemoryPool, n: u64) { let _ = m.used.fetch_sub(n, .Relaxed) }
 
-/// Partial results on disk: an Arrow file with a batch for each piece of a partition.
+/// Partial results on disk: an Arrow file with a batch for each piece of a partition, or a sorted run.
+@derive(Clone)
 pub struct SpillFile {
     path: str
-    /// The partition of each batch.
+    /// The partition of each batch, for groups.
     parts: Vec<u64>
+    /// The number of batches, for runs.
+    chunks: u64 = 0
     bytes: u64
     rows: u64
 }
@@ -82,9 +94,7 @@ fn write_parts(parts: [AggPart], m: MemoryPool) -> SpillFile needs { std.sys.Fs 
         rows += d.len
     }
     w.finish(mut out) catch { e => fail arrow_error(e) }
-    let (pid, seed) = std.sys.Fs.temp_seed("blood_sql")
-    let number: u64 = m.files.fetch_add(1, .Relaxed) + 0
-    let path: str = "${m.directory}/blood_sql-$pid-$seed-$number.arrow"
+    let path = m.new_path()
     let bytes: u64 = out.len()
     std.sys.Fs.write_os(std.path.OsPath.from_str(path), out.into_vec()) catch { e => fail spill_error(e) }
     SpillFile { path, parts: of, bytes, rows }
@@ -130,17 +140,21 @@ fn merge_spilled(p: AggPlan, m: MemoryPool, files: [SpillFile]) -> Vec<col.Batch
     done?
 }
 
-priv fn merge_mapped(p: AggPlan, m: MemoryPool, files: [SpillFile], mut maps: Vec<std.ReadMap>) -> Vec<col.Batch>
-    needs { std.sys.Fs } fails { expr.SqlError } {
+/// Map files into memory and read what they consist of.
+fn open_files(files: [SpillFile], mut maps: Vec<std.ReadMap>) -> Vec<ipc_io.IpcReader> needs { std.sys.Fs } fails { expr.SqlError } {
+    let readers: Vec<ipc_io.IpcReader> = []
     for f in files {
         let one = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f.path)) catch { e => fail spill_error(e) }
         maps.push(one)
+        let r = ipc_io.IpcReader.open(maps[maps.len() - 1].view_of()) catch { e => fail arrow_error(e) }
+        readers.push(r)
     }
-    let readers: Vec<ipc_io.IpcReader> = []
-    for i in 0..files.len() {
-        let one = ipc_io.IpcReader.open(maps[i].view_of()) catch { e => fail arrow_error(e) }
-        readers.push(one)
-    }
+    readers
+}
+
+priv fn merge_mapped(p: AggPlan, m: MemoryPool, files: [SpillFile], mut maps: Vec<std.ReadMap>) -> Vec<col.Batch>
+    needs { std.sys.Fs } fails { expr.SqlError } {
+    let readers = open_files(files, mut maps)?
     let out: Vec<col.Batch> = []
     for q in 0..PARTITIONS {
         let table = GroupTable.for_groups(p.key_types, p.key_nullable)
