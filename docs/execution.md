@@ -76,6 +76,9 @@ It works a batch at a time on a flat open-addressing table.
 Integer keys, and several fixed-width keys that pack into 64 bits, sit in the slot itself.
 In a table for grouping such keys are not hashed while their range is at most 8 times the number of groups: the key minus
 the least key is then a position in an array, as in the joins.
+Columns of 64 bits that do not fit together get fewer bits each, because whole numbers are rarely large.
+A join measures its build side for that, and probe rows with larger values match nothing.
+Grouping guesses equal shares, and goes over to unpacked keys at the first value that does not fit.
 Other keys have a 32-bit hash tag and the group number in the slot, and are compared a column at a time, only
 where the tags agree.
 
@@ -134,6 +137,19 @@ join builds on it, and its keys filter the scans of the left side. The order of 
 `collect_measured` runs a plan node by node as it is printed, and gives the rows and batches of each for
 `EXPLAIN ANALYZE` (`metrics.blood`). A `Final` aggregation then does not take its `Partial` one over, filters do not run
 inside scans, and the executor adds no filters of its own.
+Aggregations also have the counts of what they wrote to disk, and hash joins how many rows found a match.
+
+### Memory limit
+
+With `datafusion.runtime.memory_limit` the workers share a `MemoryPool` (`spill.blood`).
+After each morsel an aggregation takes what its groups have grown by.
+If that is over the limit, the worker writes its partial states to an Arrow file, with one batch per partition, and
+starts again.
+At the end all workers write the rest, and the partitions are merged one after the other within the limit.
+The query fails with "Resources exhausted" if one partition does not fit, if an aggregation has no keys, or if the
+build side of a hash join does not fit.
+Not counted are sorts, windows, sort-merge and nested-loop joins, and rows that wait between two pipelines.
+Without a limit nothing is counted.
 
 ### Scalar subqueries and materialized CTEs
 
@@ -159,7 +175,7 @@ Float bounds leave out NaN, which is the greatest value in SQL, so they do not r
 
 ### Not done yet
 
-Spilling, dynamic filters from sorts and aggregates, pruning by page index and bloom filter, filtering on dictionary codes.
+Spilling of sorts and joins, dynamic filters from sorts and aggregates, pruning by page index and bloom filter, filtering on dictionary codes.
 `DISTINCT ON` needs no operator: the optimizer turns it into `first_value` with an order.
 
 ### Speed
