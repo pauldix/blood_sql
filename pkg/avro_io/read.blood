@@ -1,0 +1,321 @@
+/// Rows to columns.
+namespace avro_io
+
+/// A type of the schema in a flat list. Named types that occur twice have two nodes.
+struct Node { step: Step, null: NullTag, size: Option<u64>, arrow: col.DataType, symbols: Vec<str>, kids: Vec<u64> }
+
+fn add_nodes(t: Type, mut nodes: Vec<Node>) -> u64 {
+    let kids: Vec<u64> = []
+    for i in 0..t.kids.len() { kids.push(add_nodes(t.kids[i], mut nodes)) }
+    nodes.push(Node { step: t.step, null: t.null, size: t.size, arrow: t.arrow.clone(), symbols: t.symbols.clone(), kids: move kids })
+    nodes.len() - 1
+}
+
+/// The values of one node so far. Each type uses some of the lists.
+struct Sink {
+    len: u64 = 0
+    /// One byte per row, only if the type has nulls.
+    valid: Vec<u8> = []
+    nulls: u64 = 0
+    ints: Vec<i32> = []
+    longs: Vec<i64> = []
+    floats: Vec<f32> = []
+    doubles: Vec<f64> = []
+    i128s: Vec<col.I128> = []
+    i256s: Vec<col.I256> = []
+    spans: Vec<col.MonthDayNano> = []
+    /// Booleans, texts, fixed values and the keys of maps.
+    bytes: Vec<u8> = []
+    /// Where the bytes of each row end.
+    ends: Vec<u64> = []
+    /// Where the items of each row end, for lists and maps.
+    lists: Vec<u64> = []
+    /// For unions.
+    branches: Vec<i8> = []
+    places: Vec<u32> = []
+}
+
+fn Sink.new() -> Sink { Sink {} }
+
+/// Reads one value of node `k`. Without `keep` it is only skipped.
+fn read(nodes: [Node], k: u64, mut s: Vec<Sink>, d: [u8], mut at: u64, keep: bool) fails { Error } {
+    let node: view Node = nodes[k]
+    if !(node.null is .No) {
+        let there = (read_varint(d, mut at)? != 0) == (node.null is .First)
+        if !there {
+            if keep { add_nulls(nodes, k, mut s) }
+            return
+        }
+    }
+    match node.step {
+        .Null => {}
+        .Bool => {
+            let from = read_fixed(d, mut at, 1)?
+            if keep { s[k].bytes.push(if d[from] != 0 { 1 } else { 0 }) }
+        }
+        .Int => {
+            let x = read_int(d, mut at)?
+            if keep { s[k].ints.push(x) }
+        }
+        .Long => {
+            let x = read_long(d, mut at)?
+            if keep { s[k].longs.push(x) }
+        }
+        .Float => {
+            let from = read_fixed(d, mut at, 4)?
+            if keep { s[k].floats.push(std.f32.from_bits(std.bytes.load_u32_le(d, from))) }
+        }
+        .Double => {
+            let from = read_fixed(d, mut at, 8)?
+            if keep { s[k].doubles.push(std.f64.from_bits(std.bytes.load_u64_le(d, from))) }
+        }
+        .Bytes | .Text => {
+            let x = read_slice(d, mut at)?
+            if keep { s[k].push_bytes(d[x.0..x.1]) }
+        }
+        .Uuid => {
+            let x = read_slice(d, mut at)?
+            if keep { push_uuid(mut s[k], d[x.0..x.1])? }
+        }
+        .Fixed => {
+            let from = read_fixed(d, mut at, node.size ?? 0)?
+            if keep { s[k].push_bytes(d[from..at]) }
+        }
+        .Decimal128 | .Decimal256 => {
+            let x = if node.size is .Some(n) { (read_fixed(d, mut at, n)?, at) } else { read_slice(d, mut at)? }
+            if keep {
+                let v = big_endian(d[x.0..x.1])
+                let short: Option<col.I128> = if v is .Some(w) { w.to_i128() } else { .None }
+                if node.step is .Decimal128 {
+                    let .Some(y) = short else { fail .Bad("Decimal value with ${x.1 - x.0} bytes cannot be represented in 16 bytes without overflow") }
+                    s[k].i128s.push(y)
+                } else {
+                    let .Some(y) = v else { fail .Bad("Decimal value with ${x.1 - x.0} bytes cannot be represented in 32 bytes without overflow") }
+                    s[k].i256s.push(y)
+                }
+            }
+        }
+        .Duration => {
+            let from = read_fixed(d, mut at, 12)?
+            let millis = std.bytes.load_u32_le(d, from + 8).to_i64()
+            if keep { s[k].spans.push(col.MonthDayNano { months: std.bytes.load_u32_le(d, from).to_i32(), days: std.bytes.load_u32_le(d, from + 4).to_i32(), nanos: millis * 1_000_000 }) }
+        }
+        .Enum => {
+            let x = read_int(d, mut at)?
+            if x < 0 || x.to_u64() >= node.symbols.len() { fail .Bad("Enum value $x is out of range for ${node.symbols.len()} symbols") }
+            if keep { s[k].ints.push(x) }
+        }
+        .Struct => for kid in node.kids { read(nodes, kid, mut s, d, mut at, keep)? }
+        .Union => {
+            let x = read_long(d, mut at)?
+            if x < 0 || x.to_u64() >= node.kids.len() { fail .Bad("Union branch index $x out of range (${node.kids.len()} branches)") }
+            let kid = node.kids[x.to_u64()]
+            if keep {
+                let place = s[kid].len.to_u32()
+                s[k].branches.push(x.to_i8())
+                s[k].places.push(place)
+            }
+            read(nodes, kid, mut s, d, mut at, keep)?
+        }
+        .List | .Map => {
+            let n = read_items(nodes, k, mut s, d, mut at, keep)?
+            if keep {
+                let before = last_of(s[k].lists)
+                s[k].lists.push(before + n)
+            }
+        }
+    }
+    if keep {
+        s[k].len += 1
+        if !(node.null is .No) { s[k].valid.push(1) }
+    }
+}
+
+fn last_of(xs: [u64]) -> u64 { if xs.is_empty() { 0 } else { xs[xs.len() - 1] } }
+
+/// The items of one list or map, which come in blocks. Gives their number.
+fn read_items(nodes: [Node], k: u64, mut s: Vec<Sink>, d: [u8], mut at: u64, keep: bool) -> u64 fails { Error } {
+    let node: view Node = nodes[k]
+    let total: u64 = 0
+    loop {
+        let count = read_long(d, mut at)?
+        if count == 0 { return total }
+        if count < 0 {
+            // The size in bytes follows, which is of no use here.
+            let size = read_long(d, mut at)?
+            if size < 0 { fail .Bad("Block size cannot be negative, got $size") }
+        }
+        let n = magnitude(count)
+        if n > 0x7fff_ffff || total + n > 0x7fff_ffff { fail .Bad("Capacity overflow when decoding array/map item blocks") }
+        for _ in 0..n {
+            if node.step is .Map {
+                let x = read_slice(d, mut at)?
+                if keep { s[k].push_bytes(d[x.0..x.1]) }
+            }
+            read(nodes, node.kids[0], mut s, d, mut at, keep)?
+        }
+        total += n
+    }
+}
+
+@inline
+fn Sink.push_bytes(mut s: Sink, x: [u8]) {
+    col.append_slice(mut s.bytes, x)
+    s.ends.push(s.bytes.len())
+}
+
+/// Adds a null, or a placeholder where the type has none: under a null record.
+fn add_nulls(nodes: [Node], k: u64, mut s: Vec<Sink>) {
+    let node: view Node = nodes[k]
+    s[k].len += 1
+    if !(node.null is .No) {
+        s[k].valid.push(0)
+        s[k].nulls += 1
+    }
+    match node.step {
+        .Null => {}
+        .Bool => s[k].bytes.push(0)
+        .Int | .Enum => s[k].ints.push(0)
+        .Long => s[k].longs.push(0)
+        .Float => s[k].floats.push(0.0)
+        .Double => s[k].doubles.push(0.0)
+        .Bytes | .Text => s[k].push_bytes([])
+        .Uuid => s[k].push_zeros(16)
+        .Fixed => s[k].push_zeros(node.size ?? 0)
+        .Decimal128 => s[k].i128s.push(col.I128.ZERO)
+        .Decimal256 => s[k].i256s.push(col.I256.ZERO)
+        .Duration => s[k].spans.push(col.MonthDayNano { months: 0, days: 0, nanos: 0 })
+        .Struct => for kid in node.kids { add_nulls(nodes, kid, mut s) }
+        .List | .Map => {
+            let before = last_of(s[k].lists)
+            s[k].lists.push(before)
+        }
+        .Union => {
+            let branch: u64 = 0
+            for i in 0..node.kids.len() { if nodes[node.kids[i]].step is .Null { branch = i } }
+            let kid = node.kids[branch]
+            let place = s[kid].len.to_u32()
+            s[k].branches.push(branch.to_i8())
+            s[k].places.push(place)
+            add_nulls(nodes, kid, mut s)
+        }
+    }
+}
+
+fn Sink.push_zeros(mut s: Sink, n: u64) {
+    for _ in 0..n { s.bytes.push(0) }
+    s.ends.push(s.bytes.len())
+}
+
+/// The value of a signed number, highest byte first, unless it needs more than 32 bytes.
+@overflow(wrap)
+fn big_endian(b: [u8]) -> Option<col.I256> {
+    let n = b.len()
+    let fill: u8 = if n > 0 && b[0] >= 128 { 255 } else { 0 }
+    let w: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..32 { w[i / 8] |= (if i < n { b[n - 1 - i] } else { fill }).to_u64() << (i % 8 * 8) }
+    if n > 32 {
+        for i in 0..n - 32 { if b[i] != fill { return .None } }
+        if (b[n - 32] ^ fill) >= 128 { return .None }
+    }
+    .Some(col.I256 { w0: w[0], w1: w[1], w2: w[2], w3: w[3].to_i64() })
+}
+
+/// The 16 bytes of a UUID in text: 32 digits, with or without the four dashes, braces or `urn:uuid:`.
+fn push_uuid(mut s: Sink, text: [u8]) fails { Error } {
+    let x = text
+    let urn: [u8] = "urn:uuid:"
+    if x.len() == 45 && std.bytes.starts_with(x, urn) { x = x[9..] }
+    if x.len() == 38 && x[0] == '{' && x[37] == '}' { x = x[1..37] }
+    let dashes = x.len() == 36
+    let digits: u64 = 0
+    let half: u8 = 0
+    for i in 0..x.len() {
+        if dashes && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if x[i] == '-' { continue }
+            digits = 99
+            break
+        }
+        let .Some(v) = std.enc.hex_nibble(x[i]) else { digits = 99; break }
+        if digits % 2 == 1 { s.bytes.push(half * 16 + v) } else { half = v }
+        digits += 1
+    }
+    if digits != 32 { fail .Bad("Failed to parse uuid: ${std.text.from_utf8_lossy(text)}") }
+    s.ends.push(s.bytes.len())
+}
+
+/// The column of node `k`. The sink is empty afterwards.
+fn finish(nodes: [Node], k: u64, mut all: Vec<Sink>) -> col.Column fails { Error } {
+    let node: view Node = nodes[k]
+    let s: Sink = all.replace(k, Sink.new()) ?? Sink.new()
+    let n = s.len
+    let t = node.arrow.clone()
+    let nulls: Option<col.Bits> = if s.nulls > 0 { .Some(col.Bits.from_bytes(s.valid)) } else { .None }
+    match node.step {
+        .Null => col.Column.new_null(move t, n)
+        .Bool => col.Column.new(move t, move nulls, .Bool(col.Bits.from_bytes(s.bytes)))
+        .Int => col.Column.new(move t, move nulls, .I32(s.ints.clone()))
+        .Long => col.Column.new(move t, move nulls, .I64(s.longs.clone()))
+        .Float => col.Column.new(move t, move nulls, .F32(s.floats.clone()))
+        .Double => col.Column.new(move t, move nulls, .F64(s.doubles.clone()))
+        .Bytes | .Text | .Uuid | .Fixed => {
+            let b = bytes_of(s)
+            if node.step is .Text { check_text(b)? }
+            col.Column.new(move t, move nulls, .Bytes(move b))
+        }
+        .Decimal128 => col.Column.new(move t, move nulls, .I128(s.i128s.clone()))
+        .Decimal256 => col.Column.new(move t, move nulls, .I256(s.i256s.clone()))
+        .Duration => col.Column.new(move t, move nulls, .MonthDayNano(s.spans.clone()))
+        .Enum => {
+            let words = Sink.new()
+            for x in node.symbols { words.push_bytes(x) }
+            // A null needs a key with a value too.
+            if node.symbols.is_empty() { words.push_bytes([]) }
+            let keys: Vec<u32> = Vec.with_capacity(n)
+            for x in s.ints { keys.push(x.to_u32()) }
+            let values = col.Column.new(.Utf8, .None, .Bytes(bytes_of(words)))
+            col.Column.new(move t, move nulls, .Dict(col.DictData { keys: move keys, values: std.Box.new(move values) }))
+        }
+        .List => {
+            let items = finish(nodes, node.kids[0], mut all)?
+            col.Column.new(move t, move nulls, .List(col.ListData { offsets: from_ends(s.lists), items: std.Box.new(move items) }))
+        }
+        .Map => {
+            let values = finish(nodes, node.kids[0], mut all)?
+            let b = bytes_of(s)
+            check_text(b)?
+            let entries: col.DataType = if t is .Map { entries: e, .. } { e.view().data_type.clone() } else { .Null }
+            let count = values.len
+            let keys = col.Column.new(.Utf8, .None, .Bytes(move b))
+            let items = col.Column.with_len(move entries, count, .None, .Struct([move keys, move values]))
+            col.Column.new(move t, move nulls, .List(col.ListData { offsets: from_ends(s.lists), items: std.Box.new(move items) }))
+        }
+        .Struct => {
+            let kids: Vec<col.Column> = []
+            for kid in node.kids { kids.push(finish(nodes, kid, mut all)?) }
+            col.Column.with_len(move t, n, move nulls, .Struct(move kids))
+        }
+        .Union => {
+            let kids: Vec<col.Column> = []
+            for kid in node.kids { kids.push(finish(nodes, kid, mut all)?) }
+            let flags: Vec<u8> = []
+            for i in 0..n { flags.push(if kids[s.branches[i].to_u64()].is_null(s.places[i].to_u64()) { 0 } else { 1 }) }
+            let data = col.UnionData { type_ids: s.branches.clone(), offsets: s.places.clone(), children: move kids }
+            col.Column.new(move t, .Some(col.Bits.from_bytes(flags)), .Union(move data))
+        }
+    }
+}
+
+fn from_ends(ends: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(ends.len() + 1)
+    out.push(0)
+    for e in ends { out.push(e) }
+    out
+}
+
+fn bytes_of(s: Sink) -> col.BytesData { col.BytesData { offsets: from_ends(s.ends), bytes: s.bytes.clone() } }
+
+fn check_text(x: col.BytesData) fails { Error } {
+    if !std.bytes.is_valid_utf8(x.bytes) { fail .Bad("Encountered non UTF-8 data") }
+    for at in x.offsets { if at < x.bytes.len() && x.bytes[at] & 0xc0 == 0x80 { fail .Bad("Encountered non UTF-8 data") } }
+}

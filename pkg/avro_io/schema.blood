@@ -1,0 +1,304 @@
+/// The schema of an Avro file and its Arrow types.
+namespace avro_io
+
+/// How values are stored.
+@derive(Copy, Eq, Show)
+enum Step { Null, Bool, Int, Long, Float, Double, Bytes, Text, Uuid, Fixed, Decimal128, Decimal256, Duration, Enum, List, Map, Struct, Union }
+
+/// Whether a value is a union with null, which needs no union in Arrow, and where the null stands.
+@derive(Copy, Eq, Show)
+enum NullTag { No, First, Second }
+
+/// A type of the schema.
+struct Type {
+    step: Step
+    null: NullTag = .No
+    /// The Arrow type.
+    arrow: col.DataType
+    /// The bytes of a fixed value, also of a fixed decimal.
+    size: Option<u64> = .None
+    /// The full name of a named type.
+    name: str = ""
+    symbols: Vec<str> = []
+    /// Items of a list, values of a map, fields of a record, branches of a union.
+    kids: Vec<Type> = []
+}
+
+fn Type.of(step: Step, move arrow: col.DataType) -> Type { Type { step, arrow: move arrow } }
+
+fn Type.field(t: Type, name: str) -> col.Field {
+    let nullable = !(t.null is .No)
+    if t.step is .Union { for k in t.kids { if k.step is .Null { nullable = true } } }
+    col.Field.new(name, t.arrow.clone(), nullable)
+}
+
+/// The named types so far, by full name.
+struct Names { known: Map<str, Type> }
+
+fn full_name(name: str, space: str) -> str { if name.contains(".") || space.is_empty() { name.clone() } else { "$space.$name" } }
+
+/// The namespace for the names inside a named type.
+fn space_of(name: str, given: Option<str>, outer: str) -> str {
+    let last: Option<u64> = .None
+    let b: [u8] = name
+    for i in 0..b.len() { if b[i] == '.' { last = .Some(i) } }
+    if last is .Some(i) { return std.text.from_utf8_lossy(b[..i]) }
+    match given { .Some(x) => x.clone(), .None => outer.clone() }
+}
+
+/// The top level type of a schema, which must be a record.
+fn parse_schema(json: [u8]) -> Type fails { Error } {
+    let v = std.json.Value.parse_bytes(json) catch { e => fail .Bad("Failed to parse Avro schema JSON: ${e.format()}") }
+    let names = Names { known: Map.new() }
+    let t = names.parse(v, "")?
+    if !(t.step is .Struct) || !(t.null is .No) { fail .Bad("Expected record got ${t.arrow}") }
+    t
+}
+
+fn Names.parse(mut names: Names, v: std.json.Value, space: str) -> Type fails { Error } {
+    match v {
+        .Str { value } => names.by_name(value, space)?
+        .List { items } => names.union(v, items.len(), space)?
+        .Object { .. } => {
+            let kind = text_at(v, "type") ?? ""
+            match kind {
+                "record" => names.record(v, space)?
+                "enum" => names.symbols(v, space)?
+                "fixed" => names.fixed(v, space)?
+                "array" => {
+                    let item = names.parse(part(v, "items")?, space)?
+                    let arrow = col.DataType.List { item: std.Box.new(item.field("item")) }
+                    Type { step: .List, arrow: move arrow, kids: [move item] }
+                }
+                "map" => {
+                    let value = names.parse(part(v, "values")?, space)?
+                    let kv: Vec<col.Field> = [col.Field.new("key", .Utf8, false), value.field("value")]
+                    let entries = col.Field.new("entries", .Struct { fields: move kv }, false)
+                    Type { step: .Map, arrow: .Map { entries: std.Box.new(move entries), sorted: false }, kids: [move value] }
+                }
+                "" => fail .Bad("Failed to parse Avro schema JSON: a type without a name")
+                _ => {
+                    let t = names.by_name(kind, space)?
+                    logical(mut t, v)?
+                    t
+                }
+            }
+        }
+        _ => fail .Bad("Failed to parse Avro schema JSON: a type must be a name, a list or an object")
+    }
+}
+
+fn Names.by_name(names: Names, name: str, space: str) -> Type fails { Error } {
+    match name {
+        "null" => Type.of(.Null, .Null)
+        "boolean" => Type.of(.Bool, .Boolean)
+        "int" => Type.of(.Int, .Int32)
+        "long" => Type.of(.Long, .Int64)
+        "float" => Type.of(.Float, .Float32)
+        "double" => Type.of(.Double, .Float64)
+        "bytes" => Type.of(.Bytes, .Binary)
+        "string" => Type.of(.Text, .Utf8)
+        _ => {
+            let full = full_name(name, space)
+            let known = names.known.get_view(full)
+            if known is .Some(t) { t.to_owned() } else { fail .Bad("Failed to resolve $full") }
+        }
+    }
+}
+
+fn is_null_type(v: std.json.Value) -> bool { v is .Str { value } && value == "null" }
+
+/// A member that has to be there.
+fn part(v: std.json.Value, key: str) -> std.json.Value fails { Error } {
+    match v.get_view(key) { .Some(x) => x.to_owned(), .None => fail .Bad("Failed to parse Avro schema JSON: missing field `$key`") }
+}
+
+fn text_at(v: std.json.Value, key: str) -> Option<str> { match v.get_view(key) { .Some(x) => x.as_str(), .None => .None } }
+
+fn number_at(v: std.json.Value, key: str) -> Option<u64> { match v.get_view(key) { .Some(x) => x.as_u64(), .None => .None } }
+
+fn list_at(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { Error } {
+    let x = part(v, key)?
+    let .List { items } = x else { fail .Bad("Failed to parse Avro schema JSON: `$key` is no list") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+/// The logical type of a primitive one.
+fn logical(mut t: Type, v: std.json.Value) fails { Error } {
+    let zone: Option<str> = .Some("+00:00")
+    match text_at(v, "logicalType") ?? "" {
+        "decimal" => if t.step is .Bytes {
+            let (step, arrow) = decimal(v, .None, false)?
+            t.step = step
+            t.arrow = arrow
+        }
+        "date" => if t.step is .Int { t.arrow = .Date32 }
+        "time-millis" => if t.step is .Int { t.arrow = .Time32 { unit: .Millisecond } }
+        "time-micros" => if t.step is .Long { t.arrow = .Time64 { unit: .Microsecond } }
+        "timestamp-millis" => if t.step is .Long { t.arrow = .Timestamp { unit: .Millisecond, tz: zone } }
+        "timestamp-micros" => if t.step is .Long { t.arrow = .Timestamp { unit: .Microsecond, tz: zone } }
+        "timestamp-nanos" => if t.step is .Long { t.arrow = .Timestamp { unit: .Nanosecond, tz: zone } }
+        "local-timestamp-millis" => if t.step is .Long { t.arrow = .Timestamp { unit: .Millisecond, tz: .None } }
+        "local-timestamp-micros" => if t.step is .Long { t.arrow = .Timestamp { unit: .Microsecond, tz: .None } }
+        "local-timestamp-nanos" => if t.step is .Long { t.arrow = .Timestamp { unit: .Nanosecond, tz: .None } }
+        "uuid" => if t.step is .Text {
+            t.step = .Uuid
+            t.arrow = .FixedSizeBinary { size: 16 }
+        }
+        _ => {}
+    }
+    if t.arrow is .Int64 && text_at(v, "arrowTimeUnit") == .Some("nanosecond") { t.arrow = .Timestamp { unit: .Nanosecond, tz: .Some("+00:00") } }
+}
+
+/// The most digits that every number of `n` bytes can have, for 1 to 32 bytes.
+const MOST_DIGITS: [u64; 32] = [
+    2, 4, 6, 9, 11, 14, 16, 18, 21, 23, 26, 28, 31, 33, 35, 38, 40, 43, 45, 47, 50, 52, 55, 57, 59, 62, 64, 67, 69, 71, 74, 76,
+]
+
+fn decimal(v: std.json.Value, fixed: Option<u64>, need_precision: bool) -> (Step, col.DataType) fails { Error } {
+    let given = number_at(v, "precision")
+    if given.is_none() && need_precision { fail .Bad("Decimal requires precision") }
+    let precision = given ?? 10
+    let scale = number_at(v, "scale") ?? 0
+    let size: Option<u64> = match number_at(v, "size") { .Some(n) => .Some(n), .None => fixed }
+    if precision == 0 { fail .Bad("Decimal requires precision > 0") }
+    if scale > precision { fail .Bad("Decimal has invalid scale > precision: scale=$scale, precision=$precision") }
+    if precision > 76 { fail .Bad("Decimal precision $precision exceeds maximum supported by Arrow (76)") }
+    if size is .Some(n) {
+        if n < 1 || n > 32 { fail .Bad("Invalid fixed size for decimal: $n, must be between 1 and 32 bytes") }
+        let most = MOST_DIGITS[n - 1]
+        if precision > most { fail .Bad("Decimal precision $precision exceeds capacity of fixed size $n bytes (max $most)") }
+    }
+    let (p, s) = (precision.to_u8(), scale.to_i8())
+    if precision <= 38 { (.Decimal128, .Decimal128 { precision: p, scale: s }) } else { (.Decimal256, .Decimal256 { precision: p, scale: s }) }
+}
+
+fn Names.fixed(mut names: Names, v: std.json.Value, space: str) -> Type fails { Error } {
+    let name = text_at(v, "name") ?? ""
+    let inner = space_of(name, text_at(v, "namespace"), space)
+    let .Some(size) = number_at(v, "size") else { fail .Bad("Failed to parse Avro schema JSON: missing field `size`") }
+    if size > 0x7fff_ffff { fail .Bad("Overflow converting size to i32: $size") }
+    let t = Type { step: .Fixed, arrow: .FixedSizeBinary { size }, size: .Some(size), name: full_name(name, inner) }
+    match text_at(v, "logicalType") ?? "" {
+        "decimal" => {
+            let (step, arrow) = decimal(v, .Some(size), true)?
+            t.step = step
+            t.arrow = arrow
+        }
+        "duration" => {
+            if size != 12 { fail .Bad("Invalid fixed size for Duration: $size, must be 12") }
+            t.step = .Duration
+            t.arrow = .Interval { unit: .MonthDayNano }
+        }
+        "uuid" => if size != 16 { fail .Bad("Invalid fixed size for UUID: $size, must be 16") }
+        _ => {}
+    }
+    names.known.insert(t.name.clone(), t.clone())
+    t
+}
+
+fn Names.symbols(mut names: Names, v: std.json.Value, space: str) -> Type fails { Error } {
+    let name = text_at(v, "name") ?? ""
+    let inner = space_of(name, text_at(v, "namespace"), space)
+    let symbols: Vec<str> = []
+    let given = list_at(v, "symbols")?
+    for i in 0..given.len() { symbols.push(given[i].as_str() ?? "") }
+    let arrow: col.DataType = .Dictionary { key: std.Box.new(.Int32), value: std.Box.new(.Utf8) }
+    let t = Type { step: .Enum, arrow: move arrow, name: full_name(name, inner), symbols: move symbols }
+    names.known.insert(t.name.clone(), t.clone())
+    t
+}
+
+fn Names.record(mut names: Names, v: std.json.Value, space: str) -> Type fails { Error } {
+    let name = text_at(v, "name") ?? ""
+    let inner = space_of(name, text_at(v, "namespace"), space)
+    let kids: Vec<Type> = []
+    let fields: Vec<col.Field> = []
+    let given = list_at(v, "fields")?
+    for i in 0..given.len() {
+        let kid = names.parse(part(given[i], "type")?, inner)?
+        let .Some(field) = text_at(given[i], "name") else { fail .Bad("Failed to parse Avro schema JSON: missing field `name`") }
+        fields.push(kid.field(field))
+        kids.push(move kid)
+    }
+    let t = Type { step: .Struct, arrow: .Struct { fields: move fields }, name: full_name(name, inner), kids: move kids }
+    names.known.insert(t.name.clone(), t.clone())
+    t
+}
+
+/// What a union must not have twice.
+fn branch_key(v: std.json.Value, space: str) -> str {
+    match v {
+        .Str { value } => if is_primitive(value) { "primitive $value" } else { "named type ${full_name(value, space)}" }
+        .Object { .. } => {
+            let kind = text_at(v, "type") ?? ""
+            match kind {
+                "array" | "map" => kind
+                "record" | "enum" | "fixed" => {
+                    let name = text_at(v, "name") ?? ""
+                    "named type ${full_name(name, space_of(name, text_at(v, "namespace"), space))}"
+                }
+                _ => branch_key(.Str { value: kind }, space)
+            }
+        }
+        _ => ""
+    }
+}
+
+fn is_primitive(name: str) -> bool {
+    match name { "null" | "boolean" | "int" | "long" | "float" | "double" | "bytes" | "string" => true, _ => false }
+}
+
+fn Names.union(mut names: Names, v: std.json.Value, n: u64, space: str) -> Type fails { Error } {
+    let .List { items } = v else { fail .Bad("a union must be a list") }
+    if n == 2 && (is_null_type(items[0]) || is_null_type(items[1])) {
+        let first = is_null_type(items[0])
+        let t = names.parse(items[if first { 1 } else { 0 }], space)?
+        t.null = if first { .First } else { .Second }
+        return t
+    }
+    // The positions become type ids of 8 bits.
+    if n > 128 { fail .Bad("Avro union with $n branches, more than 128") }
+    let seen: Vec<str> = []
+    let kids: Vec<Type> = []
+    let fields: Vec<col.UnionField> = []
+    for i in 0..n {
+        if items[i] is .List { .. } { fail .Bad("Avro unions may not immediately contain other unions") }
+        let key = branch_key(items[i], space)
+        if seen.contains(key) { fail .Bad("Avro union contains duplicate branch type: $key") }
+        seen.push(move key)
+        let kid = names.parse(items[i], space)?
+        fields.push(col.UnionField { type_id: i.to_i8(), field: kid.field(branch_name(kid)) })
+        kids.push(move kid)
+    }
+    Type { step: .Union, arrow: .Union { fields: move fields, mode: .Dense }, kids: move kids }
+}
+
+/// The name of a union's branch in Arrow.
+fn branch_name(t: Type) -> str {
+    if !t.name.is_empty() { return t.name.clone() }
+    match t.arrow {
+        .Null => "null"
+        .Boolean => "boolean"
+        .Int32 => "int"
+        .Int64 => "long"
+        .Float32 => "float"
+        .Float64 => "double"
+        .Binary => "bytes"
+        .Utf8 => "string"
+        .Date32 => "date"
+        .Time32 { .. } => "time_millis"
+        .Time64 { .. } => "time_micros"
+        .Timestamp { unit, tz } => {
+            let u: str = match unit { .Millisecond => "millis", .Microsecond => "micros", _ => "nanos" }
+            "timestamp_${u}_${if tz is .Some(_) { "utc" } else { "local" }}"
+        }
+        .Decimal128 { .. } | .Decimal256 { .. } => "decimal"
+        .FixedSizeBinary { .. } => if t.step is .Uuid { "uuid" } else { "fixed" }
+        .List { .. } => "array"
+        .Map { .. } => "map"
+        _ => "union"
+    }
+}

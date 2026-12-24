@@ -1,0 +1,195 @@
+/// The container: a header with the schema, then blocks of rows.
+namespace avro_io
+
+/// How the blocks of a file are compressed.
+@derive(Copy, Eq, Show)
+enum Codec { None, Deflate, Snappy, Zstd, Bzip2, Xz }
+
+/// A block of rows: `data[from..to]`.
+@derive(Copy)
+struct Block { rows: u64, from: u64, to: u64 }
+
+/// Larger blocks than this are taken for damage.
+const MOST_BLOCK_BYTES: u64 = 0x7fff_ffff
+
+/// An open file. It holds no data; `read` gets the file's bytes again, so several threads can share it.
+pub struct AvroReader {
+    pub schema: col.Schema
+    codec: Codec
+    nodes: Vec<Node>
+    /// The node of each column.
+    roots: Vec<u64>
+    blocks: Vec<Block>
+    /// The blocks `parts[i]..parts[i + 1]` make one batch.
+    parts: Vec<u64>
+}
+
+/// Read the header of a file and find its blocks. A batch gets the rows of as many blocks as fit in
+/// `batch_rows`, but at least of one.
+pub fn AvroReader.open(data: [u8], batch_rows: u64) -> AvroReader fails { Error } {
+    if data.len() < 4 || data[0] != 'O' || data[1] != 'b' || data[2] != 'j' || data[3] != 1 { fail .Bad("Incorrect avro magic") }
+    let at: u64 = 4
+    let top: Option<Type> = .None
+    let codec = Codec.None
+    loop {
+        let count = read_long(data, mut at)?
+        if count == 0 { break }
+        if count < 0 { let _ = read_long(data, mut at)? }
+        for _ in 0..magnitude(count) {
+            let key = read_slice(data, mut at)?
+            let (from, to) = (key.0, key.1)
+            let value = read_slice(data, mut at)?
+            let text = data[value.0..value.1]
+            match std.text.from_utf8_lossy(data[from..to]) {
+                "avro.schema" => if top is .None { top = .Some(parse_schema(text)?) }
+                "avro.codec" => codec = codec_of(text)?
+                _ => {}
+            }
+        }
+    }
+    let sync = at
+    if data.len() - at < 16 { fail .Bad("Unexpected EOF while reading Avro header") }
+    at += 16
+    let .Some(t) = top else { fail .Bad("No Avro schema present in file header") }
+    let nodes: Vec<Node> = []
+    let roots: Vec<u64> = []
+    for k in t.kids { roots.push(add_nodes(k, mut nodes)) }
+    let fields: Vec<col.Field> = if t.arrow is .Struct { fields: f } { f.clone() } else { [] }
+    let blocks: Vec<Block> = []
+    let parts: Vec<u64> = [0]
+    let rows: u64 = 0
+    while at < data.len() {
+        let n = read_long(data, mut at)?
+        if n < 0 { fail .Bad("Block count cannot be negative, got $n") }
+        let size = read_long(data, mut at)?
+        if size < 0 { fail .Bad("Block size cannot be negative, got $size") }
+        let left = data.len() - at
+        if left < 16 || size.to_u64() > left - 16 { fail .Bad("the last block is cut off") }
+        let b = Block { rows: n.to_u64(), from: at, to: at + size.to_u64() }
+        for i in 0..16 { if data[b.to + i] != data[sync + i] { fail .Bad("Avro block sync marker does not match file header") } }
+        at = b.to + 16
+        if b.rows == 0 { continue }
+        if b.rows > MOST_BLOCK_BYTES { fail .Bad("a block of $n rows") }
+        if rows > 0 && rows + b.rows > batch_rows {
+            parts.push(blocks.len())
+            rows = 0
+        }
+        rows += b.rows
+        blocks.push(b)
+    }
+    if !blocks.is_empty() { parts.push(blocks.len()) }
+    AvroReader { schema: col.Schema { fields: move fields, metadata: [] }, codec, nodes: move nodes, roots: move roots, blocks: move blocks, parts: move parts }
+}
+
+/// The number of batches.
+pub fn AvroReader.batches(r: AvroReader) -> u64 { r.parts.len() - 1 }
+
+/// Read batch `i` with these columns. `data` is what `open` got.
+pub fn AvroReader.read(r: AvroReader, data: [u8], i: u64, columns: [u64]) -> col.Batch fails { Error } {
+    let sinks: Vec<Sink> = []
+    for _ in r.nodes { sinks.push(Sink.new()) }
+    let wanted: Vec<bool> = Vec.filled(r.roots.len(), false)
+    for c in columns { wanted[c] = true }
+    let rows: u64 = 0
+    for k in r.parts[i]..r.parts[i + 1] {
+        let b = r.blocks[k]
+        let own: Vec<u8> = unpack(r.codec, data[b.from..b.to])?
+        let bytes: [u8] = if r.codec is .None { data[b.from..b.to] } else { own }
+        let at: u64 = 0
+        for _ in 0..b.rows { for c in 0..r.roots.len() { read(r.nodes, r.roots[c], mut sinks, bytes, mut at, wanted[c])? } }
+        if at != bytes.len() { fail .Bad("a block has more data than its rows") }
+        rows += b.rows
+    }
+    let out: Vec<col.Column> = []
+    for j in 0..columns.len() {
+        let again: Option<u64> = .None
+        for e in 0..j { if columns[e] == columns[j] { again = .Some(e) } }
+        let c: col.Column = if again is .Some(e) { out[e].clone() } else { finish(r.nodes, r.roots[columns[j]], mut sinks)? }
+        out.push(move c)
+    }
+    col.Batch.new(move out, rows)
+}
+
+fn codec_of(name: [u8]) -> Codec fails { Error } {
+    let text = std.text.from_utf8_lossy(name)
+    match text {
+        "null" => .None, "deflate" => .Deflate, "snappy" => .Snappy, "zstandard" => .Zstd, "bzip2" => .Bzip2, "xz" => .Xz,
+        _ => fail .Bad("Unrecognized compression codec '$text'"),
+    }
+}
+
+/// The contents of a block; nothing if it is not compressed.
+fn unpack(c: Codec, b: [u8]) -> Vec<u8> fails { Error } {
+    match c {
+        .None => []
+        .Deflate => std.compress.deflate.inflate_raw(b, MOST_BLOCK_BYTES) catch { e => fail .Bad("cannot decompress deflate data: $e") }
+        .Snappy => {
+            // The checksum of the contents follows, highest byte first.
+            if b.len() < 4 { fail .Bad("a snappy block is too short") }
+            let n = b.len() - 4
+            let out = snappy.decompress(b[..n], MOST_BLOCK_BYTES) catch { e => fail .Bad("cannot decompress snappy data: $e") }
+            let sum = b[n].to_u32() << 24 | b[n + 1].to_u32() << 16 | b[n + 2].to_u32() << 8 | b[n + 3].to_u32()
+            if std.hash.crc32(out) != sum { fail .Bad("Snappy CRC mismatch") }
+            out
+        }
+        .Zstd => unpack_text(b, .Zstd)?
+        .Bzip2 => unpack_text(b, .Bzip2)?
+        .Xz => unpack_text(b, .Xz)?
+    }
+}
+
+fn unpack_text(b: [u8], c: text_io.Compression) -> Vec<u8> fails { Error } { text_io.decompress(b, c, MOST_BLOCK_BYTES) catch { e => fail .Bad(e.message()) } }
+
+/// The absolute value; that of the smallest number has no `i64`.
+@overflow(wrap)
+fn magnitude(n: i64) -> u64 { if n < 0 { 0 - n.to_u64() } else { n.to_u64() } }
+
+/// A number of variable length: 7 bits per byte, the lowest first.
+@inline
+@overflow(wrap)
+fn read_varint(d: [u8], mut at: u64) -> u64 fails { Error } {
+    let out: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= d.len() { fail .Bad("Unexpected EOF") }
+        let b = d[at].to_u64()
+        at += 1
+        if shift == 63 && b > 1 { fail .Bad("bad varint") }
+        out |= (b & 127) << shift
+        if b < 128 { return out }
+        shift += 7
+    }
+}
+
+@inline
+@overflow(wrap)
+fn read_long(d: [u8], mut at: u64) -> i64 fails { Error } {
+    let v = read_varint(d, mut at)?
+    ((v >> 1) ^ (0 - (v & 1))).to_i64()
+}
+
+@inline
+@overflow(wrap)
+fn read_int(d: [u8], mut at: u64) -> i32 fails { Error } {
+    let v = read_varint(d, mut at)?
+    if v > 0xffff_ffff { fail .Bad("varint overflow") }
+    ((v >> 1) ^ (0 - (v & 1))).to_u32().to_i32()
+}
+
+/// The next `n` bytes: where they start.
+@inline
+fn read_fixed(d: [u8], mut at: u64, n: u64) -> u64 fails { Error } {
+    if d.len() - at < n { fail .Bad("Unexpected EOF") }
+    let from = at
+    at += n
+    from
+}
+
+/// Bytes with their length in front: where they start and end.
+@inline
+fn read_slice(d: [u8], mut at: u64) -> (u64, u64) fails { Error } {
+    let n = read_long(d, mut at)?
+    if n < 0 { fail .Bad("offset overflow reading avro bytes") }
+    let from = read_fixed(d, mut at, n.to_u64())?
+    (from, at)
+}

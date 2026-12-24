@@ -1,0 +1,86 @@
+/// Files made by hand. The reader was also compared with arrow-avro on the files of the Arrow and Avro test data.
+namespace avro_io
+
+@overflow(wrap)
+fn put_long(mut out: Vec<u8>, n: i64) {
+    let v = (n.to_u64() << 1) ^ (if n < 0 { std.u64.MAX } else { 0 })
+    while v >= 128 { out.push((v & 127).to_u8() | 128); v >>= 7 }
+    out.push(v.to_u8())
+}
+
+fn put_text(mut out: Vec<u8>, x: [u8]) {
+    put_long(mut out, x.len().to_i64())
+    col.append_slice(mut out, x)
+}
+
+fn file(schema: str, codec: str, blocks: [(i64, Vec<u8>)]) -> Vec<u8> {
+    let out: Vec<u8> = ['O', 'b', 'j', 1]
+    put_long(mut out, 2)
+    put_text(mut out, "avro.schema")
+    put_text(mut out, schema)
+    put_text(mut out, "avro.codec")
+    put_text(mut out, codec)
+    put_long(mut out, 0)
+    for _ in 0..16 { out.push(7) }
+    for b in blocks {
+        put_long(mut out, b.0)
+        put_text(mut out, b.1)
+        for _ in 0..16 { out.push(7) }
+    }
+    out
+}
+
+const RECORD: str = """
+    {"type": "record", "name": "r", "namespace": "n.s", "fields": [
+      {"name": "a", "type": ["null", "int"]},
+      {"name": "b", "type": {"type": "array", "items": ["string", "null"]}},
+      {"name": "c", "type": {"type": "enum", "name": "e", "symbols": ["x", "y"]}},
+      {"name": "d", "type": ["null", "long", "e"]},
+      {"name": "f", "type": {"type": "bytes", "logicalType": "decimal", "precision": 4, "scale": 2}}
+    ]}
+    """
+
+/// `(5, ['hi', NULL], y, 7, -1.00)` and `(NULL, [], x, x, 2.56)`.
+fn two_rows() -> Vec<u8> {
+    [2, 10, 3, 6, 0, 4, 'h', 'i', 2, 0, 2, 2, 14, 2, 0x9c, 0, 0, 0, 4, 0, 4, 1, 0]
+}
+
+fn shown(b: col.Batch, i: u64) -> Vec<str> {
+    let f = col.Formatter.new(col.FormatOptions.new())
+    let out: Vec<str> = []
+    for c in b.columns { out.push(f.text(c, i)) }
+    out
+}
+
+test "types, nulls, reused names and unions" {
+    let data = file(RECORD, "null", [(2, two_rows()), (2, two_rows())])
+    let r = AvroReader.open(data, 3)?
+    assert r.batches() == 2 && r.schema.fields.len() == 5
+    assert "${r.schema.fields[3].data_type}" == "Union(Dense, 0: (\"null\": non-null Null), 1: (\"long\": non-null Int64), 2: (\"n.s.e\": non-null Dictionary(Int32, Utf8)))"
+    assert r.schema.fields[0].nullable && !r.schema.fields[1].nullable && r.schema.fields[3].nullable
+    let b = r.read(data, 1, [0, 1, 2, 3, 4])?
+    assert b.len == 2
+    assert shown(b, 0) == ["5", "[hi, NULL]", "y", "{long=7}", "-1.00"]
+    assert shown(b, 1) == ["NULL", "[]", "x", "{n.s.e=x}", "2.56"]
+    let some = r.read(data, 0, [4, 0, 4])?
+    assert shown(some, 0) == ["-1.00", "5", "-1.00"]
+    assert AvroReader.open(data, 100)?.batches() == 1
+}
+
+test "compressed blocks" {
+    let packed = text_io.compress(two_rows(), .Zstd, .None) catch { _ => { assert false; return } }
+    let data = file(RECORD, "zstandard", [(2, move packed)])
+    let r = AvroReader.open(data, 1)?
+    assert shown(r.read(data, 0, [1, 4])?, 0) == ["[hi, NULL]", "-1.00"]
+}
+
+test "damaged files are refused" {
+    let data = file(RECORD, "null", [(2, two_rows())])
+    for n in [0u64, 3, 30, 200, data.len() - 17, data.len() - 1] { assert (try AvroReader.open(data[..n], 10)) is .Err(_) }
+    // More and fewer rows than the block says.
+    for n in [1i64, 3] {
+        let wrong = file(RECORD, "null", [(n, two_rows())])
+        assert (try AvroReader.open(wrong, 10)?.read(wrong, 0, [0])) is .Err(_)
+    }
+    assert (try AvroReader.open(file("{\"type\": \"record\", \"name\": \"r\", \"fields\": [{\"name\": \"a\", \"type\": \"q\"}]}", "null", []), 10)) is .Err(.Bad("Failed to resolve q"))
+}
