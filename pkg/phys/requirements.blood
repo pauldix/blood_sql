@@ -1,0 +1,187 @@
+/// What each plan node needs of its inputs, and what it keeps of them.
+namespace phys
+
+pub fn PhysicalPlan.with_inputs(p: PhysicalPlan, move inputs: Vec<PhysicalPlan>) -> PhysicalPlan {
+    PhysicalPlan.new(p.node.clone(), inputs, p.schema.clone())
+}
+
+/// How the rows of input `i` have to be divided.
+pub fn PhysicalPlan.distribution_need(p: PhysicalPlan, i: u64) -> Distribution {
+    let left = i == 0
+    match p.node {
+        .HashJoin(j) => match j.mode {
+            .Partitioned => join_keys_need(j.on, left)
+            .CollectLeft => if left { .SinglePartition } else { .Unspecified }
+            .Auto => .Unspecified
+        }
+        .SortMergeJoin(j) => if j.null_aware { .SinglePartition } else { join_keys_need(j.on, left) }
+        .SymmetricHashJoin { on, partitioned, .. } => if partitioned { join_keys_need(on, left) } else { .SinglePartition }
+        .CrossJoin | .NestedLoopJoin { .. } => if left { .SinglePartition } else { .Unspecified }
+        .PiecewiseMergeJoin { join_type, .. } => if left && !(join_type is .RightSemi | .RightAnti | .RightMark) { .SinglePartition } else { .Unspecified }
+        .AsOfJoin { .. } => if left { .Unspecified } else { .SinglePartition }
+        .Aggregate(a) => match a.mode {
+            .Partial | .PartialReduce => .Unspecified
+            .FinalPartitioned | .SinglePartitioned => .KeyPartitioned([e.expr.clone() for e in a.group.exprs])
+            .Final | .Single => .SinglePartition
+        }
+        .WindowAgg { partition_keys, .. } | .BoundedWindowAgg { partition_keys, .. } =>
+            if partition_keys.len() == 0 { .SinglePartition } else { .KeyPartitioned(partition_keys.clone()) }
+        .Sort(s) => if s.preserve_partitioning { .Unspecified } else { .SinglePartition }
+        .PartialSort { preserve_partitioning, .. } => if preserve_partitioning { .Unspecified } else { .SinglePartition }
+        .PartitionedTopK(t) => .KeyPartitioned([k.expr.clone() for k in t.keys[0..t.partition_len]])
+        .GlobalLimit { .. } | .RecursiveQuery { .. } | .DataSink { .. } => .SinglePartition
+        .OutputRequirement { single_partition, .. } => if single_partition { .SinglePartition } else { .Unspecified }
+        _ => .Unspecified
+    }
+}
+
+priv fn join_keys_need(on: [(PhysExpr, PhysExpr)], left: bool) -> Distribution {
+    .KeyPartitioned([if left { o.0.clone() } else { o.1.clone() } for o in on])
+}
+
+/// Whether partition `i` of one input has to go with partition `i` of the other.
+pub fn PhysicalPlan.pairs_partitions(p: PhysicalPlan) -> bool {
+    match p.node {
+        .HashJoin(j) => j.mode is .Partitioned
+        .SortMergeJoin(j) => !j.null_aware
+        .SymmetricHashJoin { partitioned, .. } => partitioned
+        _ => false
+    }
+}
+
+/// How an input has to be sorted: any one of the alternatives will do. `soft`: it helps, but is not needed.
+pub struct OrderNeed { pub alternatives: Vec<Vec<SortNeed>>, pub soft: bool = false }
+
+pub fn OrderNeed.of_keys(keys: [SortKey]) -> Option<OrderNeed> {
+    if keys.len() == 0 { return .None }
+    .Some(OrderNeed { alternatives: [exact_needs(keys)] })
+}
+
+/// How input `i` has to be sorted.
+pub fn PhysicalPlan.order_need(p: PhysicalPlan, i: u64) -> Option<OrderNeed> {
+    match p.node {
+        .Aggregate(a) => if a.wanted_order.len() == 0 { .None } else { .Some(OrderNeed { alternatives: [a.wanted_order.clone()], soft: true }) }
+        .SortPreservingMerge { keys, .. } => OrderNeed.of_keys(keys)
+        .PartialSort { keys, prefix, .. } => OrderNeed.of_keys(keys[0..prefix])
+        .SortMergeJoin(j) => {
+            let keys: Vec<SortKey> = []
+            for k in 0..j.on.len() {
+                push_key(mut keys, SortKey { expr: if i == 0 { j.on[k].0.clone() } else { j.on[k].1.clone() }, options: j.options[k] })
+            }
+            OrderNeed.of_keys(keys)
+        }
+        .PiecewiseMergeJoin { left, join_type, descending, .. } => {
+            if i != 0 || join_type is .RightSemi | .RightAnti | .RightMark { return .None }
+            OrderNeed.of_keys([SortKey { expr: left.clone(), options: SortOptions { descending, nulls_first: false } }])
+        }
+        .AsOfJoin { on, match_left, match_op, match_right, .. } => {
+            let keys: Vec<SortKey> = []
+            for o in on { push_key(mut keys, SortKey { expr: if i == 0 { o.0.clone() } else { o.1.clone() }, options: SortOptions {} }) }
+            let options = SortOptions { descending: match_op is .Lt | .LtEq, nulls_first: true }
+            push_key(mut keys, SortKey { expr: if i == 0 { match_left.clone() } else { match_right.clone() }, options })
+            OrderNeed.of_keys(keys)
+        }
+        .WindowAgg { exprs, .. } => window_need(exprs[0].partition_by, exprs[0].order_by)
+        .BoundedWindowAgg { exprs, mode, .. } => bounded_window_need(exprs[0], mode, p.inputs[0].props.eq)
+        .OutputRequirement { order, .. } => match order {
+            .Some(keys) => OrderNeed.of_keys(keys)
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+/// Partition keys in any direction, then the order keys; or the order keys alone.
+fn window_need(partition_by: [PhysExpr], order_by: [SortKey]) -> Option<OrderNeed> {
+    let with_partition: Vec<SortNeed> = []
+    for e in partition_by { with_partition.push(SortNeed { expr: e.clone() }) }
+    let alone: Vec<SortNeed> = []
+    for k in order_by {
+        let need = SortNeed { expr: k.expr.clone(), options: .Some(k.options) }
+        if !with_partition.any({ n => n.expr == k.expr }) { with_partition.push(need.clone()) }
+        if !alone.any({ n => n.expr == k.expr }) { alone.push(need) }
+    }
+    let alternatives: Vec<Vec<SortNeed>> = []
+    let same = with_partition == alone
+    if with_partition.len() > 0 { alternatives.push(with_partition) }
+    if alone.len() > 0 && !same { alternatives.push(alone) }
+    if alternatives.len() == 0 { .None } else { .Some(OrderNeed { alternatives }) }
+}
+
+/// A bounded window needs only as much of the partition keys as its mode relies on.
+priv fn bounded_window_need(w: WindowExpr, mode: InputOrderMode, eq: EqProperties) -> Option<OrderNeed> {
+    if !(mode is .Sorted) { return window_need(ordered_partition_keys(w, mode), w.order_by) }
+    let (_, at) = eq.longest_order(w.partition_by)
+    if at.len() != w.partition_by.len() { return window_need(w.partition_by, w.order_by) }
+    let keys: Vec<PhysExpr> = [w.partition_by[i].clone() for i in at]
+    window_need(keys, w.order_by)
+}
+
+priv fn ordered_partition_keys(w: WindowExpr, mode: InputOrderMode) -> Vec<PhysExpr> {
+    match mode {
+        .PartiallySorted(ix) => [w.partition_by[i].clone() for i in ix]
+        _ => []
+    }
+}
+
+/// Whether the output has the rows of input `i` in the same order.
+pub fn PhysicalPlan.keeps_order(p: PhysicalPlan, i: u64) -> bool {
+    match p.node {
+        .Projection { .. } | .Filter { .. } | .GlobalLimit { .. } | .LocalLimit { .. } | .WindowAgg { .. } | .BoundedWindowAgg { .. }
+            | .SortPreservingMerge { .. } | .Buffer { .. } | .Cooperative | .OutputRequirement { .. } | .DataSink { .. } | .AsyncFunc { .. } => true
+        .ScalarSubquery => i == 0
+        .MaterializedCte { .. } => i == 1
+        .Aggregate(a) => !(a.order_mode is .Linear)
+        .Repartition { preserve_order, .. } => preserve_order || p.inputs[0].partitions() <= 1
+        .Union => {
+            let out = p.props.eq.output_order().len()
+            out > 0 && out == p.inputs[i].props.eq.output_order().len()
+        }
+        .HashJoin(j) => i == 1 && !emits_at_end(j.join_type)
+        .SortMergeJoin(j) => match j.join_type {
+            .Inner | .Left | .LeftSemi | .LeftAnti | .LeftMark => i == 0
+            .Right | .RightSemi | .RightAnti | .RightMark => i == 1
+            .Full => false
+        }
+        .PiecewiseMergeJoin { join_type, .. } => i == 1 && join_type is .RightSemi | .RightAnti | .RightMark
+        .AsOfJoin { .. } => i == 0
+        _ => false
+    }
+}
+
+/// Whether it is worth dividing input `i` over more partitions.
+pub fn PhysicalPlan.benefits_from_partitions(p: PhysicalPlan, i: u64) -> bool {
+    match p.node {
+        .Sort(_) | .PartialSort { .. } | .SortPreservingMerge { .. } | .CoalescePartitions { .. } | .GlobalLimit { .. } | .LocalLimit { .. }
+            | .Union | .Interleave | .RecursiveQuery { .. } | .ScalarSubquery | .Buffer { .. } | .DataSink { .. } | .OutputRequirement { .. } => false
+        .MaterializedCte { .. } => i == 0
+        .Repartition { partitioning, .. } => partitioning is .Hash { .. }
+        .Projection { exprs } => exprs.any({ e => !e.expr.is_cheap() })
+        // The others do unless they take their input as one partition.
+        _ => !(p.distribution_need(i) is .SinglePartition)
+    }
+}
+
+/// Whether evaluating the expression is about as cheap as reading its result: columns, constants and fields.
+pub fn PhysExpr.is_cheap(e: PhysExpr) -> bool {
+    match e.kind {
+        .Column { .. } | .Literal(_) => true
+        .ScalarFn { func: f, .. } => f.name == "get_field" && e.args[0].is_cheap()
+        _ => false
+    }
+}
+
+/// How the number of rows changes: only fewer or the same, only more or the same.
+@derive(Copy, Eq)
+pub enum RowEffect { Same, Fewer, More, Unknown }
+
+pub fn PhysicalPlan.row_effect(p: PhysicalPlan) -> RowEffect {
+    match p.node {
+        .Projection { .. } | .Repartition { .. } | .CoalescePartitions { fetch: .None } | .WindowAgg { .. } | .BoundedWindowAgg { .. }
+            | .SortPreservingMerge { fetch: .None, .. } | .Cooperative | .Buffer { .. } | .ScalarSubquery | .MaterializedCte { .. } => .Same
+        .Sort(s) => if s.fetch.is_none() { .Same } else { .Fewer }
+        .Filter { .. } | .GlobalLimit { .. } | .LocalLimit { .. } | .Aggregate(_) | .CoalescePartitions { .. } | .SortPreservingMerge { .. } => .Fewer
+        .Union => .More
+        _ => .Unknown
+    }
+}

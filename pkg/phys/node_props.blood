@@ -1,0 +1,472 @@
+/// What each plan node's output is like: partitions, orders, equalities, and whether it comes bit by bit.
+namespace phys
+
+/// A node over its inputs, with everything derived that depends on them.
+pub fn PhysicalPlan.new(move node: PhysNode, move inputs: Vec<PhysicalPlan>, move schema: col.Schema) -> PhysicalPlan {
+    let settled: PhysNode = match move node {
+        .Aggregate(a) => .Aggregate(a.settled(inputs[0].props.eq))
+        n => n
+    }
+    let props = node_properties(settled, inputs, schema)
+    PhysicalPlan { node: settled, inputs, schema, props }
+}
+
+/// Derive everything again after the inputs changed.
+pub fn PhysicalPlan.refresh(mut p: PhysicalPlan) {
+    let old = p.take()
+    p = PhysicalPlan.new(old.node, old.inputs, old.schema)
+}
+
+priv fn boundless(p: PhysicalPlan) -> bool { p.props.boundedness is .Unbounded { .. } }
+
+/// Whether a join of this type gives rows only once it has seen all of the right side.
+pub fn emits_at_end(t: expr.JoinType) -> bool { t is .Left | .LeftSemi | .LeftAnti | .LeftMark | .Full }
+
+/// Whether a join of this type gives left rows that have no match.
+pub fn emits_unmatched_left(t: expr.JoinType) -> bool { t is .Left | .LeftAnti | .LeftMark | .Full }
+
+priv fn node_properties(node: PhysNode, inputs: [PhysicalPlan], schema: col.Schema) -> Properties {
+    match node {
+        .Scan(s) => s.properties(schema)
+        .Empty => Properties { eq: EqProperties.new(schema), partitioning: .Unknown(1) }
+        .PlaceholderRow { partitions } => Properties { eq: EqProperties.new(schema), partitioning: .Unknown(partitions) }
+        .WorkTable { .. } => Properties { eq: EqProperties.new(schema), partitioning: .Unknown(1) }
+        .MaterializedCteScan { .. } | .MemDelete { .. } | .MemUpdate { .. } | .Explain { .. } =>
+            Properties { eq: EqProperties.new(schema), partitioning: .Unknown(1), emission: .Final }
+        .Union => union_node(inputs, schema)
+        .Interleave => interleave_node(inputs, schema)
+        .RecursiveQuery { .. } => Properties { eq: EqProperties.new(schema), partitioning: .Unknown(1) }
+        .MaterializedCte { .. } => inputs[1].props.clone()
+        .HashJoin(j) => {
+            let props = hash_join_node(j, inputs, schema)
+            projected(props, j.projection, schema)
+        }
+        .SortMergeJoin(j) => {
+            let left = j.join_type is .Inner | .Left | .LeftSemi | .LeftAnti | .LeftMark
+            let right = j.join_type is .Right | .RightSemi | .RightAnti | .RightMark
+            let made = join_node(inputs, j.join_type, left, right, j.on)
+            made.partitioning = paired_partitioning(inputs, j.join_type)
+            projected(made, j.projection, schema)
+        }
+        .SymmetricHashJoin { on, join_type, partitioned, .. } => {
+            let made = join_node(inputs, join_type, false, false, on)
+            if partitioned { made.partitioning = paired_partitioning(inputs, join_type) }
+            made
+        }
+        .NestedLoopJoin { join_type, projection, .. } => {
+            let made = join_node(inputs, join_type, false, false, [])
+            made.partitioning = probe_partitioning(inputs, join_type)
+            made.emission = build_probe_emission(inputs, join_type)
+            projected(made, projection, schema)
+        }
+        .PiecewiseMergeJoin { join_type, .. } => {
+            let made = join_node(inputs, join_type, false, join_type is .RightSemi | .RightAnti | .RightMark, [])
+            made.partitioning = probe_partitioning(inputs, join_type)
+            made
+        }
+        .AsOfJoin { on, projection, .. } => {
+            let made = join_node(inputs, .Left, true, false, on)
+            made.partitioning = inputs[0].props.partitioning.clone()
+            projected(made, projection, schema)
+        }
+        .CrossJoin => {
+            let made = join_node(inputs, .Inner, false, false, [])
+            made.partitioning = inputs[1].props.partitioning.shifted(inputs[0].schema.fields.len())
+            made.emission = .Final
+            made
+        }
+        _ => one_input(node, inputs[0], schema)
+    }
+}
+
+/// Nodes with one input that matters.
+priv fn one_input(node: PhysNode, input: PhysicalPlan, schema: col.Schema) -> Properties {
+    let out = input.props.clone()
+    match node {
+        .Projection { exprs } => {
+            let m = ProjectionMapping.of(exprs)
+            out.partitioning = input.props.partitioning.project(m, input.props.eq)
+            out.eq = input.props.eq.project(m, schema)
+        }
+        .Filter { predicate, projection, selectivity, .. } => {
+            out.eq = filter_equalities(input, predicate, selectivity)
+            return projected(out, projection, schema)
+        }
+        .Aggregate(a) => return a.properties(input, schema)
+        .Sort(s) => {
+            let (_, satisfied) = input.props.eq.sorted_by_prefix(s.keys)
+            if !satisfied {
+                out.emission = .Final
+                if boundless(input) { out.boundedness = .Unbounded { needs_infinite_memory: true } }
+            }
+            let _ = out.eq.reorder(s.keys)
+            if !s.preserve_partitioning { out.partitioning = .Unknown(1) }
+        }
+        .PartialSort { keys, preserve_partitioning, .. } => {
+            let _ = out.eq.reorder(keys)
+            if !preserve_partitioning { out.partitioning = .Unknown(1) }
+        }
+        .SortPreservingMerge { keys, .. } => {
+            if input.partitions() > 1 { out.eq.clear_orders() }
+            out.eq.clear_per_partition()
+            out.eq.add_order(keys.clone())
+            out.partitioning = .Unknown(1)
+        }
+        .PartitionedTopK(t) => {
+            out.eq = extended(input.props.eq, schema)
+            out.eq.clear_groupings()
+            out.eq.clear_orders()
+            out.eq.add_order(t.keys.clone())
+            if t.rank_field.is_some() {
+                let ranked: Vec<SortKey> = [k.clone() for k in t.keys[0..t.partition_len]]
+                ranked.push(SortKey { expr: PhysExpr.col(schema, schema.fields.len() - 1), options: SortOptions { nulls_first: false } })
+                out.eq.add_order(ranked)
+            }
+            out.emission = .Final
+            out.boundedness = .Bounded
+        }
+        .CoalescePartitions { .. } => {
+            out.eq.clear_orders()
+            out.eq.clear_per_partition()
+            out.partitioning = .Unknown(1)
+        }
+        .Repartition { partitioning, preserve_order } => {
+            if input.partitions() > 1 {
+                let order = input.props.eq.output_order()
+                out.eq.clear_orders()
+                out.eq.clear_groupings()
+                out.eq.clear_per_partition()
+                if preserve_order && order.len() > 0 { out.eq.add_order(order) }
+            }
+            out.partitioning = partitioning.clone()
+        }
+        .GlobalLimit { .. } => {
+            if input.partitions() > 1 { out.eq.clear_groupings() }
+            out.partitioning = .Unknown(1)
+            out.boundedness = .Bounded
+        }
+        .LocalLimit { .. } => out.boundedness = .Bounded
+        .OutputRequirement { fetch, .. } => if fetch.is_some() { out.boundedness = .Bounded }
+        .WindowAgg { exprs, .. } => {
+            out.eq = window_properties(input, exprs, schema)
+            out.emission = .Final
+        }
+        .BoundedWindowAgg { exprs, .. } => out.eq = window_properties(input, exprs, schema)
+        .Unnest(u) => {
+            let m = ProjectionMapping {}
+            for i in 0..input.schema.fields.len() {
+                if u.structs.contains(i) || u.lists.any({ x => x.0 == i }) { continue }
+                for j in 0..schema.fields.len() {
+                    if schema.fields[j].name == input.schema.fields[i].name {
+                        m.add(PhysExpr.col(input.schema, i), PhysExpr.col(schema, j), j)
+                        break
+                    }
+                }
+            }
+            out.eq = input.props.eq.project(m, schema)
+            out.eq.constraints = []
+            out.partitioning = input.props.partitioning.project(m, out.eq)
+        }
+        .DataSink { .. } | .Analyze { .. } => {
+            out.eq = EqProperties.new(schema)
+            out.partitioning = .Unknown(1)
+        }
+        .AsyncFunc { .. } => out.eq = extended(input.props.eq, schema)
+        // `ScalarSubquery`, `Buffer` and `Cooperative` pass their input through.
+        _ => {}
+    }
+    out
+}
+
+priv fn projected(move p: Properties, projection: Option<Vec<u64>>, schema: col.Schema) -> Properties {
+    if projection is .Some(ix) {
+        let m = ProjectionMapping.of_columns(ix, p.eq.schema)
+        p.partitioning = p.partitioning.project(m, p.eq)
+        p.eq = p.eq.project(m, schema)
+    }
+    p
+}
+
+/// The same properties for rows with more columns at the end.
+priv fn extended(p: EqProperties, schema: col.Schema) -> EqProperties {
+    let out = p.clone()
+    out.schema = schema.clone()
+    out
+}
+
+// ---- sources
+
+priv fn ScanSource.properties(s: ScanSource, schema: col.Schema) -> Properties {
+    match s {
+        .Memory(m) => Properties { eq: EqProperties.sorted(schema, m.orderings), partitioning: .Unknown(m.partitions.len()) }
+        .Values { .. } => Properties { eq: EqProperties.new(schema), partitioning: .Unknown(1) }
+        .Function { .. } => Properties { eq: EqProperties.new(schema), partitioning: .RoundRobin(1) }
+        .Streaming(t) => Properties {
+            eq: EqProperties.sorted(schema, t.orderings)
+            partitioning: match t.partitioning { .Some(p) => p.clone(), .None => .Unknown(t.partitions) }
+            boundedness: if t.infinite { .Unbounded { needs_infinite_memory: false } } else { .Bounded }
+        }
+        .Files(f) => f.properties(schema)
+    }
+}
+
+priv fn FileScan.properties(f: FileScan, schema: col.Schema) -> Properties {
+    let orders: Vec<Vec<SortKey>> = []
+    for o in f.orderings { if order_holds(f.groups, o, f.table_schema) { orders.push(o.clone()) } }
+    let eq = EqProperties.sorted(f.table_schema, orders)
+    eq.constraints = f.constraints.clone()
+    eq.set_ranges(f.statistics.columns)
+    if f.filter_exact {
+        if f.predicate is .Some(p) {
+            for c in p.split_and() {
+                if c.kind is .Binary { op, .. } && op is .Eq { eq.add_equal(c.args[0].clone(), c.args[1].clone()) }
+            }
+        }
+    }
+    let m = ProjectionMapping.of(f.projection)
+    let n = f.groups.len()
+    let partitioning: Partitioning = .Unknown(n)
+    if f.output_partitioning is .Some(p) {
+        if p.count() == n {
+            let plain = EqProperties.new(f.table_schema)
+            let moved = p.project(m, plain)
+            // Files keep their division only if all its columns are read.
+            let lost = moved is .Hash { exprs, .. } && exprs.any({ e => e.kind is .UnknownColumn(_) })
+            if !lost { partitioning = moved }
+        }
+    }
+    Properties { eq: eq.project(m, schema), partitioning }
+}
+
+// ---- filters
+
+/// The equalities of the input and those that hold where the predicate does.
+priv fn filter_equalities(input: PhysicalPlan, predicate: PhysExpr, selectivity: u8) -> EqProperties {
+    let stats = filter_statistics(input.schema, input.statistics(), predicate, selectivity)
+    let eq = input.props.eq.clone()
+    let conjuncts = predicate.split_and()
+    for c in conjuncts {
+        if c.kind is .Binary { op, .. } && op is .Eq {
+            if c.args[0].as_column().is_some() || c.args[1].as_column().is_some() { eq.add_equal(c.args[0].clone(), c.args[1].clone()) }
+        }
+    }
+    let constants: Vec<(PhysExpr, ConstantKind)> = []
+    for i in predicate.columns() {
+        if !stats.columns[i].is_single() { continue }
+        if stats.columns[i].min_value.get() is .Some(v) { constants.push((PhysExpr.col(input.schema, i), .Uniform(.Some(v.value.clone())))) }
+    }
+    eq.add_constants(constants)
+    let more: Vec<(PhysExpr, ConstantKind)> = []
+    for c in conjuncts {
+        if !(c.kind is .Binary { op, .. } && op is .Eq) { continue }
+        let l = input.props.eq.constant_of(c.args[0])
+        let r = input.props.eq.constant_of(c.args[1])
+        if l is .Some(k) {
+            more.push((c.args[1].clone(), match r { .Some(x) => x.clone(), .None => k.clone() }))
+        } else if r is .Some(k) { more.push((c.args[0].clone(), k.clone())) }
+    }
+    eq.add_constants(more)
+    eq
+}
+
+// ---- several inputs
+
+priv fn union_emission(inputs: [PhysicalPlan]) -> (Emission, Boundedness) {
+    let e: Emission = .Incremental
+    let b: Boundedness = .Bounded
+    let memory = false
+    for p in inputs {
+        match p.props.emission {
+            .Final => e = .Final
+            .Both => if !(e is .Final) { e = .Both }
+            .Incremental => {}
+        }
+        if p.props.boundedness is .Unbounded { needs_infinite_memory } {
+            memory = memory || needs_infinite_memory
+            b = .Unbounded { needs_infinite_memory: memory }
+        }
+    }
+    (e, b)
+}
+
+priv fn union_node(inputs: [PhysicalPlan], schema: col.Schema) -> Properties {
+    let (emission, boundedness) = union_emission(inputs)
+    let n: u64 = 0
+    for p in inputs { n += p.partitions() }
+    let all: Vec<EqProperties> = [p.props.eq.clone() for p in inputs]
+    Properties { eq: union_properties(all, schema), partitioning: .Unknown(n), emission, boundedness }
+}
+
+priv fn interleave_node(inputs: [PhysicalPlan], schema: col.Schema) -> Properties {
+    let (emission, boundedness) = union_emission(inputs)
+    let partitioning: Partitioning = if can_interleave(inputs) { inputs[0].props.partitioning.clone() } else {
+        let n: u64 = 0
+        for p in inputs { n = std.num.max(n, p.partitions()) }
+        .Unknown(n)
+    }
+    Properties { eq: EqProperties.new(schema), partitioning, emission, boundedness }
+}
+
+/// Whether all inputs are divided in the same way, by hash or range.
+pub fn can_interleave(inputs: [PhysicalPlan]) -> bool {
+    if inputs.len() == 0 || !(inputs[0].props.partitioning is .Hash { .. } | .Range { .. }) { return false }
+    for p in inputs { if p.props.partitioning != inputs[0].props.partitioning { return false } }
+    true
+}
+
+/// The output of a join before its projection, with as many partitions as the right side.
+priv fn join_node(inputs: [PhysicalPlan], t: expr.JoinType, keeps_left: bool, keeps_right: bool, on: [(PhysExpr, PhysExpr)]) -> Properties {
+    let schema = join_schema(inputs[0].schema, inputs[1].schema, t)
+    let boundedness = if boundless(inputs[0]) || boundless(inputs[1]) { union_emission(inputs).1 } else { Boundedness.Bounded }
+    Properties {
+        eq: join_properties(inputs[0].props.eq, inputs[1].props.eq, t, schema, keeps_left, keeps_right, on)
+        partitioning: .Unknown(inputs[1].partitions())
+        boundedness
+    }
+}
+
+priv fn hash_join_node(j: HashJoin, inputs: [PhysicalPlan], schema: col.Schema) -> Properties {
+    let out = join_node(inputs, j.join_type, false, !emits_at_end(j.join_type), j.on)
+    out.partitioning = match j.mode {
+        .CollectLeft => probe_partitioning(inputs, j.join_type)
+        .Partitioned => paired_partitioning(inputs, j.join_type)
+        .Auto => .Unknown(inputs[1].partitions())
+    }
+    out.emission = build_probe_emission(inputs, j.join_type)
+    out
+}
+
+/// For joins that collect the left side and then stream the right one.
+priv fn build_probe_emission(inputs: [PhysicalPlan], t: expr.JoinType) -> Emission {
+    if boundless(inputs[0]) || t is .LeftSemi { return .Final }
+    if !(inputs[1].props.emission is .Incremental) { return inputs[1].props.emission }
+    if emits_unmatched_left(t) { .Both } else { .Incremental }
+}
+
+/// The partitions with the columns moved.
+pub fn Partitioning.shifted(p: Partitioning, offset: u64) -> Partitioning {
+    match p {
+        .Hash { exprs, n } => .Hash { exprs: [e.shifted(offset) for e in exprs], n }
+        .Range { order, splits, samples } => .Range { order: shifted_keys(order, offset), splits: splits.clone(), samples: samples.clone() }
+        _ => p.clone()
+    }
+}
+
+/// When each partition of the right side meets the whole left side.
+priv fn probe_partitioning(inputs: [PhysicalPlan], t: expr.JoinType) -> Partitioning {
+    let r = inputs[1].props.partitioning.clone()
+    match t {
+        .Inner | .Right => r.shifted(inputs[0].schema.fields.len())
+        .RightSemi | .RightAnti | .RightMark => r
+        _ => .Unknown(r.count())
+    }
+}
+
+/// When partition `i` of one side meets partition `i` of the other.
+priv fn paired_partitioning(inputs: [PhysicalPlan], t: expr.JoinType) -> Partitioning {
+    match t {
+        .Left | .LeftSemi | .LeftAnti | .LeftMark => inputs[0].props.partitioning.clone()
+        .RightSemi | .RightAnti | .RightMark => inputs[1].props.partitioning.clone()
+        .Inner | .Right => inputs[1].props.partitioning.shifted(inputs[0].schema.fields.len())
+        .Full => .Unknown(inputs[1].partitions())
+    }
+}
+
+// ---- aggregates
+
+/// With the order that helps, and the way that the input's order can be used. Calls may turn into their
+/// reverse if that needs less sorting.
+priv fn Aggregate.settled(move a: Aggregate, eq: EqProperties) -> Aggregate {
+    let exprs: Vec<PhysExpr> = [e.expr.clone() for e in a.group.exprs]
+    let (keys, at) = eq.longest_order(exprs)
+    let wanted = exact_needs(keys)
+    for k in a.finest_order(eq) { wanted.push(SortNeed { expr: k.expr.clone(), options: .Some(k.options) }) }
+    a.wanted_order = wanted
+    let varying = false
+    for e in exprs { if eq.constant_of(e).is_none() { varying = true } }
+    let used: Vec<u64> = []
+    for i in at {
+        let in_all = !a.group.sets.any({ s => s[i] })
+        if in_all && eq.constant_of(exprs[i]).is_none() { used.push(i) }
+    }
+    a.order_mode = if a.group.has_grouping_set || a.mode is .PartialReduce { .Linear } else if varying && eq.satisfies_grouping(exprs) { .Sorted } else if used.len() > 0 { .PartiallySorted(used) } else { .Linear }
+    a
+}
+
+/// The keys the calls want their input sorted by: the longest list that starts with all others. A call for
+/// which that is not possible, or whose reverse needs no sort, is replaced by its reverse.
+priv fn Aggregate.finest_order(mut a: Aggregate, eq: EqProperties) -> Vec<SortKey> {
+    let best: Vec<SortKey> = []
+    if !(a.mode is .Partial | .Single | .SinglePartitioned) { return best }
+    let group: Vec<PhysExpr> = if a.group.has_grouping_set { [] } else { [e.expr.clone() for e in a.group.exprs] }
+    for soft in 0..2u64 {
+        for i in 0..a.aggs.len() {
+            let wanted = a.aggs[i].wanted_order(soft == 1, group, eq)
+            if wanted.len() == 0 { continue }
+            let forward = is_finer(best, wanted)
+            if forward == .Some(false) { continue }
+            if forward == .Some(true) && eq.satisfies(wanted) {
+                best = wanted
+                continue
+            }
+            let Some(turned) = a.aggs[i].reverse(false) else { continue }
+            let backward = turned.wanted_order(soft == 1, group, eq)
+            if backward.len() == 0 {
+                a.aggs[i] = turned
+                continue
+            }
+            match is_finer(best, backward) {
+                .Some(finer) => {
+                    if !finer { a.aggs[i] = turned } else if eq.satisfies(backward) {
+                        a.aggs[i] = turned
+                        best = backward
+                    } else { best = wanted }
+                }
+                .None => if forward.is_some() { best = wanted }
+            }
+        }
+    }
+    best
+}
+
+/// Whether `wanted` has more keys than `best`; `.None` if neither starts with the other.
+priv fn is_finer(best: [SortKey], wanted: [SortKey]) -> Option<bool> {
+    for i in 0..std.num.min(best.len(), wanted.len()) { if best[i] != wanted[i] { return .None } }
+    .Some(wanted.len() > best.len())
+}
+
+priv fn AggExpr.wanted_order(a: AggExpr, soft: bool, group: [PhysExpr], eq: EqProperties) -> Vec<SortKey> {
+    let s = a.order_sensitivity()
+    if s is .Insensitive | .Beneficial || (s is .SoftRequirement && !soft) { return [] }
+    let keys: Vec<SortKey> = []
+    for k in a.order_by { if !has_expr(group, k.expr) { push_key(mut keys, k.clone()) } }
+    eq.normalize_keys(keys)
+}
+
+pub fn AggregateMode.reads_state(m: AggregateMode) -> bool { m is .Final | .FinalPartitioned | .PartialReduce }
+pub fn AggregateMode.gives_state(m: AggregateMode) -> bool { m is .Partial | .PartialReduce }
+
+priv fn Aggregate.properties(a: Aggregate, input: PhysicalPlan, schema: col.Schema) -> Properties {
+    if a.group.has_grouping_set {
+        return Properties { eq: EqProperties.new(schema), partitioning: .Unknown(input.partitions()), emission: .Final, boundedness: input.props.boundedness }
+    }
+    let m = ProjectionMapping.of(a.group.exprs)
+    let eq = input.props.eq.project(m, schema)
+    eq.clear_groupings()
+    let streams = !(a.order_mode is .Linear)
+    if !streams { eq.clear_orders() }
+    if a.group.exprs.len() == 0 {
+        let constants: Vec<(PhysExpr, ConstantKind)> = [(PhysExpr.col(schema, i), .PerPartition) for i in 0..std.num.min(a.aggs.len(), schema.fields.len())]
+        eq.add_constants(constants)
+    }
+    if !a.mode.gives_state() {
+        let unique: Vec<u64> = [i for i in 0..a.group.exprs.len()]
+        eq.constraints.push(.Unique(unique))
+    }
+    Properties {
+        eq
+        partitioning: if a.mode.reads_state() { input.props.partitioning.clone() } else { input.props.partitioning.project(m, input.props.eq) }
+        emission: if streams { input.props.emission } else { .Final }
+        boundedness: input.props.boundedness
+    }
+}

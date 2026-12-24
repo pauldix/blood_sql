@@ -1,0 +1,95 @@
+/// Orders of window functions' results, and how a window node can use the input's order.
+namespace phys
+
+/// What holds for the input's columns followed by the results.
+pub fn window_properties(input: PhysicalPlan, exprs: [WindowExpr], schema: col.Schema) -> EqProperties {
+    let eq = input.props.eq.clone()
+    eq.schema = schema.clone()
+    let n = input.schema.fields.len()
+    for i in 0..exprs.len() {
+        let w: view WindowExpr = exprs[i]
+        let (before, _) = eq.longest_order(w.partition_by)
+        if before.len() != w.partition_by.len() { continue }
+        let result = PhysExpr.col(schema, n + i)
+        match w.call {
+            .Aggregate(a) => {
+                if w.frame.start.is_unbounded() && w.frame.end.is_unbounded() {
+                    if before.len() == 0 { eq.add_constants([(result, .PerPartition)]) } else {
+                        for o in all_options() { add_result_order(mut eq, before, result, o, false) }
+                    }
+                } else if a.facts.growing is .Some(up) { aggregate_order(mut eq, w, a, before, result, up) }
+            }
+            .Function { facts, .. } => if facts.order is .Some(o) { add_result_order(mut eq, before, result, o, false) }
+        }
+    }
+    eq
+}
+
+priv fn all_options() -> Vec<SortOptions> {
+    [
+        SortOptions { descending: false, nulls_first: false }, SortOptions { descending: false, nulls_first: true }
+        SortOptions { descending: true, nulls_first: false }, SortOptions { descending: true, nulls_first: true }
+    ]
+}
+
+priv fn add_result_order(mut eq: EqProperties, before: [SortKey], result: PhysExpr, o: SortOptions, never_null: bool) {
+    let keys = before.to_vec()
+    keys.push(SortKey { expr: result.clone(), options: o })
+    eq.add_order(keys)
+    if never_null {
+        let other = before.to_vec()
+        other.push(SortKey { expr: result.clone(), options: SortOptions { descending: o.descending, nulls_first: !o.nulls_first } })
+        eq.add_order(other)
+    }
+}
+
+/// The order of an aggregate whose result only grows (`up`) or shrinks as rows are added to the frame.
+priv fn aggregate_order(mut eq: EqProperties, w: WindowExpr, a: AggExpr, before: [SortKey], result: PhysExpr, up: bool) {
+    let f: view expr.WindowFrame = w.frame
+    let has_current = f.start is .Preceding(_) | .CurrentRow && f.end is .CurrentRow | .Following(_) && a.filter.is_none()
+    let never_null = !a.return_field.nullable
+    if !never_null && has_current && a.args.len() > 0 { never_null = !a.args.any({ e => e.nullable_in(eq.schema) }) }
+    let grows = SortOptions { descending: !up, nulls_first: true }
+    if f.start.is_unbounded() && !f.end.is_unbounded() { add_result_order(mut eq, before, result, grows, never_null) }
+    if !f.start.is_unbounded() && f.end.is_unbounded() { add_result_order(mut eq, before, result, grows.reversed(), never_null) }
+    if a.facts.keeps_greatest.is_some() && has_current && a.args.len() == 1 {
+        for o in all_options() {
+            let keys = before.to_vec()
+            keys.push(SortKey { expr: a.args[0].clone(), options: o })
+            if eq.satisfies(keys) {
+                add_result_order(mut eq, before, result, o, never_null)
+                break
+            }
+        }
+    }
+}
+
+/// How a window node can read the input as it is: whether it has to use the reversed functions, and how much
+/// of the partition keys the input is sorted by. `.None` if the input has to be sorted.
+pub fn window_mode(partition_by: [PhysExpr], order_by: [SortKey], input: EqProperties) -> Option<(bool, InputOrderMode)> {
+    let (_, at) = input.longest_order(partition_by)
+    let leading: Vec<SortNeed> = [SortNeed { expr: partition_by[i].clone() } for i in at]
+    let eq = input.clone()
+    let constants: Vec<(PhysExpr, ConstantKind)> = [(e.clone(), .PerPartition) for e in partition_by]
+    eq.add_constants(constants)
+    for reversed in [false, true] {
+        let needs = leading.clone()
+        for k in order_by { needs.push(SortNeed { expr: k.expr.clone(), options: .Some(if reversed { k.options.reversed() } else { k.options }) }) }
+        if needs.len() > 0 && !eq.satisfies_needs(needs) { continue }
+        let mode: InputOrderMode = if at.len() == partition_by.len() { .Sorted } else if at.len() == 0 { .Linear } else { .PartiallySorted(at) }
+        return .Some((reversed, mode))
+    }
+    .None
+}
+
+/// The window node that can read the input as it is, if there is one.
+pub fn best_window(exprs: [WindowExpr], input: PhysicalPlan, keys: [PhysExpr]) -> Option<PhysNode> {
+    let (reversed, mode) = window_mode(exprs[0].partition_by, exprs[0].order_by, input.props.eq)?
+    if input.props.boundedness is .Bounded && mode != .Sorted { return .None }
+    let all: Vec<WindowExpr> = []
+    for w in exprs { all.push(if reversed { w.reverse()? } else { w.clone() }) }
+    let partition_keys: Vec<PhysExpr> = keys.to_vec()
+    if !all.any({ w => !w.uses_bounded_memory() }) { return .Some(.BoundedWindowAgg { exprs: all, mode, partition_keys }) }
+    if mode != .Sorted { return .None }
+    .Some(.WindowAgg { exprs: all, partition_keys })
+}
