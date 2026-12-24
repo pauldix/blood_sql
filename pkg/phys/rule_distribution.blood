@@ -2,18 +2,36 @@
 namespace phys
 
 /// Marks on a plan, one per node: whether something below that an optimizer rule may take out again, such as
-/// an exchange, reaches up to this node. It has the shape of the plan.
-struct Marks { on: bool = false, inputs: Vec<Marks> = [] }
+/// an exchange, reaches up to this node. It has the shape of the plan. `changed`: this node of the plan is not what
+/// the node above was derived from.
+struct Marks { on: bool = false, changed: bool = false, inputs: Vec<Marks> = [] }
+
+/// Derive the node again if one of its inputs changed.
+fn PhysicalPlan.settle(mut p: PhysicalPlan, mut m: Marks) {
+    let any = false
+    for x in mut m.inputs {
+        if x.changed { any = true }
+        x.changed = false
+    }
+    if !any { return }
+    p.refresh()
+    m.changed = true
+}
 
 /// Marks of a new node above.
 fn Marks.under(move m: Marks, on: bool) -> Marks {
     let inputs: Vec<Marks> = []
+    m.changed = false
     inputs.push(m)
-    Marks { on, inputs }
+    Marks { on, changed: true, inputs }
 }
 
 /// The marks of the only input.
-fn Marks.below(mut m: Marks) -> Marks { std.mem.replace(mut m.inputs[0], Marks {}) }
+fn Marks.below(mut m: Marks) -> Marks {
+    let below = std.mem.replace(mut m.inputs[0], Marks {})
+    below.changed = true
+    below
+}
 
 fn PhysicalPlan.is_repartition(p: PhysicalPlan) -> bool { p.node is .Repartition { .. } }
 fn PhysicalPlan.is_coalesce(p: PhysicalPlan) -> bool { p.node is .CoalescePartitions { .. } }
@@ -33,7 +51,7 @@ fn ensure_distribution(mut p: PhysicalPlan, cx: PlanContext) fails { expr.SqlErr
         n.set_join_mode(if split { .Partitioned } else { .CollectLeft })
         true
     }
-    if cx.options.top_down_join_key_reordering { adjust_keys(mut p, []) } else { reorder_keys_to_inputs(mut p) }
+    if cx.options.top_down_join_key_reordering { let _ = adjust_keys(mut p, []) } else { reorder_keys_to_inputs(mut p) }
     let _ = distribute(mut p, cx)?
 }
 
@@ -53,7 +71,7 @@ priv fn distribute(mut p: PhysicalPlan, cx: PlanContext) -> Marks fails { expr.S
     let marks = Marks {}
     for i in 0..p.inputs.len() { marks.inputs.push(distribute(mut p.inputs[i], cx)?) }
     if p.inputs.len() == 0 { return marks }
-    p.refresh()
+    p.settle(mut marks)
     for i in 0..p.inputs.len() { marks.inputs[i].on = has_exchange(p.inputs[i], marks.inputs[i]) }
     let endless = p.props.boundedness is .Unbounded { .. } && p.props.emission is .Incremental | .Both
     let keep_order = endless || cx.options.prefer_existing_sort
@@ -63,13 +81,17 @@ priv fn distribute(mut p: PhysicalPlan, cx: PlanContext) -> Marks fails { expr.S
         marks = marks.below()
     }
     if p.inputs.len() == 0 { return marks }
-    p.refit_window()
-    reorder_keys_to_ranges(mut p)
+    if p.refit_window() { marks.changed = true }
+    if reorder_keys_to_ranges(mut p) { marks.changed = true }
     let needs: Vec<InputNeed> = input_needs(p, cx)
     for i in 0..p.inputs.len() { divide_input(mut p, i, mut marks, needs[i], cx) }
     pair_inputs(mut p, mut marks, needs, cx)?
     for i in 0..p.inputs.len() { settle_input_order(mut p, i, mut marks, needs[i], keep_order) }
-    if p.node is .Union && !cx.config.prefer_existing_union && can_interleave(p.inputs) { p.set_node(.Interleave) } else { p.refresh() }
+    if p.node is .Union && !cx.config.prefer_existing_union && can_interleave(p.inputs) {
+        p.set_node(.Interleave)
+        marks.changed = true
+    }
+    p.settle(mut marks)
     marks
 }
 
@@ -162,7 +184,9 @@ priv fn divide_input(mut p: PhysicalPlan, i: u64, mut marks: Marks, need: InputN
     let allow_subset = (now >= cx.options.subset_repartition_threshold || (keep_files && grows)) && !p.divides_both_sides() && !by_grouping_id
     let keep_partial = keep_files && (p.is_divided_by_groups(allow_subset) || p.keeps_groups_together(p.inputs[0], allow_subset))
     let round_robin = cx.options.enable_round_robin_repartition && need.gains && need.enough_rows && grows && !keep_partial
-    if cx.options.repartition_file_scans && need.enough_rows { let _ = p.inputs[i].spread(target, cx.options.repartition_file_min_size) }
+    if cx.options.repartition_file_scans && need.enough_rows && p.inputs[i].spread(target, cx.options.repartition_file_min_size) {
+        marks.inputs[i].changed = true
+    }
     match need.want {
         .SinglePartition => add_merge(mut p.inputs[i], mut marks.inputs[i])
         .KeyPartitioned(_) => {
@@ -311,6 +335,7 @@ priv fn drop_kept_order(mut p: PhysicalPlan, mut m: Marks) {
     if p.node is .SortPreservingMerge { keys, fetch } {
         let (order, limit) = (keys.clone(), fetch)
         p.set_node(.CoalescePartitions { fetch: .None })
+        m.changed = true
         if limit.is_some() {
             p.put_above(.Sort(Sort { keys: order, fetch: limit }))
             m = std.mem.replace(mut m, Marks {}).under(false)
@@ -319,9 +344,10 @@ priv fn drop_kept_order(mut p: PhysicalPlan, mut m: Marks) {
     }
     if p.node is .Repartition { partitioning, preserve_order: true } {
         p.set_node(.Repartition { partitioning: partitioning.clone(), preserve_order: false })
+        m.changed = true
         return
     }
-    if p.inputs.len() > 0 { p.refresh() }
+    p.settle(mut m)
 }
 
 /// Sort the partitions of a plan. Keys that are constant are left out, and if none is left, so is the sort.

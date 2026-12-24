@@ -40,7 +40,7 @@ priv fn place_sorts(mut p: PhysicalPlan, cx: PlanContext) -> Marks {
     let m = Marks {}
     for i in 0..p.inputs.len() { m.inputs.push(place_sorts(mut p.inputs[i], cx)) }
     if p.inputs.len() == 0 { return m }
-    p.refresh()
+    p.settle(mut m)
     mark_sorts(p, mut m)
     if remove_idle_sort(mut p, mut m) { return m }
     let needs: Vec<Option<OrderNeed>> = [p.order_need(i) for i in 0..p.inputs.len()]
@@ -62,7 +62,7 @@ priv fn place_sorts(mut p: PhysicalPlan, cx: PlanContext) -> Marks {
             }
         }
     }
-    p.refresh()
+    p.settle(mut m)
     if p.is_window() && m.inputs[0].on {
         fit_window(mut p, mut m, cx)
         return m
@@ -97,6 +97,7 @@ priv fn remove_idle_sort(mut p: PhysicalPlan, mut m: Marks) -> bool {
     }
     for x in mut m.inputs { x.on = false }
     m.on = false
+    m.changed = true
     true
 }
 
@@ -115,7 +116,7 @@ priv fn remove_sorts(mut p: PhysicalPlan, mut m: Marks, single: bool) {
             let one = p.distribution_need(i) is .SinglePartition
             remove_sorts(mut p.inputs[i], mut m.inputs[i], one)
         }
-        if p.inputs.len() > 0 { p.refresh() }
+        p.settle(mut m)
         if any {
             mark_sorts(p, mut m)
             m.on = false
@@ -125,6 +126,7 @@ priv fn remove_sorts(mut p: PhysicalPlan, mut m: Marks, single: bool) {
             m = m.below()
         } else if p.node is .Repartition { partitioning, .. } {
             p.set_node(.Repartition { partitioning: partitioning.clone(), preserve_order: false })
+            m.changed = true
         }
     }
     if !single || p.partitions() <= 1 { return }
@@ -141,6 +143,7 @@ priv fn fit_window(mut p: PhysicalPlan, mut m: Marks, cx: PlanContext) {
     let single = p.distribution_need(0) is .SinglePartition
     remove_sorts(mut p.inputs[0], mut m.inputs[0], single)
     m.on = false
+    m.changed = true
     if p.refit_window() { return }
     if need is .Some(o) { add_sort_above(mut p.inputs[0], mut m.inputs[0], o.alternatives[0], .None) }
     let made: PhysNode = match move p.take_node() {
@@ -158,7 +161,7 @@ priv fn sort_in_parallel(mut p: PhysicalPlan) -> Marks {
     let m = Marks {}
     for i in 0..p.inputs.len() { m.inputs.push(sort_in_parallel(mut p.inputs[i])) }
     if p.inputs.len() == 0 { return m }
-    p.refresh()
+    p.settle(mut m)
     if p.is_coalesce() { m.on = p.fetch().is_none() } else {
         for i in 0..p.inputs.len() { if m.inputs[i].on && !(p.distribution_need(i) is .SinglePartition) { m.on = true } }
     }
@@ -200,7 +203,7 @@ priv fn remove_coalesce(mut p: PhysicalPlan, mut m: Marks, top: bool) {
     } else {
         for i in 0..p.inputs.len() { if m.inputs[i].on && free[i] { remove_coalesce(mut p.inputs[i], mut m.inputs[i], false) } }
     }
-    p.refresh()
+    p.settle(mut m)
     let .Repartition { partitioning, .. } = p.node else { return }
     let input: view Partitioning = p.inputs[0].props.partitioning
     if input == partitioning || (partitioning is .RoundRobin(n) && n == input.count()) {
@@ -233,7 +236,7 @@ priv fn keep_order_in_exchanges(mut p: PhysicalPlan, cx: PlanContext) -> Marks {
     let m = Marks {}
     for i in 0..p.inputs.len() { m.inputs.push(keep_order_in_exchanges(mut p.inputs[i], cx)) }
     if p.inputs.len() == 0 { return m }
-    p.refresh()
+    p.settle(mut m)
     mark_lost_order(p, mut m)
     if !(p.node is .Sort(_)) || !m.inputs[0].on { return m }
     let prefer = cx.options.prefer_existing_sort || (p.props.boundedness is .Unbounded { .. } && p.props.emission is .Final)
@@ -243,7 +246,7 @@ priv fn keep_order_in_exchanges(mut p: PhysicalPlan, cx: PlanContext) -> Marks {
     if order.len() > 0 && !p.inputs[0].props.eq.satisfies(order) {
         lose_order(mut p.inputs[0], mut m.inputs[0])
         m.inputs[0].on = false
-        p.refresh()
+        p.settle(mut m)
         return m
     }
     p.become_input(0)
@@ -272,10 +275,11 @@ priv fn keep_order(mut p: PhysicalPlan, mut m: Marks, exchanges: bool) {
     if p.is_coalesce() && p.fetch().is_some() { return }
     for i in 0..p.inputs.len() { if m.inputs[i].on { keep_order(mut p.inputs[i], mut m.inputs[i], exchanges) } }
     if p.inputs.len() == 0 { return }
-    p.refresh()
+    p.settle(mut m)
     if p.node is .Repartition { partitioning, .. } && !p.keeps_order(0) && exchanges {
         let ordered = p.inputs[0].partitions() > 1 && p.inputs[0].output_order().len() > 0
         p.set_node(.Repartition { partitioning: partitioning.clone(), preserve_order: ordered })
+        m.changed = true
         m.inputs[0].on = true
         return
     }
@@ -283,6 +287,7 @@ priv fn keep_order(mut p: PhysicalPlan, mut m: Marks, exchanges: bool) {
     let keys = p.inputs[0].output_order()
     if keys.len() == 0 { return }
     p.set_node(.SortPreservingMerge { keys, fetch: .None })
+    m.changed = true
     m.inputs[0].on = true
 }
 
@@ -302,9 +307,11 @@ priv fn lose_order(mut p: PhysicalPlan, mut m: Marks) {
     if p.inputs.len() == 0 { return }
     if p.node is .Repartition { partitioning, .. } && p.keeps_order(0) {
         p.set_node(.Repartition { partitioning: partitioning.clone(), preserve_order: false })
+        m.changed = true
         m.inputs[0].on = false
     } else if merge {
         p.set_node(.CoalescePartitions { fetch: .None })
+        m.changed = true
         m.inputs[0].on = false
-    } else { p.refresh() }
+    } else { p.settle(mut m) }
 }
