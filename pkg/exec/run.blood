@@ -46,7 +46,11 @@ priv fn node_rows(plan: phys.PhysicalPlan, env: Env, need: Option<u64>) -> Vec<c
     match plan.node {
         // Breakers whose result needs no pass through a sink.
         .Sort(s) => { return env.counted(plan, limit_batches(sort_node(plan, s.keys, min_fetch(s.fetch, need), env)?, 0, need)) }
-        .Aggregate(a) => { return env.counted(plan, limit_batches(aggregate_node(plan, a, env)?, 0, need)) }
+        .Aggregate(a) => {
+            let made = aggregate_node(plan, a, env)?
+            if env.meter.is_some() && a.mode is .Partial && a.group.exprs.len() == 0 { for b in made { env.learn(plan.id, b.clone()) } }
+            return env.counted(plan, limit_batches(move made, 0, need))
+        }
         .GlobalLimit { skip, fetch } => {
             let want = min_fetch(fetch, need)
             let from = rows_of(plan.inputs[0], env, plus(want, skip))?
@@ -446,7 +450,9 @@ priv fn sort_node(plan: phys.PhysicalPlan, keys: [phys.SortKey], fetch: Option<u
         drive(plan.inputs[0], env, [], sink, mut run)?
         let locals: Vec<TopKLocal> = []
         for l in mut run.locals { if l.topk.try_pop() is .Some(t) { locals.push(t) } }
-        return finish_topk(move locals, keys, k, env)?
+        let kept = finish_topk(move locals, keys, k, env)?
+        if env.meter.is_some() { learn_last(plan.id, kept, keys, k, env)? }
+        return kept
     }
     if env.pool is .Some(m) && keys.len() > 0 {
         let paths: Vec<str> = []
@@ -457,6 +463,32 @@ priv fn sort_node(plan: phys.PhysicalPlan, keys: [phys.SortKey], fetch: Option<u
         return done?
     }
     sort_batches(rows_of(plan.inputs[0], env, .None)?, keys, fetch, env)?
+}
+
+/// Note the sort keys of row number `k`, which no later row may come after.
+priv fn learn_last(node: u64, rows: [col.Batch], keys: [phys.SortKey], k: u64, env: Env) fails { expr.SqlError } {
+    let before: u64 = 0
+    for b in rows {
+        if before + b.len >= k {
+            let one = b.slice(k - before - 1, 1)
+            let st = EvalState.new()
+            let cx = env.eval_cx()
+            let c = Chunk.borrow(one)
+            env.learn(node, col.Batch { columns: [eval_column(x.expr, c, cx, mut st)? for x in keys], len: 1 })
+            return
+        }
+        before += b.len
+    }
+}
+
+/// Note the left keys of a join with a dynamic filter.
+priv fn learn_keys(node: u64, build: col.Batch, left_keys: [view phys.PhysExpr], env: Env) fails { expr.SqlError } {
+    let st = EvalState.new()
+    let cx = env.eval_cx()
+    let c = Chunk.borrow(build)
+    let columns: Vec<col.Column> = []
+    for k in left_keys { columns.push(eval_column(k, c, cx, mut st)?) }
+    env.learn(node, col.Batch { columns, len: build.len })
 }
 
 /// The partial aggregation that a final one completes, if only exchanges are between them.
@@ -811,6 +843,7 @@ priv fn join_rows(
     // A sort-merge join could work with less, so it is not held to the limit.
     let held: u64 = if spec.counted && env.pool.is_some() { b.memory() } else { 0 }
     if env.pool is .Some(m) { m.grow("HashJoinInput", held)? }
+    if spec.node > 0 && spec.dynamic_filter.is_some() { learn_keys(spec.node, b.batch, left_keys, env)? }
     // Without build rows most joins have no rows either.
     if b.batch.len == 0 && spec.join_type is .Inner | .Left | .LeftSemi | .LeftAnti | .LeftMark | .RightSemi { return }
     let slot = add_marks(spec, b.batch.len, mut run)
