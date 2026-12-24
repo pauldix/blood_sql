@@ -3,11 +3,14 @@
 namespace phys
 
 /// Which of the two runs it is, and which filters it makes.
-priv struct FilterPass { post: bool, next_id: u64 = 0, selectivity: u8, topk: bool = false, joins: bool = false, aggregates: bool = false, file_partitions: bool = false }
+priv struct FilterPass { post: bool, next_id: u64 = 0, selectivity: u8, topk: bool = false, joins: bool = false, aggregates: bool = false, file_partitions: bool = false
+    /// Parquet scans drop rows whatever their table says.
+    in_scans: bool
+}
 
 /// Move the filters of a plan down.
 fn push_filters(mut p: PhysicalPlan, cx: PlanContext) {
-    let pass = FilterPass { post: false, selectivity: cx.options.default_filter_selectivity }
+    let pass = FilterPass { post: false, selectivity: cx.options.default_filter_selectivity, in_scans: cx.options.parquet_pushdown_filters }
     let _ = push_filter(mut p, [], mut pass)
 }
 
@@ -17,7 +20,7 @@ fn push_dynamic_filters(mut p: PhysicalPlan, cx: PlanContext) {
     let pass = FilterPass {
         post: true, selectivity: o.default_filter_selectivity, topk: o.enable_topk_dynamic_filter_pushdown
         joins: o.enable_join_dynamic_filter_pushdown, aggregates: o.enable_aggregate_dynamic_filter_pushdown
-        file_partitions: o.preserve_file_partitions > 0
+        file_partitions: o.preserve_file_partitions > 0, in_scans: o.parquet_pushdown_filters
     }
     let _ = push_filter(mut p, [], mut pass)
 }
@@ -75,7 +78,7 @@ priv fn push_filter(mut p: PhysicalPlan, filters: Vec<PhysExpr>, mut pass: Filte
         let _ = push_filter(mut p, [], mut pass)
         return Vec.filled(filters.len(), false)
     }
-    if p.node is .Scan(_) { return p.scan_with_filters(filters) }
+    if p.node is .Scan(_) { return p.scan_with_filters(filters, pass.in_scans) }
     let n: u64 = p.inputs.len()
     if n == 0 { return Vec.filled(filters.len(), false) }
     let own: Vec<PhysExpr> = []
@@ -281,7 +284,7 @@ priv fn HashJoin.source_of(j: HashJoin, c: u64, inputs: [PhysicalPlan]) -> Optio
 
 /// Let a scan skip rows. Parquet scans use any filter to leave out row groups, and drop single rows only when
 /// that is turned on.
-priv fn PhysicalPlan.scan_with_filters(mut p: PhysicalPlan, filters: [PhysExpr]) -> Vec<bool> {
+priv fn PhysicalPlan.scan_with_filters(mut p: PhysicalPlan, filters: [PhysExpr], always: bool) -> Vec<bool> {
     let taken: Vec<bool> = Vec.filled(filters.len(), false)
     let .Scan(s) = p.node else { return taken }
     let .Files(f) = s else { return taken }
@@ -291,12 +294,12 @@ priv fn PhysicalPlan.scan_with_filters(mut p: PhysicalPlan, filters: [PhysExpr])
     let before = all.len()
     for k in 0..filters.len() {
         let .Some(e) = filters[k].with_columns({ c => .Some(f.projection[c].expr.clone()) }) else { continue }
-        if !can_filter_rows(e, f.table_schema) { continue }
+        if !can_filter_rows(e, f.table_schema, e.any({ x => x.reads_lists() })) { continue }
         taken[k] = true
         all.push(e)
     }
     if all.len() == before { return taken }
-    let exact = options.pushdown_filters
+    let exact = options.pushdown_filters || always
     let g = f.clone()
     g.predicate = .Some(PhysExpr.join_and(all))
     g.filter_exact = exact
@@ -305,14 +308,27 @@ priv fn PhysicalPlan.scan_with_filters(mut p: PhysicalPlan, filters: [PhysExpr])
 }
 
 /// Whether the Parquet reader can evaluate a filter while it decodes: not on whole nested columns, only on
-/// fields of structs.
-priv fn can_filter_rows(e: PhysExpr, s: col.Schema) -> bool {
-    if e.kind is .Column { index, .. } { return index < s.fields.len() && !is_nested(s.fields[index].data_type) }
+/// fields of structs and, if `lists`, on lists.
+priv fn can_filter_rows(e: PhysExpr, s: col.Schema, lists: bool) -> bool {
+    if e.kind is .Column { index, .. } {
+        if index >= s.fields.len() { return false }
+        let t: view col.DataType = s.fields[index].data_type
+        return !is_nested(t) || (lists && (t is .List { .. } | .LargeList { .. } | .FixedSizeList { .. }))
+    }
     if e.kind is .ScalarFn { func: f, .. } && f.name == "get_field" {
         let base: view PhysExpr = e.args[0]
         if base.as_column() is .Some(c) && !is_nested(e.data_type) { return c < s.fields.len() && s.fields[c].data_type is .Struct { .. } }
     }
-    !e.args.any({ a => !can_filter_rows(a, s) })
+    !e.args.any({ a => !can_filter_rows(a, s, lists) })
+}
+
+/// Whether a filter with this expression in it may look at lists.
+priv fn PhysExpr.reads_lists(e: PhysExpr) -> bool {
+    match e.kind {
+        .IsNull | .IsNotNull => true
+        .ScalarFn { func: f, .. } => f.name == "array_has" || f.name == "array_has_all" || f.name == "array_has_any"
+        _ => false
+    }
 }
 
 priv fn is_nested(t: col.DataType) -> bool {

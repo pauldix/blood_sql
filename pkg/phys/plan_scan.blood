@@ -217,8 +217,8 @@ fn file_scan(info: TableInfo, f: FileTable, columns: [u64], on_path: [PhysExpr],
         }
         if cut { break }
     }
-    if known && others.len() > 0 { files = files_that_may_match(files, others, info.schema) }
-    if files.len() == 0 { return .None }
+    let listed: Vec<FilePart> = [x.clone() for x in files]
+    if known && others.len() > 0 { files = files_that_may_match(files, others, info.schema, cx) }
     let statistics = statistics_of_files(files, info.schema, known)
     if cut { statistics = statistics.inexact() }
     let target = std.num.max(cx.config.target_partitions, 1)
@@ -226,12 +226,14 @@ fn file_scan(info: TableInfo, f: FileTable, columns: [u64], on_path: [PhysExpr],
     let partitioning: Option<Partitioning> = .None
     let groups: Vec<Vec<FilePart>> = []
     if cx.options.preserve_file_partitions > 0 && f.n_partition_cols > 0 {
-        let (by_value, splits) = group_by_path(files, target)
+        // The division comes from all files, so that it does not depend on the filters.
+        let (by_value, splits) = group_by_path(listed, target)
         if by_value.len() >= cx.options.preserve_file_partitions {
-            groups = by_value
+            groups = [[x.clone() for x in g if files.any({ y => y.path == x.path })] for g in by_value]
             partitioning = path_partitioning(info.schema, first, splits, groups.len())
         }
     }
+    if files.len() == 0 && groups.len() == 0 { return .None }
     if groups.len() == 0 { groups = split_files(files, target) }
     let orderings: Vec<Vec<SortKey>> = [o.clone() for o in info.orderings]
     if orderings.len() == 0 { if common_file_order(files) is .Some(o) { orderings.push(o) } }
@@ -328,19 +330,43 @@ priv fn path_matches(info: TableInfo, f: FileTable, x: FilePart, filters: [PhysE
 }
 
 /// Leave out files whose statistics rule out that a row passes all filters.
-priv fn files_that_may_match(files: [FilePart], filters: [PhysExpr], schema: col.Schema) -> Vec<FilePart> {
+priv fn files_that_may_match(files: [FilePart], filters: [PhysExpr], schema: col.Schema, cx: PlanContext) -> Vec<FilePart> {
+    let all: Vec<FilePart> = files.to_vec()
+    let .Some(evaluate) = cx.evaluate else { return all }
+    let usable: Vec<PhysExpr> = [e.clone() for e in filters if !e.is_volatile()]
+    if usable.len() == 0 { return all }
+    let .Some(p) = pruning_predicate(PhysExpr.join_and(usable), MAX_IN_LIST) else { return all }
     let out: Vec<FilePart> = []
-    let usable: Vec<PhysExpr> = [e.clone() for e in filters if !e.is_volatile() && can_solve(e, false)]
     for x in files {
-        let keep = true
-        if x.statistics.is_some() && usable.len() > 0 {
+        let sure = false
+        if x.statistics is .Some(own) && own.says_anything() {
             let s = table_statistics(x, schema)
-            let ranges: Vec<Interval> = [column_range(s.columns[i], schema.fields[i].data_type) for i in 0..schema.fields.len()]
-            for e in usable { if solve(e, ranges) is .Never { keep = false } }
+            let row: Vec<col.Scalar> = [statistic_of(s, c, schema) for c in p.columns]
+            // An error or a null says nothing about the file.
+            sure = try evaluate(p.predicate, row, cx.config) is .Ok(v) && v.value is .Bool(b) && !b
         }
-        if keep { out.push(x.clone()) }
+        if !sure { out.push(x.clone()) }
     }
     out
+}
+
+priv fn Statistics.says_anything(s: Statistics) -> bool {
+    s.num_rows.get().is_some() || s.columns.any({ c => c.null_count.get().is_some() || c.min_value.get().is_some() || c.max_value.get().is_some() })
+}
+
+/// The value that a pruning predicate reads; null if it is unknown.
+priv fn statistic_of(s: Statistics, c: StatColumn, schema: col.Schema) -> col.Scalar {
+    let count = { n => if n is .Some(k) { col.Scalar { data_type: .UInt64, value: .UInt(k) } } else { col.Scalar.null(.UInt64) } }
+    if c.kind is .RowCount { return count(s.num_rows.get()) }
+    let nothing = if c.kind is .NullCount { col.Scalar.null(.UInt64) } else { col.Scalar.null(c.expr.data_type.clone()) }
+    let .Some(at) = c.expr.as_column() else { return nothing }
+    let own: view ColumnStatistics = s.columns[at]
+    let v = match c.kind {
+        .Min => own.min_value.get()
+        .Max => own.max_value.get()
+        _ => return count(own.null_count.get())
+    }
+    if v is .Some(x) && x.value.data_type == schema.fields[at].data_type { x.value.clone() } else { nothing }
 }
 
 /// Divide the files into at most `n` groups of equal length; only the last may be shorter.

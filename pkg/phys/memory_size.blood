@@ -1,6 +1,55 @@
 /// How much memory DataFusion's arrays take, which plans show for tables in memory. Our own columns differ, and
-/// what an array takes there depends on how it was built; this counts as if its values were appended one by one.
+/// what an array takes there depends on how it was built.
 namespace phys
+
+/// How an array got its memory.
+@derive(Copy, Eq)
+pub enum ArrayGrowth {
+    /// Values were appended one by one to a vector that doubles when it is full.
+    Doubled
+    /// Like `Doubled`, but the array is part of a longer one, which counts as a whole.
+    Cut
+    /// Just enough for its values.
+    Exact
+    /// Room for at least this many values.
+    Reserved(u64)
+}
+
+/// How plan `p` builds the columns that it returns.
+pub fn PhysicalPlan.array_growth(p: PhysicalPlan) -> Vec<ArrayGrowth> {
+    let n: u64 = p.schema.fields.len()
+    match p.node {
+        .Scan(s) => match s {
+            .Values { .. } => Vec.filled(n, .Cut)
+            .Function { batch_size, .. } => Vec.filled(n, .Reserved(batch_size))
+            .Files(f) => [if f.format is .Csv(_) && x.data_type is .Utf8View { ArrayGrowth.Exact } else { ArrayGrowth.Doubled } for x in p.schema.fields]
+            _ => Vec.filled(n, .Doubled)
+        }
+        .Projection { exprs } => {
+            let below = p.inputs[0].array_growth()
+            [expr_growth(e.expr, below) for e in exprs]
+        }
+        .Repartition { .. } | .CoalescePartitions { .. } | .Cooperative | .Buffer { .. } => p.inputs[0].array_growth()
+        _ => Vec.filled(n, .Doubled)
+    }
+}
+
+priv fn expr_growth(e: PhysExpr, below: [ArrayGrowth]) -> ArrayGrowth {
+    if e.as_column() is .Some(c) { return below[c] }
+    // Integers become dates by looking at them differently.
+    if e.kind is .Cast { .. } && e.args[0].as_column() is .Some(c) && (e.args[0].data_type is .Int32 | .Int64)
+        && (e.data_type is .Date32 | .Date64 | .Timestamp { .. }) && value_width(e.data_type) == value_width(e.args[0].data_type) { return below[c] }
+    if value_width(e.data_type).is_some() || e.data_type is .FixedSizeBinary { .. } { .Exact } else { .Doubled }
+}
+
+/// Slots for `n` values of `width` bytes.
+priv fn slots(n: u64, width: u64, how: ArrayGrowth) -> u64 {
+    match how {
+        .Exact => n * width
+        .Reserved(most) => std.num.max(n, most) * width
+        _ => grown(n, width)
+    }
+}
 
 /// Slots for `n` values of `width` bytes in a vector that doubles when it is full.
 priv fn grown(n: u64, width: u64) -> u64 {
@@ -14,9 +63,9 @@ priv fn grown(n: u64, width: u64) -> u64 {
 priv fn bit_bytes(n: u64) -> u64 { (n + 511) / 512 * 64 }
 
 /// Bytes of an array of `n` values. `text`: the bytes of all its strings, if it has strings.
-pub fn array_bytes(t: col.DataType, n: u64, has_nulls: bool, text: u64) -> u64 {
+pub fn array_bytes(t: col.DataType, n: u64, has_nulls: bool, text: u64, how: ArrayGrowth) -> u64 {
     let nulls = if has_nulls { bit_bytes(n) } else { 0u64 }
-    if value_width(t) is .Some(w) { return 96 + grown(n, w) + nulls }
+    if value_width(t) is .Some(w) { return 96 + slots(n, w, how) + nulls }
     match t {
         .Null => 8
         .Boolean => 88 + bit_bytes(n) + nulls
@@ -25,7 +74,19 @@ pub fn array_bytes(t: col.DataType, n: u64, has_nulls: bool, text: u64) -> u64 {
             while data < text { data *= 2 }
             120 + grown(n + 1, if t is .LargeUtf8 | .LargeBinary { 8 } else { 4 }) + data + nulls
         }
-        .Utf8View | .BinaryView => 112 + grown(n, 16) + nulls
+        .Utf8View | .BinaryView => 112 + slots(n, 16, how) + nulls
+        .FixedSizeBinary { size } => 112 + n * size + nulls
+        .Dictionary { key, value } => {
+            // Made by a cast, which makes room for 1024 strings or for as many values as there are rows.
+            let keys = n * (value_width(key.view()) ?? 4) + nulls
+            let v: view col.DataType = value.view()
+            let values: u64 = match v {
+                .Utf8 | .Binary => 120 + 1025 * 4 + 1024
+                .LargeUtf8 | .LargeBinary => 120 + 1025 * 8 + 1024
+                _ => 96 + n * (value_width(v) ?? 16)
+            }
+            144 + keys + values
+        }
         _ => 0
     }
 }
@@ -41,7 +102,7 @@ fn values_bytes(rows: Vec<Vec<PhysExpr>>, schema: col.Schema) -> u64 {
             if v.is_null() { nulls = true }
             if v.value is .Str(s) { text += s.len() }
         }
-        total += array_bytes(schema.fields[c].data_type, rows.len(), nulls, text)
+        total += array_bytes(schema.fields[c].data_type, rows.len(), nulls, text, .Doubled)
     }
     total
 }
