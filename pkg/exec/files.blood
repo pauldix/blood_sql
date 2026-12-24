@@ -41,6 +41,30 @@ pub struct FileSource {
     text_columns: Vec<u64>
     /// The rows that came out of each file, or empty if nobody counts them.
     given: Vec<Tally>
+    /// If rows are counted and a top-k takes them: for each row group of each file, the batches that were read and those
+    /// that the top-k did not need.
+    met: Vec<Vec<GroupTally>>
+}
+
+struct GroupTally { read: Tally, passed: Tally }
+
+/// Note whether a batch of a row group was read.
+fn FileSource.noted(f: FileSource, file: u64, group: u64, read: bool) {
+    if f.met.len() == 0 { return }
+    let g: view GroupTally = f.met[file][group]
+    if read { g.read.add(1) } else { g.passed.add(1) }
+}
+
+/// The row groups of which a top-k needed nothing.
+priv fn FileSource.passed_groups(f: FileSource) -> u64 {
+    let n: u64 = 0
+    for i in 0..f.met.len() {
+        for k in 0..f.met[i].len() {
+            let g: view GroupTally = f.met[i][k]
+            if g.passed.sum() > 0 && g.read.sum() == 0 { n += 1 }
+        }
+    }
+    n
 }
 
 /// Count rows of a file.
@@ -155,7 +179,8 @@ priv fn scan_mapped(
     for i in 0..env.learned.len() {
         let l: Learned = env.learned[i]
         for a in 0..l.aims.len() {
-            if node == 0 || l.aims[a].node != node { continue }
+            // Rows must not be dropped before they are counted for a limit.
+            if node == 0 || l.aims[a].node != node || s.limit.is_some() { continue }
             if hints.any({ h => h.kind is .DynamicFilter { id } && id == l.id }) { continue }
             let args: Vec<phys.PhysExpr> = [s.projection[c].expr.clone() for c in l.aims[a].columns]
             hints.push(phys.PhysExpr { kind: .DynamicFilter { id: l.id }, args, data_type: .Boolean, nullable: false })
@@ -302,7 +327,7 @@ priv fn scan_mapped(
     if env.meter.is_some() && node > 0 && s.format is .Parquet(o) {
         for _ in 0..parts.len() { given.push(Tally.new()) }
         let own: Vec<phys.PhysExpr> = [h.clone() for h in hints if !(h.kind is .DynamicFilter { .. })]
-        let c = ScanCounts { by_row: filters.len() > 0 }
+        let c = ScanCounts { by_row: filters.len() > 0, dynamic: s.predicate is .Some(p) && has_dynamic(p) }
         let used: Vec<u64> = []
         for f in filters { f.push_columns(mut used) }
         for x in 0..width { if used.contains(x) && output_columns.contains(x) { c.shared_columns += 1 } }
@@ -314,24 +339,39 @@ priv fn scan_mapped(
         }
         counted = .Some(c)
     }
+    let top = top_scan(outputs, ops, sink, width)
+    let met: Vec<Vec<GroupTally>> = []
+    if counted.is_some() && top.is_some() {
+        for x in files {
+            let n: u64 = if x.parquet is .Some(q) { q.meta.row_groups.len() } else { 0 }
+            met.push([GroupTally { read: Tally.new(), passed: Tally.new() } for _ in 0..n])
+        }
+    }
     let source = FileSource {
-        codes, given
-        page_hints: if by_page { hints.view_of() } else { [] }, top: top_scan(outputs, ops, sink, width)
+        codes, given, met
+        page_hints: if by_page { hints.view_of() } else { [] }, top
         text: text_format(s), text_columns: stored
         files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
         reverse_rows: s.reverse_rows
     }
     run_source(.Files(source), ops, sink, env, mut run)?
-    if counted is .Some(c) && env.meter is .Some(m) { m.keep_scan(node, c, partition_rows(s, source.given)) }
+    if counted is .Some(c) && env.meter is .Some(m) {
+        let all = c.clone()
+        all.groups_passed = source.passed_groups()
+        all.partition_rows = partition_rows(s, only, source.given)
+        m.keep_scan(node, all)
+    }
 }
 
-/// The rows that came out of each group of files.
-priv fn partition_rows(s: phys.FileScan, given: [Tally]) -> Vec<u64> {
+priv fn has_dynamic(e: phys.PhysExpr) -> bool { e.kind is .DynamicFilter { .. } || e.args.any({ x => has_dynamic(x) }) }
+
+/// The rows that came out of each group of files, or of `only` one.
+priv fn partition_rows(s: phys.FileScan, only: Option<u64>, given: [Tally]) -> Vec<u64> {
     let out: Vec<u64> = []
     let i: u64 = 0
-    for g in s.groups {
+    for g in 0..s.groups.len() {
         let sum: u64 = 0
-        for _ in 0..g.len() {
+        for _ in 0..(if (only ?? g) == g { s.groups[g].len() } else { 0 }) {
             let one: view Tally = given[i]
             sum += one.sum()
             i += 1
@@ -498,8 +538,10 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         let dead = r.alive is .Some(cells) && !any_alive(cells, at - n, at)
         if dead || (limit < std.u64.MAX && all_after(r.top_pages, at - n, at, limit)) {
             for x in 0..width { r.behind[x] += n }
+            if !dead { f.noted(p.file, p.group, false) }
             continue
         }
+        f.noted(p.file, p.group, true)
         // Columns that are not read yet are empty, and nobody looks at them.
         let c = Chunk.own([col.Column.new_null(.Null, 0) for _ in 0..width], n)
         let have: Vec<bool> = Vec.filled(width, false)
