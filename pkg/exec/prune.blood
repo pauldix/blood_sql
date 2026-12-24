@@ -15,7 +15,7 @@ struct Zones {
 }
 
 /// The row groups in which all conditions may be true for some row.
-priv fn group_filter(f: parquet_io.ParquetFile, columns: [FileColumn], filters: [phys.PhysExpr]) -> col.Bits
+fn group_filter(f: parquet_io.ParquetFile, columns: [FileColumn], filters: [phys.PhysExpr]) -> col.Bits
     fails { expr.SqlError } {
     let z = Zones { file: f, pages: .None, n: f.meta.row_groups.len() }
     let all = col.Bits.filled(z.n, true)
@@ -49,6 +49,54 @@ priv fn may_contain(src: parquet_io.Source, alive: col.Bits, leaf: u64, v: col.S
         }
     }
     col.Bits.from_bools(ok)
+}
+
+/// The conditions with constants for the columns that have the same value in the whole file, or in its path.
+fn with_constants(f: parquet_io.ParquetFile, columns: [FileColumn], of_path: [col.Scalar], filters: [phys.PhysExpr]) -> Vec<phys.PhysExpr>
+    fails { expr.SqlError } {
+    let used: Vec<u64> = []
+    for e in filters { e.push_columns(mut used) }
+    let known: Vec<(u64, col.Scalar)> = []
+    for x in used {
+        if x >= columns.len() || known.any({ k => k.0 == x }) { continue }
+        match columns[x] {
+            .Partition { at } => known.push((x, of_path[at].clone()))
+            .Stored { at, cast } => {
+                let node: view parquet_io.Node = f.schema.nodes[at]
+                if cast || node.kind != .Leaf { continue }
+                if only_value(f, node.first_leaf)? is .Some(v) { known.push((x, col.Scalar.new(node.field.data_type.clone(), v.value))) }
+            }
+            _ => {}
+        }
+    }
+    let out: Vec<phys.PhysExpr> = [e.clone() for e in filters]
+    if known.is_empty() { return out }
+    for e in mut out {
+        e.rewrite_up { mut x =>
+            if x.as_column() is .Some(c) { for k in known { if k.0 == c { x = phys.PhysExpr.lit(k.1.clone()) } } }
+        }
+    }
+    out
+}
+
+/// The value that all rows of the file have, which may be null, if its bounds tell.
+priv fn only_value(f: parquet_io.ParquetFile, leaf: u64) -> Option<col.Scalar> fails { expr.SqlError } {
+    let b = f.group_bounds(leaf) catch { e => fail parquet_error(e) }
+    let n: u64 = b.rows.len()
+    // Bounds of floats leave NaN out.
+    if n == 0 || b.min.data_type is .Float16 | .Float32 | .Float64 { return .None }
+    let nulls: u64 = 0
+    let rows: u64 = 0
+    for i in 0..n {
+        let .UInt(k) = b.null_count.value(i) else { return .None }
+        nulls += k
+        rows += b.rows[i]
+    }
+    if nulls == rows { return .Some(col.Scalar.new(b.min.data_type.clone(), .Null)) }
+    let first = b.min.scalar(0)
+    if nulls > 0 || first.is_null() { return .None }
+    for i in 0..n { if !b.exact[i] || b.min.scalar(i) != first || b.max.scalar(i) != first { return .None } }
+    .Some(first)
 }
 
 /// The zones in which a condition may be true for some row, going by the bounds.
@@ -160,8 +208,9 @@ priv fn always_compares(z: Zones, columns: [FileColumn], e: phys.PhysExpr, op: e
 /// The row groups that have no null in a column.
 priv fn without_nulls(z: Zones, columns: [FileColumn], e: phys.PhysExpr) -> col.Bits fails { expr.SqlError } {
     let never = col.Bits.filled(z.n, false)
+    if e.as_literal() is .Some(v) { return col.Bits.filled(z.n, !v.is_null()) }
     if z.bloom.is_some() { return never }
-    let .Some(node) = plain_leaf(z.file, columns, e) else { return never }
+    let .Some(node) = rising_leaf(z.file, columns, e) else { return never }
     let .Some(b) = z.bounds(node.first_leaf)? else { return never }
     let ok: Vec<bool> = [b.null_count.is_valid(i) && b.null_count.value(i) is .UInt(0) for i in 0..b.rows.len()]
     z.marks(col.Bits.from_bools(ok), b)
@@ -208,6 +257,26 @@ fn plain_leaf(f: view parquet_io.ParquetFile, columns: [FileColumn], e: phys.Phy
     .Some(node)
 }
 
+/// As `plain_leaf`, but the stored type may be another one whose values rise with those of the table's type.
+priv fn rising_leaf(f: view parquet_io.ParquetFile, columns: [FileColumn], e: phys.PhysExpr) -> Option<view parquet_io.Node> from { f } {
+    let node = place_in_file(f, columns, e)?
+    if node.kind != .Leaf || !rises(node.field.data_type, e.data_type) { return .None }
+    .Some(node)
+}
+
+/// Whether a cast never fails, and never gives a smaller value for a greater one.
+priv fn rises(from: col.DataType, to: col.DataType) -> bool {
+    if from == to || from.is_text() && to.is_text() { return true }
+    match from {
+        .Int8 | .UInt8 => to is .Int16 | .Int32 | .Int64 | .Float32 | .Float64
+        .Int16 | .UInt16 => to is .Int32 | .Int64 | .Float32 | .Float64
+        .Int32 | .UInt32 => to is .Int64 | .Float64
+        .Int64 | .UInt64 => to is .Float64
+        .Float32 => to is .Float64
+        _ => false
+    }
+}
+
 priv fn place_in_file(f: view parquet_io.ParquetFile, columns: [FileColumn], e: phys.PhysExpr) -> Option<view parquet_io.Node> from { f } {
     if e.as_column() is .Some(index) {
         if index >= columns.len() { return .None }
@@ -235,8 +304,9 @@ fn is_path(e: phys.PhysExpr) -> bool { e.as_column().is_some() || (is_field(e) &
 
 /// The zones that may have a null, or a value.
 priv fn null_zones(z: Zones, columns: [FileColumn], e: phys.PhysExpr, null: bool) -> col.Bits fails { expr.SqlError } {
+    if e.as_literal() is .Some(v) { return col.Bits.filled(z.n, v.is_null() == null) }
     if z.bloom.is_some() { return col.Bits.filled(z.n, true) }
-    let .Some(node) = plain_leaf(z.file, columns, e) else { return col.Bits.filled(z.n, true) }
+    let .Some(node) = rising_leaf(z.file, columns, e) else { return col.Bits.filled(z.n, true) }
     let .Some(b) = z.bounds(node.first_leaf)? else { return col.Bits.filled(z.n, true) }
     let ok: Vec<bool> = [match b.null_count.value(i) {
         .UInt(k) => if null { k > 0 } else { k < b.rows[i] }
@@ -262,19 +332,21 @@ priv fn may_compare(z: Zones, columns: [FileColumn], e: phys.PhysExpr, op: expr.
     fails { expr.SqlError } {
     let unknown = col.Bits.filled(z.n, true)
     // Bounds are in the order of the stored type, so only for columns that are used as they are.
-    let .Some(node) = plain_leaf(z.file, columns, e) else { return unknown }
-    if v.data_type != node.field.data_type { return unknown }
-    if !(op is .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq) { return unknown }
+    if v.data_type != e.data_type || !(op is .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq) { return unknown }
     // `x op null` is never true.
     if v.is_null() { return col.Bits.filled(z.n, false) }
-    if z.bloom is .Some((src, alive)) { return if op is .Eq { may_contain(src, alive, node.first_leaf, v)? } else { unknown } }
-    let is_float = v.data_type is .Float16 | .Float32 | .Float64
-    if is_float {
-        // Bounds leave NaN out, which is below or above all numbers, depending on its sign.
-        if !(op is .Eq) { return unknown }
-        if v.value is .Float(x) && x != x { return unknown }
-    }
+    if e.as_literal() is .Some(x) { return col.Bits.filled(z.n, !x.is_null() && scalars_compare(x, op, v)?) }
+    let .Some(node) = rising_leaf(z.file, columns, e) else { return unknown }
+    let plain = node.field.data_type == e.data_type
+    if z.bloom is .Some((src, alive)) { return if op is .Eq && plain { may_contain(src, alive, node.first_leaf, v)? } else { unknown } }
+    if v.value is .Float(x) && x != x { return unknown }
+    // Bounds leave NaN out, which is below or above all numbers, depending on its sign.
+    if node.field.data_type is .Float16 | .Float32 | .Float64 && !(op is .Eq) { return unknown }
     let .Some(b) = z.bounds(node.first_leaf)? else { return unknown }
+    if !plain {
+        b.min = func.cast_column(b.min, e.data_type, false)?
+        b.max = func.cast_column(b.max, e.data_type, false)?
+    }
     if b.min.data_type.layout() != v.data_type.layout() { return unknown }
     // Where all is null there are no bounds, and nothing compares as true.
     let ok = has_values(b)
@@ -286,6 +358,19 @@ priv fn may_compare(z: Zones, columns: [FileColumn], e: phys.PhysExpr, op: expr.
     if op is .Eq | .Lt | .LtEq { ok = ok.and(not_false(if op is .Lt { .Lt } else { .Le }, b.min, v)?) }
     if op is .Eq | .Gt | .GtEq { ok = ok.and(not_false(if op is .Gt { .Gt } else { .Ge }, b.max, v)?) }
     z.marks(ok, b)
+}
+
+priv fn scalars_compare(a: col.Scalar, op: expr.Operator, b: col.Scalar) -> bool fails { expr.SqlError } {
+    let how: col.CmpOp = match op {
+        .Eq => .Eq
+        .NotEq => .Ne
+        .Lt => .Lt
+        .LtEq => .Le
+        .Gt => .Gt
+        _ => .Ge
+    }
+    let one = a.to_column(1) catch { e => fail col_error(e) }
+    not_false(how, one, b)?.get(0)
 }
 
 /// Where `c op v` is true, or null because the bound is unknown.

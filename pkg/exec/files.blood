@@ -20,8 +20,6 @@ pub struct FileSource {
     pieces: Vec<Piece>
     /// Conditions that every row must meet, in terms of the table's schema. Lent by the frame that made them.
     filters: [phys.PhysExpr]
-    /// Conditions that are judged by the bounds of pages.
-    page_hints: Vec<phys.PhysExpr>
     /// The top-k that takes the rows.
     top: Option<TopScan>
     /// The input columns of each condition.
@@ -105,6 +103,8 @@ struct OpenFile {
     columns: Vec<FileColumn>
     /// For each column of the table, what is read of a Parquet file.
     cuts: Vec<ColumnCut> = []
+    /// Conditions that are judged by the bounds of pages.
+    page_hints: Vec<phys.PhysExpr> = []
     /// The row groups of a Parquet file in which every row meets all conditions.
     full: Option<col.Bits> = .None
 }
@@ -313,16 +313,27 @@ priv fn scan_mapped(
                 let f = parquet_io.open(bytes, options) catch { e => fail parquet_error(e) }
                 if measured { footer_nanos += now_ns() - begun }
                 let columns = match_columns(s.table_schema, s.n_partition_cols, f.schema.schema)
-                let alive = if o.pruning { group_filter(f, columns, hints)? } else { col.Bits.filled(f.meta.row_groups.len(), true) }
-                if o.pruning && o.bloom_filter_on_read { alive = bloom_groups(f.source(bytes), columns, hints, alive)? }
-                let full: Option<col.Bits> = if o.pruning && settled.len() > 0 { .Some(full_groups(f, columns, settled)?) } else { .None }
+                let alive = col.Bits.filled(f.meta.row_groups.len(), true)
+                let full: Option<col.Bits> = .None
+                let page_hints: Vec<phys.PhysExpr> = []
+                if o.pruning && settled.len() > 0 {
+                    let known = with_constants(f, columns, of_path, settled)?
+                    alive = group_filter(f, columns, known)?
+                    let all_pass = alive.and(full_groups(f, columns, known)?)
+                    if o.bloom_filter_on_read {
+                        let asked = alive.and(all_pass.not())
+                        alive = bloom_groups(f.source(bytes), columns, known, asked)?.or(all_pass)
+                    }
+                    full = .Some(all_pass)
+                    if o.enable_page_index { page_hints = [h.clone() for h in known if has_bounds(h) && !h.columns().is_empty()] }
+                }
                 if any_rows && s.limit is .Some(k) && full is .Some(b) && settled.len() == hints.len() {
                     let here = alive.and(groups_in_range(parts[i], f))
                     // Row groups in which every row passes may have enough.
                     if limit_groups(f, here, b, k) is .Some(some) { alive = some }
                 }
                 let mine: Vec<Piece> = []
-                for g in 0..f.meta.row_groups.len() {
+                for g in group_order(s, f, columns)? {
                     if !alive.get(g) || !in_range(parts[i], f.meta.row_groups[g]) { continue }
                     let n: u64 = f.meta.row_groups[g].num_rows
                     let cuts: u64 = std.num.max(1, n / PIECE_ROWS)
@@ -331,7 +342,7 @@ priv fn scan_mapped(
                 if s.reverse_rows { mine.reverse() }
                 pieces.append_copy(mine)
                 let cuts = cut_columns(f, mut columns, fields, s.table_schema)
-                files.push(OpenFile { parquet: .Some(f), columns, cuts, full })
+                files.push(OpenFile { parquet: .Some(f), columns, cuts, page_hints, full })
             }
             .Csv(o) => {
                 let end: Option<u8> = o.terminator
@@ -380,8 +391,6 @@ priv fn scan_mapped(
     for i in 0..outputs.len() { if outputs[i].as_column() is .Some(c) { codes[c] = takes[i] } }
     // A column may be put out twice.
     for i in 0..outputs.len() { if !takes[i] { for c in outputs[i].columns() { codes[c] = false } } }
-    let by_page = s.format is .Parquet(o) && o.pruning && o.enable_page_index
-    let page_hints: Vec<phys.PhysExpr> = if by_page { [h.clone() for h in settled if has_bounds(h)] } else { [] }
     let counted: Option<ScanCounts> = .None
     let given: Vec<Tally> = []
     if measured && s.format is .Parquet(o) {
@@ -398,7 +407,8 @@ priv fn scan_mapped(
         for i in 0..parts.len() {
             if files[i].parquet is .Some(q) {
                 c.add_file(ScannedFile {
-                    src: q.source(contents[i]), part: parts[i], columns: files[i].columns, options: o, hints: settled, page_hints, limit
+                    src: q.source(contents[i]), part: parts[i], columns: files[i].columns, options: o
+                    hints: with_constants(q, files[i].columns, partition_values[i], settled)?, page_hints: files[i].page_hints, limit
                     judges_rows: judges_rows && !dynamic
                 })?
             }
@@ -416,7 +426,7 @@ priv fn scan_mapped(
         }
     }
     let source = FileSource {
-        codes, given, met, judged: Tally.new(), bytes: Tally.new(), fields, page_hints, top
+        codes, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top
         text: text_format(s), text_columns: stored
         files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
         reverse_rows: s.reverse_rows
@@ -425,7 +435,7 @@ priv fn scan_mapped(
     if counted is .Some(c) && env.meter is .Some(m) {
         let all = c.clone()
         all.rows = source.judged.sum()
-        all.bytes = source.bytes.sum()
+        all.bytes += source.bytes.sum()
         all.groups_passed = source.passed_groups()
         all.partition_rows = partition_rows(s, only, source.given)
         m.keep_scan(node, all)
@@ -607,7 +617,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
             file: p.file, group: p.group, next: 0, readers: [.None for _ in 0..width], dictionaries: [Dictionary.none() for _ in 0..width]
             behind: Vec.filled(width, 0u64), tested: Vec.filled(f.members.len(), 0u64), kept: Vec.filled(f.members.len(), 0u64)
             // Where all rows pass, the page index is not even looked at.
-            alive: if f.page_hints.len() > 0 && !full { page_filter(src, p.group, file.columns, f.page_hints)? } else { .None }, full
+            alive: if file.page_hints.len() > 0 && !full { page_filter(src, p.group, file.columns, file.page_hints)? } else { .None }, full
             top_pages: match f.top {
                 .Some(t) => t.page_limits(src, p.group, file.columns)
                 .None => []

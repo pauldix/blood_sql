@@ -48,7 +48,8 @@ Things that a planner should know:
 - `HashJoin.dynamic_filter` works for scans of files on the probe side. The dynamic filters of aggregates and of sorts
   with a limit are ignored, and so is `Aggregate.limit`: a limit must still be above. (A top-k right above a scan
   finds its own way, see Files.)
-- `FileScan.reverse_rows` turns the rows of each Parquet file around. `reverse_row_groups` alone changes nothing.
+- `FileScan.reverse_rows` turns the rows of each Parquet file around. `reverse_row_groups` alone, and `reorder_by`, only
+  change which row groups are read first.
 - Workers cannot read the registry, whose function pointers are not `Shareable`. What evaluation needs is in the
   expression: `PhysKind.ScalarFn.code`.
 
@@ -226,7 +227,8 @@ A worker keeps its column readers and decoded dictionaries for the next piece of
 A filter directly above a Parquet scan runs inside it, from the cheapest means to the dearest:
 
 1. Row groups are ruled out by their bounds and bloom filters, and then pages by theirs (`prune.blood`, `file_pages.blood`).
-   Pages of different columns end at different rows, so their marks are combined for cells of 1024 rows.
+   Pages of different columns end at different rows, so their marks are combined for cells of up to 1024 rows. Rows in other
+   cells are not read at all, or not put out.
    Bounds of floats leave out NaN, which sorts before or after all numbers, so they rule out only `=`.
 2. Conditions on fixed-width columns go before those on text.
    A condition that could fail stays in its place, and no other one passes it.
@@ -278,6 +280,24 @@ A few records of `EXPLAIN ANALYZE` show how DataFusion works through data that d
 - `cte_materialized.slt:459` expects a CTE to be written to disk.
 - `ordered_aggregate_spill.slt:155` expects the first step of an aggregation not to spill, where a run of our groups with
   texts is just too large for the limit.
+
+Others show how DataFusion reads Parquet files. We count what our scan does, which is something else here:
+
+- `push_down_filter_parquet.slt:804`, `870`, `883`, `956`, `1005` and `1112`, and `parquet_struct_field_pruning.slt:119`:
+  DataFusion judges pages only by conditions on a single column, and takes what a join says about several keys as one
+  condition. We judge pages by each key, and by an `OR` over several columns.
+  For the same reason `1112` leaves out a row that DataFusion passes on.
+- `push_down_filter_parquet.slt:385` expects bloom filters to rule out a row group that our list of a join's keys has
+  ruled out by its bounds, so that we read less.
+- `push_down_filter_parquet.slt:197`: several workers begin at the same time, before the top-k knows its limit.
+- `push_down_filter_parquet.slt:1069` and `dynamic_row_group_pruning.slt:324`: we decode a column once and keep it, so
+  our `predicate_cache` counts are the rows that were decoded and those of them that were put out.
+- `push_down_filter_parquet.slt:735`, `870` and `883` also count batches: ours do not end where a partition ends.
+
+In `explain_analyze.slt` (`132`, `154`, `318`, `339`, `361`, `379`, `400`, `437`, `451`, `476`, `538`, `550`),
+`output_bytes` and the memory of joins are what DataFusion's buffers have room for. Ours is what the rows take.
+
+`statistics_registry.slt:82`, `105` and `125` need a source of statistics that DataFusion's test runner registers.
 
 ### Speed
 

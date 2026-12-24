@@ -57,7 +57,7 @@ struct ScannedFile {
     columns: [FileColumn]
     options: view phys.ParquetScan
     /// Conditions that are used to leave out row groups and pages.
-    hints: [phys.PhysExpr]
+    hints: Vec<phys.PhysExpr>
     page_hints: [phys.PhysExpr]
     /// The limit, if the scan may take any rows.
     limit: Option<u64>
@@ -80,11 +80,22 @@ fn ScanCounts.add_file(mut c: ScanCounts, f: ScannedFile) fails { expr.SqlError 
     c.groups_left += left.count()
     c.groups_full += full.count()
     if bounded && f.options.bloom_filter_on_read {
-        let asked = left.and(full.not()).and(with_blooms(f))
-        let kept = bloom_groups(f.src, f.columns, f.hints, left)?
+        let open = left.and(full.not())
+        let leaves = bloom_leaves(f)
+        let asked = open.and(with_blooms(q, leaves))
+        let kept = bloom_groups(f.src, f.columns, f.hints, open)?
         c.bloom += asked.count()
         c.bloom_left += asked.and(kept).count()
-        left = kept
+        left = kept.or(full)
+        for g in 0..n {
+            if !asked.get(g) { continue }
+            for l in leaves {
+                match try f.src.bloom_filter(g, l) {
+                    .Ok(.Some(b)) => c.bytes += b.stored
+                    _ => {}
+                }
+            }
+        }
     }
     if f.limit is .Some(k) && bounded && limit_groups(q, left, full, k) is .Some(some) {
         c.limit_dropped += left.count() - some.count()
@@ -137,30 +148,41 @@ priv fn has_page_index(f: parquet_io.ParquetFile) -> bool {
 
 /// Whether bounds may tell that a condition is true for no row.
 fn has_bounds(e: phys.PhysExpr) -> bool {
+    if e.columns().is_empty() { return true }
     match e.kind {
         .Binary { op, .. } => {
             if op is .And { return has_bounds(e.args[0]) || has_bounds(e.args[1]) }
             if op is .Or { return has_bounds(e.args[0]) && has_bounds(e.args[1]) }
-            if !(op is .Eq | .Lt | .LtEq | .Gt | .GtEq) { return false }
+            if !(op is .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq) { return false }
             (is_path(e.args[0]) && e.args[1].as_literal().is_some())
                 || (is_path(e.args[1]) && e.args[0].as_literal().is_some())
         }
         .IsNull | .IsNotNull => is_path(e.args[0])
-        .InList { negated } => !negated && is_path(e.args[0])
+        .InList { .. } => is_path(e.args[0])
+        .Like { negated, case_insensitive } => !negated && !case_insensitive && is_path(e.args[0])
+        .Not => has_bounds(e.args[0])
+        .Column { .. } => true
         _ => false
     }
 }
 
-/// The row groups that have a bloom filter for a column which some condition wants to be equal to constants.
-priv fn with_blooms(f: ScannedFile) -> col.Bits {
+/// The leaves that some condition wants to be equal to constants.
+priv fn bloom_leaves(f: ScannedFile) -> Vec<u64> {
     let leaves: Vec<u64> = []
     for e in f.hints {
         let equal = e.kind is .Binary { op, .. } && op is .Eq || e.kind is .InList { negated } && !negated
         if !equal || !has_bounds(e) { continue }
-        for x in e.args { if plain_leaf(f.src.info, f.columns, x) is .Some(node) { leaves.push(node.first_leaf) } }
+        for x in e.args {
+            if plain_leaf(f.src.info, f.columns, x) is .Some(node) && !leaves.contains(node.first_leaf) { leaves.push(node.first_leaf) }
+        }
     }
+    leaves
+}
+
+/// The row groups that have a bloom filter for one of the leaves.
+priv fn with_blooms(f: parquet_io.ParquetFile, leaves: [u64]) -> col.Bits {
     let ok: Vec<bool> = []
-    for g in f.src.info.meta.row_groups {
+    for g in f.meta.row_groups {
         let any = false
         for l in leaves { if g.columns[l].bloom_filter.is_some() { any = true } }
         ok.push(any)

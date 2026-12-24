@@ -1,23 +1,31 @@
 /// Which fields of nested columns a scan of files reads. The others stay on disk.
 namespace exec
 
-/// The table's columns as a scan reads them: a struct of which only fields are used has only those. `whole` are columns
-/// that are read as they are.
+/// The table's columns as a scan reads them: a struct of which only some fields are used has only those. `whole` are
+/// columns that are read as they are.
 fn fields_to_read(t: col.Schema, exprs: [view phys.PhysExpr], whole: [u64]) -> Vec<col.Field> {
-    let paths: Vec<Vec<Vec<str>>> = [[] for _ in t.fields]
-    for c in whole { if c < paths.len() { paths[c].push([]) } }
-    for e in exprs { note_paths(e, mut paths) }
-    [t.fields[i].with_paths(paths[i], 0) for i in 0..t.fields.len()]
+    let shapes: Vec<Vec<col.DataType>> = [[] for _ in t.fields]
+    for c in whole { if c < shapes.len() { shapes[c].push(t.fields[c].data_type.clone()) } }
+    for e in exprs { note_shapes(e, mut shapes) }
+    let out = t.fields.clone()
+    for i in 0..out.len() { if !shapes[i].is_empty() { out[i].data_type = keep_shapes(t.fields[i].data_type, shapes[i]) } }
+    out
 }
 
-/// Add the path of each field that an expression reads, by column. An empty one stands for the whole column.
-priv fn note_paths(e: phys.PhysExpr, mut out: Vec<Vec<Vec<str>>>) {
+/// Add what an expression reads of each column: a type that has only the fields that are used.
+priv fn note_shapes(e: phys.PhysExpr, mut out: Vec<Vec<col.DataType>>) {
     let names: Vec<str> = []
-    if path_names(e, mut names) is .Some(c) {
-        if c < out.len() { out[c].push(names) }
+    // A cast to a struct looks fields up by their names.
+    let cast = e.kind is .Cast { .. } | .TryCast { .. } && has_some_field(e.args[0].data_type, e.data_type)
+    let from = if cast { path_names(e.args[0], mut names) } else { path_names(e, mut names) }
+    if from is .Some(c) {
+        if c >= out.len() { return }
+        let shape = e.data_type.clone()
+        for i in 0..names.len() { shape = .Struct { fields: [col.Field.new(names[names.len() - 1 - i].clone(), shape, true)] } }
+        out[c].push(shape)
         return
     }
-    for a in e.args { note_paths(a, mut out) }
+    for a in e.args { note_shapes(a, mut out) }
 }
 
 /// The column of an expression that only picks fields, whose names are added to `names`.
@@ -33,33 +41,84 @@ priv fn path_names(e: phys.PhysExpr, mut names: Vec<str>) -> Option<u64> {
     .Some(c)
 }
 
-/// The field with only what lies on one of the paths, going by their names from number `at` on.
-priv fn col.Field.with_paths(f: col.Field, paths: [Vec<str>], at: u64) -> col.Field {
-    // Maps are read whole, and what nobody reads does not matter.
-    let .Struct { fields } = f.data_type else { return f.clone() }
-    if paths.is_empty() || paths.any({ p => p.len() == at }) { return f.clone() }
-    let some: Vec<col.Field> = []
-    for x in fields {
-        let below: Vec<Vec<str>> = [p.clone() for p in paths if p[at] == x.name]
-        if !below.is_empty() { some.push(x.with_paths(below, at + 1)) }
+/// `t` with only the fields that one of the shapes has. Where a shape is something else, as for a map, all is kept.
+priv fn keep_shapes(t: col.DataType, shapes: [col.DataType]) -> col.DataType {
+    if item_of(t) is .Some(f) {
+        let below: Vec<col.DataType> = []
+        for s in shapes {
+            let .Some(x) = item_of(s) else { return t.clone() }
+            below.push(x.data_type.clone())
+        }
+        let item = f.clone()
+        item.data_type = keep_shapes(f.data_type, below)
+        return with_item(t, item)
     }
-    if some.is_empty() { return f.clone() }
-    let out = f.clone()
-    out.data_type = .Struct { fields: some }
-    out
+    let .Struct { fields } = t else { return t.clone() }
+    let some: Vec<col.Field> = []
+    for f in fields {
+        let below: Vec<col.DataType> = []
+        for s in shapes {
+            let .Struct { fields: used } = s else { return t.clone() }
+            for x in used { if x.name == f.name { below.push(x.data_type.clone()) } }
+        }
+        if below.is_empty() { continue }
+        let one = f.clone()
+        one.data_type = keep_shapes(f.data_type, below)
+        some.push(one)
+    }
+    if some.is_empty() { t.clone() } else { .Struct { fields: some } }
 }
 
-/// Whether a file's struct has one of the wanted fields, and so on for structs in it. Otherwise it cannot be converted.
-fn has_some_field(file: col.DataType, wanted: col.DataType) -> bool {
+/// The items of a list.
+priv fn item_of(t: col.DataType) -> Option<col.Field> {
+    match t {
+        .List { item } | .LargeList { item } | .ListView { item } | .LargeListView { item } | .FixedSizeList { item, .. } =>
+            .Some(item.view().to_owned())
+        _ => .None
+    }
+}
+
+/// A list type with other items.
+priv fn with_item(t: col.DataType, move f: col.Field) -> col.DataType {
+    let item: Box<col.Field> = Box.new(move f)
+    match t {
+        .LargeList { .. } => .LargeList { item }
+        .ListView { .. } => .ListView { item }
+        .LargeListView { .. } => .LargeListView { item }
+        .FixedSizeList { size, .. } => .FixedSizeList { item, size }
+        _ => .List { item }
+    }
+}
+
+/// Whether a struct has one of the wanted fields, and so on for structs in it. Otherwise it cannot be converted.
+fn has_some_field(there: col.DataType, wanted: col.DataType) -> bool {
+    if item_of(wanted) is .Some(b) { return if item_of(there) is .Some(a) { has_some_field(a.data_type, b.data_type) } else { true } }
     let .Struct { fields } = wanted else { return true }
-    let .Struct { fields: there } = file else { return true }
+    let .Struct { fields: have } = there else { return true }
     let any = false
     for f in fields {
-        for x in there {
+        for x in have {
             if x.name != f.name { continue }
             if !has_some_field(x.data_type, f.data_type) { return false }
             any = true
         }
     }
     any
+}
+
+test "a scan reads the fields that expressions use" {
+    let inner: col.DataType = .Struct { fields: [col.Field.new("a", .Int64, true), col.Field.new("b", .Utf8, true)] }
+    let s: col.DataType = .Struct { fields: [col.Field.new("x", inner.clone(), true), col.Field.new("y", .Int64, true)] }
+    let t = col.Schema { fields: [col.Field.new("s", s.clone(), true)] }
+    let column = phys.PhysExpr.col(t, 0)
+    let x: col.DataType = .Struct { fields: [col.Field.new("x", .Struct { fields: [col.Field.new("a", .Int64, true)] }, true)] }
+    assert keep_shapes(s, [x.clone()]) == x && keep_shapes(s, [x.clone(), s.clone()]) == s && keep_shapes(s, []) == s
+    let y: col.DataType = .Struct { fields: [col.Field.new("y", .Int64, true)] }
+    assert keep_shapes(s, [y.clone()]) == y && keep_shapes(s, [x, y.clone()]) != s
+    let cast = phys.PhysExpr { kind: .Cast { marked: false, metadata: [] }, args: [column.clone()], data_type: y.clone(), nullable: true }
+    let e: view phys.PhysExpr = cast
+    assert fields_to_read(t, [e], [])[0].data_type == y
+    let c: view phys.PhysExpr = column
+    assert fields_to_read(t, [e, c], [])[0].data_type == s && fields_to_read(t, [e], [0])[0].data_type == s
+    assert has_some_field(s, y) && !has_some_field(inner, y)
 }
