@@ -43,6 +43,8 @@ Results are compared as bags of rows (`bench/results_cmp.py`), with a relative t
 The keys of the outermost `ORDER BY` must also agree row by row, as far as they are in the output.
 Where a `LIMIT` cuts through ties, the rows may differ but must come from the result without the limit.
 
+`bench/report.py NAME` sums up what `--save NAME` kept: queries per suite, geometric means, and which queries are missing.
+
 ## Searching for wrong results
 
 ```sh

@@ -256,9 +256,10 @@ class Gen:
             ],
             "float": [
                 lambda: E(kind, "(", e(kind), r.choice([" + ", " - "]), e(kind), ")"),
-                lambda: E(kind, "(", e(kind), " * ", literal(kind, r.choice([0.5, 2.0, -1.0])), ")"),
+                # Adding 0.0 makes -0.0 a 0.0. DataFusion does not order them alike with and without LIMIT.
+                lambda: E(kind, "(", e(kind), " * ", literal(kind, r.choice([0.5, 2.0, -1.0])), " + 0.0)"),
                 lambda: E(kind, "CAST(", e(r.choice(["int", "dec"])), " AS DOUBLE)"),
-                lambda: E(kind, r.choice(["abs(", "floor(", "ceil(", "round("]), e(kind), ")"),
+                lambda: E(kind, r.choice(["(abs(", "(floor(", "(ceil(", "(round("]), e(kind), ") + 0.0)"),
             ],
             "dec": [
                 lambda: E(kind, "(", e(kind), r.choice([" + ", " - "]), e(kind), ")"),
