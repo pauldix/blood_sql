@@ -111,7 +111,17 @@ version of our syntax tree: `Expr` 0.07, `Query` 0.7, `Update` 6.1, `CreateFunct
 Taking a value apart by view is not free either: each `x is .Variant(y)` walks the type once. Measured seconds per
 test: `Statement` 8, `SetExpr` 0.43, `PipeOperator` 0.38, `TableFactor` 0.17, `JoinOperator` 0.16, `Expr` under 0.01.
 
-- Test such a value once: a `match` costs less than two tests, however many arms it has: 15 seconds for `Statement`. In a `match`, unlike with
+The cause of that is in the compiler (0.0.21, `pat_peel_has_linear` and `call_type_blocker`): it remembers a type as
+done only if the walk met no cycle in it. A type that contains itself, such as `Expr`, is never done, so it is walked
+again at every place that mentions it. A test on an `Expr` itself is cheap, because `Expr` is then being walked already.
+In a package of 18 small types, each mentioning the one before it twice, one test takes 6.3 seconds and doubles with
+each further type. Without the one type that contains itself it takes 0.6.
+
+- No wrapper hides a type from these walks: they go through `Box`, `Vec` and `Option`. An id into a list does.
+  Measured per test with every `Query` in the tree held by id: `SetExpr` 0.49 to 0.09, `TableFactor` 0.20 to 0.04.
+  We have not done that, because every user of the tree would need the list as well.
+- Test such a value once: a `match` costs less than two tests, however many arms it has: 15 seconds for `Statement`.
+  In a `match`, unlike with
   `is`, patterns joined by `|` can bind a name.
 - Do not return views of such values in a struct. Two functions that did, and called each other, took 30 seconds.
   Return a position in the list, or do the work where the view is. A plain `Option<view T>` is fine.
