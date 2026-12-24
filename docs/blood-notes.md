@@ -72,7 +72,9 @@ Say so if you did not find the cause.
 - `std.text.push_f64_shortest` and `push_f32_shortest` change to exponents at other sizes than Rust's `ryu`.
   Use `col.push_f64`, `col.push_f32` and `col.push_f16`, which match arrow-rs.
 - The `regex` package has its own error texts and size limits. `func.compile_regex` gives those of Rust's crate.
-  `regex.Matcher` says where a match starts; `regex.Pike` gives its end and groups as Rust does (leftmost first).
+  `Matcher.find_bytes_at` gives the longest match, not the one that Rust prefers. `Matcher.captures_at` gives that one,
+  with its groups, and is several times as fast as `regex.captures_bytes` with a `Pike`, but it takes a `str`.
+  Convert the text of all rows once and pass slices of it: a slice of a `str` is a borrow, a converted row is a copy.
 - `blood test` shortens long values of a failed `assert ==`. Print them with `dbg` and run with `--show-output`.
 - There is no bzip2 (`text_io` has a decoder), and `std.compress.zstd` has one compression level.
 - When two shortest float texts are equally near, Blood takes the even digit and Rust the larger one.
@@ -83,6 +85,9 @@ Say so if you did not find the cause.
 - For loops that vectorize, make the output with `Vec.filled(n, zero)`, take `v.slice_mut(0, n)`, cut the inputs to the
   same length (`xs[0..n]`) and index all of them with one counter. Put `@overflow(wrap)` on the function.
 - Do not `match` on an enum inside a loop over rows.
+- Calling `std.bytes.find` on all remaining rows after each match took at least 4 times as long as searching the next
+  row by itself first.
+- `col.load_short` is slow for the last 16 bytes of a buffer. Load a constant once, not per row.
 - Lengths of short text are unpredictable, so branches on them are slow. `col.load_short` and `col.same_bytes` have none.
 
 ## Slow type checking: values from recursive type cycles
