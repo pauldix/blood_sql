@@ -103,7 +103,8 @@ Without other group keys the runs are the groups, and no hash table is needed.
 Only the first and the last run of each chunk go to the table as above.
 At the end both kinds of groups are put in the order of the input.
 A limit above stops the input as soon as enough groups are finished.
-Runs of the ordered keys that are longer than a chunk gain nothing, and with a memory limit their groups may spill.
+Runs of the ordered keys that are longer than a chunk gain nothing, except with a memory limit of less than 64 MB for each
+worker: then one worker does it all in the order of the input, and all groups are finished when the ordered keys change.
 
 ### Joins
 
@@ -266,6 +267,8 @@ A few records of `EXPLAIN ANALYZE` show how DataFusion works through data that d
 - `nested_loop_join_spill.slt:297`, `312`, `343` and `356` count the batches of its passes over the right side.
 - `nested_loop_join_spill.slt:154` and `sort_merge_join_spill.slt:252` expect a spill where our rows fit.
 - `cte_materialized.slt:459` expects a CTE to be written to disk.
+- `ordered_aggregate_spill.slt:104`, `128` and `155` expect the second step of an aggregation to spill where ours has only
+  the groups of one run in memory, which fit.
 
 ### Speed
 
