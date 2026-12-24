@@ -47,3 +47,62 @@ Things that a planner should know:
 - `Aggregate.limit`, `dynamic_filter` and `DynamicFilter` expressions are ignored: a limit must still be above.
 - Workers cannot read the registry, whose function pointers are not `Shareable`. What evaluation needs is in the
   expression: `PhysKind.ScalarFn.code`.
+
+## How execution works
+
+`run.blood` walks the plan from the sink towards the source.
+A streaming node (`Filter`, `Projection`, the probe side of a join) adds an `Op` to a list.
+A node that needs all its input first is run on its own and becomes a source.
+At a source, `run_source` in `pipeline.blood` starts the workers: each takes the next **morsel** from an atomic
+counter, pushes its rows through the ops as a `Chunk`, and into the sink's part of its own `Local`.
+There are no locks per batch; only an ordered `LIMIT` takes one per morsel.
+
+- **Order.** Morsels are numbered in source order, and output is tagged with the number, so results come back in
+  the order a single thread would give.
+  With a limit, workers stop as soon as the finished morsels at the front have enough rows.
+  The first error by morsel number is the one reported.
+- **Chunks** (`chunk.blood`) borrow the columns of the source and own the computed ones.
+  Choosing columns copies references only.
+- **Lifetimes.** A build side lives in the stack frame of its join and is lent to the workers.
+  Workers get an `EvalCx`, not the `Env`: they must not see the registry, which is not `Shareable`.
+
+### Hash table
+
+`GroupTable` (`hashtable.blood`) numbers distinct keys; aggregation, joins, `UNION` and recursive queries use it.
+It works a batch at a time on a flat open-addressing table.
+Integer keys, and several fixed-width keys that pack into 64 bits, sit in the slot itself.
+Other keys have a 32-bit hash tag and the group number in the slot, and are compared a column at a time, only
+where the tags agree.
+
+### Aggregation
+
+Every worker groups its rows in a table of at most 65,536 groups.
+If that is enough, the tables are merged into one.
+If not, the worker moves its partial states to 64 partitions by hash and starts again, and the partitions are
+merged in parallel.
+A worker that finds hardly any repeated keys stops looking them up and only partitions.
+
+### Joins
+
+The left input is the build side. Above 100,000 rows it is divided into 16 parts by hash that are indexed in parallel.
+Rows with equal keys are a range in one array; with unique keys the array is left out.
+Matches of build rows are marked in a bitmap per worker, and the rows that depend on them come after the last probe
+row. A sort-merge join runs as a hash join that probes with the side whose order it keeps.
+
+### Sorting
+
+Rows are sorted by a 64-bit prefix of the first key; columns are compared only between equal prefixes.
+Position decides last, so sorting is stable. Workers sort runs, which are merged in pairs.
+A top-k keeps the best rows per worker and drops rows by prefix before it copies them.
+
+### Files
+
+`files.blood` maps each file and cuts it into pieces: at most about 131,072 rows of a Parquet row group, or 4 MB of
+whole lines of text.
+A filter directly above a Parquet scan runs inside it. Row groups are ruled out by their bounds.
+Then the columns of the first condition are decoded, and each later column only for the rows that are left.
+Float bounds leave out NaN, which is the greatest value in SQL, so they do not rule out `>` and `>=`.
+
+### Not done yet
+
+Spilling, dynamic filters, pruning by page index and bloom filter, filtering on dictionary codes, `ASOF JOIN`.

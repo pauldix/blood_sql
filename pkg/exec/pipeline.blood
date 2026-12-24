@@ -51,6 +51,8 @@ pub enum Source {
     Table { table: view MemTable, picks: [phys.BatchRef], columns: [u64] }
     /// `n` rows without columns.
     Rows { n: u64 }
+    /// One morsel per piece.
+    Files(view FileSource)
 }
 
 /// What the workers do with the rows.
@@ -160,6 +162,7 @@ pub fn run_source(source: Source, ops: [Op], sink: Sink, env: Env, mut run: Run)
         .Batches { batches, .. } => [b.len for b in batches]
         .Table { table, picks, .. } => [table.partitions[p.partition][p.batch].len for p in picks]
         .Rows { n } => [n]
+        .Files(f) => Vec.filled(f.piece_count(), 1)
     }
     let morsels = cut(sizes)
     if morsels.len() == 0 { return }
@@ -262,6 +265,7 @@ priv fn run_morsel(mut l: Local, source: Source, m: Morsel, ops: [Op], sink: Sin
         .Rows { .. } => {
             push(ops.len(), Chunk { base: .None, own: [], cols: [], len: m.to - m.from }, ops, sink, cx, mut l)?
         }
+        .Files(f) => read_piece(f, m.batch, ops, sink, cx, mut l)?
         .Batches { batches, columns } => {
             let b: view col.Batch = batches[m.batch]
             let c = match columns {
@@ -315,24 +319,9 @@ pub fn push(at: u64, move c: Chunk, ops: [Op], sink: Sink, cx: EvalCx, mut l: Lo
             push(i, Chunk.own(move out, rows.len()), ops, sink, cx, mut l)?
         }
         .Project { exprs } => {
-            let cols: Vec<ColRef> = Vec.with_capacity(exprs.len())
-            let made: Vec<col.Column> = []
-            let first: u64 = c.own.len()
-            for e in exprs {
-                match move eval(e.expr, c, cx, mut l.eval)? {
-                    .Input(k) => cols.push(c.cols[k])
-                    .Column(x) => {
-                        cols.push(ColRef { own: true, at: (first + made.len()).to_u32() })
-                        made.push(x)
-                    }
-                    .Scalar(s) => {
-                        cols.push(ColRef { own: true, at: (first + made.len()).to_u32() })
-                        made.push(s.to_column(c.len) catch { x => fail col_error(x) })
-                    }
-                }
-            }
-            for x in move made { c.own.push(x) }
-            c.cols = move cols
+            let es: Vec<view phys.PhysExpr> = []
+            for k in 0..exprs.len() { let e: view phys.PhysExpr = exprs[k].expr; es.push(e) }
+            project_chunk(mut c, es, cx, mut l.eval)?
             push(i, move c, ops, sink, cx, mut l)?
         }
         .Select { columns } => {
@@ -346,6 +335,28 @@ pub fn push(at: u64, move c: Chunk, ops: [Op], sink: Sink, cx: EvalCx, mut l: Lo
             push(i, Chunk.own(move columns, len), ops, sink, cx, mut l)?
         }
     }
+}
+
+/// Replace the columns by the values of the expressions. Columns that stay are not copied.
+pub fn project_chunk(mut c: Chunk, exprs: [view phys.PhysExpr], cx: EvalCx, mut st: EvalState) fails { expr.SqlError } {
+    let cols: Vec<ColRef> = Vec.with_capacity(exprs.len())
+    let made: Vec<col.Column> = []
+    let first: u64 = c.own.len()
+    for i in 0..exprs.len() {
+        match move eval(exprs[i], c, cx, mut st)? {
+            .Input(k) => cols.push(c.cols[k])
+            .Column(x) => {
+                cols.push(ColRef { own: true, at: (first + made.len()).to_u32() })
+                made.push(x)
+            }
+            .Scalar(s) => {
+                cols.push(ColRef { own: true, at: (first + made.len()).to_u32() })
+                made.push(s.to_column(c.len) catch { x => fail col_error(x) })
+            }
+        }
+    }
+    for x in move made { c.own.push(x) }
+    c.cols = move cols
 }
 
 priv fn sink_push(sink: Sink, move c: Chunk, cx: EvalCx, mut l: Local) fails { expr.SqlError } {

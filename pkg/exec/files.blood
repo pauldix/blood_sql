@@ -1,0 +1,540 @@
+/// Scans of files.
+///
+/// Every file is mapped, and cut into pieces that workers read on their own: parts of a Parquet row group, or
+/// lines of a text file. Pieces are numbered in the order of the files, like all morsels.
+///
+/// A filter directly above the scan runs inside it. Row groups that it rules out by their bounds are not read
+/// at all. In the others the columns of the first condition are decoded, and every later condition and the
+/// output only decode the rows that are left, so that pages without any are not even decompressed.
+namespace exec
+
+/// A scan, with its files open.
+pub struct FileSource {
+    files: Vec<OpenFile>
+    /// The contents of each file, and its partition values. Apart from `files`, as a `Vec` cannot take a
+    /// struct that both owns and borrows.
+    contents: Vec<[u8]>
+    partition_values: Vec<[col.Scalar]>
+    pieces: Vec<Piece>
+    /// Conditions that every row must meet, in terms of the table's schema. Lent by the frame that made them.
+    filters: [phys.PhysExpr]
+    /// The input columns of each condition.
+    filter_columns: Vec<Vec<u64>>
+    /// The output, in terms of the table's schema.
+    outputs: Vec<view phys.PhysExpr>
+    output_columns: Vec<u64>
+    table_schema: view col.Schema
+    text: TextFormat
+    /// The columns to read from text files: positions in the file and in the table.
+    text_columns: Vec<u64>
+}
+
+/// How to read text files, if the files are text.
+enum TextFormat {
+    None
+    Csv(text_io.CsvFormat)
+    Json(text_io.JsonFormat)
+}
+
+struct OpenFile {
+    parquet: Option<parquet_io.ParquetFile>
+    /// For each column of the table.
+    columns: Vec<FileColumn>
+}
+
+/// Where a column of the table comes from.
+@derive(Copy)
+enum FileColumn {
+    /// Column `at` of the file, which may have another type.
+    Stored { at: u64, cast: bool }
+    /// The path.
+    Partition { at: u64 }
+    /// The file does not have it: null.
+    Missing
+}
+
+/// What a worker reads in one go: rows of a row group, or bytes of a text file.
+@derive(Copy)
+struct Piece { file: u64, group: u64, from: u64, to: u64 }
+
+/// Rows in a piece of a row group, about.
+const PIECE_ROWS: u64 = 131072
+/// Rows that are decoded and filtered together.
+const FILE_BATCH: u64 = 8192
+
+priv fn parquet_error(e: parquet_io.Error) -> expr.SqlError {
+    // The variant has the prefix already.
+    let m = e.message()
+    expr.SqlError.Parquet(m.strip_prefix("Parquet error: ") ?? m)
+}
+
+/// Read the files of a scan. `filter` is a condition on the scan's output that the caller leaves to the scan;
+/// `keep` then picks from the scan's output columns.
+pub fn file_scan(
+    s: phys.FileScan, filter: Option<view phys.PhysExpr>, keep: Option<[u64]>, env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let maps: Vec<std.ReadMap> = []
+    // The maps must be closed whatever happens.
+    let done = try scan_mapped(s, filter, keep, env, ops, sink, mut run, mut maps)
+    for m in move maps { let _ = try m.close() }
+    done?
+}
+
+priv fn scan_mapped(
+    s: phys.FileScan, filter: Option<view phys.PhysExpr>, keep: Option<[u64]>, env: Env, ops: [Op], sink: Sink, mut run: Run,
+    mut maps: Vec<std.ReadMap>,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let parts: Vec<view phys.FilePart> = []
+    for g in 0..s.groups.len() {
+        for i in 0..s.groups[g].len() {
+            let p: view phys.FilePart = s.groups[g][i]
+            parts.push(p)
+        }
+    }
+    // One map for each file, although several parts may be ranges of it.
+    let map_of: Vec<u64> = []
+    let paths: Map<str, u64> = Map.new()
+    for i in 0..parts.len() {
+        let known: u64 = paths.get(parts[i].path) ?? maps.len()
+        if known < maps.len() {
+            map_of.push(known)
+            continue
+        }
+        let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(parts[i].path)) catch {
+            e => fail expr.SqlError.ObjectStore("Object at location ${parts[i].path} not found: $e")
+        }
+        let _ = paths.insert(parts[i].path.clone(), maps.len())
+        map_of.push(maps.len())
+        maps.push(m)
+    }
+    let filters: Vec<phys.PhysExpr> = []
+    if s.filter_exact && s.predicate is .Some(p) { p.push_conjuncts(mut filters) }
+    if filter is .Some(p) {
+        // From the scan's output to the table's columns.
+        let e: phys.PhysExpr = p.to_owned()
+        substitute(mut e, s.projection)
+        e.push_conjuncts(mut filters)
+    }
+    let outputs: Vec<view phys.PhysExpr> = []
+    match keep {
+        .Some(cs) => { for i in 0..cs.len() {
+            let e: view phys.PhysExpr = s.projection[cs[i]].expr
+            outputs.push(e)
+        } }
+        .None => { for i in 0..s.projection.len() {
+            let e: view phys.PhysExpr = s.projection[i].expr
+            outputs.push(e)
+        } }
+    }
+    let output_columns: Vec<u64> = []
+    for e in outputs { e.push_columns(mut output_columns) }
+    // Conditions that may drop rows by their bounds need not be exact.
+    let hints: Vec<phys.PhysExpr> = []
+    for f in filters { hints.push(f.clone()) }
+    if !s.filter_exact && s.predicate is .Some(p) { p.push_conjuncts(mut hints) }
+
+    // Compressed text is unpacked before it is cut.
+    let packing: text_io.Compression = match s.format {
+        .Csv(o) => packing_of(o.compression)
+        .Json(o) => packing_of(o.compression)
+        _ => .Uncompressed
+    }
+    let is_packed = packing != .Uncompressed
+    let unpacked: Vec<Vec<u8>> = []
+    if is_packed {
+        for i in 0..maps.len() {
+            unpacked.push(text_io.decompress(maps[i].view_of(), packing, MAX_UNPACKED) catch { e => fail text_error(e) })
+        }
+    }
+
+    let files: Vec<OpenFile> = []
+    let contents: Vec<[u8]> = []
+    let partition_values: Vec<[col.Scalar]> = []
+    let pieces: Vec<Piece> = []
+    for i in 0..parts.len() {
+        let bytes: [u8] = if is_packed { unpacked[map_of[i]] } else { maps[map_of[i]].view_of() }
+        contents.push(bytes)
+        let of_path: [col.Scalar] = parts[i].partition_values
+        partition_values.push(of_path)
+        match s.format {
+            .Parquet(o) => {
+                let options = parquet_io.SchemaOptions { binary_as_string: o.binary_as_string, int96_unit: o.coerce_int96 ?? .Nanosecond }
+                let f = parquet_io.open(bytes, options) catch { e => fail parquet_error(e) }
+                let columns = match_columns(s.table_schema, s.n_partition_cols, f.schema.schema)
+                let alive = if o.pruning { group_filter(f, columns, hints)? } else { col.Bits.filled(f.meta.row_groups.len(), true) }
+                for g in 0..f.meta.row_groups.len() {
+                    if !alive.get(g) || !in_range(parts[i], f.meta.row_groups[g]) { continue }
+                    let n: u64 = f.meta.row_groups[g].num_rows
+                    let cuts: u64 = std.num.max(1, n / PIECE_ROWS)
+                    for k in 0..cuts { pieces.push(Piece { file: i, group: g, from: n * k / cuts, to: n * (k + 1) / cuts }) }
+                }
+                files.push(OpenFile { parquet: .Some(f), columns })
+            }
+            .Csv(o) => {
+                let end: Option<u8> = o.terminator
+                let whole = o.newlines_in_values || parts[i].range.is_some()
+                text_pieces(bytes, parts[i], i, whole, end, mut pieces)
+                files.push(OpenFile { parquet: .None, columns: by_position(s) })
+            }
+            .Json(o) => {
+                text_pieces(bytes, parts[i], i, !o.newline_delimited || parts[i].range.is_some(), .None, mut pieces)
+                files.push(OpenFile { parquet: .None, columns: by_position(s) })
+            }
+            .Arrow { .. } => { fail expr.SqlError.NotImplemented("reading Arrow files") }
+        }
+    }
+    let stored: Vec<u64> = []
+    for f in filters { f.push_columns(mut stored) }
+    for c in output_columns { if !stored.contains(c) { stored.push(c) } }
+    stored.retain { c => c < s.table_schema.fields.len() - s.n_partition_cols }
+    stored.sort()
+    let source = FileSource {
+        text: text_format(s), text_columns: stored
+        files, contents, partition_values, pieces, filter_columns: [f.columns() for f in filters], filters, outputs, output_columns, table_schema: s.table_schema
+    }
+    run_source(.Files(source), ops, sink, env, mut run)?
+}
+
+/// How many morsels the scan has.
+pub fn FileSource.piece_count(f: FileSource) -> u64 { f.pieces.len() }
+
+/// Replace column `i` by `by[i]`.
+priv fn substitute(mut e: phys.PhysExpr, by: [phys.NamedExpr]) {
+    if e.kind is .Column { index, .. } {
+        e = by[index].expr.clone()
+        return
+    }
+    for a in mut e.args { substitute(mut a, by) }
+}
+
+/// The columns of the table in a file with this schema, by name.
+priv fn match_columns(table: col.Schema, n_partition: u64, file: col.Schema) -> Vec<FileColumn> {
+    let out: Vec<FileColumn> = []
+    let stored: u64 = table.fields.len() - n_partition
+    for i in 0..table.fields.len() {
+        if i >= stored {
+            out.push(.Partition { at: i - stored })
+            continue
+        }
+        let found: FileColumn = .Missing
+        for k in 0..file.fields.len() {
+            if file.fields[k].name == table.fields[i].name {
+                found = .Stored { at: k, cast: file.fields[k].data_type != table.fields[i].data_type }
+                break
+            }
+        }
+        out.push(found)
+    }
+    out
+}
+
+/// A row group belongs to the byte range in which its first column starts.
+priv fn in_range(p: phys.FilePart, g: parquet_io.RowGroupMeta) -> bool {
+    let .Some(r) = p.range else { return true }
+    if g.columns.len() == 0 { return r.start == 0 }
+    let at: u64 = g.columns[0].dictionary_page_offset ?? g.columns[0].data_page_offset
+    at >= r.start && at < r.end
+}
+
+/// A type whose bytes are the same: text as `Utf8` or `Utf8View`, say.
+priv fn convert(move c: col.Column, t: col.DataType) -> col.Column fails { expr.SqlError } {
+    if c.data_type == t { return c }
+    if c.data is .Bytes(_) && c.data_type.is_text() && t.is_text() {
+        c.data_type = t.clone()
+        return c
+    }
+    func.cast_column(c, t, false)?
+}
+
+/// One worker's readers for a piece.
+struct PieceReader {
+    readers: Vec<Option<parquet_io.ColumnReader>>
+    /// Rows that each reader is behind.
+    behind: Vec<u64>
+}
+
+/// Read a piece and push its rows through the steps.
+pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local) fails { expr.SqlError } {
+    let p: Piece = f.pieces[i]
+    let file: view OpenFile = f.files[p.file]
+    let .Some(q) = file.parquet else {
+        read_text(f, file, p, ops, sink, cx, mut l)?
+        return
+    }
+    let src = q.source(f.contents[p.file])
+    if f.filters.len() == 0 && f.output_columns.len() == 0 {
+        // Only the number of rows counts.
+        push_outputs(f, Chunk { base: .None, own: [], cols: [], len: p.to - p.from }, ops, sink, cx, mut l)?
+        return
+    }
+    let width: u64 = file.columns.len()
+    let r = PieceReader { readers: [.None for _ in 0..width], behind: Vec.filled(width, p.from) }
+    let at: u64 = p.from
+    while at < p.to {
+        let n: u64 = std.num.min(FILE_BATCH, p.to - at)
+        at += n
+        // Columns that are not read yet are empty, and nobody looks at them.
+        let c = Chunk.own([col.Column.new_null(.Null, 0) for _ in 0..width], n)
+        let have: Vec<bool> = Vec.filled(width, false)
+        // The rows that are left, if not all.
+        let rows: Option<Vec<u32>> = .None
+        let k: u64 = 0
+        while k < f.filters.len() && c.len > 0 {
+            for x in f.filter_columns[k] { read_column(f, file, src, p.file, p.group, x, n, rows, mut r, mut c, mut have)? }
+            let ok = eval_filter(f.filters[k], c, cx, mut l.eval)?
+            k += 1
+            if ok.all() { continue }
+            let some = ok.indices()
+            for x in 0..width { if have[x] { c.own[x] = c.own[x].take(some) } }
+            c.len = some.len()
+            rows = .Some(match rows {
+                .Some(before) => [before[s.to_u64()] for s in some]
+                .None => some
+            })
+        }
+        if c.len > 0 {
+            for x in f.output_columns { read_column(f, file, src, p.file, p.group, x, n, rows, mut r, mut c, mut have)? }
+        }
+        for x in 0..width { if !have[x] { r.behind[x] += n } }
+        if c.len > 0 { push_outputs(f, move c, ops, sink, cx, mut l)? }
+        // A limit may need no more than the rows so far.
+        if sink is .Collect { need } && need is .Some(most) && l.morsel_rows >= most { return }
+    }
+}
+
+/// Read table column `x` for the wanted ones of the next `n` rows, unless that is done.
+priv fn read_column(
+    f: FileSource, file: OpenFile, src: parquet_io.Source, at_file: u64, group: u64, x: u64, n: u64, rows: Option<Vec<u32>>,
+    mut r: PieceReader, mut c: Chunk, mut have: Vec<bool>,
+) fails { expr.SqlError } {
+    if have[x] { return }
+    have[x] = true
+    match file.columns[x] {
+        .Missing => { c.own[x] = col.Column.new_null(f.table_schema.fields[x].data_type.clone(), c.len) }
+        .Partition { at } => { c.own[x] = f.partition_values[at_file][at].to_column(c.len) catch { e => fail col_error(e) } }
+        .Stored { at, cast } => {
+            let reader = match std.mem.replace(mut r.readers[x], .None) {
+                .Some(old) => old
+                .None => parquet_io.ColumnReader.new(src, group, at, parquet_io.ReadOptions {}) catch { e => fail parquet_error(e) }
+            }
+            if r.behind[x] > 0 {
+                reader.skip(src, r.behind[x]) catch { e => fail parquet_error(e) }
+                r.behind[x] = 0
+            }
+            let v: col.Column = match rows {
+                .Some(some) => reader.read_selected(src, n, some) catch { e => fail parquet_error(e) }
+                .None => reader.read(src, n) catch { e => fail parquet_error(e) }
+            }
+            r.readers[x] = .Some(reader)
+            c.own[x] = if cast { convert(move v, f.table_schema.fields[x].data_type)? } else { v }
+        }
+    }
+}
+
+priv fn push_outputs(f: FileSource, move c: Chunk, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local) fails { expr.SqlError } {
+    project_chunk(mut c, f.outputs, cx, mut l.eval)?
+    push(ops.len(), move c, ops, sink, cx, mut l)?
+}
+
+// ---- text
+
+/// Bytes in a piece of a text file, about.
+const PIECE_BYTES: u64 = 4194304
+
+/// The most that a compressed file may unpack to: 16 GiB.
+const MAX_UNPACKED: u64 = 0x4_0000_0000
+
+priv fn packing_of(c: phys.Compression) -> text_io.Compression {
+    match c {
+        .None => .Uncompressed
+        .Gzip => .Gzip
+        .Bzip2 => .Bzip2
+        .Xz => .Xz
+        .Zstd => .Zstd
+    }
+}
+
+priv fn text_error(e: text_io.Error) -> expr.SqlError { expr.SqlError.Arrow(e.message()) }
+
+/// Text files have the table's columns in the table's order, or by name without a list of them.
+priv fn by_position(s: phys.FileScan) -> Vec<FileColumn> {
+    let stored: u64 = s.table_schema.fields.len() - s.n_partition_cols
+    [if i < stored { .Stored { at: i, cast: false } } else { .Partition { at: i - stored } } for i in 0..s.table_schema.fields.len()]
+}
+
+priv fn text_format(s: phys.FileScan) -> TextFormat {
+    match s.format {
+        .Csv(o) => .Csv(text_io.CsvFormat {
+            delimiter: o.delimiter, quote: o.quote, escape: o.escape, terminator: o.terminator, comment: o.comment
+            header: o.has_header, null_regex: o.null_regex.clone(), truncated_rows: o.truncated_rows
+        })
+        .Json(o) => .Json(text_io.JsonFormat { array: !o.newline_delimited })
+        _ => .None
+    }
+}
+
+/// Cut a file at line ends. With `whole`, only at the ends of the part's range.
+priv fn text_pieces(bytes: [u8], p: phys.FilePart, file: u64, whole: bool, terminator: Option<u8>, mut out: Vec<Piece>) {
+    if whole {
+        let (from, to): (u64, u64) = match p.range {
+            .Some(r) => (line_start(bytes, r.start, terminator), line_start(bytes, r.end, terminator))
+            .None => (0, bytes.len())
+        }
+        if from < to { out.push(Piece { file, group: 0, from, to }) }
+        return
+    }
+    let parts: u64 = std.num.max(1, bytes.len() / PIECE_BYTES)
+    for (from, to) in text_io.split_lines(bytes, 0, parts, terminator) { out.push(Piece { file, group: 0, from, to }) }
+}
+
+/// The first line that starts at `at` or later. A range has the lines that start in it.
+priv fn line_start(bytes: [u8], at: u64, terminator: Option<u8>) -> u64 {
+    if at == 0 { return 0 }
+    let end: u8 = terminator ?? '\n'
+    let i: u64 = at
+    while i < bytes.len() && bytes[i - 1] != end { i += 1 }
+    std.num.min(i, bytes.len())
+}
+
+/// One reader in one of the lists.
+struct TextReader {
+    csv: Vec<text_io.CsvReader> = []
+    json: Vec<text_io.JsonReader> = []
+}
+
+priv fn read_text(f: FileSource, file: OpenFile, p: Piece, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local)
+    fails { expr.SqlError } {
+    let data: [u8] = f.contents[p.file][p.from..p.to]
+    let fields: Vec<col.Field> = []
+    let reader = TextReader {}
+    match f.text {
+        .Csv(o) => {
+            for c in 0..file.columns.len() { if file.columns[c] is .Stored { .. } { fields.push(f.table_schema.fields[c].clone()) } }
+            // Only the start of the file has the names.
+            let format = text_io.CsvFormat {
+                delimiter: o.delimiter, quote: o.quote, escape: o.escape, terminator: o.terminator, comment: o.comment
+                header: o.header && p.from == 0, null_regex: o.null_regex.clone(), truncated_rows: o.truncated_rows
+            }
+            reader.csv.push(text_io.CsvReader.new(col.Schema { fields }, format, f.text_columns.clone(), FILE_BATCH) catch { e => fail text_error(e) })
+        }
+        .Json(o) => {
+            for c in f.text_columns { fields.push(f.table_schema.fields[c].clone()) }
+            reader.json.push(text_io.JsonReader.new(col.Schema { fields }, o, FILE_BATCH) catch { e => fail text_error(e) })
+        }
+        .None => { fail expr.SqlError.Internal("not a text file") }
+    }
+    loop {
+        let got: Option<col.Batch> = if reader.csv.len() > 0 {
+            reader.csv[0].next(data, true) catch { e => fail text_error(e) }
+        } else {
+            reader.json[0].next(data, true) catch { e => fail text_error(e) }
+        }
+        let .Some(b) = got else { break }
+        let c = Chunk.own([col.Column.new_null(.Null, 0) for _ in file.columns], b.len)
+        let at: u64 = 0
+        for x in move b.columns {
+            c.own[f.text_columns[at]] = x
+            at += 1
+        }
+        for i in 0..file.columns.len() {
+            if file.columns[i] is .Partition { at: k } {
+                c.own[i] = f.partition_values[p.file][k].to_column(b.len) catch { e => fail col_error(e) }
+            }
+        }
+        for e in f.filters {
+            let ok = eval_filter(e, c, cx, mut l.eval)?
+            if ok.all() { continue }
+            let some = ok.indices()
+            // The columns that are not read stay empty.
+            for x in mut c.own { if x.len == c.len { x = x.take(some) } }
+            c.len = some.len()
+            if c.len == 0 { break }
+        }
+        if c.len > 0 { push_outputs(f, move c, ops, sink, cx, mut l)? }
+        if sink is .Collect { need } && need is .Some(most) && l.morsel_rows >= most { return }
+    }
+}
+
+// ---- pruning
+
+/// The row groups in which all conditions may be true for some row.
+priv fn group_filter(f: parquet_io.ParquetFile, columns: [FileColumn], filters: [phys.PhysExpr]) -> col.Bits
+    fails { expr.SqlError } {
+    let all = col.Bits.filled(f.meta.row_groups.len(), true)
+    for e in filters { all = all.and(may_hold(f, columns, e)?) }
+    all
+}
+
+/// The row groups in which a condition may be true for some row, going by the bounds.
+priv fn may_hold(f: parquet_io.ParquetFile, columns: [FileColumn], e: phys.PhysExpr) -> col.Bits fails { expr.SqlError } {
+    let n: u64 = f.meta.row_groups.len()
+    match e.kind {
+        .Literal(v) => col.Bits.filled(n, v.value.value is .Bool(true))
+        .Binary { op, .. } => {
+            if op is .And { return may_hold(f, columns, e.args[0])?.and(may_hold(f, columns, e.args[1])?) }
+            if op is .Or { return may_hold(f, columns, e.args[0])?.or(may_hold(f, columns, e.args[1])?) }
+            if e.args[1].as_literal() is .Some(v) { return may_compare(f, columns, e.args[0], op, v)? }
+            if e.args[0].as_literal() is .Some(v) && flip(op) is .Some(o) { return may_compare(f, columns, e.args[1], o, v)? }
+            col.Bits.filled(n, true)
+        }
+        .InList { negated } => {
+            if negated { return col.Bits.filled(n, true) }
+            let any = col.Bits.filled(n, false)
+            for i in 1..e.args.len() {
+                let .Some(v) = e.args[i].as_literal() else { return col.Bits.filled(n, true) }
+                any = any.or(may_compare(f, columns, e.args[0], .Eq, v)?)
+            }
+            any
+        }
+        _ => col.Bits.filled(n, true)
+    }
+}
+
+/// The operator with its sides exchanged.
+priv fn flip(op: expr.Operator) -> Option<expr.Operator> {
+    match op {
+        .Eq => .Some(.Eq)
+        .Lt => .Some(.Gt)
+        .LtEq => .Some(.GtEq)
+        .Gt => .Some(.Lt)
+        .GtEq => .Some(.LtEq)
+        _ => .None
+    }
+}
+
+priv fn may_compare(
+    f: parquet_io.ParquetFile, columns: [FileColumn], e: phys.PhysExpr, op: expr.Operator, v: col.Scalar,
+) -> col.Bits fails { expr.SqlError } {
+    let n: u64 = f.meta.row_groups.len()
+    let unknown = col.Bits.filled(n, true)
+    let .Column { index, .. } = e.kind else { return unknown }
+    // Bounds are in the order of the stored type, so only for columns that are used as they are.
+    let .Stored { at, cast } = columns[index] else { return unknown }
+    let node: view parquet_io.Node = f.schema.nodes[at]
+    if cast || node.kind != .Leaf || v.data_type != node.field.data_type { return unknown }
+    if !(op is .Eq | .Lt | .LtEq | .Gt | .GtEq) { return unknown }
+    // `x op null` is never true.
+    if v.is_null() { return col.Bits.filled(n, false) }
+    let is_float = v.data_type is .Float16 | .Float32 | .Float64
+    if is_float {
+        // NaN is the greatest value here, but bounds leave it out.
+        if op is .Gt | .GtEq { return unknown }
+        if v.value is .Float(x) && x != x { return unknown }
+    }
+    let b = f.group_bounds(node.first_leaf) catch { e => fail parquet_error(e) }
+    if b.min.data_type.layout() != v.data_type.layout() { return unknown }
+    let ok = unknown
+    if op is .Eq | .Lt | .LtEq { ok = ok.and(not_false(if op is .Lt { .Lt } else { .Le }, b.min, v)?) }
+    if op is .Eq | .Gt | .GtEq { ok = ok.and(not_false(if op is .Gt { .Gt } else { .Ge }, b.max, v)?) }
+    ok
+}
+
+/// Where `c op v` is true, or null because the bound is unknown.
+priv fn not_false(op: col.CmpOp, c: col.Column, v: col.Scalar) -> col.Bits fails { expr.SqlError } {
+    let r = col.compare(op, .Column(c), .Scalar(v), c.len) catch { e => fail col_error(e) }
+    let yes = r.true_rows() catch { e => fail col_error(e) }
+    match r.nulls {
+        .Some(known) => yes.or(known.not())
+        .None => yes
+    }
+}

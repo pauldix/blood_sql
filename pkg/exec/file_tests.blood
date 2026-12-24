@@ -1,0 +1,160 @@
+/// Scans of Parquet files, compared with the rows that were written.
+namespace exec
+
+test "Parquet scans: filters, pruning, missing and partition columns" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_parquet()? }
+}
+
+/// The rows `from..to`: `v = i`, `s = "s<i % 100>"` with nulls, `f = i / 2`.
+priv fn file_rows(from: u64, to: u64) -> col.Batch {
+    let ok: Vec<bool> = [i % 7 != 3 for i in from..to]
+    let s = col.Builder.new(.Utf8View, to - from)
+    for i in from..to { if i % 7 != 3 { let _ = try s.push_str("s${i % 100}") } else { s.push_null() } }
+    let v: Vec<i64> = [i.to_i64() for i in from..to]
+    let f: Vec<f64> = [i.to_f64() / 2.0 for i in from..to]
+    col.Batch { columns: [col.Column.new(.Int64, .None, .I64(v)), s.finish(), col.Column.new(.Float64, .None, .F64(f))], len: to - from }
+}
+
+priv fn write_file(path: str, from: u64, to: u64) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let schema = col.Schema { fields: [col.Field.new("v", .Int64, false), col.Field.new("s", .Utf8View, true), col.Field.new("f", .Float64, false)] }
+    let options = parquet_io.WriteOptions { row_group_rows: 30000 }
+    let w = parquet_io.ParquetWriter.new(schema, options) catch { e => fail parquet_error(e) }
+    w.write(file_rows(from, to)) catch { e => fail parquet_error(e) }
+    w.finish() catch { e => fail parquet_error(e) }
+    std.sys.Fs.write_os(std.path.OsPath.from_str(path), w.take_bytes()) catch { e => fail expr.SqlError.Io("$e") }
+}
+
+/// The table: the file's columns in another order, one it does not have, and a partition column.
+priv fn file_table() -> col.Schema {
+    col.Schema { fields: [
+        col.Field.new("s", .Utf8View, true), col.Field.new("gone", .Int32, true), col.Field.new("v", .Int64, false)
+        col.Field.new("f", .Float64, false), col.Field.new("p", .Int64, false)
+    ] }
+}
+
+priv fn file_plan(paths: [str], columns: [u64]) -> phys.PhysicalPlan {
+    let t = file_table()
+    let files: Vec<phys.FilePart> = []
+    for i in 0..paths.len() {
+        files.push(phys.FilePart { location: paths[i].clone(), path: paths[i].clone(), size: 0, partition_values: [col.Scalar.new(.Int64, .Int(i.to_i64()))] })
+    }
+    let projection: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in columns]
+    let schema = col.Schema { fields: [t.fields[c].clone() for c in columns] }
+    phys.PhysicalPlan.new(.Scan(.Files(phys.FileScan {
+        table: 1, format: .Parquet(phys.ParquetScan {}), groups: [files], table_schema: t, n_partition_cols: 1, projection
+        statistics: phys.Statistics.unknown(5)
+    })), [], schema)
+}
+
+priv fn check_parquet() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let dir: str = "/files"
+    std.sys.Fs.make_dir_all(dir) catch { e => fail expr.SqlError.Io("$e") }
+    let paths: Vec<str> = ["$dir/a.parquet", "$dir/b.parquet"]
+    write_file(paths[0], 0, 400000)?
+    write_file(paths[1], 400000, 500000)?
+    let none = MemTable { schema: schema_of([], .Int64), partitions: [] }
+
+    // Everything, in order.
+    let all = run_test(file_plan(paths, [2, 0, 1, 4]), none)?
+    assert all.len == 500000
+    assert all.columns[2].null_count() == 500000
+    let want = file_rows(0, 500000)
+    let v = values_of(all.columns[0])
+    let p = values_of(all.columns[3])
+    for i in 0..500000 {
+        assert v[i] == .Some(i.to_i64())
+        assert p[i] == .Some(if i < 400000 { 0 } else { 1 })
+        assert all.columns[1].eq_rows(i, want.columns[1], i) || (i % 7 == 3 && all.columns[1].is_null(i))
+    }
+    // No columns: only the count.
+    assert count_rows(run_batches(file_plan(paths, []), none)?) == 500000
+
+    // Two conditions, on columns of which only one is put out, over the end of the first file.
+    let scan = file_plan(paths, [0, 2, 3])
+    let sc = scan.schema.clone()
+    let s7 = phys.PhysExpr.predicate(phys.PhysExpr.col(sc, 0), .Eq, phys.PhysExpr.lit(col.Scalar.new(.Utf8View, .Str("s7"))))
+    let range = phys.PhysExpr.predicate(phys.PhysExpr.col(sc, 1), .GtEq, int(395000))
+    let below = phys.PhysExpr.predicate(phys.PhysExpr.col(sc, 2), .Lt, phys.PhysExpr.lit(col.Scalar.new(.Float64, .Float(205000.0))))
+    let e = phys.PhysExpr.join_and([range, s7, below])
+    let f = phys.PhysicalPlan.new(
+        .Filter { predicate: e, projection: .Some([1]), fetch: .None, selectivity: 20 }, [scan], schema_of(["v"], .Int64),
+    )
+    let got = values_of(run_test(f, none)?.columns[0])
+    let expected: Vec<Option<i64>> = [.Some(i.to_i64()) for i in 395000..410000u64 if i % 100 == 7 && i % 7 != 3]
+    assert got == expected
+    // A limit in order.
+    let l = phys.PhysicalPlan.new(.GlobalLimit { skip: 399998, fetch: .Some(4) }, [file_plan(paths, [2])], schema_of(["v"], .Int64))
+    assert values_of(run_test(l, none)?.columns[0]) == [.Some(399998), .Some(399999), .Some(400000), .Some(400001)]
+}
+
+test "row groups are ruled out by their bounds" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_pruning()? } }
+
+priv fn check_pruning() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let dir: str = "/pruning"
+    std.sys.Fs.make_dir_all(dir) catch { e => fail expr.SqlError.Io("$e") }
+    write_file("$dir/a.parquet", 0, 90000)?
+    let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/a.parquet")) catch { e => fail expr.SqlError.Io("$e") }
+    let r = try check_pruned_groups(m.view_of())
+    let _ = try m.close()
+    r?
+}
+
+priv fn check_pruned_groups(bytes: [u8]) fails { expr.SqlError } {
+    let f = parquet_io.open(bytes, parquet_io.SchemaOptions {}) catch { e => fail parquet_error(e) }
+    assert f.meta.row_groups.len() == 3
+    let columns = match_columns(file_table(), 1, f.schema.schema)
+    let v = phys.PhysExpr.col(file_table(), 2)
+    let x = phys.PhysExpr.col(file_table(), 3)
+    let cases: Vec<(phys.PhysExpr, [bool; 3])> = [
+        (phys.PhysExpr.predicate(v.clone(), .Eq, int(30000)), [false, true, false])
+        (phys.PhysExpr.predicate(v.clone(), .Lt, int(30000)), [true, false, false])
+        (phys.PhysExpr.predicate(v.clone(), .LtEq, int(30000)), [true, true, false])
+        (phys.PhysExpr.predicate(int(59999), .Lt, v.clone()), [false, false, true])
+        (phys.PhysExpr.predicate(v.clone(), .NotEq, int(5)), [true, true, true])
+        // NaN would be greater, and bounds do not tell.
+        (phys.PhysExpr.predicate(x, .Gt, phys.PhysExpr.lit(col.Scalar.new(.Float64, .Float(1e9)))), [true, true, true])
+    ]
+    for (e, want) in cases {
+        let keep = group_filter(f, columns, [e.clone()])?
+        for g in 0..3 { assert keep.get(g) == want[g] }
+    }
+}
+
+test "CSV and JSON scans, cut into pieces" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_text()? } }
+
+priv fn text_plan(path: str, move format: phys.FileFormat, columns: [u64]) -> phys.PhysicalPlan {
+    let t = col.Schema { fields: [col.Field.new("v", .Int64, true), col.Field.new("s", .Utf8View, true), col.Field.new("p", .Int64, false)] }
+    let part = phys.FilePart { location: path.clone(), path: path.clone(), size: 0, partition_values: [col.Scalar.new(.Int64, .Int(9))] }
+    let projection: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in columns]
+    let schema = col.Schema { fields: [t.fields[c].clone() for c in columns] }
+    phys.PhysicalPlan.new(.Scan(.Files(phys.FileScan {
+        table: 1, format, groups: [[part]], table_schema: t, n_partition_cols: 1, projection, statistics: phys.Statistics.unknown(3)
+    })), [], schema)
+}
+
+priv fn check_text() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/text") catch { e => fail expr.SqlError.Io("$e") }
+    // About 20 MB each, so that there are several pieces.
+    let n: u64 = 500000
+    let csv: Vec<u8> = []
+    let json: Vec<u8> = []
+    csv.push_str("v,s\n")
+    for i in 0..n {
+        csv.push_str("$i,some text to make the line longer $i\n")
+        json.push_str("{\"s\": \"some text to make the line longer $i\", \"v\": $i}\n")
+    }
+    std.sys.Fs.write("/text/a.csv", csv) catch { e => fail expr.SqlError.Io("$e") }
+    std.sys.Fs.write("/text/a.json", json) catch { e => fail expr.SqlError.Io("$e") }
+    let none = MemTable { schema: schema_of([], .Int64), partitions: [] }
+    for k in 0..2 {
+        let path: str = if k == 0 { "/text/a.csv" } else { "/text/a.json" }
+        let b = run_test(text_plan(path, if k == 0 { .Csv(phys.CsvScan {}) } else { .Json(phys.JsonScan {}) }, [1, 2, 0]), none)?
+        assert b.len == n
+        let v = values_of(b.columns[2])
+        for i in 0..n { assert v[i] == .Some(i.to_i64()) }
+        assert b.columns[0].value(499999) is .Str(s) && s == "some text to make the line longer 499999"
+        assert values_of(b.columns[1])[n - 1] == .Some(9)
+        let count = run_batches(text_plan(path, if k == 0 { .Csv(phys.CsvScan {}) } else { .Json(phys.JsonScan {}) }, []), none)?
+        assert count_rows(count) == n
+    }
+}
