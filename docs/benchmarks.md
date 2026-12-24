@@ -387,6 +387,15 @@ The median of two decimals is -4245.93 in 56 and -4245.92 here, for an exact val
 | 2026-12-24 | 61bbf44 | 194500 | 237 | 6 | 1, now fixed |
 | 2026-12-24 | 557ddd1 | 700625 | 898 | 18 | 2, one fixed |
 | 2026-12-24 | 557ddd1, `--nested` | 281300 | 49 | 3 | 1, now fixed |
+| 2026-12-24 | dfe1abb, `--joins` | 115775 | 3 | 0 | 0 |
+| 2026-12-24 | dfe1abb, `--spill` | 6360 | 0 | 0 | 0 |
+| 2026-12-24 | 89f360e, `--groups` | 120 | 0 | 3 | 1, now fixed |
+| 2026-12-24 | f12cd7a | 219025 | 118 | 2 | 0 |
+| 2026-12-24 | f12cd7a, `--nested` | 76025 | 1 | 0 | 0 |
+| 2026-12-24 | f12cd7a, `--joins` | 77650 | 0 | 0 | 0 |
+| 2026-12-24 | f12cd7a, `--spill` | 7020 | 0 | 0 | 0 |
+| 2026-12-24 | f12cd7a, `--groups` | 28320 | 0 | 0 | 0 |
+| 2026-12-24 | f12cd7a with weak tags, all modes | 43605 | 124 | 3 | 1, open |
 
 A kind is the smallest query found, without its names and constants, so one error can give several.
 Each kind was looked at:
@@ -408,6 +417,30 @@ Each kind was looked at:
   The order was right, but the optimizer had lost what shows it.
   Two need more than 2000 MB, and DataFusion refuses both.
   Their results alone have 0.9 and 1.4 GB, and we take about four times that.
+- Groupings on 89f360e: groups got the values of others, because two of their keys had the same 32 bits of hash (15ec8dc).
+  Joins and recursive unions had the same error, but no mode had tables large enough for it.
+- Runs on f12cd7a: one of number 2, and an `EXCEPT` for which DataFusion returns each row twice, although not in every
+  setting.
+- Weak tags (see "Hash table" in `execution.md`): both cuts of the hash.
+  One is of number 6, and one is a `sum` over a join with an empty table, which is NULL here and 0.00 in DataFusion.
+  The error of ours is the one below, which has nothing to do with the hash.
+
+With the memory limit of the joins, 1600 queries of `--joins` and 542 of `--spill` were refused on f12cd7a.
+`bench/large.py` with the seeds 11 to 20 found no difference in its joins, groupings, `DISTINCT` and recursions there.
+
+### Known error
+
+This query over a Parquet file is refused with "No field named __datafusion_extracted_1", and should return no rows:
+
+```sql
+SELECT x.s FROM (SELECT s1 AS s FROM t0 WHERE id < 3 AND id > 5) AS x RIGHT JOIN t0 AS y ON x.s['a'] = y.id
+WHERE x.s['b']['a'] <> 'x'
+```
+
+It takes three things together: fields of a struct in the key of a join and in the filter above it, an outer join that this
+filter turns into an inner one, and a condition that contradicts itself.
+
+### Older runs
 
 Before that, 173,400 nested queries ran on the commits 3322132 to 8d72bb3.
 They found two errors of ours, now fixed: one in the optimizer (58ed0bd) and one in the top-k of a scan (8d72bb3).
