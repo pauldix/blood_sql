@@ -1,10 +1,113 @@
-// The grammar of statements that change data.
+// The grammar of statements that change data, and of DROP.
 
 namespace sqlparse
 
 // The SQL of the INSERT, UPDATE, DELETE or MERGE the parser stands on.
 fn Parser.data_changing_text(mut p: Parser) -> str fails { Reject } {
-    fail p.expected("SELECT, VALUES, or a subquery in the query body")
+    let from = p.token().start
+    match p.next().keyword {
+        K_INSERT => { let _ = p.insert()? }
+        K_UPDATE => { let _ = p.update()? }
+        K_DELETE => { let _ = p.delete()? }
+        _ => { let _ = p.merge()? }
+    }
+    p.source(from, p.token_at(p.at - 1).end)
+}
+
+// ---- INSERT
+
+// What follows `INSERT`.
+fn Parser.insert(mut p: Parser) -> Insert fails { Reject } {
+    let or = p.conflict_clause()
+    let mysql = p.d.kind is .MySql | .Generic
+    let priority: Option<InsertPriority> = .None
+    if mysql {
+        priority = match p.eat_one_of([K_LOW_PRIORITY, K_DELAYED, K_HIGH_PRIORITY]) {
+            K_LOW_PRIORITY => .Some(.LowPriority)
+            K_DELAYED => .Some(.Delayed)
+            K_HIGH_PRIORITY => .Some(.HighPriority)
+            _ => .None
+        }
+    }
+    let ignore = mysql && p.eat_kw(K_IGNORE)
+    let overwrite = p.eat_kw(K_OVERWRITE)
+    let into = p.eat_kw(K_INTO)
+    let table_keyword = p.eat_kw(K_TABLE)
+    let i = Insert { or, priority, ignore, overwrite, into, table_keyword, table: ObjectName { parts: [] } }
+    if p.d.supports_insert_table_function && p.eat_kw(K_FUNCTION) {
+        i.table_function = .Some(p.function_call(p.object_name(false)?)?)
+    } else {
+        i.table = p.object_name(false)?
+    }
+    if p.d.supports_insert_table_alias && !p.at_subquery() && !p.is_one_of([K_DEFAULT, K_VALUES]) {
+        if p.eat_kw(K_AS) {
+            i.table_alias = .Some(TableAlias { explicit: true, name: p.ident()? })
+        } else if p.peek() is .Word | .SingleQuotedString | .DoubleQuotedString {
+            i.table_alias = .Some(TableAlias { explicit: false, name: p.ident()? })
+        }
+    }
+    if !p.eat_kws([K_DEFAULT, K_VALUES]) { p.insert_source(mut i)? }
+    if mysql && p.eat_kw(K_AS) {
+        let row_alias = p.object_name(false)?
+        i.insert_alias = .Some(InsertAliases { row_alias, col_aliases: .Some(p.column_list(true, false)?) })
+    }
+    if p.eat_kw(K_ON) { i.on = .Some(p.on_insert()?) }
+    i.returning = p.returning()?
+    i
+}
+
+priv fn Parser.insert_source(mut p: Parser, mut i: Insert) fails { Reject } {
+    if !p.at_parenthesized_select() {
+        i.columns = p.qualified_column_list(true, p.d.kind is .MySql)?
+        if p.eat_kw(K_PARTITION) { i.partitioned = .Some(p.paren_list(Parser.expr)?) }
+        if p.d.kind is .Hive { i.after_columns = p.column_list(true, false)? }
+    }
+    if p.d.supports_insert_set && p.eat_kw(K_SET) {
+        i.assignments = p.list(Parser.assignment)?
+    } else {
+        i.source = .Some(p.query()?)
+    }
+}
+
+// Whether `(`, more than once perhaps, and `SELECT` follow.
+priv fn Parser.at_parenthesized_select(p: Parser) -> bool {
+    let n: u64 = 0
+    while p.peek_nth(n) == .LParen { n += 1 }
+    n > 0 && p.kw_nth(n) == K_SELECT
+}
+
+// SQLite's `OR REPLACE` and the like.
+priv fn Parser.conflict_clause(mut p: Parser) -> Option<str> {
+    if p.is_kw(K_OR) && (p.kw_nth(1) is K_REPLACE | K_ROLLBACK | K_ABORT | K_FAIL | K_IGNORE) {
+        p.advance()
+        return .Some("OR ${keyword_text(p.next().keyword)}")
+    }
+    if p.eat_kw(K_REPLACE) { return .Some("OR REPLACE") }
+    .None
+}
+
+// What follows the `ON` of an INSERT.
+priv fn Parser.on_insert(mut p: Parser) -> OnInsert fails { Reject } {
+    if !p.eat_kw(K_CONFLICT) {
+        p.expect_kws([K_DUPLICATE, K_KEY, K_UPDATE])?
+        return .DuplicateKeyUpdate(p.list(Parser.assignment)?)
+    }
+    let target: Option<ConflictTarget> = .None
+    if p.eat_kws([K_ON, K_CONSTRAINT]) {
+        target = .Some(.OnConstraint(p.object_name(false)?))
+    } else if p.peek() == .LParen {
+        target = .Some(.Columns(p.column_list(false, false)?))
+    }
+    p.expect_kw(K_DO)?
+    if p.eat_kw(K_NOTHING) { return .OnConflict(OnConflict { target, action: .DoNothing }) }
+    p.expect_kws([K_UPDATE, K_SET])?
+    let assignments = p.list(Parser.assignment)?
+    let selection: Option<Expr> = if p.eat_kw(K_WHERE) { .Some(p.expr()?) } else { .None }
+    .OnConflict(OnConflict { target, action: .DoUpdate { assignments, selection } })
+}
+
+priv fn Parser.returning(mut p: Parser) -> Option<Vec<SelectItem>> fails { Reject } {
+    if p.eat_kw(K_RETURNING) { .Some(p.list(Parser.select_item)?) } else { .None }
 }
 
 // `column = value` or `(a, b) = value`
@@ -16,4 +119,224 @@ fn Parser.assignment(mut p: Parser) -> Assignment fails { Reject } {
     }
     p.expect(.Eq)?
     Assignment { target, value: p.expr()? }
+}
+
+// ---- UPDATE and DELETE
+
+// What follows `UPDATE`.
+fn Parser.update(mut p: Parser) -> Update fails { Reject } {
+    let or = p.conflict_clause()
+    let table = p.table_and_joins()?
+    let from: Vec<TableWithJoins> = []
+    let from_before_set = p.eat_kw(K_FROM)
+    if from_before_set { from = p.from_tables()? }
+    p.expect_kw(K_SET)?
+    let assignments = p.list(Parser.assignment)?
+    if !from_before_set && p.eat_kw(K_FROM) { from = p.from_tables()? }
+    let u = Update { or, table, assignments, from, from_before_set }
+    if p.eat_kw(K_WHERE) { u.selection = .Some(p.expr()?) }
+    u.returning = p.returning()?
+    if p.d.supports_update_order_by && p.eat_kws([K_ORDER, K_BY]) { u.order_by = p.list(Parser.order_by_expr)? }
+    if p.eat_kw(K_LIMIT) { u.limit = .Some(p.expr()?) }
+    u
+}
+
+fn Parser.from_tables(mut p: Parser) -> Vec<TableWithJoins> fails { Reject } {
+    let out: Vec<TableWithJoins> = []
+    let trailing = p.d.supports_trailing_commas || p.d.supports_from_trailing_commas
+    while true {
+        out.push(p.table_and_joins()?)
+        if p.list_ends_with(trailing) { break }
+    }
+    out
+}
+
+// What follows `DELETE`.
+fn Parser.delete(mut p: Parser) -> Delete fails { Reject } {
+    let tables: Vec<ObjectName> = []
+    let from_keyword = p.eat_kw(K_FROM)
+    if !from_keyword && !(p.d.kind is .BigQuery | .Oracle | .Generic) {
+        tables = p.name_list()?
+        p.expect_kw(K_FROM)?
+        from_keyword = true
+    }
+    let d = Delete { tables, from_keyword, from: p.list(Parser.table_and_joins)? }
+    if p.eat_kw(K_USING) { d.using = .Some(p.list(Parser.table_and_joins)?) }
+    if p.eat_kw(K_WHERE) { d.selection = .Some(p.expr()?) }
+    d.returning = p.returning()?
+    if p.eat_kws([K_ORDER, K_BY]) { d.order_by = p.list(Parser.order_by_expr)? }
+    if p.eat_kw(K_LIMIT) && !p.eat_kw(K_ALL) { d.limit = .Some(p.expr()?) }
+    d
+}
+
+// ---- MERGE
+
+// What follows `MERGE`.
+fn Parser.merge(mut p: Parser) -> Merge fails { Reject } {
+    let into = p.eat_kw(K_INTO)
+    let table = p.table_factor()?
+    p.expect_kw(K_USING)?
+    let source = p.table_factor()?
+    p.expect_kw(K_ON)?
+    let on = p.expr()?
+    let clauses: Vec<MergeClause> = []
+    while p.eat_kw(K_WHEN) { clauses.push(p.merge_clause()?) }
+    let m = Merge { into, table, source, on, clauses }
+    let k = p.eat_one_of([K_OUTPUT, K_RETURNING])
+    if k != NO_KEYWORD {
+        let o = OutputClause { returning: k == K_RETURNING, items: p.projection()?, into_table: .None }
+        if k == K_OUTPUT && p.eat_kw(K_INTO) { o.into_table = .Some(p.select_into()?) }
+        m.output = .Some(o)
+    }
+    m
+}
+
+// What follows `WHEN`.
+priv fn Parser.merge_clause(mut p: Parser) -> MergeClause fails { Reject } {
+    let kind: MergeClauseKind = .Matched
+    if p.eat_kw(K_NOT) { kind = .NotMatched }
+    p.expect_kw(K_MATCHED)?
+    if kind == .NotMatched {
+        if p.eat_kws([K_BY, K_SOURCE]) { kind = .NotMatchedBySource } else if p.eat_kws([K_BY, K_TARGET]) { kind = .NotMatchedByTarget }
+    }
+    let predicate: Option<Expr> = if p.eat_kw(K_AND) { .Some(p.expr()?) } else { .None }
+    p.expect_kw(K_THEN)?
+    let inserts = kind is .NotMatched | .NotMatchedByTarget
+    let k = p.eat_one_of([K_UPDATE, K_INSERT, K_DELETE, K_DO])
+    if k == NO_KEYWORD { fail p.refusal_here("expected UPDATE, DELETE, INSERT or DO NOTHING in merge clause") }
+    if k != K_DO && inserts != (k == K_INSERT) {
+        p.back()
+        fail p.refusal_here("${keyword_text(k)} is not allowed in a ${kind.text()} merge clause")
+    }
+    let action: MergeAction = match k {
+        K_UPDATE => p.merge_update()?
+        K_INSERT => p.merge_insert()?
+        K_DELETE => .Delete
+        _ => {
+            p.expect_kw(K_NOTHING)?
+            .DoNothing
+        }
+    }
+    MergeClause { kind, predicate, action }
+}
+
+fn MergeClauseKind.text(k: MergeClauseKind) -> str {
+    match k {
+        .Matched => "MATCHED"
+        .NotMatched => "NOT MATCHED"
+        .NotMatchedByTarget => "NOT MATCHED BY TARGET"
+        .NotMatchedBySource => "NOT MATCHED BY SOURCE"
+    }
+}
+
+priv fn Parser.merge_update(mut p: Parser) -> MergeAction fails { Reject } {
+    p.expect_kw(K_SET)?
+    let kind: MergeUpdateKind = if p.eat(.Mul) { .Wildcard } else { .Set(p.list(Parser.assignment)?) }
+    let update_predicate: Option<Expr> = if p.eat_kw(K_WHERE) { .Some(p.expr()?) } else { .None }
+    let delete_predicate: Option<Expr> = .None
+    if p.eat_kw(K_DELETE) {
+        p.expect_kw(K_WHERE)?
+        delete_predicate = .Some(p.expr()?)
+    }
+    .Update { kind, update_predicate, delete_predicate }
+}
+
+priv fn Parser.merge_insert(mut p: Parser) -> MergeAction fails { Reject } {
+    if p.eat(.Mul) { return .Insert { columns: [], kind: .Wildcard, predicate: .None } }
+    let mysql = p.d.kind is .MySql
+    let columns = p.qualified_column_list(true, mysql)?
+    let kind: MergeInsertKind = .Row
+    if !((p.d.kind is .BigQuery | .Generic) && p.eat_kw(K_ROW)) {
+        p.expect_kw(K_VALUES)?
+        kind = .Values(p.values(mysql, false)?)
+    }
+    let predicate: Option<Expr> = if p.eat_kw(K_WHERE) { .Some(p.expr()?) } else { .None }
+    .Insert { columns, kind, predicate }
+}
+
+// ---- TRUNCATE and DROP
+
+// What follows `TRUNCATE`.
+fn Parser.truncate(mut p: Parser) -> Truncate fails { Reject } {
+    let table = p.eat_kw(K_TABLE)
+    let if_exists = p.eat_kws([K_IF, K_EXISTS])
+    let t = Truncate { table, if_exists, tables: p.list(Parser.truncate_target)? }
+    if p.eat_kw(K_PARTITION) { t.partitions = .Some(p.paren_list(Parser.expr)?) }
+    if p.d.kind is .PostgreSql | .Generic {
+        if p.eat_kws([K_RESTART, K_IDENTITY]) {
+            t.restart_identity = .Some(true)
+        } else if p.eat_kws([K_CONTINUE, K_IDENTITY]) {
+            t.restart_identity = .Some(false)
+        }
+        t.cascade = p.drop_behavior()
+    }
+    t.on_cluster = p.on_cluster()?
+    t
+}
+
+priv fn Parser.truncate_target(mut p: Parser) -> TruncateTarget fails { Reject } {
+    let only = p.eat_kw(K_ONLY)
+    let name = p.object_name(false)?
+    TruncateTarget { name, only, has_asterisk: p.eat(.Mul) }
+}
+
+fn Parser.drop_behavior(mut p: Parser) -> Option<DropBehavior> {
+    if p.eat_kw(K_CASCADE) { return .Some(.Cascade) }
+    if p.eat_kw(K_RESTRICT) { return .Some(.Restrict) }
+    .None
+}
+
+// What follows `DROP`.
+fn Parser.drop(mut p: Parser) -> Statement fails { Reject } {
+    let temporary = (p.d.kind is .MySql | .Generic | .DuckDb) && p.eat_kw(K_TEMPORARY)
+    if p.eat_kw(K_FUNCTION) { return .DropFunction(p.drop_function()?) }
+    if p.eat_kw(K_PROCEDURE) { return .DropProcedure(p.drop_function()?) }
+    let object_type: ObjectType = .MaterializedView
+    if !p.eat_kws([K_MATERIALIZED, K_VIEW]) {
+        object_type = match p.kw() {
+            K_TABLE => .Table
+            K_COLLATION => .Collation
+            K_VIEW => .View
+            K_INDEX => .Index
+            K_ROLE => .Role
+            K_SCHEMA => .Schema
+            K_DATABASE => .Database
+            K_SEQUENCE => .Sequence
+            K_STAGE => .Stage
+            K_TYPE => .Type
+            K_USER => .User
+            K_STREAM => .Stream
+            K_WAREHOUSE => .Warehouse
+            _ => fail p.expected("COLLATION, CONNECTOR, DATABASE, EXTENSION, FUNCTION, INDEX, OPERATOR, POLICY, PROCEDURE, ROLE, SCHEMA, SECRET, SEQUENCE, STAGE, TABLE, TRIGGER, TYPE, VIEW, MATERIALIZED VIEW, USER or WAREHOUSE after DROP")
+        }
+        p.advance()
+    }
+    let if_exists = p.eat_kws([K_IF, K_EXISTS])
+    let d = Drop { object_type, if_exists, temporary, names: p.name_list()? }
+    let after = p.at
+    d.cascade = p.eat_kw(K_CASCADE)
+    d.restrict = p.eat_kw(K_RESTRICT)
+    d.purge = p.eat_kw(K_PURGE)
+    if d.cascade && d.restrict {
+        fail Reject { kind: .MessageAt, text: "Cannot specify both CASCADE and RESTRICT in DROP", at: after }
+    }
+    if object_type == .Role && (d.cascade || d.restrict || d.purge) {
+        fail Reject { kind: .MessageAt, text: "Cannot specify CASCADE, RESTRICT, or PURGE in DROP ROLE", at: after }
+    }
+    if p.eat_kw(K_ON) { d.table = .Some(p.object_name(false)?) }
+    .Drop(d)
+}
+
+priv fn Parser.drop_function(mut p: Parser) -> DropFunction fails { Reject } {
+    let if_exists = p.eat_kws([K_IF, K_EXISTS])
+    let functions = p.list(Parser.function_desc)?
+    DropFunction { if_exists, functions, drop_behavior: p.drop_behavior() }
+}
+
+priv fn Parser.function_desc(mut p: Parser) -> FunctionDesc fails { Reject } {
+    let name = p.object_name(false)?
+    if !p.eat(.LParen) { return FunctionDesc { name, args: .None } }
+    let args: Vec<FunctionParam> = if p.peek() == .RParen { [] } else { p.list(Parser.function_param)? }
+    p.expect(.RParen)?
+    FunctionDesc { name, args: .Some(args) }
 }

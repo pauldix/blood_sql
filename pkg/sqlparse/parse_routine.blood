@@ -1,0 +1,204 @@
+// The grammar of CREATE FUNCTION and CREATE MACRO.
+
+namespace sqlparse
+
+// `FUNCTION ..`, in the form of the dialect.
+fn Parser.create_function(mut p: Parser, or_alter: bool, or_replace: bool, temporary: bool) -> Statement fails { Reject } {
+    if !(p.d.kind is .Hive | .PostgreSql | .Generic | .DuckDb | .BigQuery) { fail p.expected("an object type after CREATE") }
+    p.advance()
+    if p.d.kind is .DuckDb { return .CreateMacro(p.create_macro(or_replace, temporary)?) }
+    let f = match p.d.kind {
+        .Hive => p.hive_function()?
+        .BigQuery => p.bigquery_function()?
+        _ => p.postgres_function()?
+    }
+    f.or_alter = or_alter
+    f.or_replace = or_replace
+    f.temporary = temporary
+    .CreateFunction(f)
+}
+
+priv fn Parser.postgres_function(mut p: Parser) -> CreateFunction fails { Reject } {
+    let f = CreateFunction { name: p.object_name(false)? }
+    p.expect(.LParen)?
+    let args: Vec<FunctionParam> = if p.peek() == .RParen { [] } else { p.list(Parser.function_param)? }
+    p.expect(.RParen)?
+    f.args = .Some(args)
+    if p.eat_kw(K_RETURNS) { f.return_type = .Some(p.function_return_type()?) }
+    while true {
+        if p.eat_kw(K_AS) {
+            only_once(f.body is .Some(_), "AS")?
+            f.body = .Some(p.function_body_string()?)
+        } else if p.eat_kw(K_LANGUAGE) {
+            only_once(f.language is .Some(_), "LANGUAGE")?
+            f.language = .Some(p.ident()?)
+        } else if p.is_one_of([K_IMMUTABLE, K_STABLE, K_VOLATILE]) {
+            only_once(f.behavior is .Some(_), "IMMUTABLE | STABLE | VOLATILE")?
+            f.behavior = .Some(match p.next().keyword {
+                K_IMMUTABLE => .Immutable
+                K_STABLE => .Stable
+                _ => .Volatile
+            })
+        } else if p.eat_kws([K_CALLED, K_ON, K_NULL, K_INPUT]) {
+            p.set_called_on_null(mut f, .CalledOnNullInput)?
+        } else if p.eat_kws([K_RETURNS, K_NULL, K_ON, K_NULL, K_INPUT]) {
+            p.set_called_on_null(mut f, .ReturnsNullOnNullInput)?
+        } else if p.eat_kw(K_STRICT) {
+            p.set_called_on_null(mut f, .Strict)?
+        } else if p.eat_kw(K_PARALLEL) {
+            only_once(f.parallel is .Some(_), "PARALLEL { UNSAFE | RESTRICTED | SAFE }")?
+            f.parallel = .Some(match p.eat_one_of([K_UNSAFE, K_RESTRICTED, K_SAFE]) {
+                K_UNSAFE => .Unsafe
+                K_RESTRICTED => .Restricted
+                K_SAFE => .Safe
+                _ => fail p.expected("one of UNSAFE | RESTRICTED | SAFE")
+            })
+        } else if p.eat_kw(K_SECURITY) {
+            only_once(f.security is .Some(_), "SECURITY { DEFINER | INVOKER }")?
+            f.security = .Some(match p.eat_one_of([K_DEFINER, K_INVOKER]) {
+                K_DEFINER => .Definer
+                K_INVOKER => .Invoker
+                _ => fail p.expected("DEFINER or INVOKER")
+            })
+        } else if p.eat_kw(K_SET) {
+            f.set_params.push(p.function_set_param()?)
+        } else if p.eat_kw(K_RETURN) {
+            only_once(f.body is .Some(_), "RETURN")?
+            f.body = .Some(.Return(p.expr()?))
+        } else {
+            break
+        }
+    }
+    f
+}
+
+priv fn Parser.set_called_on_null(mut p: Parser, mut f: CreateFunction, c: FunctionCalledOnNull) fails { Reject } {
+    only_once(f.called_on_null is .Some(_), "CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT | STRICT")?
+    f.called_on_null = .Some(c)
+}
+
+// Refuses clause `name` when it is `set` already.
+fn only_once(set: bool, name: str) fails { Reject } {
+    if set { fail refusal("$name specified more than once") }
+}
+
+priv fn Parser.function_set_param(mut p: Parser) -> FunctionSetParam fails { Reject } {
+    let name = p.object_name(false)?
+    if p.eat_kws([K_FROM, K_CURRENT]) { return FunctionSetParam { name, value: .FromCurrent } }
+    if !p.eat(.Eq) && !p.eat_kw(K_TO) { fail p.expected("= or TO") }
+    if p.eat_kw(K_DEFAULT) { return FunctionSetParam { name, value: .Default } }
+    FunctionSetParam { name, value: .Values(p.list(Parser.expr)?) }
+}
+
+priv fn Parser.function_return_type(mut p: Parser) -> FunctionReturnType fails { Reject } {
+    if p.eat_kw(K_SETOF) { return .SetOf(p.data_type()?) }
+    .DataType(p.data_type()?)
+}
+
+// The body after `AS`, with the C symbol that may follow it.
+priv fn Parser.function_body_string(mut p: Parser) -> CreateFunctionBody fails { Reject } {
+    let body = p.body_string()?
+    let link_symbol: Option<Expr> = if p.eat(.Comma) { .Some(p.body_string()?) } else { .None }
+    .AsBeforeOptions { body, link_symbol }
+}
+
+priv fn Parser.body_string(mut p: Parser) -> Expr fails { Reject } {
+    let t = p.token()
+    if t.kind == .DollarQuotedString && (p.d.kind is .PostgreSql | .Generic) { return .Value(p.value()?) }
+    let span = p.span_of(t)
+    .Value(ValueWithSpan { value: .SingleQuotedString(p.literal_string()?), span })
+}
+
+// `[IN] [name] type [DEFAULT e]`
+fn Parser.function_param(mut p: Parser) -> FunctionParam fails { Reject } {
+    let mode: Option<ArgMode> = if p.eat_kw(K_IN) { .Some(.In) }
+        else if p.eat_kw(K_OUT) { .Some(.Out) }
+        else if p.eat_kw(K_INOUT) { .Some(.InOut) }
+        else if p.eat_kw(K_VARIADIC) { .Some(.Variadic) }
+        else { .None }
+    let first = p.data_type()?
+    let last = p.token_at(p.at - 1)
+    let f = FunctionParam { mode, data_type: first }
+    if !p.is_kw(K_DEFAULT) {
+        match p.maybe_data_type()? {
+            .Some(t) => {
+                if last.kind != .Word { fail p.expected_before("a name or type") }
+                f.name = .Some(p.ident_of(last))
+                f.data_type = t
+            }
+            .None => {}
+        }
+    }
+    f.default_eq = p.peek() == .Eq
+    if p.eat_kw(K_DEFAULT) || p.eat(.Eq) { f.default_expr = .Some(p.expr()?) }
+    f
+}
+
+priv fn Parser.hive_function(mut p: Parser) -> CreateFunction fails { Reject } {
+    let f = CreateFunction { name: p.object_name(false)? }
+    p.expect_kw(K_AS)?
+    f.body = .Some(p.function_body_string()?)
+    if p.eat_kw(K_USING) {
+        let k = p.expect_one_of([K_JAR, K_FILE, K_ARCHIVE])?
+        f.using = .Some(CreateFunctionUsing { kind: keyword_text(k), uri: p.literal_string()? })
+    }
+    f
+}
+
+priv fn Parser.bigquery_function(mut p: Parser) -> CreateFunction fails { Reject } {
+    let if_not_exists = p.if_not_exists()
+    let f = CreateFunction { name: p.object_name(false)?, if_not_exists }
+    p.expect(.LParen)?
+    f.args = .Some(p.list0(.RParen, Parser.named_param)?)
+    p.expect(.RParen)?
+    if p.eat_kw(K_RETURNS) { f.return_type = .Some(p.function_return_type()?) }
+    if p.eat_kw(K_DETERMINISTIC) {
+        f.deterministic = .Some(true)
+    } else if p.eat_kws([K_NOT, K_DETERMINISTIC]) {
+        f.deterministic = .Some(false)
+    }
+    if p.eat_kw(K_LANGUAGE) { f.language = .Some(p.ident()?) }
+    if p.eat_kws([K_REMOTE, K_WITH, K_CONNECTION]) { f.remote_connection = .Some(p.object_name(false)?) }
+    f.options = p.maybe_options(K_OPTIONS)?
+    if f.remote_connection is .Some(_) { return f }
+    p.expect_kw(K_AS)?
+    let body = p.expr()?
+    if f.options is .None {
+        f.options = p.maybe_options(K_OPTIONS)?
+        f.body = .Some(.AsBeforeOptions { body, link_symbol: .None })
+    } else {
+        f.body = .Some(.AsAfterOptions(body))
+    }
+    f
+}
+
+priv fn Parser.named_param(mut p: Parser) -> FunctionParam fails { Reject } {
+    let name = p.ident()?
+    let f = FunctionParam { name: .Some(name), data_type: p.data_type()? }
+    if p.eat(.Eq) {
+        f.default_eq = true
+        f.default_expr = .Some(p.expr()?)
+    }
+    f
+}
+
+// DuckDB's `CREATE MACRO name(a, b := 1) AS [TABLE] ..`.
+fn Parser.create_macro(mut p: Parser, or_replace: bool, temporary: bool) -> CreateMacro fails { Reject } {
+    if !(p.d.kind is .DuckDb | .Generic) {
+        p.back()
+        fail p.expected("an object type after CREATE")
+    }
+    let name = p.object_name(false)?
+    p.expect(.LParen)?
+    let args = p.list0(.RParen, Parser.macro_arg)?
+    p.expect(.RParen)?
+    p.expect_kw(K_AS)?
+    let definition: MacroDefinition = if p.eat_kw(K_TABLE) { .Table(p.query()?) } else { .Expr(p.expr()?) }
+    CreateMacro { or_replace, temporary, name, args: .Some(args), definition }
+}
+
+priv fn Parser.macro_arg(mut p: Parser) -> MacroArg fails { Reject } {
+    let name = p.ident()?
+    let default_expr: Option<Expr> = if p.eat(.Assignment) || p.eat(.RArrow) { .Some(p.expr()?) } else { .None }
+    MacroArg { name, default_expr }
+}

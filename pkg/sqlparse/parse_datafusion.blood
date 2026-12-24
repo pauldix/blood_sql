@@ -1,0 +1,446 @@
+// The grammar of the statements that DataFusion adds: CREATE EXTERNAL TABLE and CATALOG, COPY .. TO, EXPLAIN,
+// RESET and DROP CATALOG.
+
+namespace sqlparse
+
+// What follows `CREATE`: DataFusion's own forms, then those of sqlparser-rs.
+fn Parser.datafusion_create(mut p: Parser) -> Statement fails { Reject } {
+    if p.eat_kws([K_OR, K_REPLACE, K_EXTERNAL]) { return p.create_external(false, true)? }
+    if p.eat_kws([K_OR, K_REPLACE, K_UNBOUNDED, K_EXTERNAL]) { return p.create_external(true, true)? }
+    if p.eat_kw(K_EXTERNAL) { return p.create_external(false, false)? }
+    if p.eat_kws([K_UNBOUNDED, K_EXTERNAL]) { return p.create_external(true, false)? }
+    if p.eat_kw(K_CATALOG) { return .CreateDatabase(p.create_database()?) }
+    p.create()?
+}
+
+priv fn Parser.create_external(mut p: Parser, unbounded: bool, or_replace: bool) -> Statement fails { Reject } {
+    if !p.eat_kw(K_CATALOG) { return .CreateExternalTable(p.create_external_table(unbounded, or_replace)?) }
+    if unbounded { fail refusal("UNBOUNDED is not supported for CREATE EXTERNAL CATALOG") }
+    .CreateExternalCatalog(p.create_external_catalog(or_replace)?)
+}
+
+// Clauses that may come in any order, each at most once.
+priv struct StorageClauses {
+    stored_as: Option<str> = .None
+    locations: Option<Vec<str>> = .None
+    partitioned_by: Option<Vec<Ident>> = .None
+    options: Option<Vec<OptionPair>> = .None
+}
+
+priv fn Parser.create_external_table(mut p: Parser, unbounded: bool, or_replace: bool) -> CreateExternalTable fails { Reject } {
+    let temporary = p.eat_one_of([K_TEMP, K_TEMPORARY]) != NO_KEYWORD
+    p.expect_kw(K_TABLE)?
+    let if_not_exists = p.if_not_exists()
+    if if_not_exists && or_replace { fail refusal("'IF NOT EXISTS' cannot coexist with 'REPLACE'") }
+    let name = p.object_name(true)?
+    let columns: Vec<ColumnDef> = []
+    let constraints: Vec<TableConstraint> = []
+    p.columns_and_constraints(mut columns, mut constraints, true)?
+    let order_exprs: Vec<Vec<OrderByExpr>> = []
+    let c = StorageClauses {}
+    while true {
+        if p.eat_kw(K_STORED) {
+            c.stored_as = .Some(p.stored_as(c.stored_as is .Some(_))?)
+        } else if p.eat_kw(K_LOCATION) {
+            only_once(c.locations is .Some(_), "LOCATION")?
+            c.locations = .Some(p.locations()?)
+        } else if p.eat_kw(K_WITH) {
+            if p.eat_kw(K_ORDER) {
+                order_exprs.push(p.sort_order()?)
+            } else {
+                p.expect_kws([K_HEADER, K_ROW])?
+                fail refusal("WITH HEADER ROW clause is no longer in use. Please use the OPTIONS clause with 'format.has_header' set appropriately, e.g., OPTIONS (format.has_header true)")
+            }
+        } else if p.eat_kw(K_DELIMITER) {
+            fail refusal("DELIMITER clause is no longer in use. Please use the OPTIONS clause with 'format.delimiter' set appropriately, e.g., OPTIONS (format.delimiter ',')")
+        } else if p.eat_kw(K_COMPRESSION) {
+            p.expect_kw(K_TYPE)?
+            fail refusal("COMPRESSION TYPE clause is no longer in use. Please use the OPTIONS clause with 'format.compression' set appropriately, e.g., OPTIONS (format.compression gzip)")
+        } else if p.eat_kw(K_PARTITIONED) {
+            p.expect_kw(K_BY)?
+            only_once(c.partitioned_by is .Some(_), "PARTITIONED BY")?
+            c.partitioned_by = .Some(p.table_partitions(mut columns)?)
+        } else if p.eat_kw(K_OPTIONS) {
+            only_once(c.options is .Some(_), "OPTIONS")?
+            c.options = .Some(p.value_options()?)
+        } else {
+            p.end_of_clauses()?
+            break
+        }
+    }
+    let file_type = c.stored_as ?? fail refusal("Missing STORED AS clause in CREATE EXTERNAL TABLE statement")
+    let locations = c.locations ?? fail refusal("Missing LOCATION clause in CREATE EXTERNAL TABLE statement")
+    CreateExternalTable {
+        name, columns, file_type, locations, order_exprs, if_not_exists, or_replace, temporary, unbounded, constraints,
+        table_partition_cols: c.partitioned_by ?? [], options: c.options ?? [],
+    }
+}
+
+priv fn Parser.create_external_catalog(mut p: Parser, or_replace: bool) -> CreateExternalCatalog fails { Reject } {
+    let if_not_exists = p.if_not_exists()
+    if if_not_exists && or_replace { fail refusal("'IF NOT EXISTS' cannot coexist with 'REPLACE'") }
+    let catalog_name = p.object_name(true)?
+    let location: Option<str> = .None
+    let c = StorageClauses {}
+    while true {
+        if p.eat_kw(K_STORED) {
+            c.stored_as = .Some(p.stored_as(c.stored_as is .Some(_))?)
+        } else if p.eat_kw(K_LOCATION) {
+            only_once(location is .Some(_), "LOCATION")?
+            location = .Some(p.literal_string()?)
+        } else if p.eat_kw(K_OPTIONS) {
+            only_once(c.options is .Some(_), "OPTIONS")?
+            c.options = .Some(p.value_options()?)
+        } else {
+            p.end_of_clauses()?
+            break
+        }
+    }
+    let catalog_type = c.stored_as ?? fail refusal("Missing STORED AS clause in CREATE EXTERNAL CATALOG statement")
+    CreateExternalCatalog { catalog_name, catalog_type, location, if_not_exists, or_replace, options: c.options ?? [] }
+}
+
+priv fn Parser.end_of_clauses(p: Parser) fails { Reject } {
+    if !(p.peek() is .Eof | .SemiColon) { fail p.expected("end of statement or ;") }
+}
+
+// What follows `STORED`.
+priv fn Parser.stored_as(mut p: Parser, again: bool) -> str fails { Reject } {
+    p.expect_kw(K_AS)?
+    only_once(again, "STORED AS")?
+    let t = p.token()
+    if t.kind != .Word { fail p.expected("one of ARROW, PARQUET, NDJSON, or CSV") }
+    p.advance()
+    std.text.ascii_upper_str(p.text(t))
+}
+
+// `'a'` or `('a', 'b')`
+priv fn Parser.locations(mut p: Parser) -> Vec<str> fails { Reject } {
+    if !p.eat(.LParen) { return [p.literal_string()?] }
+    let out: Vec<str> = []
+    while true {
+        out.push(p.literal_string()?)
+        let comma = p.eat(.Comma)
+        if p.eat(.RParen) { break }
+        if !comma { fail p.expected("',' or ')' after location definition") }
+    }
+    out
+}
+
+// `(a ASC, b DESC NULLS LAST)`
+priv fn Parser.sort_order(mut p: Parser) -> Vec<OrderByExpr> fails { Reject } {
+    p.expect(.LParen)?
+    let out: Vec<OrderByExpr> = []
+    while true {
+        let expr = p.expr()?
+        out.push(OrderByExpr { expr, options: p.order_by_options() })
+        if !p.eat(.Comma) { break }
+    }
+    p.expect(.RParen)?
+    out
+}
+
+// The names in `(a, b)` or `(a int, b string)`; the latter are also columns of the table.
+priv fn Parser.table_partitions(mut p: Parser, mut columns: Vec<ColumnDef>) -> Vec<Ident> fails { Reject } {
+    if p.peek_nth(2) is .Comma | .RParen { return p.partition_names()? }
+    let defs: Vec<ColumnDef> = []
+    let constraints: Vec<TableConstraint> = []
+    p.columns_and_constraints(mut defs, mut constraints, true)?
+    let names: Vec<Ident> = []
+    for d in move defs {
+        names.push(d.name.clone())
+        columns.push(d)
+    }
+    if !constraints.is_empty() { fail refusal("Constraints on Partition Columns are not supported") }
+    names
+}
+
+priv fn Parser.partition_names(mut p: Parser) -> Vec<Ident> fails { Reject } {
+    if !p.eat(.LParen) || p.eat(.RParen) { return [] }
+    let out: Vec<Ident> = []
+    while true {
+        if p.peek() != .Word { fail p.expected("partition name") }
+        out.push(p.ident()?)
+        let comma = p.eat(.Comma)
+        if p.eat(.RParen) { break }
+        if !comma { fail p.expected("',' or ')' after partition definition") }
+    }
+    out
+}
+
+// `('a.b' 'x', c.d 1)`
+priv fn Parser.value_options(mut p: Parser) -> Vec<OptionPair> fails { Reject } {
+    p.expect(.LParen)?
+    let out: Vec<OptionPair> = []
+    while true {
+        let key = p.option_key()?
+        out.push(OptionPair { key, value: p.option_value()? })
+        let comma = p.eat(.Comma)
+        if p.eat(.RParen) { break }
+        if !comma { fail p.expected("',' or ')' after option definition") }
+    }
+    out
+}
+
+priv fn Parser.option_key(mut p: Parser) -> str fails { Reject } {
+    let t = p.token()
+    if t.kind is .SingleQuotedString | .DoubleQuotedString | .EscapedString {
+        p.advance()
+        return p.text(t)
+    }
+    let key = ""
+    while true {
+        if p.peek() != .Word { fail p.expected("key name") }
+        key.push(p.text(p.next()))
+        if !p.eat(.Period) { break }
+        key.push(".")
+    }
+    key
+}
+
+priv fn Parser.option_value(mut p: Parser) -> Value fails { Reject } {
+    let t = p.token()
+    let v: Value = match t.kind {
+        .Word | .SingleQuotedString => .SingleQuotedString(p.text(t))
+        .DoubleQuotedString => .DoubleQuotedString(p.text(t))
+        .EscapedString => .EscapedStringLiteral(p.text(t))
+        .Number => {
+            let n = p.value()?
+            return n.value.clone()
+        }
+        _ => fail p.expected("string or numeric value")
+    }
+    p.advance()
+    v
+}
+
+// ---- COPY
+
+// What follows `COPY`.
+fn Parser.copy_to(mut p: Parser) -> CopyTo fails { Reject } {
+    let source: CopySource = if p.peek() == .LParen { .Query(p.paren_query()?) }
+        else { .Table { name: p.object_name(true)?, columns: [] } }
+    let target: Option<str> = .None
+    let c = StorageClauses {}
+    while true {
+        if p.eat_kw(K_STORED) {
+            c.stored_as = .Some(p.stored_as(c.stored_as is .Some(_))?)
+        } else if p.eat_kw(K_TO) {
+            only_once(target is .Some(_), "TO")?
+            target = .Some(p.literal_string()?)
+        } else if p.eat_kw(K_WITH) {
+            p.expect_kws([K_HEADER, K_ROW])?
+            fail refusal("WITH HEADER ROW clause is no longer in use. Please use the OPTIONS clause with 'format.has_header' set appropriately, e.g., OPTIONS ('format.has_header' 'true')")
+        } else if p.eat_kw(K_PARTITIONED) {
+            p.expect_kw(K_BY)?
+            only_once(c.partitioned_by is .Some(_), "PARTITIONED BY")?
+            c.partitioned_by = .Some(p.partition_names()?)
+        } else if p.eat_kw(K_OPTIONS) {
+            only_once(c.options is .Some(_), "OPTIONS")?
+            c.options = .Some(p.value_options()?)
+        } else {
+            p.end_of_clauses()?
+            break
+        }
+    }
+    let target = target ?? fail refusal("Missing TO clause in COPY statement")
+    CopyTo { source, target, partitioned_by: c.partitioned_by ?? [], stored_as: c.stored_as, options: c.options ?? [] }
+}
+
+// ---- RESET and DROP CATALOG
+
+// What follows `RESET`.
+fn Parser.reset(mut p: Parser) -> ObjectName fails { Reject } {
+    let parts: Vec<Ident> = []
+    let wants_part = true
+    while true {
+        let t = p.token()
+        match t.kind {
+            .Word | .SingleQuotedString | .DoubleQuotedString | .EscapedString => {
+                parts.push(Ident.new(p.text(t)))
+                wants_part = false
+            }
+            .Period => {
+                if wants_part { fail p.expected("configuration parameter") }
+                wants_part = true
+            }
+            .Eof | .SemiColon => break
+            _ => fail p.expected("configuration parameter")
+        }
+        p.advance()
+    }
+    if wants_part { fail p.expected("configuration parameter") }
+    ObjectName { parts }
+}
+
+// What follows `DROP CATALOG`.
+fn Parser.drop_catalog(mut p: Parser) -> Drop fails { Reject } {
+    let if_exists = p.eat_kws([K_IF, K_EXISTS])
+    let name = p.object_name(true)?
+    let at = p.token().pos
+    let cascade = p.eat_kw(K_CASCADE)
+    let restrict = p.eat_kw(K_RESTRICT)
+    if cascade && restrict { fail refusal("Cannot specify both CASCADE and RESTRICT in DROP DATABASE ${location(at)}") }
+    Drop { object_type: .Database, if_exists, names: [name], cascade, restrict }
+}
+
+// ---- EXPLAIN
+
+// What follows `EXPLAIN`.
+fn Parser.datafusion_explain(mut p: Parser) -> Statement fails { Reject } {
+    let options = ExplainOptions {}
+    if p.d.supports_explain_with_utility_options && p.peek() == .LParen && !p.starts_query_at(1) {
+        for o in p.paren_list(Parser.utility_option)? { options.set(o)? }
+    } else {
+        options.analyze = p.eat_kw(K_ANALYZE)
+        options.verbose = p.eat_kw(K_VERBOSE)
+        if p.eat_kw(K_FORMAT) {
+            let t = p.token()
+            if !(t.kind is .Word | .SingleQuotedString | .DoubleQuotedString) { fail p.expected("an explain format such as TREE") }
+            p.advance()
+            options.format = .Some(explain_format(p.text(t))?)
+        }
+    }
+    .Explain { options, statement: p.statement()? }
+}
+
+priv fn Parser.starts_query_at(p: Parser, n: u64) -> bool {
+    p.peek_nth(n) == .LParen || p.kw_nth(n) is K_SELECT | K_WITH | K_VALUES | K_TABLE | K_INSERT | K_UPDATE | K_DELETE | K_MERGE
+}
+
+// `name` or `name value`
+fn Parser.utility_option(mut p: Parser) -> UtilityOption fails { Reject } {
+    let name = p.ident()?
+    if p.peek() is .Comma | .RParen { return UtilityOption { name, arg: .None } }
+    UtilityOption { name, arg: .Some(p.expr()?) }
+}
+
+priv fn plan_error(message: str) -> Reject { Reject { kind: .Plan, text: message.clone() } }
+
+priv fn configuration_error(message: str) -> Reject { Reject { kind: .Configuration, text: message.clone() } }
+
+/// The format called `name` in any case, or a configuration error.
+fn explain_format(name: str) -> ExplainFormat fails { Reject } {
+    match std.text.ascii_lower_str(name) {
+        "indent" => .Indent
+        "tree" => .Tree
+        "pgjson" => .PostgresJson
+        "graphviz" => .Graphviz
+        _ => fail configuration_error("Invalid explain format. Expected 'indent', 'tree', 'pgjson' or 'graphviz'. Got '$name'")
+    }
+}
+
+priv fn ExplainOptions.set(mut o: ExplainOptions, u: UtilityOption) fails { Reject } {
+    let name = std.text.ascii_lower_str(u.name.value)
+    match name {
+        "analyze" => o.analyze = u.flag(name)?
+        "verbose" => o.verbose = u.flag(name)?
+        "format" => o.format = .Some(explain_format(u.text(name)?)?)
+        "metrics" => {
+            o.analyze_categories = .Some(explain_categories(u.text(name)?)?)
+            o.metrics_named = true
+        }
+        "level" => o.analyze_level = .Some(explain_level(u.text(name)?)?)
+        "timing" => o.set_timing(u.flag(name)?)
+        "summary" => o.analyze_level = .Some(if u.flag(name)? { .Summary } else { .Dev })
+        "costs" => o.show_statistics = .Some(u.flag(name)?)
+        "buffers" | "wal" | "settings" | "generic_plan" | "memory" => {
+            let upper = std.text.ascii_upper_str(name)
+            fail Reject {
+                kind: .NotImplemented
+                text: "EXPLAIN option $upper is not supported by DataFusion; see METRICS for category filtering"
+            }
+        }
+        _ => fail plan_error("unknown EXPLAIN option: ${u.name.value}")
+    }
+}
+
+// Add the timing category to those chosen so far, or take it away.
+priv fn ExplainOptions.set_timing(mut o: ExplainOptions, on: bool) {
+    let cats: Vec<MetricCategory> = [.Rows, .Bytes, .Uncategorized]
+    match o.analyze_categories {
+        .Some(.Only(chosen)) if o.metrics_named => {
+            cats = []
+            for c in chosen {
+                if c != .Timing { cats.push(c) }
+            }
+            if on { cats.push(.Timing) }
+        }
+        _ => {
+            if on {
+                o.analyze_categories = .Some(.All)
+                return
+            }
+        }
+    }
+    o.analyze_categories = .Some(.Only(cats))
+}
+
+priv fn explain_level(text: str) -> ExplainLevel fails { Reject } {
+    let t = std.text.ascii_lower_str(text.trim())
+    match t {
+        "summary" => .Summary
+        "dev" => .Dev
+        _ => fail configuration_error("Invalid explain analyze level. Expected 'summary' or 'dev'. Got '$t'")
+    }
+}
+
+priv fn explain_categories(text: str) -> ExplainCategories fails { Reject } {
+    let t = std.text.ascii_lower_str(text.trim())
+    if t == "all" { return .All }
+    let out: Vec<MetricCategory> = []
+    if t == "none" { return .Only(out) }
+    for part in t.split(",") {
+        let c: MetricCategory = match part.trim() {
+            "rows" => .Rows
+            "bytes" => .Bytes
+            "timing" => .Timing
+            "uncategorized" => .Uncategorized
+            other => fail configuration_error("Invalid metric category '$other'. Expected 'rows', 'bytes', 'timing', or 'uncategorized'.")
+        }
+        if out.is_empty() || out[out.len() - 1] != c { out.push(c) }
+    }
+    .Only(out)
+}
+
+// The value of an option that is on or off.
+priv fn UtilityOption.flag(u: UtilityOption, name: str) -> bool fails { Reject } {
+    let arg = match u.arg {
+        .None => return true
+        .Some(e) => e
+    }
+    let numeric = arg is .Value(ValueWithSpan { value: .Number { .. }, .. })
+    let text = match arg {
+        .Identifier(i) => i.value.clone()
+        .Value(v) => match v.value {
+            .Boolean(b) => return b
+            .Number { text, .. } => text.clone()
+            .SingleQuotedString(s) | .DoubleQuotedString(s) => s.clone()
+            _ => fail plan_error("expected boolean for EXPLAIN option $name, got '${v.value}'")
+        }
+        _ => fail plan_error("expected boolean for EXPLAIN option $name")
+    }
+    let is_ident = arg is .Identifier(_)
+    match std.text.ascii_lower_str(text) {
+        "true" | "on" if !numeric => true
+        "false" | "off" if !numeric => false
+        "1" if !is_ident => true
+        "0" if !is_ident => false
+        other => {
+            let what = if numeric { "boolean (0 or 1)" } else { "boolean" }
+            fail plan_error("expected $what for EXPLAIN option $name, got '$other'")
+        }
+    }
+}
+
+priv fn UtilityOption.text(u: UtilityOption, name: str) -> str fails { Reject } {
+    match u.arg {
+        .None => fail plan_error("EXPLAIN option ${std.text.ascii_upper_str(name)} requires an argument")
+        .Some(.Identifier(i)) => i.value.clone()
+        .Some(.Value(v)) => match v.value {
+            .SingleQuotedString(s) | .DoubleQuotedString(s) => s.clone()
+            _ => fail plan_error("expected identifier or string for EXPLAIN option $name, got '${v.value}'")
+        }
+        .Some(_) => fail plan_error("expected identifier or string for EXPLAIN option $name")
+    }
+}

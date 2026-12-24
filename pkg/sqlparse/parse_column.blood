@@ -1,15 +1,498 @@
-// The grammar of column definitions, their options and table constraints.
+// The grammar of column definitions, their options, table constraints and lists of options.
 
 namespace sqlparse
 
+// ---- Columns
+
+// `(a int NOT NULL, PRIMARY KEY (a), ..)`, or nothing.
+fn Parser.columns_and_constraints(mut p: Parser, mut columns: Vec<ColumnDef>, mut constraints: Vec<TableConstraint>, trailing_comma: bool) fails { Reject } {
+    if !p.eat(.LParen) || p.eat(.RParen) { return }
+    while true {
+        if p.at_table_constraint() {
+            constraints.push(p.table_constraint()?)
+        } else if p.peek() == .Word {
+            columns.push(p.column_def()?)
+        } else {
+            fail p.expected("column name or constraint definition")
+        }
+        let comma = p.eat(.Comma)
+        if p.peek() == .RParen && (!comma || trailing_comma) {
+            p.advance()
+            return
+        }
+        if !comma { fail p.expected("',' or ')' after column definition") }
+    }
+}
+
 fn Parser.column_def(mut p: Parser) -> ColumnDef fails { Reject } {
     let name = p.ident()?
-    ColumnDef { name, data_type: p.data_type()? }
+    let data_type: DataType = if p.lacks_sqlite_type() { .Unspecified } else { p.data_type()? }
+    ColumnDef { name, data_type, options: p.column_options()? }
+}
+
+// A column of Hive's `PARTITIONED BY`, where the type is optional.
+fn Parser.partition_column_def(mut p: Parser) -> ColumnDef fails { Reject } {
+    let name = p.ident()?
+    let data_type: DataType = if p.lacks_sqlite_type() { .Unspecified } else { p.maybe_data_type()? ?? .Unspecified }
+    ColumnDef { name, data_type, options: p.column_options()? }
+}
+
+priv fn Parser.column_options(mut p: Parser) -> Vec<ColumnOptionDef> fails { Reject } {
+    let out: Vec<ColumnOptionDef> = []
+    while true {
+        let name: Option<Ident> = .None
+        let named = p.eat_kw(K_CONSTRAINT)
+        if named { name = .Some(p.ident()?) }
+        match p.column_option()? {
+            .Some(option) => out.push(ColumnOptionDef { name, option })
+            .None => {
+                if named { fail p.expected("constraint details after CONSTRAINT <name>") }
+                return out
+            }
+        }
+    }
+    out
+}
+
+// SQLite columns need no type.
+priv fn Parser.lacks_sqlite_type(p: Parser) -> bool {
+    if !(p.d.kind is .Sqlite) { return false }
+    p.peek() != .Word || p.is_one_of([
+        K_CONSTRAINT, K_PRIMARY, K_NOT, K_UNIQUE, K_CHECK, K_DEFAULT, K_COLLATE, K_REFERENCES, K_GENERATED, K_AS,
+    ])
+}
+
+// The next option of a column, if there is one.
+fn Parser.column_option(mut p: Parser) -> Option<ColumnOption> fails { Reject } {
+    if p.peek() != .Word || p.kw() == NO_KEYWORD { return .None }
+    let before = p.state
+    p.state = .ColumnDefinition
+    let o = p.column_option_inner()?
+    p.state = before
+    o
+}
+
+priv fn Parser.column_option_inner(mut p: Parser) -> Option<ColumnOption> fails { Reject } {
+    if p.eat_kws([K_CHARACTER, K_SET]) { return .Some(.CharacterSet(p.object_name(false)?)) }
+    if p.eat_kw(K_COLLATE) { return .Some(.Collation(p.object_name(false)?)) }
+    if p.eat_kws([K_NOT, K_NULL]) { return .Some(.NotNull) }
+    if p.eat_kw(K_COMMENT) { return .Some(.Comment(p.comment_value()?)) }
+    if p.eat_kw(K_NULL) { return .Some(.Null) }
+    if p.eat_kw(K_DEFAULT) { return .Some(.Default(p.expr()?)) }
+    if p.is_clickhouse_like() {
+        if p.eat_kw(K_MATERIALIZED) { return .Some(.Materialized(p.expr()?)) }
+        if p.eat_kw(K_ALIAS) { return .Some(.Alias(p.expr()?)) }
+        if p.eat_kw(K_EPHEMERAL) {
+            if p.peek() is .Comma | .RParen { return .Some(.Ephemeral(.None)) }
+            return .Some(.Ephemeral(.Some(p.expr()?)))
+        }
+    }
+    if p.eat_kws([K_PRIMARY, K_KEY]) { return .Some(.PrimaryKey(p.constraint_characteristics()?)) }
+    if p.eat_kw(K_UNIQUE) {
+        if p.d.supports_key_column_option { p.eat_kw(K_KEY) }
+        return .Some(.Unique(p.constraint_characteristics()?))
+    }
+    if p.d.supports_key_column_option && p.eat_kw(K_KEY) {
+        return .Some(.PrimaryKey(p.constraint_characteristics()?))
+    }
+    if p.eat_kw(K_REFERENCES) { return .Some(.ForeignKey(p.references(.None, .None, [])?)) }
+    if p.eat_kw(K_CHECK) { return .Some(.Check(p.check(.None)?)) }
+    let generic = p.d.kind is .Generic
+    let mysql = generic || p.d.kind is .MySql
+    let sqlite = generic || p.d.kind is .Sqlite
+    if mysql && p.eat_kw(K_AUTO_INCREMENT) { return .Some(.DialectSpecific("AUTO_INCREMENT")) }
+    if sqlite && p.eat_kw(K_AUTOINCREMENT) { return .Some(.DialectSpecific("AUTOINCREMENT")) }
+    if p.d.supports_asc_desc_in_column_definition {
+        if p.eat_kw(K_ASC) { return .Some(.DialectSpecific("ASC")) }
+        if p.eat_kw(K_DESC) { return .Some(.DialectSpecific("DESC")) }
+    }
+    if mysql && p.eat_kws([K_ON, K_UPDATE]) { return .Some(.OnUpdate(p.expr()?)) }
+    if p.eat_kw(K_GENERATED) { return p.generated_column()? }
+    if (generic || p.d.kind is .BigQuery) && p.is_kw(K_OPTIONS) { return .Some(.Options(p.options(K_OPTIONS)?)) }
+    if (mysql || sqlite || p.d.kind is .DuckDb) && p.eat_kw(K_AS) {
+        p.expect(.LParen)?
+        let expr = p.expr()?
+        p.expect(.RParen)?
+        return .Some(.Generated(p.expression_column(move expr, false)?))
+    }
+    if (generic || p.d.kind is .MsSql) && p.eat_kw(K_IDENTITY) {
+        if !p.eat(.LParen) { return .Some(.Identity(.None)) }
+        let seed = p.number_expr()?
+        p.expect(.Comma)?
+        let increment = p.number_expr()?
+        p.expect(.RParen)?
+        return .Some(.Identity(.Some(IdentityParameters { seed, increment })))
+    }
+    if sqlite && p.eat_kws([K_ON, K_CONFLICT]) {
+        let k = p.expect_one_of([K_ROLLBACK, K_ABORT, K_FAIL, K_IGNORE, K_REPLACE])?
+        return .Some(.DialectSpecific("ON CONFLICT ${keyword_text(k)}"))
+    }
+    if p.eat_kw(K_INVISIBLE) { return .Some(.DialectSpecific("INVISIBLE")) }
+    .None
+}
+
+// What follows `GENERATED`.
+priv fn Parser.generated_column(mut p: Parser) -> Option<ColumnOption> fails { Reject } {
+    let always = p.eat_kws([K_ALWAYS, K_AS, K_IDENTITY])
+    if always || p.eat_kws([K_BY, K_DEFAULT, K_AS, K_IDENTITY]) {
+        let options: Vec<SequenceOption> = []
+        if p.eat(.LParen) {
+            options = p.sequence_options()?
+            p.expect(.RParen)?
+        }
+        let generated_as: GeneratedAs = if always { .Always } else { .ByDefault }
+        return .Some(.Generated(GeneratedColumn { generated_as, sequence_options: .Some(options) }))
+    }
+    if !p.eat_kws([K_ALWAYS, K_AS]) || !p.eat(.LParen) { return .None }
+    p.state = .Normal
+    let expr = p.expr()?
+    p.state = .ColumnDefinition
+    p.expect(.RParen)?
+    if p.d.kind is .PostgreSql && !p.is_kw(K_STORED) { fail p.expected("STORED") }
+    .Some(.Generated(p.expression_column(move expr, true)?))
+}
+
+// The column that `expr` computes, with the `STORED` or `VIRTUAL` that may follow.
+priv fn Parser.expression_column(mut p: Parser, move expr: Expr, generated_keyword: bool) -> GeneratedColumn fails { Reject } {
+    let g = GeneratedColumn { generated_as: .Always, expr: .Some(expr), generated_keyword }
+    if p.eat_kw(K_STORED) {
+        g.generated_as = .ExpStored
+        g.mode = .Some(.Stored)
+    } else if p.eat_kw(K_VIRTUAL) {
+        g.mode = .Some(.Virtual)
+    }
+    g
+}
+
+fn Parser.sequence_options(mut p: Parser) -> Vec<SequenceOption> fails { Reject } {
+    let out: Vec<SequenceOption> = []
+    if p.eat_kw(K_INCREMENT) {
+        let by = p.eat_kw(K_BY)
+        out.push(.IncrementBy { value: p.number_expr()?, by })
+    }
+    if p.eat_kw(K_MINVALUE) {
+        out.push(.MinValue(.Some(p.number_expr()?)))
+    } else if p.eat_kws([K_NO, K_MINVALUE]) {
+        out.push(.MinValue(.None))
+    }
+    if p.eat_kw(K_MAXVALUE) {
+        out.push(.MaxValue(.Some(p.number_expr()?)))
+    } else if p.eat_kws([K_NO, K_MAXVALUE]) {
+        out.push(.MaxValue(.None))
+    }
+    if p.eat_kw(K_START) {
+        let with = p.eat_kw(K_WITH)
+        out.push(.StartWith { value: p.number_expr()?, with })
+    }
+    if p.eat_kw(K_CACHE) { out.push(.Cache(p.number_expr()?)) }
+    if p.eat_kws([K_NO, K_CYCLE]) {
+        out.push(.Cycle { no: true })
+    } else if p.eat_kw(K_CYCLE) {
+        out.push(.Cycle { no: false })
+    }
+    out
+}
+
+fn Parser.comment_value(mut p: Parser) -> str fails { Reject } {
+    let t = p.token()
+    if !(t.kind is .SingleQuotedString | .DollarQuotedString) { fail p.expected("string literal") }
+    p.advance()
+    p.text(t)
+}
+
+// ---- Constraints
+
+// Whether a table constraint starts here rather than a column.
+priv fn Parser.at_table_constraint(p: Parser) -> bool {
+    if p.is_one_of([K_CONSTRAINT, K_UNIQUE, K_PRIMARY, K_FOREIGN, K_CHECK]) { return true }
+    if p.is_kw(K_EXCLUDE) && p.d.supports_exclude_constraint { return p.kw_nth(1) == K_USING || p.peek_nth(1) == .LParen }
+    (p.d.kind is .Generic | .MySql) && p.is_one_of([K_INDEX, K_KEY, K_FULLTEXT, K_SPATIAL])
+}
+
+fn Parser.table_constraint(mut p: Parser) -> TableConstraint fails { Reject } {
+    let name: Option<Ident> = .None
+    if p.eat_kw(K_CONSTRAINT) {
+        let unnamed = p.d.supports_constraint_keyword_without_name && p.is_one_of([K_CHECK, K_PRIMARY, K_UNIQUE, K_FOREIGN])
+        if !unnamed { name = .Some(p.ident()?) }
+    }
+    if p.eat_kw(K_UNIQUE) {
+        let display = p.key_or_index()
+        if display != .None && !(p.d.kind is .Generic | .MySql) {
+            fail p.expected("`index_name` or `(column_name [, ...])`")
+        }
+        let nulls_distinct = p.nulls_distinct()?
+        return .Unique(p.unique(name, display, nulls_distinct)?)
+    }
+    if p.eat_kw(K_PRIMARY) {
+        p.expect_kw(K_KEY)?
+        return .PrimaryKey(p.unique(name, .None, .None)?)
+    }
+    if p.eat_kw(K_FOREIGN) {
+        p.expect_kw(K_KEY)?
+        let index_name = p.optional_name()?
+        let columns = p.column_list(false, false)?
+        p.expect_kw(K_REFERENCES)?
+        return .ForeignKey(p.references(name, index_name, columns)?)
+    }
+    if p.eat_kw(K_CHECK) { return .Check(p.check(name)?) }
+    let mysql = p.d.kind is .Generic | .MySql
+    if mysql && name is .None && p.is_one_of([K_INDEX, K_KEY]) {
+        let as_key = p.next().keyword == K_KEY
+        let index_name: Option<Ident> = if p.is_kw(K_USING) { .None } else { p.optional_name()? }
+        let index_type = p.index_type()?
+        return .Index { as_key, name: index_name, index_type, columns: p.index_columns()? }
+    }
+    if mysql && p.is_one_of([K_FULLTEXT, K_SPATIAL]) {
+        if name is .Some(_) { fail p.expected("FULLTEXT or SPATIAL option without constraint name") }
+        let fulltext = p.next().keyword == K_FULLTEXT
+        let display = p.key_or_index()
+        let index_name = p.optional_name()?
+        return .FulltextOrSpatial { fulltext, display, name: index_name, columns: p.index_columns()? }
+    }
+    fail p.expected("UNIQUE, PRIMARY KEY, FOREIGN KEY, CHECK, or EXCLUDE")
+}
+
+priv fn Parser.key_or_index(mut p: Parser) -> KeyOrIndexDisplay {
+    if p.eat_kw(K_KEY) { return .Key }
+    if p.eat_kw(K_INDEX) { return .Index }
+    .None
+}
+
+// The rest of a `UNIQUE` or `PRIMARY KEY` constraint.
+priv fn Parser.unique(mut p: Parser, name: Option<Ident>, display: KeyOrIndexDisplay, nulls_distinct: Option<bool>) -> UniqueConstraint fails { Reject } {
+    let index_name = p.optional_name()?
+    let index_type = p.index_type()?
+    let columns = p.index_columns()?
+    let include = p.included_columns()?
+    let characteristics = p.constraint_characteristics()?
+    UniqueConstraint { name: name.clone(), index_name, display, index_type, columns, include, characteristics, nulls_distinct }
+}
+
+// `INCLUDE (a, b)`
+fn Parser.included_columns(mut p: Parser) -> Vec<Ident> fails { Reject } {
+    if !p.eat_kw(K_INCLUDE) { return [] }
+    p.paren_list(Parser.ident)?
+}
+
+// `NULLS [NOT] DISTINCT`
+fn Parser.nulls_distinct(mut p: Parser) -> Option<bool> fails { Reject } {
+    if !p.eat_kw(K_NULLS) { return .None }
+    let not = p.eat_kw(K_NOT)
+    p.expect_kw(K_DISTINCT)?
+    .Some(!not)
+}
+
+// `USING btree`
+fn Parser.index_type(mut p: Parser) -> Option<IndexType> fails { Reject } {
+    if !p.eat_kw(K_USING) { return .None }
+    let name = p.ident()?
+    let t: IndexType = match std.text.ascii_lower_str(name.value) {
+        "btree" => .BTree
+        "hash" => .Hash
+        "gin" => .GIN
+        "gist" => .GiST
+        "spgist" => .SPGiST
+        "brin" => .BRIN
+        "bloom" => .Bloom
+        _ => .Custom(name)
+    }
+    .Some(t)
+}
+
+fn Parser.index_columns(mut p: Parser) -> Vec<IndexColumn> fails { Reject } {
+    if p.peek() != .LParen { fail p.expected("a list of columns in parentheses") }
+    p.paren_list(Parser.index_column)?
+}
+
+priv fn Parser.index_column(mut p: Parser) -> IndexColumn fails { Reject } {
+    let expr = p.expr()?
+    let operator_class: Option<ObjectName> = .None
+    if p.peek() == .Word && !p.is_one_of([K_ASC, K_DESC, K_NULLS, K_WITH]) {
+        operator_class = .Some(p.object_name(false)?)
+    }
+    IndexColumn { column: OrderByExpr { expr, options: p.order_by_options() }, operator_class }
+}
+
+// What follows `REFERENCES`.
+priv fn Parser.references(mut p: Parser, name: Option<Ident>, index_name: Option<Ident>, columns: Vec<Ident>) -> ForeignKeyConstraint fails { Reject } {
+    let foreign_table = p.object_name(false)?
+    let c = ForeignKeyConstraint {
+        name: name.clone(), index_name: index_name.clone(), columns: columns.clone(),
+        foreign_table, referred_columns: p.column_list(true, false)?,
+    }
+    while true {
+        if c.match_kind is .None && p.eat_kw(K_MATCH) {
+            c.match_kind = .Some(p.match_kind()?)
+        } else if c.on_delete is .None && p.eat_kws([K_ON, K_DELETE]) {
+            c.on_delete = .Some(p.referential_action()?)
+        } else if c.on_update is .None && p.eat_kws([K_ON, K_UPDATE]) {
+            c.on_update = .Some(p.referential_action()?)
+        } else {
+            break
+        }
+    }
+    c.characteristics = p.constraint_characteristics()?
+    c
+}
+
+priv fn Parser.match_kind(mut p: Parser) -> ReferenceMatchKind fails { Reject } {
+    if p.eat_kw(K_FULL) { return .Full }
+    if p.eat_kw(K_PARTIAL) { return .Partial }
+    if p.eat_kw(K_SIMPLE) { return .Simple }
+    fail p.expected("one of FULL, PARTIAL or SIMPLE")
+}
+
+priv fn Parser.referential_action(mut p: Parser) -> ReferentialAction fails { Reject } {
+    if p.eat_kw(K_RESTRICT) { return .Restrict }
+    if p.eat_kw(K_CASCADE) { return .Cascade }
+    if p.eat_kws([K_SET, K_NULL]) { return .SetNull }
+    if p.eat_kws([K_NO, K_ACTION]) { return .NoAction }
+    if p.eat_kws([K_SET, K_DEFAULT]) { return .SetDefault }
+    fail p.expected("one of RESTRICT, CASCADE, SET NULL, NO ACTION or SET DEFAULT")
+}
+
+// What follows `CHECK`.
+priv fn Parser.check(mut p: Parser, name: Option<Ident>) -> CheckConstraint fails { Reject } {
+    p.expect(.LParen)?
+    let before = p.state
+    p.state = .Normal
+    let expr = p.expr()?
+    p.state = before
+    p.expect(.RParen)?
+    let c = CheckConstraint { name: name.clone(), expr, no_inherit: p.eat_kws([K_NO, K_INHERIT]) }
+    c.enforced = p.enforced()
+    c
+}
+
+priv fn Parser.enforced(mut p: Parser) -> Option<bool> {
+    if p.eat_kw(K_ENFORCED) { return .Some(true) }
+    if p.eat_kws([K_NOT, K_ENFORCED]) { return .Some(false) }
+    .None
+}
+
+fn Parser.constraint_characteristics(mut p: Parser) -> Option<ConstraintCharacteristics> fails { Reject } {
+    let c = ConstraintCharacteristics {}
+    let any = false
+    while true {
+        if c.deferrable is .None && p.eat_kws([K_NOT, K_DEFERRABLE]) {
+            c.deferrable = .Some(false)
+        } else if c.deferrable is .None && p.eat_kw(K_DEFERRABLE) {
+            c.deferrable = .Some(true)
+        } else if c.initially_deferred is .None && p.eat_kw(K_INITIALLY) {
+            if p.eat_kw(K_DEFERRED) {
+                c.initially_deferred = .Some(true)
+            } else if p.eat_kw(K_IMMEDIATE) {
+                c.initially_deferred = .Some(false)
+            } else {
+                fail p.expected("one of DEFERRED or IMMEDIATE")
+            }
+        } else if c.enforced is .None && (p.is_kw(K_ENFORCED) || p.are_kws([K_NOT, K_ENFORCED])) {
+            c.enforced = p.enforced()
+        } else {
+            break
+        }
+        any = true
+    }
+    if any { .Some(c) } else { .None }
+}
+
+// ---- Options
+
+// `k (a = 1, b = 2)`, or nothing.
+fn Parser.options(mut p: Parser, k: u16) -> Vec<SqlOption> fails { Reject } {
+    if !p.eat_kw(k) { return [] }
+    p.expect(.LParen)?
+    let out = p.list0(.RParen, Parser.sql_option)?
+    p.expect(.RParen)?
+    out
+}
+
+// The same, telling an empty list from none.
+fn Parser.maybe_options(mut p: Parser, k: u16) -> Option<Vec<SqlOption>> fails { Reject } {
+    if p.is_kw(k) { .Some(p.options(k)?) } else { .None }
 }
 
 // `name = value`
 fn Parser.sql_option(mut p: Parser) -> SqlOption fails { Reject } {
+    if p.is_kw(K_HEAP) && (p.d.kind is .Generic | .MsSql) { return .Ident(p.ident()?) }
     let key = p.ident()?
     p.expect(.Eq)?
     .KeyValue { key, value: p.expr()? }
+}
+
+// MySQL's options after the columns: `ENGINE = InnoDB COMMENT 'x'`.
+fn Parser.plain_options(mut p: Parser) -> Vec<SqlOption> fails { Reject } {
+    let out: Vec<SqlOption> = []
+    while true {
+        match p.plain_option()? {
+            .Some(o) => out.push(o)
+            .None => return out
+        }
+        p.eat(.Comma)
+    }
+    out
+}
+
+priv fn Parser.plain_option(mut p: Parser) -> Option<SqlOption> fails { Reject } {
+    if p.kw() == NO_KEYWORD { return .None }
+    if p.eat_kws([K_START, K_TRANSACTION]) { return .Some(.Ident(Ident.new("START TRANSACTION"))) }
+    if p.eat_kw(K_COMMENT) {
+        let with_eq = p.eat(.Eq)
+        let t = p.token()
+        if t.kind != .SingleQuotedString { fail p.expected("Token::SingleQuotedString") }
+        p.advance()
+        return .Some(.Comment(CommentDef { text: p.text(t), with_eq }))
+    }
+    if p.eat_kw(K_ENGINE) {
+        p.eat(.Eq)
+        let t = p.token()
+        if t.kind != .Word { fail p.expected("Token::Word") }
+        p.advance()
+        let name: Option<Ident> = .Some(Ident.new(p.text(t)))
+        let values = p.column_list(true, false)?
+        return .Some(.NamedParenthesizedList { key: Ident.new("ENGINE"), name, values })
+    }
+    if p.eat_kw(K_UNION) {
+        p.eat(.Eq)
+        if !p.eat(.LParen) { fail p.expected("Token::LParen") }
+        let values = p.list0(.RParen, Parser.ident)?
+        p.expect(.RParen)?
+        return .Some(.NamedParenthesizedList { key: Ident.new("UNION"), name: .None, values })
+    }
+    let key = p.plain_option_key()
+    if key.is_empty() { return .None }
+    p.eat(.Eq)
+    let m = p.mark()
+    let value: Expr = match try p.value() {
+        .Ok(v) => .Value(v)
+        .Err(r) => {
+            p.rewind(m, move r)?
+            .Identifier(p.ident()?)
+        }
+    }
+    .Some(.KeyValue { key: Ident.new(key), value })
+}
+
+// The name of a `name = value` option, or "".
+priv fn Parser.plain_option_key(mut p: Parser) -> str {
+    let default = p.eat_kw(K_DEFAULT)
+    let key = if p.eat_kw(K_CHARSET) { "CHARSET" }
+        else if p.eat_kws([K_CHARACTER, K_SET]) { "CHARACTER SET" }
+        else if p.eat_kw(K_COLLATE) { "COLLATE" }
+        else { "" }
+    if default {
+        if !key.is_empty() { return "DEFAULT $key" }
+        p.back()
+        return ""
+    }
+    if !key.is_empty() { return key }
+    if p.eat_kws([K_DATA, K_DIRECTORY]) { return "DATA DIRECTORY" }
+    if p.eat_kws([K_INDEX, K_DIRECTORY]) { return "INDEX DIRECTORY" }
+    let k = p.eat_one_of([
+        K_KEY_BLOCK_SIZE, K_ROW_FORMAT, K_PACK_KEYS, K_STATS_AUTO_RECALC, K_STATS_PERSISTENT, K_STATS_SAMPLE_PAGES,
+        K_DELAY_KEY_WRITE, K_COMPRESSION, K_ENCRYPTION, K_MAX_ROWS, K_MIN_ROWS, K_AUTOEXTEND_SIZE, K_AVG_ROW_LENGTH,
+        K_CHECKSUM, K_CONNECTION, K_ENGINE_ATTRIBUTE, K_PASSWORD, K_SECONDARY_ENGINE_ATTRIBUTE, K_INSERT_METHOD,
+        K_AUTO_INCREMENT,
+    ])
+    if k == NO_KEYWORD { "" } else { keyword_text(k) }
 }

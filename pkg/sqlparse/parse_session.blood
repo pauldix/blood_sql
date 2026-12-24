@@ -1,0 +1,486 @@
+// The grammar of statements about the session: SET, SHOW, USE, transactions, prepared statements, DESCRIBE and
+// some small ones.
+
+namespace sqlparse
+
+// ---- SET
+
+// What follows `SET`.
+fn Parser.set(mut p: Parser) -> SetStatement fails { Reject } {
+    let hivevar = p.eat_kw(K_HIVEVAR)
+    if hivevar { p.expect(.Colon)? }
+    let scope_at = p.at
+    let scope: Option<ContextModifier> = if hivevar { .None } else { p.context_modifier() }
+    if p.is_kw(K_ROLE) && p.peek_nth(1) is .Word | .SingleQuotedString | .DoubleQuotedString {
+        p.advance()
+        let role: Option<Ident> = if p.eat_kw(K_NONE) { .None } else { .Some(p.ident()?) }
+        return .SetRole { scope, role }
+    }
+    if p.eat_kws([K_TIME, K_ZONE]) || p.eat_kw(K_TIMEZONE) {
+        if p.eat(.Eq) || p.eat_kw(K_TO) {
+            let variable = ObjectName { parts: [Ident.new("TIMEZONE")] }
+            return .SingleAssignment { scope, hivevar, variable, values: p.set_values(false)? }
+        }
+        return .SetTimeZone { local: scope is .Some(.Local), value: p.expr()? }
+    }
+    if p.d.supports_set_names && p.eat_kw(K_NAMES) {
+        if p.eat_kw(K_DEFAULT) { return .SetNames { charset: .None, collation: .None } }
+        let charset: Option<Ident> = .Some(p.ident()?)
+        let collation: Option<str> = if p.eat_kw(K_COLLATE) { .Some(p.literal_string()?) } else { .None }
+        return .SetNames { charset, collation }
+    }
+    if p.eat_kw(K_CHARACTERISTICS) {
+        p.expect_kws([K_AS, K_TRANSACTION])?
+        return .SetTransaction { modes: p.transaction_modes()?, snapshot: .None, session: true }
+    }
+    if p.eat_kw(K_TRANSACTION) {
+        if p.eat_kw(K_SNAPSHOT) { return .SetTransaction { modes: [], snapshot: .Some(p.value()?), session: false } }
+        return .SetTransaction { modes: p.transaction_modes()?, snapshot: .None, session: false }
+    }
+    if p.d.supports_comma_separated_set_assignments {
+        let m = p.mark()
+        p.at = scope_at
+        match try p.list(Parser.set_assignment) {
+            .Ok(all) => {
+                if all.len() > 1 { return .MultipleAssignments(all) }
+                let one = all.pop() ?? fail p.expected("assignment")
+                return .SingleAssignment { scope: one.scope, hivevar, variable: one.name, values: [one.value] }
+            }
+            .Err(r) => p.rewind(m, move r)?
+        }
+    }
+    if p.d.supports_parenthesized_set_variables && p.peek() == .LParen {
+        let variables = p.paren_list { q => ObjectName { parts: [q.ident()?] } }?
+        if !p.eat(.Eq) && !p.eat_kw(K_TO) { fail p.expected("equals sign or TO") }
+        return .ParenthesizedAssignments { variables, values: p.set_values(true)? }
+    }
+    let variable = p.object_name(false)?
+    if !p.eat(.Eq) && !p.eat_kw(K_TO) { fail p.expected("equals sign or TO") }
+    .SingleAssignment { scope, hivevar, variable, values: p.set_values(false)? }
+}
+
+priv fn Parser.context_modifier(mut p: Parser) -> Option<ContextModifier> {
+    match p.eat_one_of([K_SESSION, K_LOCAL, K_GLOBAL]) {
+        K_SESSION => .Some(.Session)
+        K_LOCAL => .Some(.Local)
+        K_GLOBAL => .Some(.Global)
+        _ => .None
+    }
+}
+
+priv fn Parser.set_assignment(mut p: Parser) -> SetAssignment fails { Reject } {
+    let scope = p.context_modifier()
+    let name = p.object_name(false)?
+    if !p.eat(.Eq) && !p.eat_kw(K_TO) { fail p.expected("assignment operator") }
+    SetAssignment { scope, name, value: p.expr()? }
+}
+
+priv fn Parser.set_values(mut p: Parser, parens: bool) -> Vec<Expr> fails { Reject } {
+    if parens { p.expect(.LParen)? }
+    let out: Vec<Expr> = []
+    while true {
+        out.push(p.set_value()?)
+        if !p.eat(.Comma) { break }
+    }
+    if parens { p.expect(.RParen)? }
+    out
+}
+
+priv fn Parser.set_value(mut p: Parser) -> Expr fails { Reject } {
+    if p.at_subquery() { return .Subquery(p.query()?) }
+    let m = p.mark()
+    match try p.expr() {
+        .Ok(e) => e
+        .Err(r) => {
+            // sqlparser-rs reports the token where the value stopped making sense.
+            let at = p.at
+            p.rewind(m, move r)?
+            fail Reject { kind: .Expected, text: "variable value", at }
+        }
+    }
+}
+
+// ---- SHOW
+
+// What follows `SHOW`.
+fn Parser.show(mut p: Parser) -> Statement fails { Reject } {
+    let terse = p.eat_kw(K_TERSE)
+    let extended = p.eat_kw(K_EXTENDED)
+    let full = p.eat_kw(K_FULL)
+    let session = p.eat_kw(K_SESSION)
+    let global = p.eat_kw(K_GLOBAL)
+    let external = p.eat_kw(K_EXTERNAL)
+    if p.eat_one_of([K_COLUMNS, K_FIELDS]) != NO_KEYWORD {
+        return .ShowColumns { extended, full, options: p.show_options()? }
+    }
+    if p.eat_kw(K_TABLES) {
+        let history = !external && p.eat_kw(K_HISTORY)
+        return .ShowTables { terse, history, extended, full, external, options: p.show_options()? }
+    }
+    if p.eat_kws([K_MATERIALIZED, K_VIEWS]) { return .ShowViews { terse, materialized: true, options: p.show_options()? } }
+    if p.eat_kw(K_VIEWS) { return .ShowViews { terse, materialized: false, options: p.show_options()? } }
+    if p.eat_kw(K_FUNCTIONS) { return .ShowFunctions(p.show_filter()?) }
+    if extended || full { fail refusal("EXTENDED/FULL are not supported with this type of SHOW query") }
+    if p.eat_kw(K_CREATE) { return p.show_create()? }
+    if p.eat_kw(K_COLLATION) { return .ShowCollation(p.show_filter()?) }
+    if p.d.kind is .MySql | .Generic {
+        if p.eat_kw(K_VARIABLES) { return .ShowVariables { filter: p.show_filter()?, global, session } }
+        if p.eat_kw(K_STATUS) { return .ShowStatus { filter: p.show_filter()?, global, session } }
+    }
+    let k = p.eat_one_of([K_CATALOGS, K_DATABASES, K_SCHEMAS])
+    if k == NO_KEYWORD { return .ShowVariable(p.idents_to_end()) }
+    let history = p.eat_kw(K_HISTORY)
+    let options = p.show_options()?
+    match k {
+        K_CATALOGS => .ShowCatalogs { terse, history, options }
+        K_DATABASES => .ShowDatabases { terse, history, options }
+        _ => .ShowSchemas { terse, history, options }
+    }
+}
+
+priv fn Parser.show_create(mut p: Parser) -> Statement fails { Reject } {
+    let object_type: ShowCreateObject = match p.expect_one_of([K_TABLE, K_TRIGGER, K_FUNCTION, K_PROCEDURE, K_EVENT, K_VIEW])? {
+        K_TABLE => .Table
+        K_TRIGGER => .Trigger
+        K_FUNCTION => .Function
+        K_PROCEDURE => .Procedure
+        K_EVENT => .Event
+        _ => .View
+    }
+    .ShowCreate { object_type, name: p.object_name(false)? }
+}
+
+priv fn Parser.show_filter(mut p: Parser) -> Option<ShowFilter> fails { Reject } {
+    if p.eat_kw(K_LIKE) { return .Some(.Like(p.literal_string()?)) }
+    if p.eat_kw(K_ILIKE) { return .Some(.ILike(p.literal_string()?)) }
+    if p.eat_kw(K_WHERE) { return .Some(.Where(p.expr()?)) }
+    if p.peek() == .Word && p.kw() == NO_KEYWORD || p.peek() == .SingleQuotedString {
+        return .Some(.NoKeyword(p.literal_string()?))
+    }
+    .None
+}
+
+priv fn Parser.show_options(mut p: Parser) -> ShowOptions fails { Reject } {
+    let o = ShowOptions {}
+    if p.d.supports_show_like_before_in {
+        o.filter = p.show_filter()?
+        o.show_in = p.show_in()?
+    } else {
+        o.show_in = p.show_in()?
+        o.filter = p.show_filter()?
+        o.filter_suffix = true
+    }
+    if p.eat_kws([K_STARTS, K_WITH]) { o.starts_with = .Some(p.value()?) }
+    if p.eat_kw(K_LIMIT) && !p.eat_kw(K_ALL) { o.limit = .Some(p.expr()?) }
+    if p.eat_kw(K_FROM) { o.limit_from = .Some(p.value()?) }
+    o
+}
+
+priv fn Parser.show_in(mut p: Parser) -> Option<ShowIn> fails { Reject } {
+    let k = p.eat_one_of([K_FROM, K_IN])
+    if k == NO_KEYWORD { return .None }
+    let s = ShowIn { from: k == K_FROM, parent_type: .None, parent_name: .None }
+    let parent = p.eat_one_of([K_ACCOUNT, K_DATABASE, K_SCHEMA, K_TABLE, K_VIEW])
+    if parent == NO_KEYWORD {
+        let name = p.object_name(false)?
+        if p.eat_one_of([K_FROM, K_IN]) != NO_KEYWORD {
+            let parts: Vec<Ident> = [p.ident()?]
+            for i in name.parts { parts.push(i.clone()) }
+            name = ObjectName { parts }
+        }
+        s.parent_name = .Some(name)
+        return .Some(s)
+    }
+    s.parent_type = .Some(keyword_text(parent))
+    let ends = p.are_kws([K_STARTS, K_WITH]) || p.is_kw(K_LIMIT)
+    if !(ends && parent is K_DATABASE | K_SCHEMA) && p.peek() is .Word | .SingleQuotedString | .DoubleQuotedString {
+        s.parent_name = .Some(p.object_name(false)?)
+    }
+    .Some(s)
+}
+
+// What follows `USE`.
+fn Parser.use_object(mut p: Parser) -> UseObject fails { Reject } {
+    let k = NO_KEYWORD
+    if p.d.kind is .Hive {
+        if p.eat_kw(K_DEFAULT) { return .Default }
+    } else if p.d.kind is .Databricks {
+        k = p.eat_one_of([K_CATALOG, K_DATABASE, K_SCHEMA])
+    } else if p.d.kind is .Snowflake {
+        k = p.eat_one_of([K_DATABASE, K_SCHEMA, K_WAREHOUSE, K_ROLE, K_SECONDARY])
+    }
+    if k == K_SECONDARY {
+        let _ = p.expect_one_of([K_ROLES, K_ROLE])?
+        let word = p.eat_one_of([K_NONE, K_ALL])
+        if word != NO_KEYWORD { return .SecondaryRoles { word: keyword_text(word), roles: [] } }
+        return .SecondaryRoles { word: "", roles: p.list(Parser.ident)? }
+    }
+    let name = p.object_name(false)?
+    match k {
+        K_CATALOG => .Catalog(name)
+        K_DATABASE => .Database(name)
+        K_SCHEMA => .Schema(name)
+        K_WAREHOUSE => .Warehouse(name)
+        K_ROLE => .Role(name)
+        _ => .Object(name)
+    }
+}
+
+// ---- Transactions
+
+// What follows `START`.
+fn Parser.start_transaction(mut p: Parser) -> StartTransaction fails { Reject } {
+    p.expect_kw(K_TRANSACTION)?
+    StartTransaction { modes: p.transaction_modes()?, kind: .Some(.Transaction) }
+}
+
+// What follows `BEGIN`.
+fn Parser.begin(mut p: Parser) -> StartTransaction fails { Reject } {
+    let modifier: Option<TransactionModifier> = .None
+    if p.d.supports_start_transaction_modifier {
+        modifier = match p.eat_one_of([K_DEFERRED, K_IMMEDIATE, K_EXCLUSIVE, K_TRY, K_CATCH]) {
+            K_DEFERRED => .Some(.Deferred)
+            K_IMMEDIATE => .Some(.Immediate)
+            K_EXCLUSIVE => .Some(.Exclusive)
+            K_TRY => .Some(.Try)
+            K_CATCH => .Some(.Catch)
+            _ => .None
+        }
+    }
+    let kind: Option<TransactionKind> = match p.eat_one_of([K_TRANSACTION, K_WORK, K_TRAN]) {
+        K_TRANSACTION => .Some(.Transaction)
+        K_WORK => .Some(.Work)
+        K_TRAN => .Some(.Tran)
+        _ => .None
+    }
+    StartTransaction { modes: p.transaction_modes()?, begin: true, kind, modifier }
+}
+
+priv fn Parser.transaction_modes(mut p: Parser) -> Vec<TransactionMode> fails { Reject } {
+    let out: Vec<TransactionMode> = []
+    let required = false
+    while true {
+        if p.eat_kws([K_ISOLATION, K_LEVEL]) {
+            out.push(p.isolation_level()?)
+        } else if p.eat_kws([K_READ, K_ONLY]) {
+            out.push(.ReadOnly)
+        } else if p.eat_kws([K_READ, K_WRITE]) {
+            out.push(.ReadWrite)
+        } else if required {
+            fail p.expected("transaction mode")
+        } else {
+            break
+        }
+        required = p.eat(.Comma)
+    }
+    out
+}
+
+priv fn Parser.isolation_level(mut p: Parser) -> TransactionMode fails { Reject } {
+    if p.eat_kws([K_READ, K_UNCOMMITTED]) { return .ReadUncommitted }
+    if p.eat_kws([K_READ, K_COMMITTED]) { return .ReadCommitted }
+    if p.eat_kws([K_REPEATABLE, K_READ]) { return .RepeatableRead }
+    if p.eat_kw(K_SERIALIZABLE) { return .Serializable }
+    if p.eat_kw(K_SNAPSHOT) { return .Snapshot }
+    fail p.expected("isolation level")
+}
+
+// What follows `COMMIT`, or `END` when `end`.
+fn Parser.commit(mut p: Parser, end: bool) -> Statement fails { Reject } {
+    let modifier: Option<TransactionModifier> = .None
+    if end && p.d.supports_end_transaction_modifier {
+        if p.eat_kw(K_TRY) { modifier = .Some(.Try) } else if p.eat_kw(K_CATCH) { modifier = .Some(.Catch) }
+    }
+    .Commit { chain: p.commit_chain()?, end, modifier }
+}
+
+// What follows `ROLLBACK`, or `ABORT`, which names no savepoint.
+fn Parser.rollback(mut p: Parser, abort: bool) -> Statement fails { Reject } {
+    let chain = p.commit_chain()?
+    if abort || !p.eat_kw(K_TO) { return .Rollback { chain, savepoint: .None } }
+    p.eat_kw(K_SAVEPOINT)
+    .Rollback { chain, savepoint: .Some(p.ident()?) }
+}
+
+priv fn Parser.commit_chain(mut p: Parser) -> bool fails { Reject } {
+    let _ = p.eat_one_of([K_TRANSACTION, K_WORK, K_TRAN])
+    if !p.eat_kw(K_AND) { return false }
+    let chain = !p.eat_kw(K_NO)
+    p.expect_kw(K_CHAIN)?
+    chain
+}
+
+// ---- Prepared statements
+
+// What follows `PREPARE`.
+fn Parser.prepare(mut p: Parser) -> Statement fails { Reject } {
+    let name = p.ident()?
+    let data_types: Vec<DataType> = if p.peek() == .LParen { p.paren_list(Parser.data_type)? } else { [] }
+    p.expect_kw(K_AS)?
+    .Prepare { name, data_types, statement: p.plain_statement()? }
+}
+
+// What follows `EXECUTE`.
+fn Parser.execute(mut p: Parser) -> Execute fails { Reject } {
+    let immediate = p.d.supports_execute_immediate && p.eat_kw(K_IMMEDIATE)
+    let name: Option<ObjectName> = if immediate || p.peek() == .LParen { .None } else { .Some(p.object_name(false)?) }
+    let has_parentheses = p.eat(.LParen)
+    let parameters: Vec<Expr> = []
+    let ends = if has_parentheses { p.peek() == .RParen }
+        else { p.peek() is .Eof | .SemiColon || p.is_one_of([K_USING, K_OUTPUT, K_DEFAULT]) }
+    if !ends { parameters = p.list(Parser.expr)? }
+    if has_parentheses { p.expect(.RParen)? }
+    let into: Vec<Ident> = if p.eat_kw(K_INTO) { p.list(Parser.ident)? } else { [] }
+    let using: Vec<ExprWithAlias> = if p.eat_kw(K_USING) { p.list(Parser.expr_with_alias)? } else { [] }
+    Execute { name, parameters, has_parentheses, immediate, into, using }
+}
+
+// ---- DESCRIBE and ANALYZE
+
+// What follows `DESCRIBE`, `DESC` or `EXPLAIN`, as sqlparser-rs reads it.
+fn Parser.explain_statement(mut p: Parser, alias: DescribeAlias) -> Statement fails { Reject } {
+    let analyze = false
+    let verbose = false
+    let options: Option<Vec<UtilityOption>> = .None
+    let format: Option<AnalyzeFormat> = .None
+    let query_plan = false
+    let estimate = false
+    if alias == .Explain && p.d.supports_explain_with_utility_options && p.peek() == .LParen {
+        options = .Some(p.paren_list(Parser.utility_option)?)
+    } else if p.eat_kws([K_QUERY, K_PLAN]) {
+        query_plan = true
+    } else if p.eat_kw(K_ESTIMATE) {
+        estimate = true
+    } else {
+        analyze = p.eat_kw(K_ANALYZE)
+        verbose = p.eat_kw(K_VERBOSE)
+        if p.eat_kw(K_FORMAT) {
+            let with_eq = p.eat(.Eq)
+            let k = p.eat_one_of([K_TEXT, K_GRAPHVIZ, K_JSON, K_TREE])
+            if k == NO_KEYWORD { fail p.expected("fileformat") }
+            format = .Some(AnalyzeFormat { name: keyword_text(k), with_eq })
+        }
+    }
+    let m = p.mark()
+    match try p.plain_statement() {
+        .Ok(s) => {
+            if s is .ExplainStatement(_) | .ExplainTable { .. } { fail refusal("Explain must be root of the plan") }
+            return .ExplainStatement(ExplainStatement { alias, analyze, verbose, query_plan, estimate, format, options, statement: s })
+        }
+        .Err(r) => p.rewind(m, move r)?
+    }
+    let hive_format: Option<str> = .None
+    let k = p.eat_one_of([K_EXTENDED, K_FORMATTED])
+    if k != NO_KEYWORD { hive_format = .Some(keyword_text(k)) }
+    let table_keyword = p.d.describe_requires_table_keyword && p.eat_kw(K_TABLE)
+    .ExplainTable { alias, hive_format, table_keyword, name: p.object_name(false)? }
+}
+
+// What follows `ANALYZE`.
+fn Parser.analyze(mut p: Parser) -> Analyze fails { Reject } {
+    let a = Analyze { table_keyword: p.eat_kw(K_TABLE) }
+    if p.peek() is .Word | .SingleQuotedString | .DoubleQuotedString {
+        a.table_name = .Some(p.object_name(false)?)
+        if p.peek() == .LParen { a.columns = p.paren_list(Parser.ident)? }
+    }
+    while true {
+        match p.eat_one_of([K_PARTITION, K_FOR, K_CACHE, K_NOSCAN, K_COMPUTE]) {
+            K_PARTITION => a.partitions = .Some(p.paren_list(Parser.expr)?)
+            K_NOSCAN => a.noscan = true
+            K_FOR => {
+                p.expect_kw(K_COLUMNS)?
+                a.for_columns = true
+                if p.peek() == .Word { a.columns = p.list(Parser.ident)? }
+            }
+            K_CACHE => {
+                p.expect_kw(K_METADATA)?
+                a.cache_metadata = true
+            }
+            K_COMPUTE => {
+                p.expect_kw(K_STATISTICS)?
+                a.compute_statistics = true
+            }
+            _ => break
+        }
+    }
+    a
+}
+
+// ---- Small statements
+
+// What follows `CALL`.
+fn Parser.call(mut p: Parser) -> Function fails { Reject } {
+    let name = p.object_name(false)?
+    if p.peek() == .LParen { return p.function_call(move name)? }
+    Function { name, parameters: .None, args: .None }
+}
+
+// What follows `COMMENT`.
+fn Parser.comment(mut p: Parser) -> Statement fails { Reject } {
+    let if_exists = p.eat_kws([K_IF, K_EXISTS])
+    p.expect_kw(K_ON)?
+    let k = p.eat_one_of([
+        K_COLLATION, K_COLUMN, K_DATABASE, K_DOMAIN, K_EXTENSION, K_FUNCTION, K_INDEX, K_MATERIALIZED, K_PROCEDURE,
+        K_ROLE, K_SCHEMA, K_SEQUENCE, K_TABLE, K_TYPE, K_USER, K_VIEW,
+    ])
+    if k == NO_KEYWORD { fail p.expected("comment object_type") }
+    let object_type = keyword_text(k)
+    if k == K_MATERIALIZED {
+        p.expect_kw(K_VIEW)?
+        object_type = "MATERIALIZED VIEW"
+    }
+    let name = p.object_name(false)?
+    p.expect_kw(K_IS)?
+    let comment: Option<str> = if p.eat_kw(K_NULL) { .None } else { .Some(p.literal_string()?) }
+    .Comment { object_type, name, comment, if_exists }
+}
+
+// What follows `KILL`.
+fn Parser.kill(mut p: Parser) -> Statement fails { Reject } {
+    let modifier: Option<KillType> = match p.eat_one_of([K_CONNECTION, K_QUERY, K_MUTATION]) {
+        K_CONNECTION => .Some(.Connection)
+        K_QUERY => .Some(.Query)
+        K_MUTATION => .Some(.Mutation)
+        _ => .None
+    }
+    let id = p.literal_uint()?
+    if modifier is .Some(.Mutation) && !p.is_clickhouse_like() {
+        fail p.expected("Unsupported type for KILL, allowed: CONNECTION | QUERY")
+    }
+    .Kill { modifier, id }
+}
+
+// What follows `PRAGMA`.
+fn Parser.pragma(mut p: Parser) -> Statement fails { Reject } {
+    let name = p.object_name(false)?
+    if p.eat(.LParen) {
+        let value = p.pragma_value()?
+        p.expect(.RParen)?
+        return .Pragma { name, value: .Some(value), is_eq: false }
+    }
+    if p.eat(.Eq) { return .Pragma { name, value: .Some(p.pragma_value()?), is_eq: true } }
+    .Pragma { name, value: .None, is_eq: false }
+}
+
+priv fn Parser.pragma_value(mut p: Parser) -> ValueWithSpan fails { Reject } {
+    let v = p.value()?
+    if v.value is .SingleQuotedString(_) | .DoubleQuotedString(_) | .Number { .. } | .Placeholder(_) { return v }
+    p.back()
+    fail p.expected("number or string or ? placeholder")
+}
+
+// What follows `ATTACH`.
+fn Parser.attach(mut p: Parser) -> Statement fails { Reject } {
+    let database = p.eat_kw(K_DATABASE)
+    let if_not_exists = p.if_not_exists()
+    let path = p.ident()?
+    let alias: Option<Ident> = if p.eat_kw(K_AS) { .Some(p.ident()?) } else { .None }
+    .AttachDatabase { if_not_exists, database, path, alias }
+}
+
+// What follows `DETACH`.
+fn Parser.detach(mut p: Parser) -> Statement fails { Reject } {
+    let database = p.eat_kw(K_DATABASE)
+    let if_exists = p.eat_kws([K_IF, K_EXISTS])
+    .DetachDatabase { if_exists, database, alias: p.ident()? }
+}

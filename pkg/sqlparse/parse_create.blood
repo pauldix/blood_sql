@@ -1,0 +1,431 @@
+// The grammar of CREATE, except functions (`parse_routine.blood`) and external tables (`parse_datafusion.blood`).
+
+namespace sqlparse
+
+// What `CREATE` may have before the kind of object.
+@derive(Copy)
+priv struct CreateFlags {
+    or_replace: bool = false
+    or_alter: bool = false
+    global: Option<bool> = .None
+    transient: bool = false
+    temporary: bool = false
+    volatile: bool = false
+    unlogged: bool = false
+}
+
+// What follows `CREATE`.
+fn Parser.create(mut p: Parser) -> Statement fails { Reject } {
+    let f = CreateFlags { or_replace: p.eat_kws([K_OR, K_REPLACE]) }
+    f.or_alter = p.eat_kws([K_OR, K_ALTER])
+    p.eat_one_of([K_SET, K_MULTISET])
+    let local = p.eat_kw(K_LOCAL)
+    if p.eat_kw(K_GLOBAL) { f.global = .Some(true) } else if local { f.global = .Some(false) }
+    f.transient = p.eat_kw(K_TRANSIENT)
+    f.temporary = p.eat_one_of([K_TEMP, K_TEMPORARY]) != NO_KEYWORD
+    f.volatile = p.eat_kw(K_VOLATILE)
+    if p.are_kws([K_UNLOGGED, K_TABLE]) {
+        p.advance()
+        f.unlogged = true
+    }
+    if p.d.kind is .DuckDb { p.eat_kw(K_PERSISTENT) }
+    let params = p.view_params()?
+    if p.eat_kw(K_TABLE) { return .CreateTable(p.create_table(f)?) }
+    if p.is_one_of([K_VIEW, K_MATERIALIZED]) || p.are_kws([K_SECURE, K_VIEW]) || p.are_kws([K_SECURE, K_MATERIALIZED, K_VIEW]) {
+        let v = p.create_view(f)?
+        v.params = move params
+        return .CreateView(v)
+    }
+    if p.is_kw(K_FUNCTION) { return p.create_function(f.or_alter, f.or_replace, f.temporary)? }
+    if p.eat_kw(K_MACRO) { return .CreateMacro(p.create_macro(f.or_replace, f.temporary)?) }
+    if p.eat_kw(K_SCHEMA) { return .CreateSchema(p.create_schema(f.or_replace)?) }
+    if f.or_replace {
+        fail p.expected("[EXTERNAL] TABLE or [MATERIALIZED] VIEW or FUNCTION or SCHEMA or WAREHOUSE after CREATE OR REPLACE")
+    }
+    if p.eat_kw(K_INDEX) { return .CreateIndex(p.create_index(false)?) }
+    if p.eat_kws([K_UNIQUE, K_INDEX]) { return .CreateIndex(p.create_index(true)?) }
+    if p.eat_kw(K_DATABASE) { return .CreateDatabase(p.create_database()?) }
+    if p.eat_kw(K_SEQUENCE) { return .CreateSequence(p.create_sequence(f.temporary)?) }
+    if p.eat_kw(K_ROLE) {
+        let if_not_exists = p.if_not_exists()
+        return .CreateRole { names: p.name_list()?, if_not_exists }
+    }
+    if p.eat_kw(K_EXTENSION) { return .CreateExtension(p.create_extension()?) }
+    if p.eat_kw(K_DOMAIN) { return .CreateDomain(p.create_domain()?) }
+    if p.eat_kw(K_TYPE) { return p.create_type()? }
+    fail p.expected("an object type after CREATE")
+}
+
+fn Parser.if_not_exists(mut p: Parser) -> bool { p.eat_kws([K_IF, K_NOT, K_EXISTS]) }
+
+// `a, b.c`
+fn Parser.name_list(mut p: Parser) -> Vec<ObjectName> fails { Reject } {
+    p.list { q => q.object_name(false)? }?
+}
+
+// ---- Tables
+
+priv fn Parser.create_table(mut p: Parser, f: CreateFlags) -> CreateTable fails { Reject } {
+    let hyphens = p.d.kind is .BigQuery
+    let if_not_exists = p.if_not_exists()
+    let t = CreateTable {
+        or_replace: f.or_replace, temporary: f.temporary, unlogged: f.unlogged, global: f.global,
+        transient: f.transient, volatile: f.volatile, if_not_exists,
+        name: p.object_name(hyphens)?, table_options: .None,
+    }
+    t.on_cluster = p.on_cluster()?
+    t.like = p.create_table_like()?
+    if p.eat_kw(K_CLONE) { t.clone = .Some(p.object_name(hyphens)?) }
+    p.columns_and_constraints(mut t.columns, mut t.constraints, p.d.supports_column_definition_trailing_commas)?
+    if p.d.kind is .Hive && p.eat_kw(K_COMMENT) {
+        let k = p.token()
+        if k.kind != .SingleQuotedString { fail p.expected("comment") }
+        p.advance()
+        t.comment = .Some(CommentDef { text: p.text(k), with_eq: false })
+    }
+    t.without_rowid = p.eat_kws([K_WITHOUT, K_ROWID])
+    p.create_table_storage(mut t)?
+    p.create_table_config(mut t)?
+    if p.is_clickhouse_like() && p.eat_kws([K_PRIMARY, K_KEY]) { t.primary_key = .Some(p.expr()?) }
+    if p.eat_kws([K_ORDER, K_BY]) {
+        t.order_by = .Some(p.expr()?)
+    }
+    if t.partition_by is .None && p.d.supports_partition_by_after_order_by && p.eat_kws([K_PARTITION, K_BY]) {
+        t.partition_by = .Some(p.expr()?)
+    }
+    if p.eat_kws([K_ON, K_COMMIT]) { t.on_commit = .Some(p.on_commit()?) }
+    t.strict = p.eat_kw(K_STRICT)
+    if p.eat_kw(K_AS) || (p.d.supports_create_table_select && p.is_kw(K_SELECT)) {
+        t.query = .Some(p.query()?)
+        if p.eat_kws([K_WITH, K_DATA]) {
+            t.with_data = .Some(true)
+        } else if p.eat_kws([K_WITH, K_NO, K_DATA]) {
+            t.with_data = .Some(false)
+        }
+    }
+    t
+}
+
+fn Parser.on_cluster(mut p: Parser) -> Option<Ident> fails { Reject } {
+    if p.eat_kws([K_ON, K_CLUSTER]) { .Some(p.ident()?) } else { .None }
+}
+
+priv fn Parser.on_commit(mut p: Parser) -> OnCommit fails { Reject } {
+    if p.eat_kws([K_DELETE, K_ROWS]) { return .DeleteRows }
+    if p.eat_kws([K_PRESERVE, K_ROWS]) { return .PreserveRows }
+    if p.eat_kw(K_DROP) { return .Drop }
+    fail refusal("Expecting DELETE ROWS, PRESERVE ROWS or DROP${p.shown(p.token())}")
+}
+
+priv fn Parser.create_table_like(mut p: Parser) -> Option<CreateTableLike> fails { Reject } {
+    let hyphens = p.d.kind is .BigQuery
+    if p.d.supports_create_table_like_parenthesized && p.peek() == .LParen && p.kw_nth(1) == K_LIKE {
+        p.at += 2
+        let name = p.object_name(hyphens)?
+        let including_defaults: Option<bool> = .None
+        if p.eat_kws([K_INCLUDING, K_DEFAULTS]) {
+            including_defaults = .Some(true)
+        } else if p.eat_kws([K_EXCLUDING, K_DEFAULTS]) {
+            including_defaults = .Some(false)
+        }
+        p.expect(.RParen)?
+        return .Some(CreateTableLike { name, including_defaults, parens: true })
+    }
+    if p.eat_one_of([K_LIKE, K_ILIKE]) == NO_KEYWORD { return .None }
+    .Some(CreateTableLike { name: p.object_name(hyphens)?, including_defaults: .None, parens: false })
+}
+
+// Hive's `PARTITIONED BY`, `CLUSTERED BY`, `ROW FORMAT`, `STORED AS` and `LOCATION`.
+priv fn Parser.create_table_storage(mut p: Parser, mut t: CreateTable) fails { Reject } {
+    if p.eat_kws([K_PARTITIONED, K_BY]) { t.partitioned_by = .Some(p.paren_list(Parser.partition_column_def)?) }
+    if (p.d.kind is .Hive | .Generic) && p.eat_kws([K_CLUSTERED, K_BY]) {
+        let columns = p.column_list(false, false)?
+        let sorted_by: Option<Vec<OrderByExpr>> = .None
+        if p.eat_kws([K_SORTED, K_BY]) { sorted_by = .Some(p.paren_list(Parser.order_by_expr)?) }
+        p.expect_kw(K_INTO)?
+        let n = p.number_value()?
+        p.expect_kw(K_BUCKETS)?
+        t.clustered_by = .Some(ClusteredBy { columns, sorted_by, num_buckets: n.value })
+    }
+    let h = HiveFormat {}
+    let any = false
+    while true {
+        if p.eat_kw(K_ROW) {
+            h.row_format = .Some(p.row_format()?)
+        } else if p.eat_kw(K_STORED) {
+            p.expect_kw(K_AS)?
+            if p.eat_kw(K_INPUTFORMAT) {
+                let input_format = p.expr()?
+                p.expect_kw(K_OUTPUTFORMAT)?
+                h.storage = .Some(.IOF { input_format, output_format: p.expr()? })
+            } else {
+                h.storage = .Some(.FileFormat(p.hive_file_format()?))
+            }
+        } else if p.eat_kw(K_LOCATION) {
+            h.location = .Some(p.literal_string()?)
+        } else if p.are_kws([K_WITH, K_SERDEPROPERTIES]) {
+            p.advance()
+            h.serde_properties = .Some(p.options(K_SERDEPROPERTIES)?)
+        } else if p.d.supports_create_table_using && p.eat_kw(K_USING) {
+            h.storage = .Some(.Using(p.ident()?))
+        } else {
+            break
+        }
+        any = true
+    }
+    if any { t.hive_formats = .Some(h) }
+}
+
+priv fn Parser.row_format(mut p: Parser) -> HiveRowFormat fails { Reject } {
+    p.expect_kw(K_FORMAT)?
+    if p.eat_kw(K_SERDE) { return .Serde(p.literal_string()?) }
+    p.eat_kw(K_DELIMITED)
+    let out: Vec<HiveRowDelimiter> = []
+    while true {
+        let delimiter: HiveDelimiter = if p.eat_kws([K_FIELDS, K_TERMINATED, K_BY]) { .FieldsTerminatedBy }
+            else if p.eat_kws([K_ESCAPED, K_BY]) { .FieldsEscapedBy }
+            else if p.eat_kws([K_COLLECTION, K_ITEMS, K_TERMINATED, K_BY]) { .CollectionItemsTerminatedBy }
+            else if p.eat_kws([K_MAP, K_KEYS, K_TERMINATED, K_BY]) { .MapKeysTerminatedBy }
+            else if p.eat_kws([K_LINES, K_TERMINATED, K_BY]) { .LinesTerminatedBy }
+            else if p.eat_kws([K_NULL, K_DEFINED, K_AS]) { .NullDefinedAs }
+            else { return .Delimited(out) }
+        out.push(HiveRowDelimiter { delimiter, char: p.ident()? })
+    }
+    .Delimited(out)
+}
+
+fn Parser.hive_file_format(mut p: Parser) -> str fails { Reject } {
+    let k = p.eat_one_of([K_AVRO, K_JSONFILE, K_ORC, K_PARQUET, K_RCFILE, K_SEQUENCEFILE, K_TEXTFILE])
+    if k == NO_KEYWORD { fail p.expected("fileformat") }
+    keyword_text(k)
+}
+
+priv fn Parser.create_table_config(mut p: Parser, mut t: CreateTable) fails { Reject } {
+    if p.eat_kw(K_INHERITS) { t.inherits = .Some(p.qualified_column_list(false, false)?) }
+    let any = false
+    let with = p.options(K_WITH)?
+    if !with.is_empty() {
+        t.table_options = .With(with)
+        any = true
+    }
+    let properties = p.options(K_TBLPROPERTIES)?
+    if !properties.is_empty() {
+        t.table_options = .TableProperties(properties)
+        any = true
+    }
+    if (p.d.kind is .BigQuery | .PostgreSql | .Generic) && p.eat_kws([K_PARTITION, K_BY]) {
+        t.partition_by = .Some(p.expr()?)
+    }
+    if p.d.kind is .BigQuery | .Generic {
+        if p.eat_kws([K_CLUSTER, K_BY]) { t.cluster_by = .Some(p.list(Parser.expr)?) }
+        if p.is_kw(K_OPTIONS) {
+            t.table_options = .Options(p.options(K_OPTIONS)?)
+            any = true
+        }
+    }
+    if any || p.d.kind is .Hive { return }
+    let plain = p.plain_options()?
+    if !plain.is_empty() { t.table_options = .Plain(plain) }
+}
+
+// ---- Views
+
+priv fn Parser.view_params(mut p: Parser) -> Option<CreateViewParams> fails { Reject } {
+    if !p.is_one_of([K_ALGORITHM, K_DEFINER, K_SQL]) { return .None }
+    let v = CreateViewParams { algorithm: .None, definer: .None, security: .None }
+    if p.eat_kw(K_ALGORITHM) {
+        p.expect(.Eq)?
+        v.algorithm = .Some(keyword_text(p.expect_one_of([K_UNDEFINED, K_MERGE, K_TEMPTABLE])?))
+    }
+    if p.eat_kw(K_DEFINER) {
+        p.expect(.Eq)?
+        v.definer = .Some(p.grantee_name()?)
+    }
+    if p.eat_kws([K_SQL, K_SECURITY]) {
+        let k = p.expect_one_of([K_DEFINER, K_INVOKER])?
+        v.security = .Some(if k == K_DEFINER { .Definer } else { .Invoker })
+    }
+    .Some(v)
+}
+
+// `user` or MySQL's `user@host`.
+fn Parser.grantee_name(mut p: Parser) -> GranteeName fails { Reject } {
+    let name = p.object_name(false)?
+    if p.d.supports_user_host_grantee && name.parts.len() == 1 && p.eat(.AtSign) {
+        return .UserHost { user: name.parts[0].clone(), host: p.ident()? }
+    }
+    .ObjectName(name)
+}
+
+priv fn Parser.create_view(mut p: Parser, f: CreateFlags) -> CreateView fails { Reject } {
+    let secure = p.eat_kw(K_SECURE)
+    let materialized = p.eat_kw(K_MATERIALIZED)
+    p.expect_kw(K_VIEW)?
+    let exists_first = p.if_not_exists()
+    let name = p.object_name(p.d.kind is .BigQuery)?
+    let name_before_not_exists = !exists_first && p.if_not_exists()
+    let copy_grants = p.eat_kws([K_COPY, K_GRANTS])
+    let columns: Vec<ViewColumnDef> = []
+    if p.eat(.LParen) && !p.eat(.RParen) {
+        columns = p.list(Parser.view_column)?
+        p.expect(.RParen)?
+    }
+    if !copy_grants { copy_grants = p.eat_kws([K_COPY, K_GRANTS]) }
+    let options: CreateTableOptions = .None
+    let with = p.options(K_WITH)?
+    if !with.is_empty() { options = .With(with) }
+    let cluster_by: Vec<Ident> = []
+    if p.eat_kw(K_CLUSTER) {
+        p.expect_kw(K_BY)?
+        cluster_by = p.column_list(true, false)?
+    }
+    if p.d.kind is .BigQuery | .Generic {
+        let o = p.options(K_OPTIONS)?
+        if !o.is_empty() { options = .Options(o) }
+    }
+    let to: Option<ObjectName> = .None
+    if p.is_clickhouse_like() && p.eat_kw(K_TO) { to = .Some(p.object_name(false)?) }
+    let comment: Option<str> = .None
+    if p.d.supports_create_view_comment_syntax && p.eat_kw(K_COMMENT) {
+        p.expect(.Eq)?
+        comment = .Some(p.comment_value()?)
+    }
+    p.expect_kw(K_AS)?
+    let query = p.query()?
+    let with_no_schema_binding = (p.d.kind is .Redshift | .Generic) && p.eat_kws([K_WITH, K_NO, K_SCHEMA, K_BINDING])
+    CreateView {
+        or_alter: f.or_alter, or_replace: f.or_replace, materialized, secure, temporary: f.temporary,
+        if_not_exists: exists_first || name_before_not_exists, name_before_not_exists,
+        name, columns, query, options, cluster_by, comment, with_no_schema_binding, copy_grants, to,
+    }
+}
+
+priv fn Parser.view_column(mut p: Parser) -> ViewColumnDef fails { Reject } {
+    let c = ViewColumnDef { name: p.ident()? }
+    while true {
+        match p.column_option()? {
+            .Some(o) => c.options.push(o)
+            .None => break
+        }
+    }
+    if p.d.kind is .ClickHouse { c.data_type = .Some(p.data_type()?) }
+    c
+}
+
+// ---- Other objects
+
+priv fn Parser.create_index(mut p: Parser, unique: bool) -> CreateIndex fails { Reject } {
+    let concurrently = p.eat_kw(K_CONCURRENTLY)
+    p.eat_kw(K_ASYNC)
+    let if_not_exists = p.if_not_exists()
+    let name: Option<ObjectName> = .None
+    let using: Option<IndexType> = .None
+    if if_not_exists || !p.eat_kw(K_ON) {
+        name = .Some(p.object_name(false)?)
+        using = p.index_type()?
+        p.expect_kw(K_ON)?
+    }
+    let table_name = p.object_name(false)?
+    if using is .None { using = p.index_type()? }
+    let i = CreateIndex { name, table_name, using, unique, concurrently, if_not_exists, columns: p.index_columns()? }
+    i.include = p.included_columns()?
+    i.nulls_distinct = p.nulls_distinct()?
+    if p.d.supports_create_index_with_clause && p.eat_kw(K_WITH) { i.with = p.paren_list(Parser.expr)? }
+    if p.eat_kw(K_WHERE) { i.predicate = .Some(p.expr()?) }
+    i
+}
+
+priv fn Parser.create_schema(mut p: Parser, or_replace: bool) -> CreateSchema fails { Reject } {
+    let if_not_exists = p.if_not_exists()
+    let s = CreateSchema { name: p.schema_name()?, or_replace, if_not_exists }
+    if p.eat_kws([K_DEFAULT, K_COLLATE]) { s.default_collate = .Some(p.expr()?) }
+    s.with = p.maybe_options(K_WITH)?
+    s.options = p.maybe_options(K_OPTIONS)?
+    if p.eat_kw(K_CLONE) { s.clone = .Some(p.object_name(false)?) }
+    s
+}
+
+priv fn Parser.schema_name(mut p: Parser) -> SchemaName fails { Reject } {
+    if p.eat_kw(K_AUTHORIZATION) { return .UnnamedAuthorization(p.ident()?) }
+    let name = p.object_name(false)?
+    if p.eat_kw(K_AUTHORIZATION) { return .NamedAuthorization { name, user: p.ident()? } }
+    .Simple(name)
+}
+
+// What follows `CREATE DATABASE` or DataFusion's `CREATE CATALOG`.
+fn Parser.create_database(mut p: Parser) -> CreateDatabase fails { Reject } {
+    let if_not_exists = p.if_not_exists()
+    let c = CreateDatabase { name: p.object_name(false)?, if_not_exists }
+    while true {
+        if p.eat_kw(K_LOCATION) {
+            c.location = .Some(p.literal_string()?)
+        } else if p.eat_kw(K_MANAGEDLOCATION) {
+            c.managed_location = .Some(p.literal_string()?)
+        } else {
+            break
+        }
+    }
+    if p.eat_kw(K_CLONE) { c.clone = .Some(p.object_name(false)?) }
+    while true {
+        let default = p.eat_kw(K_DEFAULT)
+        if p.eat_kws([K_CHARACTER, K_SET]) || p.eat_kw(K_CHARSET) {
+            p.eat(.Eq)
+            let i = p.ident()?
+            c.default_charset = .Some(i.value.clone())
+        } else if p.eat_kw(K_COLLATE) {
+            p.eat(.Eq)
+            let i = p.ident()?
+            c.default_collation = .Some(i.value.clone())
+        } else {
+            if default { p.back() }
+            break
+        }
+    }
+    c
+}
+
+priv fn Parser.create_sequence(mut p: Parser, temporary: bool) -> CreateSequence fails { Reject } {
+    let if_not_exists = p.if_not_exists()
+    let name = p.object_name(false)?
+    let data_type: Option<DataType> = if p.eat_kw(K_AS) { .Some(p.data_type()?) } else { .None }
+    let options = p.sequence_options()?
+    let owned_by: Option<ObjectName> = if p.eat_kws([K_OWNED, K_BY]) { .Some(p.object_name(false)?) } else { .None }
+    CreateSequence { temporary, if_not_exists, name, data_type, options, owned_by }
+}
+
+priv fn Parser.create_extension(mut p: Parser) -> CreateExtension fails { Reject } {
+    let if_not_exists = p.if_not_exists()
+    let e = CreateExtension { name: p.ident()?, if_not_exists, cascade: false, schema: .None, version: .None }
+    if p.eat_kw(K_WITH) {
+        if p.eat_kw(K_SCHEMA) { e.schema = .Some(p.ident()?) }
+        if p.eat_kw(K_VERSION) { e.version = .Some(p.ident()?) }
+        e.cascade = p.eat_kw(K_CASCADE)
+    }
+    e
+}
+
+priv fn Parser.create_domain(mut p: Parser) -> CreateDomain fails { Reject } {
+    let name = p.object_name(false)?
+    p.expect_kw(K_AS)?
+    let data_type = p.data_type()?
+    let collation: Option<Ident> = if p.eat_kw(K_COLLATE) { .Some(p.ident()?) } else { .None }
+    let default: Option<Expr> = if p.eat_kw(K_DEFAULT) { .Some(p.expr()?) } else { .None }
+    let constraints: Vec<TableConstraint> = []
+    while p.is_one_of([K_CONSTRAINT, K_CHECK]) { constraints.push(p.table_constraint()?) }
+    CreateDomain { name, data_type, collation, default, constraints }
+}
+
+priv fn Parser.create_type(mut p: Parser) -> Statement fails { Reject } {
+    let name = p.object_name(false)?
+    if !p.eat_kw(K_AS) { return .CreateType { name, representation: .None } }
+    if p.eat_kw(K_ENUM) {
+        p.expect(.LParen)?
+        let labels = p.list0(.RParen, Parser.ident)?
+        p.expect(.RParen)?
+        return .CreateType { name, representation: .Some(.Enum(labels)) }
+    }
+    p.expect(.LParen)?
+    let attributes = p.list0(.RParen, Parser.column_def)?
+    p.expect(.RParen)?
+    .CreateType { name, representation: .Some(.Composite(attributes)) }
+}
