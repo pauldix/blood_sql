@@ -71,18 +71,28 @@ fn Session.run_copy(mut s: Session, registry: expr.Registry, move p: expr.Logica
     let .Copy(c) = p.node else { fail expr.SqlError.Internal("not COPY") }
     let sink = s.copy_sink(c)?
     let planned = s.physical(registry, move p)?
+    count_result(s.copy_rows(registry, planned, move sink, false)?.rows)?
+}
+
+/// What a `COPY` wrote, how long that took, and what was measured at the nodes below the sink.
+struct Copied { rows: u64, bytes: u64, nanos: u64, nodes: Vec<exec.NodeMetrics> }
+
+/// Run the query of a planned `COPY` and write its rows.
+fn Session.copy_rows(s: Session, registry: expr.Registry, planned: Planned, move sink: FileSink, measure: bool) -> Copied
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
     let .DataSink { order, .. } = planned.plan.node else { fail expr.SqlError.Internal("the plan of COPY has no sink") }
     let input: view phys.PhysicalPlan = planned.plan.inputs[0]
     sink.order = column_order(order, input.schema)
-    let batches = s.collect(registry, planned, input)?
-    let n: u64 = 0
-    for b in batches { n += b.len }
-    sink.write(s.config, input.schema, batches)?
-    count_result(n)?
+    let (batches, nodes) = s.collect_with(registry, planned, input, measure)?
+    let rows: u64 = 0
+    for b in batches { rows += b.len }
+    let start = std.sys.Clock.now()
+    let bytes = sink.write(s.config, input.schema, batches)?
+    Copied { rows, bytes, nanos: std.sys.Clock.now() - start, nodes }
 }
 
-/// Write the rows. Files get names that no earlier statement has used.
-fn FileSink.write(k: FileSink, c: Config, schema: col.Schema, batches: [col.Batch])
+/// Write the rows. Files get names that no earlier statement has used. Returns the size of all files.
+fn FileSink.write(k: FileSink, c: Config, schema: col.Schema, batches: [col.Batch]) -> u64
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
     let id = write_id()
     if k.partition_by.len() > 0 { return k.write_partitions(c, schema, batches, id)? }
@@ -107,11 +117,13 @@ fn FileSink.write(k: FileSink, c: Config, schema: col.Schema, batches: [col.Batc
         rows[open[slot]] += batches[i].len
     }
     let dir: str = if k.path.ends_with("/") { k.path.clone() } else { "${k.path}/" }
-    for i in 0..parts.len() { k.write_file(c, schema, "$dir${id}_$i.${k.extension}", batches, parts[i])? }
+    let bytes: u64 = 0
+    for i in 0..parts.len() { bytes += k.write_file(c, schema, "$dir${id}_$i.${k.extension}", batches, parts[i])? }
+    bytes
 }
 
 /// One file in `a=1/b=x/` for each combination of values.
-priv fn FileSink.write_partitions(k: FileSink, c: Config, schema: col.Schema, batches: [col.Batch], id: str)
+priv fn FileSink.write_partitions(k: FileSink, c: Config, schema: col.Schema, batches: [col.Batch], id: str) -> u64
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let by: Vec<u64> = []
     for name in k.partition_by {
@@ -154,10 +166,12 @@ priv fn FileSink.write_partitions(k: FileSink, c: Config, schema: col.Schema, ba
         }
     }
     let root: str = if k.path.ends_with("/") { k.path.clone() } else { "${k.path}/" }
+    let bytes: u64 = 0
     for i in 0..dirs.len() {
         let all: Vec<u64> = [j for j in 0..parts[i].len()]
-        k.write_file(c, own, "$root${dirs[i]}$id.${k.extension}", parts[i], all)?
+        bytes += k.write_file(c, own, "$root${dirs[i]}$id.${k.extension}", parts[i], all)?
     }
+    bytes
 }
 
 /// The first and last day that DataFusion can write as a date: -262143-01-01 and 262142-12-31.
@@ -246,9 +260,10 @@ priv fn write_id() -> str needs { std.sys.Clock } {
 }
 
 /// Encode the batches at the positions `which` and store them as one file, with the directories that it needs.
+/// Returns the size of the file.
 priv fn FileSink.write_file(
     k: FileSink, c: Config, schema: col.Schema, path: str, batches: [col.Batch], which: [u64]
-)
+) -> u64
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let bytes = encode_file(k.options, c, schema, k.order, batches, which)?
     let parts = split_text(path, '/')
@@ -257,4 +272,5 @@ priv fn FileSink.write_file(
         if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
         std.sys.Fs.write(path, bytes)?
     } catch { e => { fail io_error(e, path) } }
+    bytes.len()
 }

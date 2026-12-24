@@ -52,6 +52,8 @@ struct OpenFile {
     parquet: Option<parquet_io.ParquetFile>
     arrow: Option<ipc_io.IpcReader> = .None
     avro: Option<avro_io.AvroReader> = .None
+    /// The columns of a CSV file whose header says which ones it has.
+    header: Option<col.Schema> = .None
     /// For each column of the table.
     columns: Vec<FileColumn>
 }
@@ -236,7 +238,12 @@ priv fn scan_mapped(
                 let end: Option<u8> = o.terminator
                 let whole = o.newlines_in_values || parts[i].range.is_some()
                 text_pieces(bytes, parts[i], i, whole, end, mut pieces)
-                files.push(OpenFile { parquet: .None, columns: by_position(s) })
+                if o.match_columns_by_header && o.has_header {
+                    let names = csv_header(s, bytes)?
+                    files.push(OpenFile { parquet: .None, columns: match_columns(s.table_schema, s.n_partition_cols, names), header: .Some(names) })
+                } else {
+                    files.push(OpenFile { parquet: .None, columns: by_position(s) })
+                }
             }
             .Json(o) => {
                 text_pieces(bytes, parts[i], i, !o.newline_delimited || parts[i].range.is_some(), .None, mut pieces)
@@ -650,6 +657,18 @@ priv fn by_position(s: phys.FileScan) -> Vec<FileColumn> {
     out
 }
 
+/// The columns that the header of a CSV file names, those of the table with its types and others as text.
+priv fn csv_header(s: phys.FileScan, bytes: [u8]) -> col.Schema fails { expr.SqlError } {
+    let .Csv(format) = text_format(s) else { fail expr.SqlError.Internal("not a CSV file") }
+    let found = text_io.infer_csv(bytes, format, 0) catch { e => fail text_error(e) }
+    let out = found.schema.clone()
+    for f in mut out.fields {
+        f.data_type = .Utf8
+        for t in s.table_schema.fields { if t.name == f.name { f = t.clone() } }
+    }
+    out
+}
+
 priv fn text_format(s: phys.FileScan) -> TextFormat {
     match s.format {
         .Csv(o) => .Csv(text_io.CsvFormat {
@@ -697,13 +716,17 @@ priv fn read_text(f: FileSource, file: OpenFile, p: Piece, ops: [Op], sink: Sink
     let reader = TextReader {}
     match f.text {
         .Csv(o) => {
-            for c in 0..file.columns.len() { if file.columns[c] is .Stored { .. } { fields.push(f.table_schema.fields[c].clone()) } }
+            let wanted = f.text_columns.clone()
+            if file.header is .Some(h) {
+                fields = h.fields.clone()
+                wanted = stored_columns(f, file).0
+            } else { for c in 0..file.columns.len() { if file.columns[c] is .Stored { .. } { fields.push(f.table_schema.fields[c].clone()) } } }
             // Only the start of the file has the names.
             let format = text_io.CsvFormat {
                 delimiter: o.delimiter, quote: o.quote, escape: o.escape, terminator: o.terminator, comment: o.comment
                 header: o.header && p.from == 0, null_regex: o.null_regex.clone(), truncated_rows: o.truncated_rows
             }
-            reader.csv.push(text_io.CsvReader.new(col.Schema { fields }, format, f.text_columns.clone(), FILE_BATCH) catch { e => fail text_error(e) })
+            reader.csv.push(text_io.CsvReader.new(col.Schema { fields }, format, move wanted, FILE_BATCH) catch { e => fail text_error(e) })
         }
         .Json(o) => {
             for c in f.text_columns { fields.push(f.table_schema.fields[c].clone()) }
@@ -718,6 +741,10 @@ priv fn read_text(f: FileSource, file: OpenFile, p: Piece, ops: [Op], sink: Sink
             reader.json[0].next(data, true) catch { e => fail text_error(e) }
         }
         let .Some(b) = got else { break }
+        if file.header.is_some() {
+            push_batch(f, file, p.file, move b, stored_columns(f, file).1, ops, sink, cx, mut l)?
+            continue
+        }
         let c = Chunk.own([col.Column.new_null(.Null, 0) for _ in file.columns], b.len)
         let at: u64 = 0
         for x in move b.columns {

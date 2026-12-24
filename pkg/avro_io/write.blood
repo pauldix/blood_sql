@@ -1,0 +1,191 @@
+/// Writing Avro files, uncompressed, with the types that `schema.blood` reads back.
+namespace avro_io
+
+/// Rows of a block. A block is also the unit in which files are read.
+const BLOCK_ROWS: u64 = 8192
+
+/// Writes batches with the columns of one schema.
+pub struct AvroWriter {
+    schema: col.Schema
+    sync: [u8; 16]
+}
+
+/// A writer. Call `start` once, then `write` for each batch.
+pub fn AvroWriter.new(move schema: col.Schema) -> AvroWriter {
+    AvroWriter { schema, sync: ['b', 'l', 'o', 'o', 'd', '_', 's', 'q', 'l', ' ', 'a', 'v', 'r', 'o', 0, 1] }
+}
+
+/// Append the header. Fails if Avro has no type for a column.
+pub fn AvroWriter.start(w: AvroWriter, mut out: Vec<u8>) fails { Error } {
+    let records: u64 = 0
+    let schema = record_json(w.schema.fields, mut records)?
+    let magic: [u8] = ['O', 'b', 'j', 1]
+    for b in magic { out.push(b) }
+    write_long(mut out, 2)
+    write_slice(mut out, "avro.schema")
+    write_slice(mut out, schema)
+    write_slice(mut out, "avro.codec")
+    write_slice(mut out, "null")
+    write_long(mut out, 0)
+    for b in w.sync { out.push(b) }
+}
+
+/// Append the rows of a batch.
+pub fn AvroWriter.write(w: AvroWriter, batch: col.Batch, mut out: Vec<u8>) fails { Error } {
+    let from: u64 = 0
+    while from < batch.len {
+        let to = std.num.min(from + BLOCK_ROWS, batch.len)
+        let block: Vec<u8> = []
+        for r in from..to {
+            for i in 0..batch.columns.len() { write_field(mut block, batch.columns[i], r, w.schema.fields[i].nullable)? }
+        }
+        write_long(mut out, (to - from).to_i64())
+        write_slice(mut out, block)
+        for b in w.sync { out.push(b) }
+        from = to
+    }
+}
+
+@overflow(wrap)
+fn write_long(mut out: Vec<u8>, n: i64) {
+    let v = (n.to_u64() << 1) ^ (if n < 0 { std.u64.MAX } else { 0 })
+    while v >= 128 {
+        out.push((v & 127).to_u8() | 128)
+        v >>= 7
+    }
+    out.push(v.to_u8())
+}
+
+fn write_slice(mut out: Vec<u8>, x: [u8]) {
+    write_long(mut out, x.len().to_i64())
+    col.append_slice(mut out, x)
+}
+
+/// A value of a field, which is a union with null if it is nullable.
+fn write_field(mut out: Vec<u8>, c: col.Column, i: u64, nullable: bool) fails { Error } {
+    if c.data_type is .Null { return }
+    let none = c.is_null(i)
+    if nullable { write_long(mut out, if none { 0 } else { 1 }) } else if none { fail .Bad("a null in a column that cannot have nulls") }
+    if !none { write_value(mut out, c, i)? }
+}
+
+/// A value that is not null.
+fn write_value(mut out: Vec<u8>, c: col.Column, i: u64) fails { Error } {
+    match c.data {
+        .Bool(b) => out.push(if b.get(i) { 1 } else { 0 })
+        .I8(v) => write_long(mut out, v[i].to_i64())
+        .I16(v) => write_long(mut out, v[i].to_i64())
+        .I32(v) => write_long(mut out, v[i].to_i64())
+        .I64(v) => write_long(mut out, if c.data_type is .Timestamp { unit: .Second, .. } { v[i] * 1000 } else { v[i] })
+        .U8(v) => write_long(mut out, v[i].to_i64())
+        .U16(v) => write_long(mut out, v[i].to_i64())
+        .U32(v) => write_long(mut out, v[i].to_i64())
+        .F16(v) => write_bits(mut out, v[i].to_f32().to_bits().to_u64(), 4)
+        .F32(v) => write_bits(mut out, v[i].to_bits().to_u64(), 4)
+        .F64(v) => write_bits(mut out, v[i].to_bits(), 8)
+        .I128(v) => {
+            write_long(mut out, 16)
+            for k in 0u64..8 { out.push(((v[i].hi.to_u64() >> (56 - 8 * k)) & 255).to_u8()) }
+            for k in 0u64..8 { out.push(((v[i].lo >> (56 - 8 * k)) & 255).to_u8()) }
+        }
+        .Bytes(b) => if c.data_type is .FixedSizeBinary { .. } { col.append_slice(mut out, b.row(i)) } else { write_slice(mut out, b.row(i)) }
+        .Struct(kids) => {
+            let .Struct { fields } = c.data_type else { fail .Bad("a struct without fields") }
+            for k in 0..kids.len() { write_field(mut out, kids[k], i, fields[k].nullable)? }
+        }
+        .List(l) => write_items(mut out, c.data_type, l.items.view(), l.offsets[i], l.offsets[i + 1])?
+        .Dict(d) => write_value(mut out, d.values.view(), d.keys[i].to_u64())?
+        _ => fail unsupported(c.data_type)
+    }
+}
+
+/// The items `from..to` of a list, or the entries of a map: one block, and an empty one at the end.
+fn write_items(mut out: Vec<u8>, t: col.DataType, items: col.Column, from: u64, to: u64) fails { Error } {
+    if to > from {
+        write_long(mut out, (to - from).to_i64())
+        let entries: Option<[col.Column]> = if t is .Map { .. } && items.data is .Struct(kids) { .Some(kids) } else { .None }
+        let nullable = item_nullable(t)
+        for k in from..to {
+            if entries is .Some(kv) {
+                write_value(mut out, kv[0], k)?
+                write_field(mut out, kv[1], k, nullable)?
+            } else {
+                write_field(mut out, items, k, nullable)?
+            }
+        }
+    }
+    write_long(mut out, 0)
+}
+
+/// Whether the items of a list, or the values of a map, can be null.
+fn item_nullable(t: col.DataType) -> bool {
+    match t {
+        .List { item } | .LargeList { item } | .ListView { item } | .LargeListView { item } => item.view().nullable
+        .FixedSizeList { item, .. } => item.view().nullable
+        .Map { entries, .. } => if entries.view().data_type is .Struct { fields } { fields[1].nullable } else { true }
+        _ => true
+    }
+}
+
+/// The `n` lowest bytes, the lowest first.
+fn write_bits(mut out: Vec<u8>, v: u64, n: u64) { for k in 0..n { out.push(((v >> (8 * k)) & 255).to_u8()) } }
+
+fn unsupported(t: col.DataType) -> Error { .Bad("Avro has no type for $t") }
+
+/// A record. Its name has a number, because names must differ.
+fn record_json(fields: [col.Field], mut records: u64) -> str fails { Error } {
+    let name = if records == 0 { "topLevelRecord" } else { "record$records" }
+    records += 1
+    let parts: Vec<str> = []
+    for f in fields { parts.push("{\"name\":${json_text(f.name)},\"type\":${field_json(f, mut records)?}}") }
+    "{\"type\":\"record\",\"name\":\"$name\",\"fields\":[${std.text.join(parts, ",")}]}"
+}
+
+fn field_json(f: col.Field, mut records: u64) -> str fails { Error } {
+    let t = type_json(f.data_type, mut records)?
+    if f.nullable && !(f.data_type is .Null) { "[\"null\",$t]" } else { t }
+}
+
+fn with_logical(base: str, logical: str) -> str { "{\"type\":\"$base\",\"logicalType\":\"$logical\"}" }
+
+fn type_json(t: col.DataType, mut records: u64) -> str fails { Error } {
+    match t {
+        .Null => "\"null\""
+        .Boolean => "\"boolean\""
+        .Int8 | .Int16 | .Int32 | .UInt8 | .UInt16 => "\"int\""
+        .Int64 | .UInt32 => "\"long\""
+        .Float16 | .Float32 => "\"float\""
+        .Float64 => "\"double\""
+        .Utf8 | .LargeUtf8 | .Utf8View => "\"string\""
+        .Binary | .LargeBinary | .BinaryView => "\"bytes\""
+        .Date32 => with_logical("int", "date")
+        .Date64 => with_logical("long", "local-timestamp-millis")
+        .Time32 { unit: .Millisecond } => with_logical("int", "time-millis")
+        .Time64 { unit: .Microsecond } => with_logical("long", "time-micros")
+        .Timestamp { unit, tz } => {
+            let digits: str = match unit { .Second | .Millisecond => "millis", .Microsecond => "micros", .Nanosecond => "nanos" }
+            with_logical("long", if tz.is_some() { "timestamp-$digits" } else { "local-timestamp-$digits" })
+        }
+        .Decimal128 { precision, scale } => "{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":$precision,\"scale\":$scale}"
+        .FixedSizeBinary { size } => {
+            records += 1
+            "{\"type\":\"fixed\",\"name\":\"fixed${records - 1}\",\"size\":$size}"
+        }
+        .Dictionary { value, .. } => type_json(value.view(), mut records)?
+        .List { item } | .LargeList { item } | .ListView { item } | .LargeListView { item } =>
+            "{\"type\":\"array\",\"items\":${field_json(item.view(), mut records)?}}"
+        .FixedSizeList { item, .. } => "{\"type\":\"array\",\"items\":${field_json(item.view(), mut records)?}}"
+        .Map { entries, .. } => {
+            let .Struct { fields } = entries.view().data_type else { fail unsupported(t) }
+            "{\"type\":\"map\",\"values\":${field_json(fields[1], mut records)?}}"
+        }
+        .Struct { fields } => record_json(fields, mut records)?
+        _ => fail unsupported(t)
+    }
+}
+
+fn json_text(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    text_io.push_json_string(mut b, s)
+    std.text.from_utf8_lossy(b.into_vec())
+}

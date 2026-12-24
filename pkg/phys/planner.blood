@@ -99,12 +99,22 @@ fn Lowering.node(mut l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { e
         .Projection { exprs } => {
             let input = l.node(p.inputs[0])?
             let out = l.projection(exprs, p.inputs[0].schema(), input.schema)?
-            PhysicalPlan.new(.Projection { exprs: out }, [input], schema)
+            let calls: Vec<PhysExpr> = [x.expr.clone() for x in out]
+            let below = async_calls(mut calls, input, l.cx.registry)
+            for i in 0..out.len() { out[i].expr = calls[i].clone() }
+            PhysicalPlan.new(.Projection { exprs: out }, [below], schema)
         }
         .Filter { predicate } => {
             let input = l.node(p.inputs[0])?
-            let e = l.expr(predicate, p.inputs[0].schema())?
-            filter(input, e, l.cx)
+            let width = input.schema.fields.len()
+            let calls: Vec<PhysExpr> = [l.expr(predicate, p.inputs[0].schema())?]
+            let below = async_calls(mut calls, input, l.cx.registry)
+            if below.schema.fields.len() == width { return filter(below, calls[0].clone(), l.cx) }
+            // The columns of the calls are not part of the result.
+            PhysicalPlan.new(.Filter {
+                predicate: calls[0].clone(), projection: .Some(all_columns(width)), fetch: .None
+                selectivity: l.cx.options.default_filter_selectivity
+            }, [below], schema)
         }
         .Sort { exprs, fetch } => {
             let input = l.node(p.inputs[0])?
@@ -175,6 +185,8 @@ fn Lowering.node(mut l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { e
         .MaterializedCte { id, name } => {
             let inputs = l.inputs(p)?
             if inputs[0].props.boundedness is .Unbounded { .. } {
+                // Without a scan nothing reads the endless rows.
+                if !inputs[1].any({ n => n.reads_cte(id) }) { return inputs[1].clone() }
                 fail expr.SqlError.Plan("MATERIALIZED CTE $name reads an unbounded source, which cannot be materialized")
             }
             PhysicalPlan.new(.MaterializedCte { id, name: name.clone() }, inputs, schema)
@@ -188,6 +200,10 @@ fn Lowering.node(mut l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { e
         .Statement(_) | .Dml(_) | .Ddl(_) | .Copy(_) | .Show(_) =>
             { fail expr.SqlError.NotImplemented("Unsupported logical plan: ${p.line()}") }
     }
+}
+
+priv fn PhysicalPlan.reads_cte(p: PhysicalPlan, cte: u64) -> bool {
+    if p.node is .MaterializedCteScan { id, .. } { id == cte } else { false }
 }
 
 /// The constant of a row count that cannot be used because it is negative.

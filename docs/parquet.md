@@ -76,7 +76,11 @@ read the values as DataFusion spells them.
 
 Missing:
 
-* LZO, encryption, column chunks in other files, ALP, and the variant, geometry and geography types as more than
+* Encryption, for reading and for writing.
+  A statement with any `format.crypto.*` option fails with "not implemented" when it reads or writes a file, so that
+  data that was meant to be encrypted is never written in the clear.
+  A file with an encrypted footer, or an encrypted column that a query reads, is an error too.
+* LZO, column chunks in other files, ALP, and the variant, geometry and geography types as more than
   their storage.
 * Writing unions and run-end encoded columns, size statistics, and content-defined chunks.
 * Levels for zstd: Blood's encoder has only one, so the level is accepted and ignored.
