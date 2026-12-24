@@ -47,6 +47,8 @@ pub struct FileSource {
     /// If rows are counted: those that conditions were asked about, and the bytes of the pages that were read.
     judged: Tally
     bytes: Tally
+    /// Pages that the workers share.
+    shared: view parquet_io.SharedPages
 }
 
 struct GroupTally { read: Tally, passed: Tally }
@@ -156,6 +158,8 @@ struct Piece { file: u64, group: u64, from: u64, to: u64 }
 
 /// Rows in a piece of a row group, about.
 const PIECE_ROWS: u64 = 131072
+/// The number of pieces of a row group.
+priv fn piece_count(rows: u64) -> u64 { std.num.max(1, rows / PIECE_ROWS) }
 
 /// Rows that are read before all others if the scan can learn from them.
 const FIRST_ROWS: u64 = 8192
@@ -177,14 +181,16 @@ pub fn file_scan(
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let maps: Vec<std.ReadMap> = []
     // The maps must be closed whatever happens.
-    let done = try scan_mapped(s, node, only, filter, keep, env, ops, sink, mut run, mut maps)
+    let shared = parquet_io.SharedPages.new(env.workers)
+    let done = try scan_mapped(s, node, only, filter, keep, env, ops, sink, mut run, mut maps, shared)
+    parquet_io.SharedPages.close(move shared)
     for m in move maps { let _ = try m.close() }
     done?
 }
 
 priv fn scan_mapped(
     s: phys.FileScan, node: u64, only: Option<u64>, filter: Option<view phys.PhysExpr>, keep: Option<[u64]>, env: Env, ops: [Op], sink: Sink, mut run: Run,
-    mut maps: Vec<std.ReadMap>,
+    mut maps: Vec<std.ReadMap>, shared: parquet_io.SharedPages,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let parts: Vec<view phys.FilePart> = []
     let locations: Vec<str> = []
@@ -340,8 +346,10 @@ priv fn scan_mapped(
                 for g in group_order(s, f, columns)? {
                     if !alive.get(g) || !in_range(parts[i], f.meta.row_groups[g]) { continue }
                     let n: u64 = f.meta.row_groups[g].num_rows
-                    let cuts: u64 = std.num.max(1, n / PIECE_ROWS)
-                    for k in 0..cuts { mine.push(Piece { file: i, group: g, from: n * k / cuts, to: n * (k + 1) / cuts }) }
+                    let cuts: u64 = piece_count(n)
+                    for k in 0..cuts {
+                        mine.push(Piece { file: i, group: g, from: parquet_io.part_start(n, cuts, k), to: parquet_io.part_start(n, cuts, k + 1) })
+                    }
                 }
                 if s.reverse_rows { mine.reverse() }
                 pieces.append_copy(mine)
@@ -434,7 +442,7 @@ priv fn scan_mapped(
         codes, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top
         text: text_format(s), text_columns: stored
         files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
-        reverse_rows: s.reverse_rows
+        reverse_rows: s.reverse_rows, shared
     }
     run_source(.Files(source), ops, sink, env, mut run)?
     if counted is .Some(c) && env.meter is .Some(m) {
@@ -656,7 +664,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         read_text(f, file, p, ops, sink, cx, mut l)?
         return
     }
-    let src = q.source(f.contents[p.file])
+    let src = q.source(f.contents[p.file]).sharing(f.shared, p.file)
     if f.filters.len() == 0 && f.output_columns.len() == 0 {
         // Only the number of rows counts.
         f.gave(p.file, p.to - p.from)
@@ -795,7 +803,7 @@ fn FileSource.wanted_later(f: FileSource, x: u64, k: u64) -> bool {
 /// The reader of a column of the file, at the current batch.
 priv fn PieceReader.reader(mut r: PieceReader, src: parquet_io.Source, group: u64, x: u64, at: u64, cut: ColumnCut, codes: bool)
     -> parquet_io.ColumnReader fails { expr.SqlError } {
-    let options = parquet_io.ReadOptions { keep_dictionaries: codes }
+    let options = parquet_io.ReadOptions { keep_dictionaries: codes, parts: piece_count(src.info.meta.row_groups[group].num_rows) }
     let reader = match std.mem.replace(mut r.readers[x], .None) {
         .Some(old) => old
         .None => match cut.part {

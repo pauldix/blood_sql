@@ -23,6 +23,9 @@ struct Leaf {
     pages: u64 = 0
     /// Values (level entries) in pages not yet seen.
     unseen: u64
+    /// Rows of the chunk, and the number of equal parts in which several readers read them.
+    rows: u64
+    parts: u64 = 1
 
     /// The current page: its header, where its body starts, and whether it is open.
     head: PageHeader = PageHeader {}
@@ -86,7 +89,7 @@ fn Leaf.new(file: [u8], c: ColumnChunkMeta, l: LeafColumn, rows: u64, check_crc:
         t: l.storage, codec: c.codec, max_def: l.max_def, max_rep: l.max_rep, check_crc, v2_compressed,
         // Old parquet-mr versions leave the dictionary page's header out of the size. The number of values
         // is what ends the chunk, so a little room does no harm.
-        pos: start, end: std.num.min(start + c.total_compressed_size + 100, file.len()), unseen: c.num_values,
+        pos: start, end: std.num.min(start + c.total_compressed_size + 100, file.len()), unseen: c.num_values, rows,
         dict: Vals.new(l.storage.kind), out: Vals.new(l.storage.kind), codes: Vals.new(.U32), scratch: CodecScratch.new(),
     }
 }
@@ -103,7 +106,7 @@ fn Leaf.header_at(mut l: Leaf, file: [u8], mut at: u64, page: u64, mut stored: u
 }
 
 /// Moves to the header of the next data page that has values. False at the end of the chunk.
-fn Leaf.next_page(mut l: Leaf, file: [u8]) -> bool fails { Error } {
+fn Leaf.next_page(mut l: Leaf, s: Source) -> bool fails { Error } {
     l.is_open = false
     l.owed = 0
     l.win_at = 0
@@ -113,11 +116,11 @@ fn Leaf.next_page(mut l: Leaf, file: [u8]) -> bool fails { Error } {
         let from: u64 = l.pos
         let at: u64 = from
         let stored: u64 = 0
-        let h: PageHeader = l.header_at(file, mut at, l.pages, mut stored)?
+        let h: PageHeader = l.header_at(s.bytes, mut at, l.pages, mut stored)?
         if stored > l.end - at { fail .Truncated("page") }
         l.pos = at + stored
         if h.kind == .Dictionary {
-            load_dictionary(mut l, file, h, at)?
+            load_dictionary(mut l, s, h, at)?
             l.bytes_read += l.pos - from
             continue
         }
@@ -139,8 +142,23 @@ priv fn check_crc(h: PageHeader, body: [u8]) fails { Error } {
     if h.crc is .Some(want) && std.hash.crc32(body) != want { fail .Malformed("page checksum") }
 }
 
+/// Loads a dictionary, or copies the one that another reader of the row group has loaded.
 @cold
-priv fn load_dictionary(mut l: Leaf, file: [u8], h: PageHeader, at: u64) fails { Error } {
+priv fn load_dictionary(mut l: Leaf, s: Source, h: PageHeader, at: u64) fails { Error } {
+    let shared: bool = l.parts > 1 && l.lock.is_none() && l.codec != .Uncompressed && h.uncompressed <= SHARED_BYTES
+    if shared && s.shared is .Some(p) && p.slots.len() > 0 {
+        if h.encoding != .Plain && h.encoding != .PlainDictionary { fail .Malformed("dictionary page encoding") }
+        let body: [u8] = s.bytes[at..at + h.compressed]
+        if l.check_crc { check_crc(h, body)? }
+        l.dict = p.dictionary(s.file, at, h, body, l.t, l.codec)?
+    } else {
+        read_dictionary_page(mut l, s.bytes, h, at)?
+    }
+    l.has_dict = true
+    l.dict_pages += 1
+}
+
+priv fn read_dictionary_page(mut l: Leaf, file: [u8], h: PageHeader, at: u64) fails { Error } {
     if h.encoding != .Plain && h.encoding != .PlainDictionary { fail .Malformed("dictionary page encoding") }
     if l.lock is .Some(x) { x.page_body(file, at, h, 0, mut l.buf.opened)? }
     let body: [u8] = if l.lock.is_some() { l.buf.opened.view_of() } else { file[at..at + h.compressed] }
@@ -152,8 +170,18 @@ priv fn load_dictionary(mut l: Leaf, file: [u8], h: PageHeader, at: u64) fails {
         decompress(l.codec, body, h.uncompressed, 0, mut l.scratch, mut l.buf.page)?
         read_dictionary(l.t, l.buf.page[0..h.uncompressed], h.num_values, mut l.dict)?
     }
-    l.has_dict = true
-    l.dict_pages += 1
+}
+
+/// Whether readers of several parts of the row group need the current page. Only for columns without lists, whose
+/// entries are rows.
+priv fn Leaf.crosses_parts(l: Leaf) -> bool {
+    if l.parts <= 1 || l.max_rep > 0 || l.lock.is_some() { return false }
+    let end: u64 = l.rows - l.unseen
+    let from: u64 = end - l.head.num_values
+    // The first part that starts after the page's first row.
+    let k: u64 = from * l.parts / l.rows
+    while k < l.parts && part_start(l.rows, l.parts, k) <= from { k += 1 }
+    k < l.parts && part_start(l.rows, l.parts, k) < end
 }
 
 priv fn level_bits(max: u64) -> u64 { 64 - max.leading_zeros() }
@@ -185,8 +213,9 @@ priv fn v1_levels(
 }
 
 /// Opens the current page: decompresses it, finds its levels and values, and passes over `owed` entries.
-fn Leaf.open_page(mut l: Leaf, file: [u8]) fails { Error } {
+fn Leaf.open_page(mut l: Leaf, s: Source) fails { Error } {
     let h: PageHeader = l.head
+    let file: [u8] = s.bytes
     l.bytes_read += l.page_size
     // The bytes that have the stored page, and where it starts there.
     let sealed: bool = l.lock.is_some()
@@ -200,6 +229,7 @@ fn Leaf.open_page(mut l: Leaf, file: [u8]) fails { Error } {
     let at: u64 = 0
     let end: u64 = 0
     l.legacy_levels = false
+    let shared: bool = l.crosses_parts()
     if h.kind == .DataV2 {
         let levels: u64 = h.rep_len + h.def_len
         l.rep = Rle.new(start, start + h.rep_len, level_bits(l.max_rep))
@@ -209,7 +239,7 @@ fn Leaf.open_page(mut l: Leaf, file: [u8]) fails { Error } {
             at = start + levels
             end = start + h.compressed
         } else {
-            decompress(l.codec, body[levels..], h.uncompressed - levels, 0, mut l.scratch, mut l.buf.page)?
+            unpack(s, shared, l.body, l.codec, body[levels..], h.uncompressed - levels, mut l.scratch, mut l.buf.page)?
             place = .Page
             end = h.uncompressed - levels
         }
@@ -218,7 +248,7 @@ fn Leaf.open_page(mut l: Leaf, file: [u8]) fails { Error } {
             at = start
             end = start + h.compressed
         } else {
-            decompress(l.codec, body, h.uncompressed, 0, mut l.scratch, mut l.buf.page)?
+            unpack(s, shared, l.body, l.codec, body, h.uncompressed, mut l.scratch, mut l.buf.page)?
             place = .Page
             end = h.uncompressed
         }
@@ -285,10 +315,11 @@ fn Leaf.drop_values(mut l: Leaf, file: [u8], n: u64) fails { Error } {
 }
 
 /// Skips `n` rows of a column without lists. Pages that are skipped whole are not decompressed.
-fn Leaf.skip_flat(mut l: Leaf, file: [u8], n: u64) fails { Error } {
+fn Leaf.skip_flat(mut l: Leaf, s: Source, n: u64) fails { Error } {
+    let file: [u8] = s.bytes
     let todo: u64 = n
     while todo > 0 {
-        if l.left == 0 && !l.next_page(file)? { fail .Malformed("column chunk has too few rows") }
+        if l.left == 0 && !l.next_page(s)? { fail .Malformed("column chunk has too few rows") }
         // A nested column may have levels ready that were not used yet.
         let ready: u64 = l.win_len - l.win_at
         let k: u64 = std.num.min(todo, if ready > 0 { ready } else { l.left })
@@ -324,11 +355,37 @@ priv fn count_ones(words: [u64], from: u64, to: u64) -> u64 {
     n
 }
 
+/// Sets bits `from..to`.
+@overflow(wrap)
+priv fn set_ones(mut words: [u64], from: u64, to: u64) {
+    if from >= to { return }
+    let a: u64 = from >> 6
+    let b: u64 = (to - 1) >> 6
+    let first: u64 = std.u64.MAX << (from & 63)
+    let last: u64 = std.u64.MAX >> ((64 - (to & 63)) & 63)
+    if a == b {
+        words[a] |= first & last
+        return
+    }
+    words[a] |= first
+    for w in a + 1..b { words[w] = std.u64.MAX }
+    words[b] |= last
+}
+
+/// The rows counted from `base`.
+@overflow(wrap)
+priv fn positions(rows: [u32], base: u32, mut out: [u32]) {
+    let n: u64 = out.len()
+    let from: [u32] = rows[0..n]
+    for i in 0..n { out[i] = from[i] - base }
+}
+
 /// Reads `n` rows of a column that has at most one definition level and no lists. With `picked`, only the
 /// rows at the rising positions `rows` are kept. Fills `l.out`, and returns the validity of the kept rows,
 /// or `.None` when all are valid.
 @overflow(wrap)
-fn Leaf.read_flat(mut l: Leaf, file: [u8], n: u64, rows: [u32], picked: bool) -> Option<col.Bits> fails { Error } {
+fn Leaf.read_flat(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool) -> Option<col.Bits> fails { Error } {
+    let file: [u8] = from.bytes
     let m: u64 = if picked { rows.len() } else { n }
     l.start_batch(m)
     let optional: bool = l.max_def == 1
@@ -350,16 +407,17 @@ fn Leaf.read_flat(mut l: Leaf, file: [u8], n: u64, rows: [u32], picked: bool) ->
             let to: u64 = if s < m { rows[s].to_u64() } else { n }
             if to >= n { to = n }
             if to > done {
-                l.skip_flat(file, to - done)?
+                l.skip_flat(from, to - done)?
                 done = to
                 continue
             }
         }
-        if l.left == 0 && !l.next_page(file)? { fail .Malformed("column chunk has too few rows") }
-        if !l.is_open { l.open_page(file)? }
+        if l.left == 0 && !l.next_page(from)? { fail .Malformed("column chunk has too few rows") }
+        if !l.is_open { l.open_page(from)? }
         let k: u64 = std.num.min(n - done, l.left)
         let s1: u64 = s
         if picked {
+            if rows[m - 1].to_u64() < done + k { s1 = m }
             while s1 < m && rows[s1].to_u64() < done + k { s1 += 1 }
             // End at the last wanted row, so that the skip above can pass over the rest.
             k = rows[s1 - 1].to_u64() + 1 - done
@@ -369,7 +427,15 @@ fn Leaf.read_flat(mut l: Leaf, file: [u8], n: u64, rows: [u32], picked: bool) ->
             let src: [u8] = level_bytes(file, l.buf, l.legacy_levels, l.level_place)
             dense = l.def.read_bits(src, mut l.valid.view_of_mut(), done, k)?
         }
-        if picked {
+        if picked && dense == k {
+            // No nulls, so that rows and values have the same positions.
+            if optional { set_ones(mut kept, s, s1) }
+            if s1 - s == k { l.take(file, k, 0, false)? } else {
+                size_to(mut l.pos_buf, s1 - s, 0)
+                positions(rows[s..s1], done.to_u32(), mut l.pos_buf.slice_mut(0, s1 - s))
+                l.take(file, k, s1 - s, true)?
+            }
+        } else if picked {
             size_to(mut l.pos_buf, s1 - s, 0)
             let p: [u32] = l.pos_buf.view_of_mut()
             let count: u64 = 0
@@ -514,7 +580,8 @@ priv fn read_levels(mut r: Rle, src: [u8], max: u64, mut dst: [u8]) fails { Erro
 
 /// Reads `n` rows of a nested column: `l.defs` and `l.reps` get the levels, `l.out` the present values.
 @overflow(wrap)
-fn Leaf.read_nested(mut l: Leaf, file: [u8], n: u64, rows: [u32], picked: bool) fails { Error } {
+fn Leaf.read_nested(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool) fails { Error } {
+    let file: [u8] = from.bytes
     l.defs.clear()
     l.reps.clear()
     // Values cannot outnumber the entries, whose number is not known yet: size for the common case and
@@ -525,7 +592,7 @@ fn Leaf.read_nested(mut l: Leaf, file: [u8], n: u64, rows: [u32], picked: bool) 
     let keep: bool = !picked
     loop {
         if l.left == 0 {
-            if !l.next_page(file)? {
+            if !l.next_page(from)? {
                 if started < n { fail .Malformed("column chunk has too few rows") }
                 l.check_text()?
                 return
@@ -534,14 +601,14 @@ fn Leaf.read_nested(mut l: Leaf, file: [u8], n: u64, rows: [u32], picked: bool) 
         if !l.is_open && picked && l.max_rep == 0 {
             let k: u64 = std.num.min(l.left, n - started)
             if s == rows.len() || rows[s].to_u64() >= started + k {
-                l.skip_flat(file, k)?
+                l.skip_flat(from, k)?
                 started += k
                 if started < n { continue }
                 l.check_text()?
                 return
             }
         }
-        if !l.is_open { l.open_page(file)? }
+        if !l.is_open { l.open_page(from)? }
         if l.win_at == l.win_len { fill_window(mut l, file)? }
         // Entries up to the start of row `n`.
         let a: u64 = l.win_at

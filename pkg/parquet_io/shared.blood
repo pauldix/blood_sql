@@ -1,0 +1,92 @@
+/// Pages and dictionaries that several readers of one row group need.
+///
+/// A row group can be read in parts, each with readers of its own. Pages of different columns end at different rows, so
+/// some page reaches from one part into the next, and a dictionary serves all of them. The first reader that needs such
+/// a page decompresses it, and the others copy the result, which costs a small part of that.
+namespace parquet_io
+
+/// The first row of part `k`, if `rows` are read in `parts` equal parts.
+pub fn part_start(rows: u64, parts: u64, k: u64) -> u64 { rows * k / parts }
+
+/// How many pages are kept at once, and the largest that is.
+priv const SHARED_SLOTS: u64 = 64
+const SHARED_BYTES: u64 = 2097152
+
+/// A place for one page. A page always has the same place, and takes it from the one before.
+struct SharedPage {
+    file: u64 = 0
+    /// Where the page starts in the file; `MAX` if there is none.
+    at: u64 = std.u64.MAX
+    page: Vec<u8> = []
+    /// The values, if it is a dictionary. The page is empty then.
+    values: Vals
+    scratch: CodecScratch
+}
+
+/// Shares pages between the readers of all files that have it in their `Source`.
+pub linear struct SharedPages {
+    priv slots: Vec<std.sync.Mutex<SharedPage>>
+}
+
+/// Shares nothing if only one reader works at a time, because it keeps its pages anyway.
+pub fn SharedPages.new(readers: u64) -> SharedPages {
+    let slots: Vec<std.sync.Mutex<SharedPage>> = []
+    if readers > 1 { for _ in 0..SHARED_SLOTS { slots.push(std.sync.Mutex.new(SharedPage { values: Vals.new(.Null), scratch: CodecScratch.new() })) } }
+    SharedPages { slots: move slots }
+}
+
+/// Gives the memory back.
+pub fn SharedPages.close(move p: SharedPages) {
+    let SharedPages { slots } = move p
+    for s in move slots { let _ = std.sync.Mutex.into_inner(move s) }
+}
+
+@overflow(wrap)
+fn SharedPages.slot(p: SharedPages, file: u64, at: u64) -> u64 {
+    let h: u64 = (at + file * 0x1_0000_0001) * 0x9e37_79b9_7f4a_7c15
+    (h >> 32) % SHARED_SLOTS
+}
+
+/// The decompressed page that is stored at `at`.
+fn SharedPages.page(p: SharedPages, file: u64, at: u64, codec: Codec, body: [u8], size: u64) -> Vec<u8> fails { Error } {
+    let slot: view std.sync.Mutex<SharedPage> = p.slots[p.slot(file, at)]
+    slot.with { mut x =>
+        if x.file != file || x.at != at || x.page.len() < size {
+            // Nobody else may find what a failure leaves here.
+            x.at = std.u64.MAX
+            x.values = Vals.new(.Null)
+            decompress(codec, body, size, 0, mut x.scratch, mut x.page)?
+            x.file = file
+            x.at = at
+        }
+        x.page[0..size].to_vec()
+    }
+}
+
+/// The dictionary that is stored at `at` with the header `h`.
+fn SharedPages.dictionary(p: SharedPages, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec) -> Vals fails { Error } {
+    let slot: view std.sync.Mutex<SharedPage> = p.slots[p.slot(file, at)]
+    slot.with { mut x =>
+        if x.file != file || x.at != at || x.values.kind != t.kind {
+            x.at = std.u64.MAX
+            decompress(codec, body, h.uncompressed, 0, mut x.scratch, mut x.page)?
+            x.values = Vals.new(t.kind)
+            read_dictionary(t, x.page[0..h.uncompressed], h.num_values, mut x.values)?
+            x.page.clear()
+            x.file = file
+            x.at = at
+        }
+        x.values.clone()
+    }
+}
+
+/// Decompresses the page that is stored at `at` to `out[0..size]`, or with `shared` copies it if another reader has done it.
+fn unpack(
+    s: Source, shared: bool, at: u64, codec: Codec, body: [u8], size: u64, mut scratch: CodecScratch, mut out: Vec<u8>,
+) fails { Error } {
+    if shared && size <= SHARED_BYTES && s.shared is .Some(p) && p.slots.len() > 0 {
+        out = p.page(s.file, at, codec, body, size)?
+        return
+    }
+    decompress(codec, body, size, 0, mut scratch, mut out)?
+}
