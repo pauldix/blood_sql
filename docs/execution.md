@@ -183,7 +183,16 @@ A full join does both, one after the other.
 A sort-merge join keeps the keys and the columns that its filter needs (`late.blood`).
 The other columns of each batch of the build side go to a file of their own if they do not fit, and output rows fetch
 them from there.
-Not counted are the results of sorts, windows, materialized CTEs, the keys of sort-merge joins, and rows that wait
+A window node keeps its sorted input in memory while that takes no more than half of the limit (`window_files.blood`).
+Otherwise the input is one sorted file, which is read piece by piece, and each piece is evaluated and sent on.
+With `PARTITION BY` a piece is some whole partitions.
+Without it, a piece can be any range if every call can do with that, as ranks, running counts and sums of whole
+numbers, `lag`, `lead` and frames of nearby rows can.
+Running totals, the first row and the rows that frames look back to are carried from piece to piece.
+All other calls must see their partition whole: if it does not fit, the query fails with "Resources exhausted" for
+`WindowAggExec`.
+DataFusion does not count the memory of windows, so it runs such a query beyond its limit.
+Not counted are the results of sorts and windows, materialized CTEs, the keys of sort-merge joins, and rows that wait
 between two pipelines.
 Without a limit nothing is counted.
 Files with spilled rows are not synced to the disk, as nobody reads them after the query.
@@ -252,7 +261,7 @@ Among them are sums and averages of floats, which carry rounding errors along th
 
 ### Not done yet
 
-Spilling of hash joins, windows and materialized CTEs, and dynamic filters from aggregates.
+Spilling of hash joins and materialized CTEs, and dynamic filters from aggregates.
 `DISTINCT ON` needs no operator: the optimizer turns it into `first_value` with an order.
 
 ### Known differences

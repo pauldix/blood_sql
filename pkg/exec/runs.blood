@@ -90,23 +90,25 @@ priv fn run_schema(b: col.Batch) -> col.Schema {
     col.Schema { fields: [col.Field.new("", c.data_type.clone(), true) for c in b.columns] }
 }
 
-/// Run a plan and sort its rows within the limit. Paths of files are added to `paths`, which the caller removes.
-fn sort_limited(
-    input: phys.PhysicalPlan, keys: [phys.SortKey], fetch: Option<u64>, m: MemoryPool, env: Env, mut paths: Vec<str>,
-    mut counts: SpillCounts,
-) -> Vec<col.Batch> needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+/// Rows that are not sorted yet, with the bytes held for them, or if there are too many, sorted runs in files.
+struct Unsorted { batches: Vec<col.Batch>, held: u64, runs: Vec<SpillFile> }
+
+/// Run a plan and keep its rows if they take at most `most` bytes, all workers together.
+priv fn collect_runs(
+    input: phys.PhysicalPlan, keys: [phys.SortKey], most: u64, m: MemoryPool, env: Env, mut paths: Vec<str>, mut counts: SpillCounts,
+) -> Unsorted needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let sink: Sink = .Sorted { keys, pool: m }
     let run = Run.new(env, sink)?
     let ran = try drive(input, env, [], sink, mut run)
-    for l in run.locals { note_files(l.sorting.runs, mut paths, mut counts) }
-    if ran is .Err(e) { fail e.clone() }
-    if counts.files == 0 {
-        let held: u64 = 0
-        for l in run.locals { held += l.sorting.held }
-        let done = sort_batches(run.into_batches(), keys, fetch, env)?
-        m.shrink(held)
-        return done
+    let held: u64 = 0
+    let spilled = false
+    for l in run.locals {
+        note_files(l.sorting.runs, mut paths, mut counts)
+        held += l.sorting.held
+        spilled = spilled || l.sorting.runs.len() > 0
     }
+    if ran is .Err(e) { fail e.clone() }
+    if !spilled && held <= most { return Unsorted { batches: run.into_batches(), held, runs: [] } }
     let files: Vec<SpillFile> = []
     let cx = env.eval_cx()
     for l in mut run.locals {
@@ -116,8 +118,55 @@ fn sort_limited(
         note_files(own.view_of()[before..own.len()], mut paths, mut counts)
         for f in move own { files.push(f) }
     }
+    Unsorted { batches: [], held: 0, runs: files }
+}
+
+/// Run a plan and sort its rows within the limit. Paths of files are added to `paths`, which the caller removes.
+fn sort_limited(
+    input: phys.PhysicalPlan, keys: [phys.SortKey], fetch: Option<u64>, m: MemoryPool, env: Env, mut paths: Vec<str>,
+    mut counts: SpillCounts,
+) -> Vec<col.Batch> needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let Unsorted { batches, held, runs } = collect_runs(input, keys, std.u64.MAX, m, env, mut paths, mut counts)?
+    if runs.len() == 0 {
+        let done = sort_batches(move batches, keys, fetch, env)?
+        m.shrink(held)
+        return done
+    }
     let out: Vec<col.Batch> = []
+    let _ = merge_all(move runs, keys, fetch, false, m, env, mut paths, mut counts, mut out)?
+    out
+}
+
+/// Run a `Sort` node for an operator that can take the sorted rows from a file. They stay in memory if they take no more
+/// than half of the limit. The file has one more column than the plan.
+fn sorted_side(plan: phys.PhysicalPlan, keys: [phys.SortKey], m: MemoryPool, env: Env, mut paths: Vec<str>) -> Side
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let before: u64 = if env.meter.is_some() { env.turn_to(plan.id) } else { 0 }
+    let counts = SpillCounts {}
+    let Unsorted { batches, held, runs } = collect_runs(plan.inputs[0], keys, m.limit / 2, m, env, mut paths, mut counts)?
+    let side: Side = if runs.len() == 0 {
+        Side { batches: env.counted(plan, sort_batches(move batches, keys, .None, env)?), held, file: .None }
+    } else {
+        let none: Vec<col.Batch> = []
+        let .Some(f) = merge_all(move runs, keys, .None, true, m, env, mut paths, mut counts, mut none)? else {
+            fail expr.SqlError.Internal("sorted runs without a file")
+        }
+        if env.meter_of(plan) is .Some(at) { at.add_file(f) }
+        let order: Vec<u64> = [i for i in 0..f.chunks]
+        Side { batches: [], held: 0, file: .Some(Spooled { file: f, order }) }
+    }
+    if env.meter_of(plan) is .Some(at) { at.spilled(counts) }
+    if env.meter.is_some() { let _ = env.turn_to(before) }
+    side
+}
+
+/// Merge runs until all rows are in `out`, or in one file if `to_file`.
+priv fn merge_all(
+    move files: Vec<SpillFile>, keys: [phys.SortKey], fetch: Option<u64>, to_file: bool, m: MemoryPool, env: Env, mut paths: Vec<str>,
+    mut counts: SpillCounts, mut out: Vec<col.Batch>,
+) -> Option<SpillFile> needs { std.sys.Fs } fails { expr.SqlError } {
     while files.len() > 0 {
+        if to_file && files.len() == 1 { return files.try_pop() }
         // The oldest runs that fit into memory together.
         let some: Vec<SpillFile> = []
         let rest: Vec<SpillFile> = []
@@ -131,12 +180,13 @@ fn sort_limited(
             } else { rest.push(f) }
         }
         if some.len() == 0 || (some.len() == 1 && rest.len() > 0) { fail no_merge(m) }
-        let more = merge_runs(some, keys, if rest.len() == 0 { fetch } else { .None }, rest.len() > 0, m, env, mut paths, mut counts, mut out)?
+        let again = to_file || rest.len() > 0
+        let more = merge_runs(some, keys, if again { .None } else { fetch }, again, m, env, mut paths, mut counts, mut out)?
         m.shrink(held)
         files = move rest
         if more is .Some(f) { files.push(f) }
     }
-    out
+    .None
 }
 
 priv fn no_merge(m: MemoryPool) -> expr.SqlError {

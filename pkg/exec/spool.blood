@@ -1,8 +1,18 @@
-/// Nested-loop joins within a memory limit.
+/// Rows that go to a file if they do not fit into memory, and nested-loop joins that work with such files.
 ///
 /// If the left side does not fit, both sides go to a file each. The side whose rows must all be known to have a match or
 /// not, usually the left one, is then read in blocks that fit, and every block is joined with the whole other file.
 namespace exec
+
+/// When rows stay in memory.
+@derive(Copy)
+enum Keep {
+    /// While they fit.
+    Fitting
+    /// While half of the limit stays free, for operators that can work with a file as well.
+    Half
+    Never
+}
 
 /// A file that all workers write their rows to.
 struct Spool {
@@ -34,12 +44,12 @@ priv fn append_locked(spool: std.sync.Mutex<Spool>, b: col.Batch, seq: u64) -> R
     spool.with { mut s => try s.append(b, seq) }
 }
 
-/// Count what the worker collected in the last morsel, and write all it has to the file if that is too much, or if
-/// `always`.
-fn Local.settle_spool(mut l: Local, m: MemoryPool, spool: std.sync.Mutex<Spool>, always: bool) needs { std.sys.Fs } fails { expr.SqlError } {
+/// Count what the worker collected in the last morsel, and write all it has to the file if that is too much.
+fn Local.settle_spool(mut l: Local, m: MemoryPool, spool: std.sync.Mutex<Spool>, keep: Keep) needs { std.sys.Fs } fails { expr.SqlError } {
     let more: u64 = 0
     for i in l.sorting.counted..l.batches.len() { more += sum_bytes(l.batches[i].batch.columns) }
-    if !always && m.try_grow(more) {
+    let fits = match keep { .Fitting => m.try_grow(more), .Half => m.try_grow_half(more), .Never => false }
+    if fits {
         l.sorting.held += more
         l.sorting.counted = l.batches.len()
         return
@@ -62,8 +72,8 @@ fn Local.settle_spool(mut l: Local, m: MemoryPool, spool: std.sync.Mutex<Spool>,
     l.sorting.counted = 0
 }
 
-/// Run one side of a join. It goes to a file if it does not fit, or if `always`.
-priv fn read_side(p: phys.PhysicalPlan, always: bool, m: MemoryPool, env: Env, mut paths: Vec<str>, mut counts: SpillCounts) -> Side
+/// Run a plan. Its rows go to a file if they do not fit.
+fn read_side(p: phys.PhysicalPlan, keep: Keep, m: MemoryPool, env: Env, mut paths: Vec<str>, mut counts: SpillCounts) -> Side
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let fields: Vec<col.Field> = [col.Field.new("", f.data_type.clone(), true) for f in p.schema.fields]
     let path = m.new_path()
@@ -73,12 +83,12 @@ priv fn read_side(p: phys.PhysicalPlan, always: bool, m: MemoryPool, env: Env, m
     let buffer = std.bytes.Bytes.new()
     writer.start(mut buffer)
     let spool = std.sync.Mutex.new(Spool { fd, writer, buffer })
-    let ran = try collect_side(p, always, m, spool, env)
+    let ran = try collect_side(p, keep, m, spool, env)
     let Spool { fd: f, writer: w, buffer: b, order, bytes, rows } = std.sync.Mutex.into_inner(move spool)
     let ended = try end_file(f, mut w, mut b)
     let closed = try std.sys.Fs.close(move f)
     let (batches, held) = ran?
-    if rows == 0 && !always { return Side { batches, held, file: .None } }
+    if rows == 0 && !(keep is .Never) { return Side { batches, held, file: .None } }
     ended?
     if closed is .Err(e) { fail spill_error(e) }
     // The chunks by morsel. Those of one morsel were written in order.
@@ -97,9 +107,9 @@ priv fn end_file(fd: std.os.Fd, mut w: ipc_io.IpcWriter, mut b: std.bytes.Bytes)
 }
 
 /// The rows of a plan and the bytes held for them, or nothing if they went to the file.
-priv fn collect_side(p: phys.PhysicalPlan, always: bool, m: MemoryPool, spool: std.sync.Mutex<Spool>, env: Env) -> (Vec<col.Batch>, u64)
+priv fn collect_side(p: phys.PhysicalPlan, keep: Keep, m: MemoryPool, spool: std.sync.Mutex<Spool>, env: Env) -> (Vec<col.Batch>, u64)
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
-    let sink: Sink = .Spooled { pool: m, spool, always }
+    let sink: Sink = .Spooled { pool: m, spool, keep }
     let run = Run.new(env, sink)?
     drive(p, env, [], sink, mut run)?
     let held: u64 = 0
@@ -111,7 +121,7 @@ priv fn collect_side(p: phys.PhysicalPlan, always: bool, m: MemoryPool, spool: s
     let written: u64 = spool.with { mut s => s.rows + 0 }
     if written == 0 { return (run.into_batches(), held) }
     // What is still in memory follows.
-    for l in mut run.locals { l.settle_spool(m, spool, true)? }
+    for l in mut run.locals { l.settle_spool(m, spool, .Never)? }
     ([], 0)
 }
 
@@ -131,7 +141,7 @@ priv fn nested_sides(
     plan: phys.PhysicalPlan, spec: JoinSpec, m: MemoryPool, env: Env, ops: [Op], sink: Sink, mut run: Run, mut paths: Vec<str>,
     mut counts: SpillCounts,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
-    let left = read_side(plan.inputs[0], false, m, env, mut paths, mut counts)?
+    let left = read_side(plan.inputs[0], .Fitting, m, env, mut paths, mut counts)?
     if left.file is .None {
         let Side { batches, held, .. } = move left
         let build = one_batch(plan.inputs[0].schema, move batches)?
@@ -139,7 +149,7 @@ priv fn nested_sides(
         m.shrink(held)
         return
     }
-    let right = read_side(plan.inputs[1], true, m, env, mut paths, mut counts)?
+    let right = read_side(plan.inputs[1], .Never, m, env, mut paths, mut counts)?
     let files: Vec<SpillFile> = []
     let orders: Vec<Vec<u64>> = []
     for f in [left.file, right.file] {
@@ -220,9 +230,9 @@ priv fn nested_files(
 }
 
 /// A file whose chunks are read in `order`.
-priv struct BlockFile { reader: view ipc_io.IpcReader, bytes: [u8], order: [u64], schema: view col.Schema }
+struct BlockFile { reader: view ipc_io.IpcReader, bytes: [u8], order: [u64], schema: view col.Schema }
 
-priv fn BlockFile.chunk(f: BlockFile, i: u64) -> col.Batch fails { expr.SqlError } {
+fn BlockFile.chunk(f: BlockFile, i: u64) -> col.Batch fails { expr.SqlError } {
     let which: Vec<u64> = [k for k in 0..f.schema.fields.len()]
     f.reader.read(f.bytes, f.order[i], which) catch { e => fail arrow_error(e) }
 }

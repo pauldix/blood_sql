@@ -1,0 +1,183 @@
+/// Window functions within a memory limit.
+///
+/// The sorted input stays in memory while it takes no more than half of the limit. Otherwise it goes to a file, which is
+/// read piece by piece: whole partitions, or without `PARTITION BY` ranges of the one partition, if every call can do with
+/// that, see `Share`. A partition that must be seen as a whole and does not fit ends the query.
+namespace exec
+
+/// The part of the limit that a piece should take. Its results need about as much again.
+const PIECE_SHARE: u64 = 8
+
+/// Evaluate a window node and send its rows on.
+fn window_limited(
+    plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], m: MemoryPool, env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let paths: Vec<str> = []
+    let done = try window_side(plan, exprs, m, env, ops, sink, mut run, mut paths)
+    remove_files(paths)
+    done?
+}
+
+priv fn window_side(
+    plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], m: MemoryPool, env: Env, ops: [Op], sink: Sink, mut run: Run,
+    mut paths: Vec<str>,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let input: view phys.PhysicalPlan = plan.inputs[0]
+    let side: Side = match input.node {
+        .Sort(s) if s.fetch is .None && s.keys.len() > 0 => sorted_side(input, s.keys, m, env, mut paths)?
+        _ => {
+            let counts = SpillCounts {}
+            read_side(input, .Half, m, env, mut paths, mut counts)?
+        }
+    }
+    let Side { batches, held, file } = move side
+    let .Some(x) = file else {
+        send(window_rows(plan, exprs, move batches, env)?, env, ops, sink, mut run)?
+        m.shrink(held)
+        return
+    }
+    let maps: Vec<std.ReadMap> = []
+    // The map must be closed whatever happens.
+    let done = try window_file(plan, exprs, x, m, env, ops, sink, mut run, mut maps)
+    for one in move maps { let _ = try one.close() }
+    done?
+}
+
+/// How a file is divided.
+priv enum Cut {
+    /// Between partitions.
+    Partitions
+    /// Anywhere, but not between rows with equal sort keys if `aligned`. Calls look so many rows back and ahead.
+    Rows { aligned: bool, before: u64, after: u64 }
+    /// Not at all.
+    Never
+}
+
+priv fn cut_of(plan: phys.PhysicalPlan, exprs: [phys.WindowExpr]) -> Cut {
+    // Rows of a partition that are not next to each other.
+    if plan.node is .BoundedWindowAgg { mode, .. } && !(mode is .Sorted) && exprs[0].partition_by.len() > 0 { return .Never }
+    if exprs[0].partition_by.len() > 0 { return .Partitions }
+    let aligned = false
+    let (before, after): (u64, u64) = (0, 0)
+    for x in exprs {
+        let (s, a) = share_of(x)
+        aligned = aligned || a
+        match s {
+            .Whole => { return .Never }
+            .Near { before: b, after: f } => {
+                before = std.num.max(before, b)
+                after = std.num.max(after, f)
+            }
+            _ => {}
+        }
+    }
+    .Rows { aligned, before, after }
+}
+
+/// Rows that were read and still have to be evaluated, or are needed by rows that come later.
+priv struct WindowRest {
+    rows: Vec<col.Batch> = []
+    held: u64 = 0
+    /// How many of the first rows are evaluated already.
+    done: u64 = 0
+    /// The first row of the partition, and what the evaluated rows add to each call.
+    first: Vec<col.Batch> = []
+    totals: Vec<Option<u64>> = []
+}
+
+priv fn window_file(
+    plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], x: Spooled, m: MemoryPool, env: Env, ops: [Op], sink: Sink, mut run: Run,
+    mut maps: Vec<std.ReadMap>,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let readers = open_files([x.file.clone()], mut maps)?
+    let f = BlockFile { reader: readers[0], bytes: maps[0].view_of(), order: x.order, schema: plan.inputs[0].schema }
+    let cut = cut_of(plan, exprs)
+    let target: u64 = m.limit / PIECE_SHARE
+    let least: u64 = target
+    let rest = WindowRest { totals: [.None for _ in exprs] }
+    for i in 0..x.order.len() {
+        if run.finished { return }
+        let b = f.chunk(i)?
+        let need: u64 = sum_bytes(b.columns)
+        // What is there may go first, to make room.
+        if !m.try_grow_half(need) {
+            if rest.held > 0 { rest.hand_on(plan, exprs, cut, false, m, env, ops, sink, mut run)? }
+            m.grow("WindowAggExec", need)?
+        }
+        rest.held += need
+        rest.rows.push(b)
+        if rest.held >= least {
+            rest.hand_on(plan, exprs, cut, false, m, env, ops, sink, mut run)?
+            // A partition that goes on is not looked at again until it has grown much.
+            least = std.num.max(target, rest.held * 2)
+        }
+    }
+    if !run.finished { rest.hand_on(plan, exprs, cut, true, m, env, ops, sink, mut run)? }
+    m.shrink(rest.held)
+}
+
+/// Evaluate all rows that need no more of the file, or all if this is the end of it, and send them on.
+priv fn WindowRest.hand_on(
+    mut r: WindowRest, plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], cut: Cut, last: bool, m: MemoryPool, env: Env, ops: [Op],
+    sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    if r.rows.len() == 0 || (cut is .Never && !last) { return }
+    let all = concat_shared(std.mem.replace(mut r.rows, []), env)?
+    let n: u64 = all.len
+    let keep: u64 = n
+    match cut {
+        .Rows { aligned, before, after } => {
+            let end: u64 = n
+            if !last {
+                end = n.saturating_sub(after)
+                if aligned && end > 0 {
+                    let keys: Vec<view phys.PhysExpr> = []
+                    for i in 0..exprs[0].order_by.len() { let e: view phys.PhysExpr = exprs[0].order_by[i].expr; keys.push(e) }
+                    end = first_equal(keys, all, std.num.min(end, n - 1), env)?
+                }
+            }
+            if end > r.done {
+                if r.first.len() == 0 { r.first.push(all.slice(0, 1)) }
+                let specs: Vec<func.WindowSpec> = [window_spec(e, env) for e in exprs]
+                let cx = env.eval_cx()
+                send(one_partition(exprs, specs, all, r.done, end, r.first[0], mut r.totals, cx, env)?, env, ops, sink, mut run)?
+                keep = end - std.num.min(end, before)
+                r.done = end - keep
+            } else { keep = 0 }
+        }
+        _ => {
+            if !last {
+                let keys: Vec<view phys.PhysExpr> = []
+                for i in 0..exprs[0].partition_by.len() { let e: view phys.PhysExpr = exprs[0].partition_by[i]; keys.push(e) }
+                keep = first_equal(keys, all, n - 1, env)?
+            }
+            if keep > 0 { send(window_rows(plan, exprs, [all.slice(0, keep)], env)?, env, ops, sink, mut run)? }
+        }
+    }
+    let left: u64 = 0
+    if !last && keep < n {
+        let some = if keep > 0 { all.slice(keep, n - keep) } else { all }
+        left = std.num.min(sum_bytes(some.columns), r.held)
+        r.rows.push(some)
+    }
+    m.shrink(r.held - left)
+    r.held = left
+}
+
+/// The first row with the same keys as row `at`. Rows with equal keys are adjacent.
+priv fn first_equal(keys: [view phys.PhysExpr], all: view col.Batch, at: u64, env: Env) -> u64 fails { expr.SqlError } {
+    let c = Chunk.borrow(all)
+    let cx = env.eval_cx()
+    let st = EvalState.new()
+    let values: Vec<col.Datum> = []
+    for e in keys { values.push(eval_plain(e, c, cx, mut st)?) }
+    let part = datum_views(c, values)
+    // Row `high` has the keys, and no row before `low` has them.
+    let low: u64 = 0
+    let high: u64 = at
+    while low < high {
+        let mid: u64 = low + (high - low) / 2
+        if same_partition(part, .None, mid, at) { high = mid } else { low = mid + 1 }
+    }
+    high
+}
