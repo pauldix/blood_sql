@@ -7,7 +7,7 @@ D = decimal.Decimal
 DAY0 = datetime.date(2024, 1, 1)
 # SQL type of each kind of column.
 TYPES = {"int": "BIGINT", "small": "INT", "float": "DOUBLE", "dec": "DECIMAL(9,2)", "text": "VARCHAR", "bool": "BOOLEAN",
-         "date": "DATE", "ts": "TIMESTAMP"}
+         "date": "DATE", "ts": "TIMESTAMP", "tz": "TIMESTAMP WITH TIME ZONE"}
 WORDS = ["", "a", "b", "ab", "abc", "B", "x_y", "50%", "a longer text, over 12 bytes", "é", " a "]
 
 
@@ -149,19 +149,49 @@ def random_value(r, kind):
         return r.random() < 0.5
     if kind == "date":
         return DAY0 + datetime.timedelta(r.randrange(-40, 400))
-    return datetime.datetime(2024, 1, 1) + datetime.timedelta(seconds=r.randrange(0, 40) * 1800)
+    if r.random() < 0.7:
+        # Around the hour that New York skips, or the one that it repeats; as local times, or the same hours in UTC.
+        t = r.choice([datetime.datetime(2024, 3, 10, 1), datetime.datetime(2024, 11, 3, 0)])
+        t += datetime.timedelta(minutes=r.randrange(0, 13) * 15, hours=5 if kind == "tz" else 0)
+    else:
+        t = datetime.datetime(2024, 1, 1) + datetime.timedelta(seconds=r.randrange(0, 40) * 1800)
+    return t.replace(tzinfo=datetime.timezone.utc) if kind == "tz" else t
 
 
-def random_tables(r):
-    """{name: (columns [(name, kind)], rows)}. The first column, `id`, is unique and never null."""
+LAYOUT = {"group": 1000, "page": 100, "index": True, "dictionary": True, "bloom": False, "codec": "snappy", "zone": "UTC"}
+
+
+def random_layout(r):
+    """How the files are written, and the time zone of the session."""
+    return {"group": r.choice([100, 700, 1000, 3000, 10000]), "page": r.choice([10, 64, 300, 1500]), "index": r.random() < 0.8,
+            "dictionary": r.random() < 0.6, "bloom": r.random() < 0.4, "codec": r.choice(["snappy", "zstd", "none"]),
+            "zone": r.choice(["UTC", "-05:00"] + ["America/New_York"] * 4)}
+
+
+def random_tables(r, scans=False):
+    """{name: (columns [(name, kind)], rows)}. The first column, `id`, is unique and never null. For `scans`, more times."""
     out = {}
     for k in range(r.randrange(1, 4)):
-        kinds = [r.choice(list(TYPES)) for _ in range(r.randrange(2, 6))]
+        kinds = [r.choice(list(TYPES) + ["ts", "ts", "tz"] * scans) for _ in range(r.randrange(1, 4) if scans else r.randrange(2, 6))]
         cols = [("id", "int")] + [("%s%d" % (t[0] if t != "ts" else "ts", i), t) for i, t in enumerate(kinds)]
-        n = r.choice([0, 1, 5, 20, 20, 60, 60, 300, 3000])
+        n = r.choice([0, 1, 5, 20, 60, 60, 300, 3000, 8000])
         nulls = r.choice([0, 0.1, 0.1, 0.5])
         few = {c: [random_value(r, t) for _ in range(r.choice([2, 5, 1000]))] for c, t in cols}
+        for c, t in cols:
+            if t in ("ts", "tz") and r.random() < 0.6:
+                # Within a few quarters of an hour, so that the bounds are close to the hour in question.
+                few[c] = [random_value(r, t)]
+                few[c] += [few[c][0] + datetime.timedelta(minutes=15 * r.randrange(0, 7)) for _ in range(r.randrange(2, 9))]
         rows = [[i] + [None if r.random() < nulls else r.choice(few[c]) for c, t in cols[1:]] for i in range(n)]
+        if n > 5 and r.random() < 0.7:
+            # Sorted by a column, or nearly, so that row groups and pages have different bounds.
+            by, far = r.randrange(1, len(cols)), r.choice([0, 0, n // 10])
+            last = r.random() < 0.5
+            place = sorted(range(n), key=lambda i: ((rows[i][by] is None) == last, 0 if rows[i][by] is None else rows[i][by]))
+            place = [i for _, i in sorted((at + (r.randrange(far) if far else 0), i) for at, i in enumerate(place))]
+            if r.random() < 0.3:
+                place.reverse()
+            rows = [rows[i] for i in place]
         out["t%d" % k] = (cols, rows)
     return out
 
@@ -177,9 +207,15 @@ def literal(kind, v):
         return "CAST(%s AS DOUBLE)" % v
     if kind == "text":
         return "'%s'" % v.replace("'", "''")
-    if kind == "ts":
-        return "TIMESTAMP '%s'" % v.isoformat(" ")
+    if kind in ("ts", "tz"):
+        return "%s '%s'" % (TYPES[kind], v.isoformat(" "))
     return "CAST('%s' AS %s)" % (v, TYPES[kind])
+
+
+# Casts that keep the order, or not.
+# DataFusion 56 reads `CAST(i AS BOOLEAN) > false` as `i > 0`, which is wrong for negative numbers, so that is left out.
+CASTS = {"int": ["small", "float", "text", "dec"], "small": ["int", "float", "text"], "float": ["int", "dec"],
+         "dec": ["int", "float", "text"], "date": ["ts", "text"], "ts": ["tz", "tz", "date", "text"], "tz": ["ts", "ts", "date"]}
 
 
 class Gen:
@@ -247,12 +283,85 @@ class Gen:
                 lambda: E(kind, "date_trunc('%s', " % r.choice(["hour", "day", "minute"]), e(kind), ")"),
                 lambda: E(kind, "(", e(kind), " + INTERVAL '%d %s')" % (r.randrange(-5, 50), r.choice(["hour", "minute", "day"]))),
             ],
+            "tz": [
+                lambda: E(kind, "CAST(", e("ts"), " AS %s)" % TYPES["tz"]),
+                lambda: E(kind, "(", e(kind), " + INTERVAL '%d %s')" % (r.randrange(-5, 50), r.choice(["hour", "minute", "day"]))),
+            ],
             "bool": [lambda: self.pred(scope, depth)] * 6,
         }[kind]
         return r.choice(own * 2 + same)()
 
+    def scan_query(self):
+        """A plain scan of a table with conditions that bounds, bloom filters and dictionaries may decide, often a top-k."""
+        r, q = self.r, Query()
+        name, cols = self.table()
+        q.source = (name, "x")
+        scope = [("x." + c, k) for c, k in cols]
+        rows = self.tables[name][1]
+        values = {"x." + c: [row[i] for row in rows if row[i] is not None] for i, (c, _) in enumerate(cols)}
+        q.where = [self.column_pred(scope, values) for _ in range(r.choice([0, 1, 1, 1, 2, 2, 3]))]
+        if len(q.where) > 1 and r.random() < 0.2:
+            q.where = [E("bool", "(", q.where[0], " OR ", q.where[1], ")")] + q.where[2:]
+        style = r.random()
+        if style < 0.35:
+            q.items = [E("int", "count(*)")] + [E(k, "%s(%s)" % (r.choice(["min", "max", "count"]), c)) for c, k in scope if k != "bool" and r.random() < 0.4]
+            if r.random() < 0.5:
+                q.group = [E(k, c) for c, k in r.sample(scope, r.choice([1, 1, 2]))]
+                q.items = q.group + q.items
+        else:
+            q.items = [E(k, c) for c, k in r.sample(scope, r.randrange(1, len(scope) + 1))]
+            if style < 0.75:
+                q.order = True
+                q.descending = [r.choice(["", " DESC", " NULLS FIRST", " DESC NULLS LAST"]) for _ in q.items]
+                q.limit = r.choice([None, 1, 3, 10, 100, 1000])
+                q.offset = r.choice([None, None, None, 5]) if q.limit else None
+        return q
+
+    def column_pred(self, scope, values={}):
+        """A comparison of a column with a constant, which bounds may decide; also after a cast, which may change the order.
+
+        `values` are those of each column; the constant is often one of them, or next to it."""
+        r = self.r
+        times = [x for x in scope if x[1] in ("ts", "tz")]
+        c, k = r.choice(times if times and r.random() < 0.3 else scope)
+        if k == "other":
+            return self.pred(scope, 0)
+        x, op = c, r.choice([" = ", " <> ", " < ", " <= ", " > ", " >= "])
+        to = r.choice(CASTS.get(k, [k]))
+        if r.random() < 0.4 and to != k:
+            x = "%s(%s AS %s)" % (r.choice(["CAST", "CAST", "TRY_CAST"]), c, TYPES[to])
+        elif r.random() < 0.6 and to != k and {k, to} == {"ts", "tz"}:
+            pass  # The comparison itself casts.
+        else:
+            to = k
+        near = values.get(c) and r.random() < 0.8
+        v = r.choice(values[c]) if near else random_value(r, k)
+        if near and k in ("ts", "tz"):
+            v += datetime.timedelta(minutes=r.choice([0, 0, -15, 15, 45]))
+            if to != k and to in ("ts", "tz"):
+                # The same moment for the zone of New York, in winter or in summer.
+                hours = datetime.timedelta(hours=r.choice([4, 5]))
+                v = (v + hours).replace(tzinfo=datetime.timezone.utc) if to == "tz" else (v - hours).replace(tzinfo=None)
+        elif near and k in ("int", "small"):
+            v += r.choice([0, 0, -1, 1])
+        if r.random() < 0.1 and to == k:
+            return E("bool", "(", c, r.choice([" IS NULL", " IS NOT NULL"]), ")")
+        if r.random() < 0.15 and to == k:
+            more = [r.choice(values[c]) if values.get(c) else random_value(r, k) for _ in range(r.randrange(4))]
+            return E("bool", "(", c, r.choice([" IN (", " IN (", " NOT IN ("]), ", ".join(literal(k, x) for x in [v] + more), "))")
+        if near and {k, to} == {"ts", "tz"}:
+            pass
+        elif to == "text" and k in ("int", "small", "date", "dec"):
+            # Written like the values of the column.
+            v = str(v)
+        elif to != k:
+            v = random_value(r, to)
+        return E("bool", "(", x, op, literal(to, v), ")")
+
     def pred(self, scope, depth):
         r = self.r
+        if scope and r.random() < 0.35:
+            return self.column_pred(scope)
         kinds = sorted({k for _, k in scope if k != "bool"}) or ["int"]
         k = r.choice(kinds)
         k = "int" if k == "small" else k
@@ -307,7 +416,7 @@ class Gen:
 
     def aggregate(self, scope):
         r = self.r
-        k = r.choice(["int", "float", "dec", "text", "date", "bool", "ts"])
+        k = r.choice(["int", "float", "dec", "text", "date", "bool", "ts", "tz"])
         x = self.expr(scope, k, 1)
         num = k in ("int", "float", "dec")
         forms = [("int", ["count(*)"]), ("int", ["count(", x, ")"]), ("int", ["count(DISTINCT ", x, ")"])]
