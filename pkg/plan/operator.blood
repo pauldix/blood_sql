@@ -58,26 +58,10 @@ fn unsupported_operator(op: sqlparse.BinaryOperator) -> expr.SqlError { .NotImpl
 /// The operator as SQL if it is a common one, for messages.
 fn op_text(op: sqlparse.BinaryOperator) -> str { if (try operator_of(op)) is .Ok(o) { o.sql() } else { "?" } }
 
-/// How deep the lists in a list type nest: 0 for other types.
-fn list_depth(t: col.DataType) -> u64 { if t.item() is .Some(f) { 1 + list_depth(f.view().data_type) } else { 0 } }
-
 /// `l op r`, with the operators that arrays have.
 fn binary_expr(env: Env, move l: expr.Expr, op: sqlparse.BinaryOperator, move r: expr.Expr, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
-    if op is .StringConcat | .AtArrow | .ArrowAt | .PGOverlap {
-        let a = list_depth(l.data_type(s, env.reg)?)
-        let b = list_depth(r.data_type(s, env.reg)?)
-        if op is .StringConcat {
-            if a == b && a > 0 { return call(env, "array_concat", [l, r])? }
-            if a > b { return call(env, "array_append", [l, r])? }
-            if a < b { return call(env, "array_prepend", [l, r])? }
-        } else if a > 0 && b > 0 {
-            if op is .AtArrow { return call(env, "array_has_all", [l, r])? }
-            if op is .ArrowAt { return call(env, "array_has_all", [r, l])? }
-            return call(env, "array_has_any", [l, r])?
-        }
-    }
     if op is .PGExp { return call(env, "power", [l, r])? }
-    expr.Expr.binary(l, operator_of(op)?, r)
+    func.plan_binary(l, operator_of(op)?, r, s, env.reg)?
 }
 
 fn Context.unary_op(mut cx: Context, env: Env, op: sqlparse.UnaryOperator, x: sqlparse.Expr, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
@@ -104,31 +88,12 @@ fn Context.unary_op(mut cx: Context, env: Env, op: sqlparse.UnaryOperator, x: sq
     fail expr.SqlError.Plan("Unary operator '-' only supports signed numeric, interval and timestamp types")
 }
 
-fn when(move c: expr.Expr, move t: expr.Expr) -> (expr.Expr, expr.Expr) { (c, t) }
-
-fn not(move e: expr.Expr) -> expr.Expr { expr.Expr.unary(.Not, move e) }
-
 /// `x op ANY (y)` for an array or a subquery.
 fn Context.any_op(mut cx: Context, env: Env, left: sqlparse.Expr, op: sqlparse.BinaryOperator, right: sqlparse.Expr, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
     if right is .Subquery(q) { return cx.compare_subquery(env, left, op, q, false, s)? }
     let x = cx.checked_expr(env, left, s)?
     let list = cx.checked_expr(env, right, s)?
-    if op is .Eq { return call(env, "array_has", [list, x])? }
-    let o = operator_of(op)?
-    if !(o is .NotEq | .Gt | .Lt | .GtEq | .LtEq) {
-        fail expr.SqlError.Plan("Unsupported AnyOp: '${op_text(op)}', only '=', '<>', '>', '<', '>=', '<=' are supported")
-    }
-    let use_min = o is .Gt | .GtEq
-    let bound = call(env, if use_min { "array_min" } else { "array_max" }, [list.clone()])?
-    let outcome: expr.Expr = if o is .NotEq {
-        let low = call(env, "array_min", [list.clone()])?
-        expr.Expr.or(expr.Expr.binary(low, .NotEq, x.clone()), expr.Expr.binary(bound.clone(), .NotEq, x))
-    } else { expr.Expr.binary(bound.clone(), o.swap() ?? o, x) }
-    let whens: Vec<(expr.Expr, expr.Expr)> = [
-        when(expr.Expr.unary(.IsNotNull, bound), outcome)
-        when(expr.Expr.unary(.IsNotNull, list), expr.Expr.bool(false))
-    ]
-    expr.Expr.case(expr.CaseParts { base: .None, whens, otherwise: .Some(expr.Expr.null(.Boolean)) })
+    func.plan_any(x, operator_of(op)?, list, env.reg)?
 }
 
 /// `x op ALL (y)` for an array or a subquery.
@@ -136,26 +101,5 @@ fn Context.all_op(mut cx: Context, env: Env, left: sqlparse.Expr, op: sqlparse.B
     if right is .Subquery(q) { return cx.compare_subquery(env, left, op, q, true, s)? }
     let x = cx.checked_expr(env, left, s)?
     let list = cx.checked_expr(env, right, s)?
-    let zero = expr.Expr.literal(col.Scalar.new(.UInt64, .UInt(0)))
-    let empty = expr.Expr.equals(call(env, "cardinality", [list.clone()])?, zero)
-    let has_nulls = expr.Expr.unary(.IsNotNull, call(env, "array_position", [list.clone(), expr.Expr.null(.Null), expr.Expr.int(1)])?)
-    let o = operator_of(op)?
-    let low = call(env, "array_min", [list.clone()])?
-    let high = call(env, "array_max", [list.clone()])?
-    let fails_if: expr.Expr = match o {
-        .NotEq => call(env, "array_has", [list.clone(), x.clone()])?
-        .Eq => not(expr.Expr.and(expr.Expr.equals(low, x.clone()), expr.Expr.equals(high, x.clone())))
-        .Gt | .GtEq => not(expr.Expr.binary(x.clone(), o, high))
-        .Lt | .LtEq => not(expr.Expr.binary(x.clone(), o, low))
-        _ => fail expr.SqlError.Plan("Unsupported AllOp: '${op_text(op)}', only '=', '<>', '>', '<', '>=', '<=' are supported")
-    }
-    let unknown = expr.Expr.null(.Boolean)
-    let whens: Vec<(expr.Expr, expr.Expr)> = [
-        when(expr.Expr.unary(.IsNull, list), unknown.clone())
-        when(empty, expr.Expr.bool(true))
-        when(expr.Expr.unary(.IsNull, x), unknown.clone())
-        when(fails_if, expr.Expr.bool(false))
-        when(has_nulls, unknown)
-    ]
-    expr.Expr.case(expr.CaseParts { base: .None, whens, otherwise: .Some(expr.Expr.bool(true)) })
+    func.plan_all(x, operator_of(op)?, list, env.reg)?
 }

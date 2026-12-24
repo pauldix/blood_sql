@@ -18,19 +18,25 @@ fn Context.table_with_joins(mut cx: Context, env: Env, t: sqlparse.TableWithJoin
 }
 
 fn is_lateral(t: sqlparse.TableFactor) -> bool {
-    if t is .Derived { lateral, .. } { return lateral }
-    if t is .Function { lateral, .. } { return lateral }
-    t is .Unnest { .. }
+    match t {
+        .Derived { lateral, .. } | .Function { lateral, .. } => lateral
+        .Unnest { .. } => true
+        _ => false
+    }
 }
 
 /// One relation with its alias.
 fn Context.relation(mut cx: Context, env: Env, t: sqlparse.TableFactor) -> expr.LogicalPlan fails { expr.SqlError } {
     let p = drop_sorts(cx.plain_relation(env, t)?, env.config)
-    if t is .Table(r) && r.alias is .Some(a) { return alias_plan(p, a, env)? }
-    if t is .Derived { alias: .Some(a), .. } { return alias_plan(p, a, env)? }
-    if t is .Function { alias: .Some(a), .. } { return alias_plan(p, a, env)? }
-    if t is .Unnest { alias: .Some(a), .. } { return alias_plan(p, a, env)? }
-    if t is .NestedJoin { alias: .Some(a), .. } { return alias_plan(p, a, env)? }
+    match t {
+        .Table(r) => alias_maybe(p, r.alias, env)?
+        .Derived { alias, .. } | .Function { alias, .. } | .Unnest { alias, .. } | .NestedJoin { alias, .. } => alias_maybe(p, alias, env)?
+        _ => p
+    }
+}
+
+fn alias_maybe(move p: expr.LogicalPlan, a: Option<sqlparse.TableAlias>, env: Env) -> expr.LogicalPlan fails { expr.SqlError } {
+    if a is .Some(x) { return alias_plan(p, x, env)? }
     p
 }
 
@@ -65,53 +71,59 @@ fn rename_columns(move p: expr.LogicalPlan, names: [sqlparse.TableAliasColumnDef
 }
 
 fn Context.plain_relation(mut cx: Context, env: Env, t: sqlparse.TableFactor) -> expr.LogicalPlan fails { expr.SqlError } {
-    if t is .Table(r) {
-        if r.args is .Some(args) {
-            let name = "${r.name.parts[0]}"
-            let none = expr.DFSchema.empty()
-            let es: Vec<expr.Expr> = []
-            for i in 0..args.len() {
-                if args[i] is .Unnamed(.Expr(e)) { es.push(cx.sql_expr(env, e, none)?) }
-                else { fail expr.SqlError.Plan("Unsupported function argument type: ${arg_text(args[i])}") }
+    match t {
+        .Table(r) => {
+            if r.args is .Some(args) {
+                let name = "${r.name.parts[0]}"
+                return cx.table_function(env, name, "$name()", cx.function_items(env, args, expr.DFSchema.empty(), "Unsupported function argument type")?)?
             }
-            return cx.table_function(env, name, "$name()", es)?
+            cx.table(env, table_ref(r.name, env)?)?
         }
-        return cx.table(env, table_ref(r.name, env)?)?
-    }
-    if t is .Derived { subquery, .. } { return cx.query(env, subquery)? }
-    if t is .NestedJoin { table_with_joins, .. } { return cx.table_with_joins(env, table_with_joins)? }
-    if t is .Unnest { array_exprs, with_offset, with_offset_alias, with_ordinality, .. } {
-        if with_offset || with_offset_alias.is_some() { fail expr.SqlError.NotImplemented("UNNEST table factor with offset is not supported yet") }
-        if with_ordinality { fail expr.SqlError.NotImplemented("UNNEST with ordinality is not supported yet") }
-        let none = expr.DFSchema.empty()
-        let es: Vec<expr.Expr> = []
-        for i in 0..array_exprs.len() {
-            let e = cx.sql_expr(env, array_exprs[i], none)?
-            check_unnest_arg(e, none, env.reg)?
-            es.push(expr.Expr.unary(.Unnest { outer: false }, e))
+        .Derived { subquery, .. } => cx.query(env, subquery)?
+        .NestedJoin { table_with_joins, .. } => cx.table_with_joins(env, table_with_joins)?
+        .Unnest { array_exprs, with_offset, with_offset_alias, with_ordinality, .. } => {
+            if with_offset || with_offset_alias.is_some() { fail expr.SqlError.NotImplemented("UNNEST table factor with offset is not supported yet") }
+            if with_ordinality { fail expr.SqlError.NotImplemented("UNNEST with ordinality is not supported yet") }
+            cx.unnest_relation(env, array_exprs)?
         }
-        if es.is_empty() { fail expr.SqlError.Plan("UNNEST must have at least one argument") }
-        return project_unnested(expr.LogicalPlan.empty(true), es, env.reg)?
-    }
-    if t is .Function { name, args, .. } {
-        let r = table_ref(name, env)?
-        let s = if cx.outer.len() > 0 { cx.outer[cx.outer.len() - 1].clone() } else { expr.DFSchema.empty() }
-        let es: Vec<expr.Expr> = []
-        for i in 0..args.len() {
-            if arg_expr(args[i]) is .Some(e) { es.push(cx.sql_expr(env, e, s)?) }
-            else { fail expr.SqlError.Plan("Unsupported function argument: ${arg_text(args[i])}") }
+        .Function { name, args, .. } => {
+            let r = table_ref(name, env)?
+            let s = if cx.outer.len() > 0 { cx.outer[cx.outer.len() - 1].clone() } else { expr.DFSchema.empty() }
+            let es = cx.function_items(env, args, s, "Unsupported function argument")?
+            cx.table_function(env, r.table, r.table, es)?
         }
-        return cx.table_function(env, r.table, r.table, es)?
+        _ => fail expr.SqlError.NotImplemented("Unsupported ast node in create_relation")
     }
-    fail expr.SqlError.NotImplemented("Unsupported ast node in create_relation")
+}
+
+/// The arguments of a table function.
+fn Context.function_items(mut cx: Context, env: Env, args: [sqlparse.FunctionArg], s: expr.DFSchema, problem: str) -> Vec<expr.Expr> fails { expr.SqlError } {
+    let out: Vec<expr.Expr> = []
+    for i in 0..args.len() {
+        if args[i] is .Unnamed(.Expr(e)) { out.push(cx.sql_expr(env, e, s)?) } else { fail expr.SqlError.Plan("$problem: ${arg_text(args[i])}") }
+    }
+    out
+}
+
+/// `UNNEST(a, b)` as a table.
+fn Context.unnest_relation(mut cx: Context, env: Env, arrays: [sqlparse.Expr]) -> expr.LogicalPlan fails { expr.SqlError } {
+    let none = expr.DFSchema.empty()
+    let es: Vec<expr.Expr> = []
+    for i in 0..arrays.len() {
+        let e = cx.sql_expr(env, arrays[i], none)?
+        check_unnest_arg(e, none, env.reg)?
+        es.push(expr.Expr.unary(.Unnest { outer: false }, e))
+    }
+    if es.is_empty() { fail expr.SqlError.Plan("UNNEST must have at least one argument") }
+    project_unnested(expr.LogicalPlan.empty(true), es, env.reg)?
 }
 
 /// An argument as SQL, for messages.
 fn arg_text(a: sqlparse.FunctionArg) -> str {
     if arg_star(a) is .Some(s) { return s }
     if arg_expr(a) is .Some(e) {
-        if arg_name(a) is .Some(n) { return "${n.value} => ${sql_text(e)}" }
-        return sql_text(e)
+        if arg_name(a) is .Some(n) { return "${n.value} => $e" }
+        return "$e"
     }
     "an argument"
 }
@@ -128,19 +140,12 @@ fn Context.table_function(mut cx: Context, env: Env, name: str, scan: str, move 
     let .Some(f) = env.reg.table(name) else { fail expr.SqlError.Plan("table function '$name' not found") }
     let schema_of = env.reg.tables[f.id].schema
     let values: Vec<expr.Expr> = []
-    for a in args { values.push(cast_constant(a, env.reg)?) }
+    for a in args {
+        if a.as_literal().is_none() && env.reg.fold is .Some(fold) { values.push(fold(a, env.config, env.reg).clone()?) } else { values.push(a.clone()) }
+    }
     let schema = schema_of(values).clone()?
     let source = expr.TableSource { id: cx.fresh_id(), schema, function: .Some(expr.TableCall { func: f, args: values }) }
     expr.scan_table(expr.TableRef.bare(scan), source, env.reg)?
-}
-
-/// Apply a cast to a constant, as in `TIMESTAMP '2024-01-01'`, since table functions take only literals.
-fn cast_constant(e: expr.Expr, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
-    if e.kind is .Cast(t) && reg.cast is .Some(cast) {
-        let inner = cast_constant(e.args[0], reg)?
-        if inner.as_literal() is .Some(v) { return expr.Expr.literal(cast(v.to_owned(), t.view().data_type).clone()?) }
-    }
-    e.clone()
 }
 
 /// A relation that can read the tables before it. If it does, it becomes a `Subquery` node.
@@ -163,64 +168,82 @@ fn Context.lateral(mut cx: Context, env: Env, t: sqlparse.TableFactor) -> expr.L
     expr.pass1(.Subquery { outer_refs: refs }, p)
 }
 
+/// What the planner needs to know of a join operator. Testing the operator itself is slow to compile.
+@derive(Copy, Eq)
+enum JoinShape { Cross, Apply, AsOf, Typed(expr.JoinType), Unsupported }
+
+fn join_shape(o: sqlparse.JoinOperator) -> JoinShape {
+    match o {
+        .CrossJoin(.None) => .Cross
+        .CrossApply | .OuterApply => .Apply
+        .AsOf { .. } => .AsOf
+        .Join(_) | .Inner(_) => .Typed(.Inner)
+        .Left(_) | .LeftOuter(_) => .Typed(.Left)
+        .Right(_) | .RightOuter(_) => .Typed(.Right)
+        .FullOuter(_) => .Typed(.Full)
+        .LeftSemi(_) => .Typed(.LeftSemi)
+        .RightSemi(_) => .Typed(.RightSemi)
+        .LeftAnti(_) => .Typed(.LeftAnti)
+        .RightAnti(_) => .Typed(.RightAnti)
+        _ => .Unsupported
+    }
+}
+
 /// Join one more relation to the plan.
 fn Context.join(mut cx: Context, env: Env, move left: expr.LogicalPlan, j: sqlparse.Join) -> expr.LogicalPlan fails { expr.SqlError } {
     let lateral = is_lateral(j.relation)
-    let o = j.join_operator
-    if lateral && o is .FullOuter(_) | .Right(_) | .RightOuter(_) | .RightAnti(_) | .RightSemi(_) {
+    let shape = join_shape(j.join_operator)
+    if lateral && shape is .Typed(.Full | .Right | .RightAnti | .RightSemi) {
         fail expr.SqlError.NotImplemented("LATERAL syntax is not supported for FULL OUTER and RIGHT [OUTER | ANTI | SEMI] joins")
     }
-    let right = if lateral || o is .CrossApply | .OuterApply { cx.lateral(env, j.relation)? } else { cx.relation(env, j.relation)? }
-    if o is .CrossJoin(.None) { return expr.cross_join(left, right)? }
-    if o is .AsOf { match_condition, constraint } { return cx.asof_join(env, left, right, match_condition, constraint)? }
-    let .Some(t) = join_type(o) else { fail expr.SqlError.NotImplemented("Unsupported JOIN operator ${join_debug(o)}") }
-    let .Some(c) = join_constraint(o) else { fail expr.SqlError.Internal("a join without a constraint") }
-    if c is .On(e) {
-        let s = left.schema().join(right.schema())?
-        let on = cx.checked_expr(env, e, s)?
-        expr.check_no_windows(on, "JOIN ON")?
-        return expr.join_on(left, right, t, .Some(on))?
+    let right = if lateral || shape is .Apply { cx.lateral(env, j.relation)? } else { cx.relation(env, j.relation)? }
+    if shape is .Cross { return expr.cross_join(left, right)? }
+    if shape is .AsOf && j.join_operator is .AsOf { match_condition, constraint } {
+        return cx.asof_join(env, left, right, match_condition, constraint)?
     }
-    if c is .Using(names) { return expr.join_using(left, right, t, using_names(names, env, "")?, env.reg)? }
-    if c is .Natural {
-        let shared: Vec<expr.Column> = []
-        for f in right.schema().fields() { if left.schema().indices_named(f.name).len() > 0 { shared.push(expr.Column.bare(f.name)) } }
-        if shared.is_empty() { return expr.cross_join(left, right)? }
-        return expr.join_using(left, right, t, shared, env.reg)?
-    }
-    expr.join_on(left, right, t, .None)?
+    let .Typed(t) = shape else { fail expr.SqlError.NotImplemented("Unsupported JOIN operator ${join_debug(j.join_operator)}") }
+    let .Some(c) = join_constraint(j.join_operator) else { fail expr.SqlError.Internal("a join without a constraint") }
+    cx.constrained_join(env, left, right, t, c)?
 }
 
-fn join_type(o: sqlparse.JoinOperator) -> Option<expr.JoinType> {
-    if o is .Join(_) | .Inner(_) { return .Some(.Inner) }
-    if o is .Left(_) | .LeftOuter(_) { return .Some(.Left) }
-    if o is .Right(_) | .RightOuter(_) { return .Some(.Right) }
-    if o is .FullOuter(_) { return .Some(.Full) }
-    if o is .LeftSemi(_) { return .Some(.LeftSemi) }
-    if o is .RightSemi(_) { return .Some(.RightSemi) }
-    if o is .LeftAnti(_) { return .Some(.LeftAnti) }
-    if o is .RightAnti(_) { return .Some(.RightAnti) }
-    .None
+fn Context.constrained_join(
+    mut cx: Context, env: Env, move left: expr.LogicalPlan, move right: expr.LogicalPlan, t: expr.JoinType, c: sqlparse.JoinConstraint
+) -> expr.LogicalPlan fails { expr.SqlError } {
+    match c {
+        .On(e) => {
+            let s = left.schema().join(right.schema())?
+            let on = cx.checked_expr(env, e, s)?
+            expr.check_no_windows(on, "JOIN ON")?
+            expr.join_on(left, right, t, .Some(on))?
+        }
+        .Using(names) => expr.join_using(left, right, t, using_names(names, env, "")?, env.reg)?
+        .Natural => {
+            let shared: Vec<expr.Column> = []
+            for f in right.schema().fields() { if left.schema().indices_named(f.name).len() > 0 { shared.push(expr.Column.bare(f.name)) } }
+            if shared.is_empty() { expr.cross_join(left, right)? } else { expr.join_using(left, right, t, shared, env.reg)? }
+        }
+        .None => expr.join_on(left, right, t, .None)?
+    }
 }
 
 /// The operator as Rust's `Debug` shows it, for a message.
 fn join_debug(o: sqlparse.JoinOperator) -> str {
-    let kind = ""
-    if o is .CrossJoin(_) { kind = "CrossJoin" }
-    if o is .Semi(_) { kind = "Semi" }
-    if o is .Anti(_) { kind = "Anti" }
-    if o is .StraightJoin(_) { kind = "StraightJoin" }
-    if kind != "" {
-        let c = "On"
-        if join_constraint(o) is .Some(.None) { c = "None" }
-        if join_constraint(o) is .Some(.Natural) { c = "Natural" }
-        return "$kind($c)"
+    let on = match join_constraint(o) {
+        .Some(.None) => "None"
+        .Some(.Natural) => "Natural"
+        _ => "On"
     }
-    if o is .CrossApply { return "CrossApply" }
-    if o is .OuterApply { return "OuterApply" }
-    if o is .ArrayJoin { return "ArrayJoin" }
-    if o is .LeftArrayJoin { return "LeftArrayJoin" }
-    "InnerArrayJoin"
+    match o {
+        .CrossJoin(_) => "CrossJoin($on)"
+        .Semi(_) => "Semi($on)"
+        .Anti(_) => "Anti($on)"
+        .StraightJoin(_) => "StraightJoin($on)"
+        .CrossApply => "CrossApply"
+        .OuterApply => "OuterApply"
+        .ArrayJoin => "ArrayJoin"
+        .LeftArrayJoin => "LeftArrayJoin"
+        _ => "InnerArrayJoin"
+    }
 }
 
 /// The columns of `USING (a, b)`.

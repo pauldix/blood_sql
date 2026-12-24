@@ -65,26 +65,27 @@ fn Context.limit(mut cx: Context, env: Env, move p: expr.LogicalPlan, l: Option<
 
 /// Plan the body of a query.
 fn Context.set_expr(mut cx: Context, env: Env, b: sqlparse.SetExpr) -> expr.LogicalPlan fails { expr.SqlError } {
-    if b is .Select(s) { return cx.select(env, s, .None)? }
-    if b is .Values(v) { return cx.values(env, v)? }
-    if b is .Query(q) { return cx.query(env, q)? }
-    if b is .SetOperation { left, op, quantifier, right } {
-        let l = cx.set_expr(env, left)?
-        let by_name = quantifier is .ByName | .AllByName
-        if l.schema().len() > 1 && !by_name && !(quantifier is .DistinctByName) { cx.set_left = .Some(l.schema().to_owned()) }
-        let r = cx.set_expr(env, right)?
-        cx.set_left = .None
-        if !by_name && l.schema().len() != r.schema().len() {
-            fail expr.SqlError.Plan("${set_operator_text(op)} queries have different number of columns")
+    match b {
+        .Select(s) => cx.select(env, s, .None)?
+        .Values(v) => cx.values(env, v)?
+        .Query(q) => cx.query(env, q)?
+        .SetOperation { left, op, quantifier, right } => {
+            let l = cx.set_expr(env, left)?
+            let by_name = quantifier is .ByName | .AllByName
+            if l.schema().len() > 1 && !by_name && !(quantifier is .DistinctByName) { cx.set_left = .Some(l.schema().to_owned()) }
+            let r = cx.set_expr(env, right)?
+            cx.set_left = .None
+            if !by_name && l.schema().len() != r.schema().len() {
+                fail expr.SqlError.Plan("${set_operator_text(op)} queries have different number of columns")
+            }
+            set_operation(l, op, quantifier, r, env.reg)?
         }
-        return set_operation(l, op, quantifier, r, env.reg)?
+        .Table { schema, name } => {
+            let full = if schema is .Some(s) { "$s.$name" } else { name.clone() }
+            fail expr.SqlError.NotImplemented("Query TABLE $full not implemented yet")
+        }
+        .Statement { sql, .. } => fail expr.SqlError.NotImplemented("Query $sql not implemented yet")
     }
-    if b is .Table { schema, name } {
-        let full = if schema is .Some(s) { "$s.$name" } else { name.clone() }
-        fail expr.SqlError.NotImplemented("Query TABLE $full not implemented yet")
-    }
-    if b is .Statement { sql, .. } { fail expr.SqlError.NotImplemented("Query $sql not implemented yet") }
-    fail expr.SqlError.NotImplemented("Query not implemented yet")
 }
 
 fn set_operator_text(op: sqlparse.SetOperator) -> str {
@@ -188,36 +189,38 @@ fn reads_source(p: expr.LogicalPlan, id: u64) -> bool {
 
 /// Apply one `|>` step.
 fn Context.pipe(mut cx: Context, env: Env, move p: expr.LogicalPlan, step: sqlparse.PipeOperator) -> expr.LogicalPlan fails { expr.SqlError } {
-    if step is .Where(e) { return cx.where_clause(env, e, p)? }
-    if step is .OrderBy(es) {
-        let sorts = cx.sorts(env, es, p.schema(), .None, true)?
-        return order_plan(p, sorts, env.reg)?
+    match step {
+        .Where(e) => cx.where_clause(env, e, p)?
+        .OrderBy(es) => {
+            let sorts = cx.sorts(env, es, p.schema(), .None, true)?
+            order_plan(p, sorts, env.reg)?
+        }
+        .Limit { expr: limit, offset } => {
+            let none = expr.DFSchema.empty()
+            let skip = cx.optional_expr(env, offset, none)?
+            p.limit(skip, .Some(cx.checked_expr(env, limit, none)?))
+        }
+        .Select(items) => {
+            let es = cx.select_items(env, items, p, p.node is .EmptyRelation { .. })?
+            p.project(es, env.reg)?
+        }
+        .Extend(items) => {
+            let es = expr.expand_wildcard(p, [])?
+            es.append_move(cx.select_items(env, items, p, p.node is .EmptyRelation { .. })?)
+            p.project(es, env.reg)?
+        }
+        .As(name) => p.aliased(expr.TableRef.bare(ident_text(name, env.config)), env.reg)?
+        .Union { quantifier, queries } => cx.pipe_set(env, p, .Union, quantifier, queries)?
+        .Intersect { quantifier, queries } => cx.pipe_set(env, p, .Intersect, quantifier, queries)?
+        .Except { quantifier, queries } => cx.pipe_set(env, p, .Except, quantifier, queries)?
+        .Aggregate { full_table_exprs, group_by_expr } => {
+            let aggr = cx.pipe_items(env, full_table_exprs, p.schema())?
+            let group = cx.pipe_items(env, group_by_expr, p.schema())?
+            p.aggregate(group, aggr, false, env.reg)?
+        }
+        .Join(j) => cx.join(env, p, j)?
+        _ => fail expr.SqlError.NotImplemented("this pipe operator is not supported yet")
     }
-    if step is .Limit { expr: limit, offset } {
-        let none = expr.DFSchema.empty()
-        let skip = cx.optional_expr(env, offset, none)?
-        return p.limit(skip, .Some(cx.checked_expr(env, limit, none)?))
-    }
-    if step is .Select(items) {
-        let es = cx.select_items(env, items, p, p.node is .EmptyRelation { .. })?
-        return p.project(es, env.reg)?
-    }
-    if step is .Extend(items) {
-        let es = expr.expand_wildcard(p, [])?
-        es.append_move(cx.select_items(env, items, p, p.node is .EmptyRelation { .. })?)
-        return p.project(es, env.reg)?
-    }
-    if step is .As(name) { return p.aliased(expr.TableRef.bare(ident_text(name, env.config)), env.reg)? }
-    if step is .Union { quantifier, queries } { return cx.pipe_set(env, p, .Union, quantifier, queries)? }
-    if step is .Intersect { quantifier, queries } { return cx.pipe_set(env, p, .Intersect, quantifier, queries)? }
-    if step is .Except { quantifier, queries } { return cx.pipe_set(env, p, .Except, quantifier, queries)? }
-    if step is .Aggregate { full_table_exprs, group_by_expr } {
-        let aggr = cx.pipe_items(env, full_table_exprs, p.schema())?
-        let group = cx.pipe_items(env, group_by_expr, p.schema())?
-        return p.aggregate(group, aggr, false, env.reg)?
-    }
-    if step is .Join(j) { return cx.join(env, p, j)? }
-    fail expr.SqlError.NotImplemented("this pipe operator is not supported yet")
 }
 
 fn Context.pipe_items(mut cx: Context, env: Env, es: [sqlparse.ExprWithAliasAndOrderBy], s: expr.DFSchema) -> Vec<expr.Expr> fails { expr.SqlError } {
