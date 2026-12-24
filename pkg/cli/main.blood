@@ -1,0 +1,133 @@
+/// The command line: `cli [OPTIONS] [SQL...]`, see `USAGE`.
+namespace cli_main
+
+const USAGE: str = """
+    Runs SQL and prints the results.
+
+    cli [OPTIONS] [SQL...]
+
+    SQL is one or more statements separated by semicolons. Without SQL and without --file, it is read from
+    standard input. All statements share one session, in the order given.
+
+      -f, --file FILE     run the statements in FILE; may be repeated, and runs before SQL arguments
+          --format NAME   table (default), csv, json (one object per line) or none
+          --set NAME=VAL  set an option first, such as datafusion.execution.target_partitions=8
+          --max-rows N    print at most N rows of each result (default: all)
+      -t, --timing        print the time of each statement to standard error
+          --repeat N      run each query N times and print the result once; with --timing, print every time.
+                          Statements that change something run once.
+      -h, --help          print this text
+
+    Exit status: 0 if every statement succeeded, 1 at the first that failed, 2 for a wrong option.
+    """
+
+/// What to do.
+struct Options {
+    format: Format = .Table
+    timing: bool = false
+    repeat: u64 = 1
+    max_rows: Option<u64> = .None
+    set: Vec<(str, str)> = []
+    files: Vec<str> = []
+    sql: Vec<str> = []
+}
+
+struct UsageError { why: str }
+
+fn parse_options(args: [str]) -> Options fails { UsageError } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        i += 1
+        if !a.starts_with("-") || a == "-" { o.sql.push(a); continue }
+        if a == "-t" || a == "--timing" { o.timing = true; continue }
+        if i >= args.len() { fail UsageError { why: "$a needs a value, or is not an option" } }
+        let v: str = args[i].clone()
+        i += 1
+        match a {
+            "-f" | "--file" => o.files.push(v)
+            "--format" => {
+                let .Some(f) = Format.named(v) else { fail UsageError { why: "unknown format '$v'" } }
+                o.format = f
+            }
+            "--set" => {
+                let .Some(at) = (try v.find("=")).ok() else { fail UsageError { why: "--set needs NAME=VALUE, not '$v'" } }
+                let name: str = v[0..at].clone()
+                let value: str = v[at + 1..].clone()
+                o.set.push((name, value))
+            }
+            "--repeat" => o.repeat = number(a, v)?
+            "--max-rows" => o.max_rows = .Some(number(a, v)?)
+            _ => { fail UsageError { why: "unknown option $a" } }
+        }
+    }
+    o
+}
+
+fn number(name: str, v: str) -> u64 fails { UsageError } {
+    let n = (try std.num.parse_u64(v)).ok() ?? 0
+    if n == 0 { fail UsageError { why: "$name needs a positive number, not '$v'" } }
+    n
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    if args.contains("--help") || args.contains("-h") {
+        std.sys.Stdio.write_out("$USAGE\n") ?? ()
+        return 0
+    }
+    try {
+        let o = parse_options(args)?
+        provide { std.tasks.PoolTasks } { run_all(o)? }
+        0
+    } catch {
+        UsageError { why } => { std.sys.Stdio.eprintln("cli: $why"); 2 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cli: cannot read or write $path"); 2 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("cli: the SQL is not UTF-8 text"); 2 }
+        Failed { why } => { std.sys.Stdio.eprintln(why); 1 }
+    }
+}
+
+/// A statement failed.
+struct Failed { why: str }
+
+fn run_all(o: Options) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { Failed, std.sys.IoError, std.Malformed } {
+    let registry = func.registry()
+    let s = engine.Session.new(std.num.max(std.tasks.Tasks.width(), 1), std.sys.Fs.resolve(".")?)
+    for kv in o.set { try { s.config.set(kv.0, kv.1)? } catch { e => { fail Failed { why: "$e" } } } }
+    let texts: Vec<str> = []
+    for f in o.files { texts.push(std.sys.Fs.read_text(f)?) }
+    for t in o.sql { texts.push(t.clone()) }
+    if texts.len() == 0 {
+        texts.push(std.bytes.Bytes.into_str(std.sys.Stdio.read_all_bytes(1 << 32)?)?)
+    }
+    for t in texts {
+        let parts = try { engine.split_statements(t)? } catch { e => { fail Failed { why: "$e" } } }
+        for sql in parts { run_one(mut s, mut registry, sql, o)? }
+    }
+}
+
+fn run_one(mut s: engine.Session, mut registry: expr.Registry, sql: str, o: Options)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.sys.IoError } {
+    let times = if engine.is_query(sql) { o.repeat } else { 1 }
+    for i in 0..times {
+        let start = std.sys.Clock.now()
+        let r = try { s.sql(mut registry, sql)? } catch { e => { fail Failed { why: "$e" } } }
+        let spent = std.sys.Clock.now() - start
+        if i == 0 {
+            let text = try { print(r, o.format, o.max_rows)? } catch { e => { fail Failed { why: "$e" } } }
+            std.sys.Stdio.write_out(text)?
+        }
+        if o.timing { std.sys.Stdio.eprintln("${millis(spent)} ms, ${r.rows()} rows") }
+    }
+}
+
+/// `12.345` for 12345678 nanoseconds.
+fn millis(nanos: u64) -> str {
+    let us = nanos / 1000
+    let rest = "${us % 1000}"
+    while rest.len() < 3 { rest = "0$rest" }
+    "${us / 1000}.$rest"
+}

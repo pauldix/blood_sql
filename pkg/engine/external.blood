@@ -161,7 +161,7 @@ priv fn check_order_columns(orders: [Vec<expr.SortExpr>], schema: col.Schema) fa
 
 /// The schema of all files together.
 priv fn infer_schema(o: FormatOptions, c: Config, files: [FoundFile]) -> col.Schema needs { std.sys.Fs } fails { expr.SqlError } {
-    if o.kind is .Csv { return infer_csv_schema(o, c, files)? }
+    if o.kind is .Csv | .Json { return infer_text_schema(o, c, files)? }
     if !(o.kind is .Parquet) { fail expr.SqlError.NotImplemented("inferring the schema of ${o.kind.extension()} files") }
     let opts = parquet_schema_options(o)
     let schemas: Vec<col.Schema> = []
@@ -176,35 +176,24 @@ priv fn infer_schema(o: FormatOptions, c: Config, files: [FoundFile]) -> col.Sch
     merge_schemas(schemas, !o.flag("skip_metadata", true))?
 }
 
-/// The schema of CSV files from their first records: at most `schema_infer_max_rec` of all files together.
-priv fn infer_csv_schema(o: FormatOptions, c: Config, files: [FoundFile]) -> col.Schema
+/// The schema of CSV or JSON files from their first records: at most `schema_infer_max_rec` of all files together.
+priv fn infer_text_schema(o: FormatOptions, c: Config, files: [FoundFile]) -> col.Schema
     needs { std.sys.Fs } fails { expr.SqlError } {
-    let .Csv(scan) = o.scan_format(c) else { fail expr.SqlError.Internal("not CSV") }
-    let format = text_io.CsvFormat {
-        delimiter: scan.delimiter
-        quote: scan.quote
-        escape: scan.escape
-        terminator: scan.terminator
-        comment: scan.comment
-        header: scan.has_header
-        null_regex: scan.null_regex.clone()
-        truncated_rows: scan.truncated_rows
-    }
     let left = o.num("schema_infer_max_rec") ?? 1000
+    let format = o.scan_format(c)
     let schemas: Vec<col.Schema> = []
     for f in files {
         if f.size == 0 { continue }
         let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f.path))? } catch { e => { fail io_error(e, f.path) } }
-        let found = try infer_csv_bytes(map.view_of(), format, scan.compression, left)
+        let found = try infer_text(map.view_of(), format, left)
         // Failing to unmap a file that was only read loses nothing.
         let _ = try map.close()
+        let what: str = "Error when processing CSV file ${f.path[1..]}"
         let one = match move found {
             .Ok(x) => x
-            .Err(e) => { fail e.context("Error when processing CSV file ${f.path[1..]}") }
+            .Err(e) => { if format is .Csv(_) { fail e.context(what) } else { fail e } }
         }
-        try { check_unique_names(one.schema)? } catch {
-            e => { fail e.clone().context("Error when processing CSV file ${f.path[1..]}") }
-        }
+        if format is .Csv(_) { try { check_unique_names(one.schema)? } catch { e => { fail e.clone().context(what) } } }
         left -= std.num.min(one.records, left)
         schemas.push(one.schema.clone())
         if left == 0 { break }
@@ -212,11 +201,36 @@ priv fn infer_csv_schema(o: FormatOptions, c: Config, files: [FoundFile]) -> col
     merge_schemas(schemas, true)?
 }
 
-priv fn infer_csv_bytes(data: [u8], format: text_io.CsvFormat, packed: phys.Compression, most: u64) -> text_io.Inferred
-    fails { expr.SqlError } {
-    if packed is .None { return try { text_io.infer_csv(data, format, most)? } catch { e => { fail text_error(e) } } }
-    let plain = decompress_file(packed, data)?
-    try { text_io.infer_csv(plain, format, most)? } catch { e => { fail text_error(e) } }
+priv fn infer_text(data: [u8], format: phys.FileFormat, most: u64) -> text_io.Inferred fails { expr.SqlError } {
+    match format {
+        .Csv(x) => {
+            let f = csv_format(x)
+            if x.compression is .None { return try { text_io.infer_csv(data, f, most)? } catch { e => { fail text_error(e) } } }
+            let plain = decompress_file(x.compression, data)?
+            try { text_io.infer_csv(plain, f, most)? } catch { e => { fail text_error(e) } }
+        }
+        .Json(x) => {
+            let f = text_io.JsonFormat { array: !x.newline_delimited }
+            if x.compression is .None { return try { text_io.infer_json(data, f, most)? } catch { e => { fail text_error(e) } } }
+            let plain = decompress_file(x.compression, data)?
+            try { text_io.infer_json(plain, f, most)? } catch { e => { fail text_error(e) } }
+        }
+        _ => { fail expr.SqlError.Internal("not a text format") }
+    }
+}
+
+/// The reader's settings for a CSV scan.
+pub fn csv_format(x: phys.CsvScan) -> text_io.CsvFormat {
+    text_io.CsvFormat {
+        delimiter: x.delimiter
+        quote: x.quote
+        escape: x.escape
+        terminator: x.terminator
+        comment: x.comment
+        header: x.has_header
+        null_regex: x.null_regex.clone()
+        truncated_rows: x.truncated_rows
+    }
 }
 
 /// How the types of Parquet files are chosen.
