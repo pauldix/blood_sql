@@ -1,0 +1,63 @@
+/// Joins without keys give the same rows with a memory limit.
+namespace exec
+
+test "nested loops with a memory limit join block by block" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        let said: str = match try check_blocks() { .Ok(_) => "", .Err(e) => e.message() }
+        assert said == ""
+    }
+}
+
+priv fn cell(c: col.Column, i: u64) -> str {
+    match c.value(i) {
+        .Int(x) => "$x"
+        .Bool(b) => "$b"
+        _ => "-"
+    }
+}
+
+/// The rows as texts, sorted.
+priv fn row_texts(b: col.Batch) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..b.len {
+        let s: str = ""
+        for c in b.columns { s = "$s ${cell(c, i)}" }
+        out.push(s)
+    }
+    out.sort()
+    out
+}
+
+priv fn check_blocks() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    let t = numbers(2000, 40, 300)
+    let sides = schema_of(["v", "w"], .Int64)
+    let types: Vec<expr.JoinType> = [.Inner, .Left, .Right, .Full, .LeftSemi, .LeftAnti, .RightSemi, .RightAnti, .LeftMark, .RightMark]
+    for jt in types {
+        let e = phys.PhysExpr.predicate(phys.PhysExpr.col(sides, 0), .Eq, phys.PhysExpr.col(sides, 1))
+        let f = phys.JoinFilter { expr: e, columns: [(.Left, 1), (.Right, 1)], schema: sides.clone() }
+        let out = if jt is .Inner | .Left | .Right | .Full {
+            schema_of(["v2", "k", "v"], .Int64)
+        } else if jt is .LeftMark | .RightMark {
+            col.Schema { fields: [col.Field.new("k", .Int64, true), col.Field.new("v", .Int64, true), col.Field.new("mark", .Boolean, true)] }
+        } else { schema_of(["k", "v"], .Int64) }
+        // Columns that change places on the way.
+        let projection: Option<Vec<u64>> = if out.fields.len() == 3 && !(jt is .LeftMark | .RightMark) { .Some([3, 0, 1]) } else { .None }
+        let p = phys.PhysicalPlan.new(
+            .NestedLoopJoin { join_type: jt, filter: .Some(f), projection }, [between(t, 0, 800), between(t, 500, 1100)], out,
+        )
+        let want = row_texts(run_test(p, t)?)
+        assert want.len() > 0
+        for workers in [1u64, 4] {
+            let (rows, counts) = run_within(p, t, .Some(5000), workers)?
+            assert row_texts(concat_all(move rows)?) == want
+            // A file for each side.
+            assert counts[0].counts[0].1 == 2
+            let (calm, none) = run_within(p, t, .Some(10000000), workers)?
+            assert row_texts(concat_all(move calm)?) == want
+            assert none[0].counts[0].1 == 0
+        }
+    }
+    let left = std.sys.Fs.list("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    assert left.len() == 0
+}

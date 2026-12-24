@@ -1,0 +1,272 @@
+/// Nested-loop joins within a memory limit.
+///
+/// If the left side does not fit, both sides go to a file each. The side whose rows must all be known to have a match or
+/// not, usually the left one, is then read in blocks that fit, and every block is joined with the whole other file.
+namespace exec
+
+/// A file that all workers write their rows to.
+struct Spool {
+    fd: std.os.Fd
+    writer: ipc_io.IpcWriter
+    buffer: std.bytes.Bytes
+    /// The morsel of each chunk.
+    order: Vec<u64> = []
+    bytes: u64 = 0
+    rows: u64 = 0
+}
+
+/// A finished file with its chunks in the order of the plan's rows.
+struct Spooled { file: SpillFile, order: Vec<u64> }
+
+/// The rows of one side: in memory, with the bytes taken from the pool for them, or in a file.
+struct Side { batches: Vec<col.Batch>, held: u64, file: Option<Spooled> }
+
+priv fn Spool.append(mut s: Spool, b: col.Batch, seq: u64) needs { std.sys.Fs } fails { expr.SqlError } {
+    s.writer.write(b, mut s.buffer) catch { e => fail arrow_error(e) }
+    std.sys.Fs.write_all(s.fd, s.buffer.view_of()) catch { e => fail spill_error(e) }
+    s.bytes += s.buffer.len()
+    s.buffer.clear()
+    s.order.push(seq)
+    s.rows += b.len
+}
+
+priv fn append_locked(spool: std.sync.Mutex<Spool>, b: col.Batch, seq: u64) -> Result<(), expr.SqlError> needs { std.sys.Fs } {
+    spool.with { mut s => try s.append(b, seq) }
+}
+
+/// Count what the worker collected in the last morsel, and write all it has to the file if that is too much, or if
+/// `always`.
+fn Local.settle_spool(mut l: Local, m: MemoryPool, spool: std.sync.Mutex<Spool>, always: bool) needs { std.sys.Fs } fails { expr.SqlError } {
+    let more: u64 = 0
+    for i in l.sorting.counted..l.batches.len() { more += sum_bytes(l.batches[i].batch.columns) }
+    if !always && m.try_grow(more) {
+        l.sorting.held += more
+        l.sorting.counted = l.batches.len()
+        return
+    }
+    for t in move std.mem.replace(mut l.batches, []) {
+        let n: u64 = t.batch.len
+        // Chunks of which several fit into memory at a time.
+        let size: u64 = sum_bytes(t.batch.columns) / std.num.max(1, n) + 1
+        let step: u64 = std.num.max(LEAST_CHUNK, m.limit / 16 / size)
+        let from: u64 = 0
+        while from < n {
+            let to: u64 = std.num.min(from + step, n)
+            let piece = t.batch.slice(from, to - from)
+            append_locked(spool, piece, t.seq)?
+            from = to
+        }
+    }
+    m.shrink(l.sorting.held)
+    l.sorting.held = 0
+    l.sorting.counted = 0
+}
+
+/// Run one side of a join. It goes to a file if it does not fit, or if `always`.
+priv fn read_side(p: phys.PhysicalPlan, always: bool, m: MemoryPool, env: Env, mut paths: Vec<str>, mut counts: SpillCounts) -> Side
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let fields: Vec<col.Field> = [col.Field.new("", f.data_type.clone(), true) for f in p.schema.fields]
+    let path = m.new_path()
+    paths.push(path.clone())
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) catch { e => fail spill_error(e) }
+    let writer = ipc_io.IpcWriter.new(col.Schema { fields }, ipc_io.IpcOptions {})
+    let buffer = std.bytes.Bytes.new()
+    writer.start(mut buffer)
+    let spool = std.sync.Mutex.new(Spool { fd, writer, buffer })
+    let ran = try collect_side(p, always, m, spool, env)
+    let Spool { fd: f, writer: w, buffer: b, order, bytes, rows } = std.sync.Mutex.into_inner(move spool)
+    let ended = try end_file(f, mut w, mut b)
+    let closed = try std.sys.Fs.close(move f)
+    let (batches, held) = ran?
+    if rows == 0 && !always { return Side { batches, held, file: .None } }
+    ended?
+    if closed is .Err(e) { fail spill_error(e) }
+    // The chunks by morsel. Those of one morsel were written in order.
+    let at: Vec<u64> = [i for i in 0..order.len()]
+    at.sort_by { x, y => (order[x], x).cmp((order[y], y)) }
+    counts.files += 1
+    counts.bytes += bytes + b.len()
+    counts.rows += rows
+    let chunks: u64 = order.len()
+    Side { batches: [], held: 0, file: .Some(Spooled { file: SpillFile { path, parts: [], chunks, bytes, rows }, order: at }) }
+}
+
+priv fn end_file(fd: std.os.Fd, mut w: ipc_io.IpcWriter, mut b: std.bytes.Bytes) needs { std.sys.Fs } fails { expr.SqlError } {
+    w.finish(mut b) catch { e => fail arrow_error(e) }
+    std.sys.Fs.write_all(fd, b.view_of()) catch { e => fail spill_error(e) }
+}
+
+/// The rows of a plan and the bytes held for them, or nothing if they went to the file.
+priv fn collect_side(p: phys.PhysicalPlan, always: bool, m: MemoryPool, spool: std.sync.Mutex<Spool>, env: Env) -> (Vec<col.Batch>, u64)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let sink: Sink = .Spooled { pool: m, spool, always }
+    let run = Run.new(env, sink)?
+    drive(p, env, [], sink, mut run)?
+    let held: u64 = 0
+    let rows: u64 = 0
+    for l in run.locals {
+        held += l.sorting.held
+        for t in l.batches { rows += t.batch.len }
+    }
+    let written: u64 = spool.with { mut s => s.rows + 0 }
+    if written == 0 { return (run.into_batches(), held) }
+    // What is still in memory follows.
+    for l in mut run.locals { l.settle_spool(m, spool, true)? }
+    ([], 0)
+}
+
+/// A join without keys within the limit.
+fn nested_limited(
+    plan: phys.PhysicalPlan, spec: JoinSpec, m: MemoryPool, env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let paths: Vec<str> = []
+    let counts = SpillCounts {}
+    let done = try nested_sides(plan, spec, m, env, ops, sink, mut run, mut paths, mut counts)
+    remove_files(paths)
+    if env.meter_of(plan) is .Some(at) { at.spilled(counts) }
+    done?
+}
+
+priv fn nested_sides(
+    plan: phys.PhysicalPlan, spec: JoinSpec, m: MemoryPool, env: Env, ops: [Op], sink: Sink, mut run: Run, mut paths: Vec<str>,
+    mut counts: SpillCounts,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let left = read_side(plan.inputs[0], false, m, env, mut paths, mut counts)?
+    if left.file is .None {
+        let Side { batches, held, .. } = move left
+        let build = one_batch(plan.inputs[0].schema, move batches)?
+        nested_rows(build, plan.inputs[1], spec, env, ops, sink, mut run)?
+        m.shrink(held)
+        return
+    }
+    let right = read_side(plan.inputs[1], true, m, env, mut paths, mut counts)?
+    let files: Vec<SpillFile> = []
+    let orders: Vec<Vec<u64>> = []
+    for s in move [left, right] {
+        let Side { file, .. } = move s
+        if file is .Some(f) {
+            files.push(f.file.clone())
+            orders.push(f.order.clone())
+        }
+    }
+    let maps: Vec<std.ReadMap> = []
+    // The maps must be closed whatever happens.
+    let done = try nested_files(plan, spec, files, orders, m, env, ops, sink, mut run, mut maps)
+    for x in move maps { let _ = try x.close() }
+    done?
+}
+
+priv fn nested_files(
+    plan: phys.PhysicalPlan, spec: JoinSpec, files: [SpillFile], orders: [Vec<u64>], m: MemoryPool, env: Env, ops: [Op], sink: Sink,
+    mut run: Run, mut maps: Vec<std.ReadMap>,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let readers = open_files(files, mut maps)?
+    let left = BlockFile { reader: readers[0], bytes: maps[0].view_of(), order: orders[0], schema: plan.inputs[0].schema }
+    let right = BlockFile { reader: readers[1], bytes: maps[1].view_of(), order: orders[1], schema: plan.inputs[1].schema }
+    if spec.join_type is .Inner | .Left | .LeftSemi | .LeftAnti | .LeftMark | .Full {
+        // The right rows of a full join without a match come after the others.
+        let first: expr.JoinType = if spec.join_type is .Full { .Left } else { spec.join_type }
+        let one = JoinSpec {
+            join_type: first, right_keys: [], filter: spec.filter, projection: spec.projection, null_equals_null: false
+            null_aware: false, value_keys: 0, left_types: spec.left_types.clone(), right_types: spec.right_types.clone()
+        }
+        blocks(one, left, right, m, env, ops, sink, mut run)?
+        if !(spec.join_type is .Full) { return }
+    }
+    // The right rows decide: the sides change places.
+    let swapped: expr.JoinType = match spec.join_type {
+        .Right => .Left
+        .RightSemi => .LeftSemi
+        .RightMark => .LeftMark
+        _ => .LeftAnti
+    }
+    let flipped = flip_filter(spec.filter)
+    let n_left: u64 = spec.left_types.len()
+    let n_right: u64 = spec.right_types.len()
+    let full = spec.join_type is .Full
+    let order: Vec<u64> = match spec.join_type {
+        .Right => [if i < n_left { n_right + i } else { i - n_left } for i in 0..n_left + n_right]
+        .RightMark => [i for i in 0..n_right + 1]
+        _ => [i for i in 0..n_right]
+    }
+    let columns: Vec<u64> = match spec.projection {
+        .Some(p) => if full { order } else { [order[i] for i in p] }
+        .None => order
+    }
+    let other = JoinSpec {
+        join_type: swapped, right_keys: [], filter: filter_of(flipped), projection: .Some(columns), null_equals_null: false
+        null_aware: false, value_keys: 0, left_types: spec.right_types.clone(), right_types: spec.left_types.clone()
+    }
+    if !full {
+        blocks(other, right, left, m, env, ops, sink, mut run)?
+        return
+    }
+    let alone: Vec<col.Batch> = {
+        let inner: Sink = .Collect { need: .None }
+        let own = Run.new(env, inner)?
+        blocks(other, right, left, m, env, [], inner, mut own)?
+        own.into_batches()
+    }
+    let out: Vec<col.Batch> = []
+    for b in alone {
+        let all: Vec<col.Column> = [col.Column.new_null(t.clone(), b.len) for t in spec.left_types]
+        for c in b.columns { all.push(c.clone()) }
+        let kept: Vec<col.Column> = match spec.projection {
+            .Some(p) => [all[i].clone() for i in p]
+            .None => all
+        }
+        out.push(col.Batch { columns: kept, len: b.len })
+    }
+    send(out, env, ops, sink, mut run)?
+}
+
+/// A file whose chunks are read in `order`.
+priv struct BlockFile { reader: view ipc_io.IpcReader, bytes: [u8], order: [u64], schema: view col.Schema }
+
+priv fn BlockFile.chunk(f: BlockFile, i: u64) -> col.Batch fails { expr.SqlError } {
+    let which: Vec<u64> = [k for k in 0..f.schema.fields.len()]
+    f.reader.read(f.bytes, f.order[i], which) catch { e => fail arrow_error(e) }
+}
+
+/// Join as many rows of `outer` as fit with all of `inner`, until all have had their turn.
+priv fn blocks(spec: JoinSpec, outer: BlockFile, inner: BlockFile, m: MemoryPool, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let at: u64 = 0
+    let waiting: Option<col.Batch> = .None
+    while at < outer.order.len() || waiting.is_some() {
+        let some: Vec<col.Batch> = []
+        let held: u64 = 0
+        loop {
+            let b: col.Batch = match std.mem.replace(mut waiting, .None) {
+                .Some(w) => w
+                .None => {
+                    if at == outer.order.len() { break }
+                    at += 1
+                    outer.chunk(at - 1)?
+                }
+            }
+            let need: u64 = sum_bytes(b.columns)
+            // One chunk has to fit.
+            if some.len() == 0 { m.grow("NestedLoopJoinLoad", need)? } else if !m.try_grow(need) {
+                waiting = .Some(b)
+                break
+            }
+            held += need
+            some.push(b)
+        }
+        let build = one_batch(outer.schema, move some)?
+        let slot = add_marks(spec, build.len, mut run)
+        let i: u64 = 0
+        while i < inner.order.len() && !run.finished {
+            let next: Vec<col.Batch> = []
+            while i < inner.order.len() && next.len() < env.workers * 2 {
+                next.push(inner.chunk(i)?)
+                i += 1
+            }
+            send(next, env, with_op(ops, .Nested { join: spec, build, slot }), sink, mut run)?
+        }
+        finish_join(spec, build, .None, slot, env, ops, sink, mut run)?
+        m.shrink(held)
+        if run.finished { return }
+    }
+}
