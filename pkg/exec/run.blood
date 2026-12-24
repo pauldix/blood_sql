@@ -96,7 +96,7 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
                     .Some(p) => .Some(p)
                     .None => .None
                 }
-                file_scan(f, .None, .Some(predicate), keep, env, ops, sink, mut run)?
+                file_scan(f, plan.inputs[0].id, .None, .Some(predicate), keep, env, ops, sink, mut run)?
                 return
             }
             drive(plan.inputs[0], env, with_op(ops, .Filter { predicate, projection }), sink, mut run)?
@@ -352,12 +352,12 @@ priv fn scan(plan: phys.PhysicalPlan, s: phys.ScanSource, env: Env, ops: [Op], s
                     if run.finished { return }
                     let inner: Sink = .Collect { need: f.limit }
                     let own = Run.new(env, inner)?
-                    file_scan(f, .Some(g), .None, .None, env, [], inner, mut own)?
+                    file_scan(f, 0, .Some(g), .None, .None, env, [], inner, mut own)?
                     send(limit_batches(own.into_batches(), 0, f.limit), env, ops, sink, mut run)?
                 }
                 return
             }
-            file_scan(f, .None, .None, .None, env, ops, sink, mut run)?
+            file_scan(f, plan.id, .None, .None, .None, env, ops, sink, mut run)?
         }
     }
 }
@@ -683,6 +683,10 @@ priv fn new_rows(mut seen: GroupTable, move bs: Vec<col.Batch>) -> Vec<col.Batch
 
 priv fn hash_join(plan: phys.PhysicalPlan, j: phys.HashJoin, env: Env, ops: [Op], sink: Sink, mut run: Run)
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    if right_first(plan, j, env) {
+        join_right_first(plan, j, env, ops, sink, mut run)?
+        return
+    }
     let left: Vec<view phys.PhysExpr> = []
     let right: Vec<view phys.PhysExpr> = []
     for i in 0..j.on.len() {
@@ -722,14 +726,23 @@ priv fn equi_join(
     build: phys.PhysicalPlan, probe: phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec, env: Env,
     ops: [Op], sink: Sink, mut run: Run,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
-    let b = JoinBuild.new(build_batch(build, env)?, left_keys, spec, env)?
+    join_rows(build_batch(build, env)?, probe, left_keys, spec, env, ops, sink, mut run)?
+}
+
+/// `equi_join` with a finished build side.
+priv fn join_rows(
+    move build: col.Batch, probe: phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec, env: Env,
+    ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let b = JoinBuild.new(move build, left_keys, spec, env)?
     // Without build rows most joins have no rows either.
     if b.batch.len == 0 && spec.join_type is .Inner | .Left | .LeftSemi | .LeftAnti | .LeftMark | .RightSemi { return }
     let slot = add_marks(spec, b.batch.len, mut run)
     if spec.dynamic_filter is .Some(id) {
         let inner = env.nested()
         let me: view JoinBuild = b
-        inner.learned.push(Learned { id, keys: b.facts, build: if b.learns { .Some(me) } else { .None } })
+        let aims: [Aim] = spec.aims
+        inner.learned.push(Learned { id, keys: b.facts, build: if b.learns { .Some(me) } else { .None }, aims })
         drive(probe, inner, with_op(ops, .Probe { join: spec, build: b, slot }), sink, mut run)?
     } else {
         drive(probe, env, with_op(ops, .Probe { join: spec, build: b, slot }), sink, mut run)?
@@ -835,14 +848,7 @@ priv fn sort_merge_join(plan: phys.PhysicalPlan, j: phys.SortMergeJoin, env: Env
         .Some(p) => [order[i] for i in p]
         .None => order
     }
-    let flipped: Option<phys.JoinFilter> = match filter {
-        .Some(f) => .Some(phys.JoinFilter {
-            expr: f.expr.clone()
-            columns: [(flip_side(s), i) for (s, i) in f.columns]
-            schema: f.schema.clone()
-        })
-        .None => .None
-    }
+    let flipped = flip_filter(filter)
     let spec = JoinSpec {
         join_type: swapped, right_keys: left
         filter: filter_of(flipped)
@@ -850,6 +856,18 @@ priv fn sort_merge_join(plan: phys.PhysicalPlan, j: phys.SortMergeJoin, env: Env
         left_types: rt, right_types: lt
     }
     equi_join(plan.inputs[1], plan.inputs[0], right, spec, env, ops, sink, mut run)?
+}
+
+/// The filter of a join whose sides are swapped.
+priv fn flip_filter(filter: Option<view phys.JoinFilter>) -> Option<phys.JoinFilter> {
+    match filter {
+        .Some(f) => .Some(phys.JoinFilter {
+            expr: f.expr.clone()
+            columns: [(flip_side(s), i) for (s, i) in f.columns]
+            schema: f.schema.clone()
+        })
+        .None => .None
+    }
 }
 
 priv fn flip_side(s: phys.JoinSide) -> phys.JoinSide { if s is .Left { .Right } else { .Left } }

@@ -1,0 +1,57 @@
+/// Semi and anti joins with an aggregated right side, which runs first. The files are those of the dynamic filters.
+namespace exec
+
+test "aggregated right sides run first" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_right_first()? } }
+
+/// `v` and `s` of the file, with its number of rows.
+priv fn counted_scan(path: str) -> phys.PhysicalPlan {
+    let p = file_plan([path.clone()], [2, 0])
+    if p.node is .Scan(s) && s is .Files(f) {
+        let g = f.clone()
+        g.statistics.num_rows = .Exact(90000)
+        p.node = .Scan(.Files(g))
+    }
+    p
+}
+
+priv fn check_right_first() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/semi") catch { e => fail expr.SqlError.Io("$e") }
+    let path: str = "/semi/a.parquet"
+    write_file(path, 0, 90000)?
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let cx = ExecContext { registry, config, options, tables: [] }
+    let env = Env { cx, workers: 2, subqueries: [] }
+    // No key, a few with some that the file does not have, and more than half of the file.
+    for (n, step) in [(0i64, 1i64), (50, 1999), (60000, 1)] {
+        let keys: Vec<i64> = [i * step for i in 0..n]
+        let t = build_side(col.Column.new(.Int64, .None, .I64(keys)))
+        for paired in [false, true] {
+            // The file, or the file joined with itself.
+            let left = counted_scan(path)
+            if paired {
+                left = joined(left, counted_scan(path), .Inner, ["v", "s", "v2", "s2"])
+                left.schema.fields[1].data_type = .Utf8View
+                left.schema.fields[3].data_type = .Utf8View
+            }
+            let schema = left.schema.clone()
+            for jt in [expr.JoinType.LeftSemi, .LeftAnti] {
+                let on: Vec<(phys.PhysExpr, phys.PhysExpr)> = [(phys.PhysExpr.col(schema, 0), phys.PhysExpr.col(t.schema, 0))]
+                let j = phys.HashJoin { on, join_type: jt, mode: .CollectLeft }
+                let plain = phys.PhysicalPlan.new(.HashJoin(j.clone()), [left.clone(), scan_of(t)], schema.clone())
+                let first = phys.PhysicalPlan.new(.HashJoin(j.clone()), [left.clone(), grouped(scan_of(t), registry)], schema.clone())
+                assert first.number_nodes() == (if paired { 6 } else { 4 })
+                assert right_first(first, j, env) && !right_first(plain, j, env)
+                let aims: Vec<Aim> = []
+                let key: Vec<u64> = [0]
+                find_scans(first.inputs[0], key, mut aims)
+                assert aims.len() == (if paired { 2 } else { 1 })
+                let want = run_test(plain, t)?
+                let got = run_test(first, t)?
+                assert got.len == want.len
+                assert values_of(got.columns[0]) == values_of(want.columns[0])
+            }
+        }
+    }
+}

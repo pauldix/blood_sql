@@ -1,0 +1,171 @@
+/// Semi and anti joins that run their right side first.
+///
+/// A hash join builds on its left side. For `k IN (SELECT k ... GROUP BY k HAVING ...)` this can mean to keep the join
+/// of all big tables, only to find that a handful of its rows are wanted. An aggregation has to be complete before it
+/// gives its first row anyway. So it runs first, and its true size decides: if it is small, the join builds on it, and
+/// its keys tell the scans of the left side which rows to leave out.
+///
+/// The rows come in the same order either way, the order of the left side.
+namespace exec
+
+/// A scan that reads the keys of a join: the number of its node, and the output column of each key.
+pub struct Aim { node: u64, columns: Vec<u64> }
+
+/// Dynamic filters that the planner did not ask for have numbers from here on.
+const OWN_FILTERS: u64 = 1u64 << 62
+
+/// Whether to run the right side first. Not if the left side has a filter: then it may be small, and the planner's
+/// dynamic filter can keep the aggregation small in turn.
+priv fn right_first(plan: phys.PhysicalPlan, j: phys.HashJoin, env: Env) -> bool {
+    if !(j.join_type is .LeftSemi | .LeftAnti) || j.null_aware || j.on.len() == 0 || env.meter.is_some() { return false }
+    if !is_aggregated(plan.inputs[1]) || is_filtered(plan.inputs[0]) { return false }
+    let left = most_scanned(plan.inputs[0])
+    left > 0 && left >= most_scanned(plan.inputs[1]) / 4
+}
+
+/// Whether a plan is an aggregation, but for steps that only pass its rows on.
+priv fn is_aggregated(p: phys.PhysicalPlan) -> bool {
+    match p.node {
+        .Aggregate(_) => true
+        .Filter { .. } | .Projection { .. } | .Repartition { .. } | .CoalescePartitions { .. } | .Buffer { .. } | .Cooperative =>
+            is_aggregated(p.inputs[0])
+        _ => false
+    }
+}
+
+/// Whether a condition or a limit makes the rows of a plan fewer than those of its tables.
+priv fn is_filtered(p: phys.PhysicalPlan) -> bool {
+    match p.node {
+        .Filter { .. } | .LocalLimit { .. } | .GlobalLimit { .. } => { return true }
+        .Scan(s) => {
+            if s is .Files(f) {
+                if f.limit.is_some() { return true }
+                if f.predicate is .Some(e) {
+                    let parts: Vec<phys.PhysExpr> = []
+                    e.push_conjuncts(mut parts)
+                    for x in parts { if !(x.kind is .DynamicFilter { .. }) { return true } }
+                }
+            }
+        }
+        _ => {}
+    }
+    for x in p.inputs { if is_filtered(x) { return true } }
+    false
+}
+
+/// The rows of the largest table that a plan reads, as far as known.
+priv fn most_scanned(p: phys.PhysicalPlan) -> u64 {
+    if p.node is .Scan(_) {
+        return match p.statistics().num_rows {
+            .Exact(n) | .Inexact(n) => n
+            .Absent => 0
+        }
+    }
+    let most: u64 = 0
+    for x in p.inputs { most = std.num.max(most, most_scanned(x)) }
+    most
+}
+
+/// The join for which `right_first` holds.
+priv fn join_right_first(plan: phys.PhysicalPlan, j: phys.HashJoin, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let left: Vec<view phys.PhysExpr> = []
+    let right: Vec<view phys.PhysExpr> = []
+    let columns: Vec<u64> = []
+    for i in 0..j.on.len() {
+        let l: view phys.PhysExpr = j.on[i].0
+        let r: view phys.PhysExpr = j.on[i].1
+        left.push(l)
+        right.push(r)
+        if l.as_column() is .Some(c) { columns.push(c) }
+    }
+    let projection: Option<[u64]> = match j.projection {
+        .Some(p) => .Some(p)
+        .None => .None
+    }
+    let lt = types_of(plan.inputs[0])
+    let rt = types_of(plan.inputs[1])
+    let rows = build_batch(plan.inputs[1], env)?
+    if rows.len > most_scanned(plan.inputs[0]) / 2 {
+        let spec = JoinSpec {
+            join_type: j.join_type, right_keys: right, filter: filter_of(j.filter), projection
+            null_equals_null: j.null_equals_null, null_aware: false, value_keys: 1, left_types: lt, right_types: rt
+        }
+        let b = JoinBuild.new(build_batch(plan.inputs[0], env)?, left, spec, env)?
+        if b.batch.len == 0 { return }
+        let slot = add_marks(spec, b.batch.len, mut run)
+        send([rows], env, with_op(ops, .Probe { join: spec, build: b, slot }), sink, mut run)?
+        finish_join(spec, b.batch, .Some(b), slot, env, ops, sink, mut run)?
+        return
+    }
+    let semi = j.join_type is .LeftSemi
+    let aims: Vec<Aim> = []
+    if semi && columns.len() == j.on.len() { find_scans(plan.inputs[0], columns, mut aims) }
+    let flipped = flip_filter(filter_of(j.filter))
+    let spec = JoinSpec {
+        join_type: if semi { .RightSemi } else { .RightAnti }, right_keys: left, filter: filter_of(flipped), projection
+        null_equals_null: j.null_equals_null, null_aware: false, value_keys: 1, left_types: rt, right_types: lt
+        dynamic_filter: if aims.len() > 0 { .Some(OWN_FILTERS + plan.id) } else { .None }, aims
+    }
+    join_rows(rows, plan.inputs[0], right, spec, env, ops, sink, mut run)?
+}
+
+/// The scans of Parquet files that can leave out rows by a condition on output columns of a plan, such that only
+/// rows are lost for which the condition does not hold. An equal key of a join carries it to the other side.
+priv fn find_scans(p: phys.PhysicalPlan, columns: [u64], mut out: Vec<Aim>) {
+    match p.node {
+        .Scan(s) => {
+            if s is .Files(f) && p.id > 0 && f.limit.is_none() && f.format is .Parquet(_) {
+                for c in columns { if f.projection[c].expr.as_column().is_none() { return } }
+                out.push(Aim { node: p.id, columns: columns.to_owned() })
+            }
+        }
+        .Filter { projection, fetch, .. } => if fetch.is_none() { find_scans(p.inputs[0], through(projection, columns), mut out) }
+        .Projection { exprs } => {
+            let below: Vec<u64> = []
+            for c in columns { if exprs[c].expr.as_column() is .Some(b) { below.push(b) } }
+            if below.len() == columns.len() { find_scans(p.inputs[0], below, mut out) }
+        }
+        .Repartition { .. } | .Buffer { .. } | .Cooperative => find_scans(p.inputs[0], columns, mut out)
+        .CoalescePartitions { fetch } => if fetch.is_none() { find_scans(p.inputs[0], columns, mut out) }
+        .Aggregate(a) => {
+            // Whole groups go, and none if there are totals.
+            if a.limit.is_some() || a.group.sets.len() != 1 { return }
+            let below: Vec<u64> = []
+            for c in columns { if c < a.group.exprs.len() && a.group.exprs[c].expr.as_column() is .Some(b) { below.push(b) } }
+            if below.len() == columns.len() { find_scans(p.inputs[0], below, mut out) }
+        }
+        .HashJoin(j) => {
+            if j.fetch.is_some() || j.null_aware || !(j.join_type is .Inner | .LeftSemi) { return }
+            let width: u64 = p.inputs[0].schema.fields.len()
+            let lefts: Vec<u64> = []
+            let rights: Vec<u64> = []
+            for c in through(j.projection, columns) {
+                if c < width { lefts.push(c) } else { rights.push(c - width) }
+                for i in 0..j.on.len() {
+                    let .Some(l) = j.on[i].0.as_column() else { continue }
+                    let .Some(r) = j.on[i].1.as_column() else { continue }
+                    if c < width && l == c {
+                        rights.push(r)
+                        break
+                    }
+                    if c >= width && r == c - width {
+                        lefts.push(l)
+                        break
+                    }
+                }
+            }
+            if lefts.len() == columns.len() { find_scans(p.inputs[0], lefts, mut out) }
+            if rights.len() == columns.len() { find_scans(p.inputs[1], rights, mut out) }
+        }
+        _ => {}
+    }
+}
+
+/// From the columns after a projection to those before it.
+priv fn through(projection: Option<Vec<u64>>, columns: [u64]) -> Vec<u64> {
+    match projection {
+        .Some(p) => [p[c] for c in columns]
+        .None => columns.to_owned()
+    }
+}
