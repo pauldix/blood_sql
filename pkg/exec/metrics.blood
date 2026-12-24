@@ -10,7 +10,7 @@ pub struct NodeMetrics {
     /// Rows that came out of it, and in how many batches.
     pub rows: u64
     pub batches: u64
-    /// Bytes of them in DataFusion's arrays, as `phys.array_bytes` has them.
+    /// Bytes that they take in the buffers of Arrow arrays.
     pub bytes: u64 = 0
     /// Time spent in this node alone, not in its inputs. Workers that run at the same time add up.
     pub nanos: u64 = 0
@@ -165,13 +165,63 @@ fn Local.lap(mut l: Local, at: NodeMeter) {
     l.clock = now
 }
 
-/// Bytes of a column in DataFusion's arrays.
-priv fn arrow_bytes(c: col.Column) -> u64 {
-    let text: u64 = match c.data {
-        .Bytes(b) => if b.offsets.len() > c.len { b.offsets[c.len] - b.offsets[0] } else { 0 }
-        _ => 0
+/// Bytes that the rows of a column take in the buffers of Arrow arrays, without room for more rows.
+fn arrow_bytes(c: col.Column) -> u64 {
+    let nulls: u64 = if c.null_count() > 0 { bit_bytes(c.len) } else { 0 }
+    nulls + match c.data {
+        .Null => 0
+        .Bool(_) => bit_bytes(c.len)
+        .I8(_) | .U8(_) => c.len
+        .I16(_) | .U16(_) | .F16(_) => c.len * 2
+        .I32(_) | .U32(_) | .F32(_) => c.len * 4
+        .I64(_) | .U64(_) | .F64(_) | .DayTime(_) => c.len * 8
+        .I128(_) | .MonthDayNano(_) => c.len * 16
+        .I256(_) => c.len * 32
+        .Bytes(b) => match c.data_type {
+            .Utf8View | .BinaryView => {
+                // Up to 12 bytes are in the view itself.
+                let long: u64 = 0
+                for i in 0..c.len {
+                    let n: u64 = b.offsets[i + 1] - b.offsets[i]
+                    if n > 12 { long += n }
+                }
+                c.len * 16 + long
+            }
+            .FixedSizeBinary { size } => c.len * size
+            t => (c.len + 1) * offset_width(t) + b.offsets[c.len] - b.offsets[0]
+        }
+        .List(l) => {
+            let items = arrow_bytes(l.items.view())
+            if c.data_type is .FixedSizeList { .. } { items } else { (c.len + 1) * offset_width(c.data_type) + items }
+        }
+        .Struct(children) => children_bytes(children)
+        .Union(u) => c.len * 5 + children_bytes(u.children)
+        .Dict(d) => {
+            let key: u64 = if c.data_type is .Dictionary { key, .. } { key_width(key.view()) } else { 4 }
+            c.len * key + arrow_bytes(d.values.view())
+        }
+        .Run(r) => r.ends.len() * 4 + arrow_bytes(r.values.view())
     }
-    phys.array_bytes(c.data_type, c.len, c.nulls.is_some(), text, .Exact)
+}
+
+/// Bytes of a bitmap for `n` rows.
+priv fn bit_bytes(n: u64) -> u64 { (n + 7) / 8 }
+
+priv fn offset_width(t: col.DataType) -> u64 { if t is .LargeUtf8 | .LargeBinary | .LargeList { .. } | .LargeListView { .. } { 8 } else { 4 } }
+
+priv fn key_width(t: col.DataType) -> u64 {
+    match t {
+        .Int8 | .UInt8 => 1
+        .Int16 | .UInt16 => 2
+        .Int64 | .UInt64 => 8
+        _ => 4
+    }
+}
+
+priv fn children_bytes(cs: [col.Column]) -> u64 {
+    let sum: u64 = 0
+    for c in cs { sum += arrow_bytes(c) }
+    sum
 }
 
 /// Count a chunk.
@@ -230,7 +280,13 @@ pub fn collect_measured(plan: phys.PhysicalPlan, cx: ExecContext) -> (Vec<col.Ba
         let nanos: u64 = count_of(m.nanos)
         let values = [a, b, c, d, e]
         for k in 0..names[i].len() { counts.push((names[i][k].clone(), values[k])) }
-        for s in scanned { if s.0 == i + 1 { counts.append_move(s.1.named(rows)) } }
+        // A scan below a recursive query or a subquery may have run several times.
+        let runs: Vec<ScanCounts> = []
+        for s in scanned {
+            if s.0 != i + 1 { continue }
+            if runs.is_empty() { runs.push(s.1.clone()) } else { runs[0].add(s.1) }
+        }
+        if !runs.is_empty() { counts.append_move(runs[0].named(rows)) }
         found.push(NodeMetrics { rows, batches, bytes, nanos, counts })
     }
     for l in kept { found[l.node - 1].learned.push(l.rows.clone()) }
