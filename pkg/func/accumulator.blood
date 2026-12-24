@@ -39,6 +39,8 @@ pub struct AggSpec {
     /// The arguments that are constants, by position, for functions with parameters, as
     /// `approx_percentile_cont(x, 0.5)`. May be shorter than the arguments.
     pub constants: Vec<Option<col.Scalar>> = []
+    /// Whether the first `ORDER BY` key is the first argument, which `DISTINCT` asks for.
+    pub order_is_arg: bool = true
 }
 
 /// The state of one aggregate call for groups `0..groups`.
@@ -50,6 +52,8 @@ pub struct Accumulator {
     priv keep: Vec<u64> = []
     /// `resize` made groups that have no rows.
     priv gaps: bool = false
+    /// The percentile that the rows without `GROUP BY` had, for `percentile_cont` with a column of percentiles.
+    priv percentile: Option<f64> = .None
 }
 
 /// One variant per layout of the state, and one per function where that needs its own.
@@ -103,6 +107,9 @@ struct AggDistinct {
 
 /// An accumulator without groups. Fails for argument types that the function does not support.
 pub fn Accumulator.new(move spec: AggSpec) -> Accumulator fails { expr.SqlError } {
+    if spec.distinct && (spec.code == AGG_ARRAY_AGG || spec.code == AGG_STRING_AGG) && (spec.order.len() > 1 || (spec.order.len() == 1 && !spec.order_is_arg)) {
+        fail expr.SqlError.Execution("In an aggregate with DISTINCT, ORDER BY expressions must appear in argument list")
+    }
     let state = if spec.distinct { agg_new_distinct(spec)? } else { agg_new_state(spec)? }
     let keep: Vec<u64> = []
     let n: u64 = spec.arg_fields.len()
@@ -320,7 +327,8 @@ priv fn agg_new_extreme(s: AggSpec, op: AggOp) -> AggState fails { expr.SqlError
         .DayTime => .DayTime(agg_prim_new(op))
         .MonthDayNano => .MonthDayNano(agg_prim_new(op))
         .Bytes => .Bytes(AggBytes { max: op is .Max })
-        _ => .Pick(AggPick { skip_nulls: true, by_value: true, order: [col.SortOptions { descending: op is .Max, nulls_first: false }] })
+        // Null rows are skipped. A null inside a list is greater than any value, so `max` meets it first.
+        _ => .Pick(AggPick { skip_nulls: true, by_value: true, order: [col.SortOptions { descending: op is .Max, nulls_first: op is .Max }] })
     }
 }
 
@@ -349,7 +357,9 @@ pub fn Accumulator.update(mut a: Accumulator, b: AggInput, n_groups: u64) fails 
     let n: u64 = a.groups
     // `count(*)` and `count(1)` need no column.
     if a.spec.code == AGG_COUNT && !a.spec.distinct {
-        for x in b.args {
+        // The sort keys do not matter, and their nulls count.
+        let counted: Vec<col.Arg> = agg_kept_args(b.args, a.keep)
+        for x in counted {
             if x is .Scalar(s) {
                 if s.value is .Null {
                     a.resize(n)
@@ -357,7 +367,7 @@ pub fn Accumulator.update(mut a: Accumulator, b: AggInput, n_groups: u64) fails 
                 }
             }
         }
-        let cols: Vec<view col.Column> = agg_columns(b.args)
+        let cols: Vec<view col.Column> = agg_columns(counted)
         let m: AggMask = agg_mask(cols, b.filter, b.from, b.to, false)
         let r: AggRows = agg_rows(b, m)
         let st: AggState = std.mem.replace(mut a.state, .Null)
@@ -378,6 +388,10 @@ pub fn Accumulator.update(mut a: Accumulator, b: AggInput, n_groups: u64) fails 
     let m: AggMask = agg_mask(if rows { cols[0..0] } else { cols.view_of() }, b.filter, b.from, b.to, a.gaps)
     a.gaps = false
     let r: AggRows = agg_rows(b, m)
+    if a.spec.code == AGG_PERCENTILE_CONT && r.ids.is_none() && a.keep.len() > 1 && a.keep[1] == 1 {
+        let part: Vec<u32> = [(x + b.from).to_u32() for x in agg_rows_by_group(r)]
+        a.percentile = agg_batch_percentile(cols[1], part, agg_percentile_name(a.spec.code), a.percentile)?
+    }
     let st: AggState = std.mem.replace(mut a.state, .Null)
     let ok: bool = true
     a.state = agg_state_update(move st, a.spec.code, cols, b.from, b.to, r, n, mut ok)
@@ -963,7 +977,10 @@ pub fn Accumulator.drop_first(mut a: Accumulator, n: u64) {
 }
 
 /// Forget all groups, but keep the memory.
-pub fn Accumulator.clear(mut a: Accumulator) { a.drop_first(a.groups) }
+pub fn Accumulator.clear(mut a: Accumulator) {
+    a.drop_first(a.groups)
+    a.percentile = .None
+}
 
 /// Whether `retract` works.
 pub fn Accumulator.can_retract(a: Accumulator) -> bool {

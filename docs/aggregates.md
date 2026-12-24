@@ -64,6 +64,15 @@ passes the flags and the extra key columns:
 - `order`: the accumulator keeps the rows and sorts them per group in `seal`. When the input of every group is
   known to be sorted already, set `input_ordered` and it does not sort.
 - `first_value` and `last_value` keep only the best row per group.
+- `order_is_arg`: false if the first sort key is not the first argument, which `array_agg` and `string_agg` refuse
+  together with `DISTINCT`.
+- `corr`, `covar_*` and `regr_*` refuse `DISTINCT` here, as in DataFusion, where an optimizer rule turns a query
+  whose only distinct arguments are the same into two aggregations. `AggregateDef` says so with
+  `DistinctHandling.Unsupported`.
+
+The estimates of `approx_percentile_cont` and `approx_median` change a little when a digest is merged, even into an
+empty one. Where the plan has a partial and a final aggregation, merge also when there is a single partial state,
+or the last digits differ from DataFusion's.
 
 ## Inside
 
