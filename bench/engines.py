@@ -70,7 +70,7 @@ def run(engine, setup, sql, threads=8, repeat=1, out=None, limit_mb=4000, second
 
 
 def datafusion(setup, sql, threads, repeat, out, limit_mb, seconds, pool_mb):
-    q = {"setup": setup, "sql": sql, "threads": threads, "repeat": repeat, "out": out, "memory": pool_mb << 20}
+    q = {"setup": ["SET " + x for x in settings] + setup, "sql": sql, "threads": threads, "repeat": repeat, "out": out, "memory": pool_mb << 20}
     code, o, e, peak, _, why = spawn([sys.executable, "-I", HERE + "/df_worker.py", SITE], json.dumps(q).encode(),
                                      {"TOKIO_WORKER_THREADS": str(threads)}, limit_mb, seconds)
     if why or code:
@@ -128,6 +128,10 @@ def duckdb(setup, sql, threads, repeat, out, limit_mb, seconds, pool_mb):
     times = re.findall(r"real ([\d.]+) user ([\d.]+) sys ([\d.]+)", (o + e).decode(errors="replace"))
     return Run(None, [float(r) * 1e3 for r, _, _ in times],
                min([(float(u) + float(s)) * 1e3 for _, u, s in times] or [0]), 0, peak)
+
+
+# Settings for DataFusion, such as `datafusion.optimizer.enable_window_topn = true`.
+settings = []
 
 
 def split_sql(text):

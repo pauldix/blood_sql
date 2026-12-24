@@ -12,6 +12,7 @@ A query is given by the start of its name. Suites: tpch clickbench h2o_groupby h
   --no-check         do not compare results
   --check-only       compare results, and measure nothing
   --limit MB         stop a process that uses more memory than this (default 4000)
+  --set "KEY = VALUE"  a setting for DataFusion, such as "datafusion.optimizer.enable_window_topn = true"
   --save NAME        add the numbers to bench/results/NAME.json, with the commit that BLOOD_SQL_REV names, else HEAD.
                      What the file already has counts, so repeat the same command until it says "complete".
 
@@ -93,7 +94,9 @@ def main():
     ap.add_argument("--check-only", action="store_true")
     ap.add_argument("--limit", type=int, default=4000)
     ap.add_argument("--save")
+    ap.add_argument("--set", action="append", default=[])
     opts = ap.parse_args()
+    engines.settings[:] = opts.set
     both, start, load_before = opts.engines, time.time(), os.getloadavg()
     todo = queries(opts.what)
     old, new = pairs.Saved(opts.save), []
@@ -180,7 +183,7 @@ def main():
 def save(opts, both, new, checks, errors):
     """Adds a record to a JSON file of one record per line."""
     rev = os.environ.get("BLOOD_SQL_REV") or subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
-    rec = {"when": time.strftime("%Y-%m-%d %H:%M", time.gmtime()), "commit": rev, "engines": both, "cores": os.cpu_count(), "pairs": new,
+    rec = {"when": time.strftime("%Y-%m-%d %H:%M", time.gmtime()), "commit": rev, "engines": both, "settings": opts.set, "cores": os.cpu_count(), "pairs": new,
            "checks": {name: s for name, (s, _) in checks.items()},
            "errors": [{"query": n, "engine": e, "why": w[:300]} for (n, e), w in errors.items()]
            + [{"query": n, "engine": both[s != "no reference"], "why": w[:300]} for n, (s, w) in checks.items() if s != "ok"]}

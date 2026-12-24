@@ -3,8 +3,8 @@
 
 For each suite and number of threads: how many queries were measured in both engines, and the geometric means of our time
 and CPU time divided by DataFusion's, by the rule in pairs.py. CPU ratios leave out queries below 5 ms of CPU. With
---queries, there is also a table of all queries. Queries of the suite that are missing are named, and so are those whose
-result is still doubtful after all pairs.
+--queries, there is also a table of all queries. Queries that are missing are named, and so are those in which we are
+slower, and those whose result is still doubtful after all pairs.
 """
 import math
 import os
@@ -43,7 +43,7 @@ def main():
     threads = sorted({k[1] for k in s.pairs})
     print("| Suite | Threads | Queries | Time ratio | Worst | CPU ratio | Slower in |")
     print("| ----- | ------- | ------- | ---------- | ----- | --------- | --------- |")
-    missing, doubtful, wrong = [], [], [q for q, c in s.checks.items() if c == "WRONG"]
+    missing, doubtful, slower, wrong = [], [], [], [q for q, c in s.checks.items() if c == "WRONG"]
     for suite in SUITES:
         for t in threads:
             ratios, cpu = {}, []
@@ -53,6 +53,8 @@ def main():
                     missing.append(q)
                     continue
                 ratios[q] = r
+                if r > 1:
+                    slower.append((q, t, r, s.ratio(q, t, "cpu_ms")))
                 if s.doubtful(q, t):
                     rs = sorted(p["ms"][1] / max(p["ms"][0], 0.1) for p in s.valid(q, t))
                     doubtful.append("%s on %d: %.2f, CPU %.2f, pairs %.2f to %.2f" % (q, t, r, s.ratio(q, t, "cpu_ms"), rs[0], rs[-1]))
@@ -73,6 +75,10 @@ def main():
     print("\nWrong results: %s." % (" ".join(wrong) or "none"))
     if missing:
         print("\nNot measured in both engines: " + ", ".join(sorted(set(missing))))
+    if slower:
+        print("\nSlower in, with the time ratio and the CPU ratio:")
+        for t in threads:
+            print("- %d thread%s: " % (t, "s" * (t > 1)) + (", ".join("%s %.2f / %.2f" % (q, r, c) for q, u, r, c in slower if u == t) or "none"))
     if doubtful:
         print("\nOutside the limits of pairs.py even so:\n" + "\n".join(doubtful))
     pairs_each = [len(v) for v in s.pairs.values()]
