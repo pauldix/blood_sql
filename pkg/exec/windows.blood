@@ -1,0 +1,181 @@
+/// Window functions.
+///
+/// The input comes sorted by `PARTITION BY` and `ORDER BY`. It is cut between partitions into a range for each worker, and
+/// each range is evaluated as if it were the whole input. Without `PARTITION BY` there is only one range.
+namespace exec
+
+/// Smaller inputs are evaluated as a whole.
+const PARALLEL_WINDOW_ROWS: u64 = 32768
+
+/// Ranges for each worker. More than one, so that uneven ones matter less.
+const WINDOW_RANGES: u64 = 4
+
+/// The input with a column for each call.
+fn window_node(plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let rows = rows_of(plan.inputs[0], env, .None)?
+    if rows.len() == 0 || exprs.len() == 0 { return rows }
+    let all = concat_shared(move rows, env)?
+    match partition_order(plan, exprs[0].partition_by, all, env)? {
+        .None => {
+            let ranges = window_ranges(exprs[0].partition_by, all, .None, env)?
+            if ranges.len() == 1 {
+                let made = window_columns(exprs, all, env)?
+                for m in move made { all.columns.push(m) }
+                return [all]
+            }
+            let done: Vec<Result<col.Batch, expr.SqlError>> = std.tasks.par_map_dynamic(ranges, 1, { r =>
+                window_piece(exprs, all.slice(r.0, r.1 - r.0), true, env)
+            })
+            complete(move done)?
+        }
+        .Some(order) => {
+            let ranges = window_ranges(exprs[0].partition_by, all, .Some(order.view_of()), env)?
+            let done: Vec<Result<col.Batch, expr.SqlError>> = std.tasks.par_map_dynamic(ranges, 1, { r =>
+                window_piece(exprs, all.take(order.view_of()[r.0..r.1]), false, env)
+            })
+            let made = concat_shared(complete(move done)?, env)?
+            let back: Vec<u32> = Vec.filled(all.len, 0)
+            for i in 0..order.len() { back[order[i].to_u64()] = i.to_u32() }
+            for m in made.columns { all.columns.push(m.take(back)) }
+            [all]
+        }
+    }
+}
+
+/// All batches, or the first error.
+priv fn complete(move done: Vec<Result<col.Batch, expr.SqlError>>) -> Vec<col.Batch> fails { expr.SqlError } {
+    let out: Vec<col.Batch> = []
+    for d in move done { match move d { .Ok(b) => out.push(b), .Err(e) => { fail e } } }
+    out
+}
+
+/// The calls over some whole partitions, after the rows themselves if `with_rows`.
+priv fn window_piece(exprs: [phys.WindowExpr], move b: col.Batch, with_rows: bool, env: Env) -> Result<col.Batch, expr.SqlError> {
+    try {
+        let made = window_columns(exprs, b, env)?
+        if !with_rows { return .Ok(col.Batch { columns: made, len: b.len }) }
+        for m in move made { b.columns.push(m) }
+        .Ok(b)
+    } catch { e => .Err(e) }
+}
+
+/// Ranges of whole partitions, together all rows, which come in this order if it is given.
+priv fn window_ranges(partition_by: [phys.PhysExpr], all: view col.Batch, order: Option<[u32]>, env: Env) -> Vec<(u64, u64)>
+    fails { expr.SqlError } {
+    let n: u64 = all.len
+    if env.workers == 1 || n < PARALLEL_WINDOW_ROWS || partition_by.len() == 0 { return [(0, n)] }
+    let c = Chunk.borrow(all)
+    let cx = env.eval_cx()
+    let st = EvalState.new()
+    let part: Vec<col.Column> = []
+    for e in partition_by { part.push(eval_column(e, c, cx, mut st)?) }
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let ranges: u64 = env.workers * WINDOW_RANGES
+    for k in 1..ranges {
+        let at: u64 = n * k / ranges
+        if at <= from { continue }
+        // The first row of the next partition. Rows of one partition are adjacent.
+        let low: u64 = at
+        let high: u64 = n
+        while high - low > 1 {
+            let mid: u64 = low + (high - low) / 2
+            if same_partition(part, order, at, mid) { low = mid } else { high = mid }
+        }
+        if high == n { break }
+        out.push((from, high))
+        from = high
+    }
+    out.push((from, n))
+    out
+}
+
+priv fn same_partition(part: [col.Column], order: Option<[u32]>, a: u64, b: u64) -> bool {
+    let (x, y): (u64, u64) = match order {
+        .Some(o) => (o[a].to_u64(), o[b].to_u64())
+        .None => (a, b)
+    }
+    for c in part { if !c.is_same_row(x, c, y) { return false } }
+    true
+}
+
+/// The rows by partition, unless each partition is in one piece already. Where it is not, the input is sorted by
+/// ORDER BY within every partition, and the output keeps the order of the input.
+priv fn partition_order(plan: phys.PhysicalPlan, partition_by: [phys.PhysExpr], all: view col.Batch, env: Env) -> Option<Vec<u32>>
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let in_pieces: bool = match plan.node {
+        .BoundedWindowAgg { mode, .. } => mode is .Sorted
+        _ => true
+    }
+    if in_pieces || partition_by.len() == 0 { return .None }
+    let c = Chunk.borrow(all)
+    let cx = env.eval_cx()
+    let st = EvalState.new()
+    let part: Vec<col.Column> = []
+    for e in partition_by { part.push(eval_column(e, c, cx, mut st)?) }
+    .Some(sort_rows(SortKeys.new(move part, [col.SortOptions {} for _ in partition_by]), all.len, env))
+}
+
+/// The results of window calls that share PARTITION BY and ORDER BY, over rows sorted by both. The direction does not
+/// matter for PARTITION BY: only equal keys have to be adjacent.
+priv fn window_columns(exprs: [phys.WindowExpr], all: view col.Batch, env: Env) -> Vec<col.Column> fails { expr.SqlError } {
+    let w: view phys.WindowExpr = exprs[0]
+    let c = Chunk.borrow(all)
+    let cx = env.eval_cx()
+    let st = EvalState.new()
+    let part: Vec<col.Column> = []
+    for e in w.partition_by { part.push(eval_column(e, c, cx, mut st)?) }
+    let order: Vec<col.Column> = []
+    for k in w.order_by { order.push(eval_column(k.expr, c, cx, mut st)?) }
+    let options: Vec<col.SortOptions> = [sort_options(k.options) for k in w.order_by]
+    let layout = func.WindowLayout.new(column_refs(part), column_refs(order), options, all.len)
+    let out: Vec<col.Column> = []
+    for x in exprs { out.push(window_call(x, c, layout, env, mut st)?) }
+    out
+}
+
+priv fn window_call(x: phys.WindowExpr, c: Chunk, layout: func.WindowLayout, env: Env, mut st: EvalState) -> col.Column
+    fails { expr.SqlError } {
+    let cx = env.eval_cx()
+    let vals: Vec<col.Datum> = []
+    let filter: Option<col.Bits> = .None
+    let call: func.WindowCallSpec = match x.call {
+        .Aggregate(a) => {
+            if a.filter is .Some(f) { filter = .Some(eval_filter(f, c, cx, mut st)?) }
+            for e in a.args { vals.push(eval_filtered(e, filter, c, cx, mut st)?) }
+            for k in a.order_by { vals.push(eval_filtered(k.expr, filter, c, cx, mut st)?) }
+            .Aggregate(func.AggSpec {
+                code: env.cx.registry.aggregate_def(a.func).code
+                name: a.name.clone()
+                arg_fields: a.arg_fields.clone()
+                return_field: a.return_field.clone()
+                distinct: a.distinct
+                ignore_nulls: a.ignore_nulls
+                reversed: a.reversed
+                order_fields: [col.Field.new("", k.expr.data_type.clone(), k.expr.nullable) for k in a.order_by]
+                order: [sort_options(k.options) for k in a.order_by]
+                constants: constant_args(a.args)
+                order_is_arg: orders_by_arg(a)
+            })
+        }
+        .Function { func: f, args, .. } => {
+            for e in args { vals.push(eval(e, c, cx, mut st)?) }
+            .Function { code: env.cx.registry.window_def(f).code }
+        }
+    }
+    let ignore_nulls = match x.call {
+        .Aggregate(a) => a.ignore_nulls
+        .Function { ignore_nulls: i, .. } => i
+    }
+    let reversed = x.call is .Function { reversed: true, .. }
+    let args: Vec<col.Arg> = [c.arg(v) for v in vals]
+    func.eval_window(
+        func.WindowSpec { call, name: x.name.clone(), return_field: x.field.clone(), ignore_nulls, reversed, frame: x.frame.clone() },
+        layout,
+        func.WindowInput { args, filter: match filter {
+            .Some(b) => .Some(b)
+            .None => .None
+        } },
+    )?
+}

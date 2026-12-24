@@ -221,6 +221,12 @@ groups by the numbers (`numbers.blood`).
 They mostly fit into 64 bits with the other keys, and the texts come back when the groups leave the worker.
 With a memory limit that is left out, as the texts could not be written to disk.
 
+### Windows
+
+The input of a window node is sorted by `PARTITION BY` and `ORDER BY`.
+It is cut between partitions into ranges, which the workers evaluate on their own (`windows.blood`).
+Without `PARTITION BY` one thread does it all.
+
 ### Not done yet
 
 Spilling of hash joins, windows and materialized CTEs, and dynamic filters from aggregates.
