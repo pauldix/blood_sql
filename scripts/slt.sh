@@ -5,7 +5,8 @@
 #
 # FILTER is part of a file's path, or FILE:LINE for one query. --save keeps the results as NAME;
 # --compare lists records that newly fail or pass since the run saved as NAME, and then the exit
-# status says whether something newly fails. Other options: slt --help.
+# status says whether something newly fails. --release builds with optimizations, which takes minutes
+# instead of seconds; use it to measure time. Other options: slt --help.
 set -euo pipefail
 caller=$PWD
 cd "$(dirname "$0")/.."
@@ -13,9 +14,11 @@ export PATH="$HOME/.blood/bin:$PATH"
 mkdir -p target/slt
 
 save=
+mode=--dev
 args=()
 while [ $# -gt 0 ]; do
     case $1 in
+        --release) mode=--release; shift ;;
         --save|--compare)
             [[ ${2:-} =~ ^[A-Za-z0-9._-]+$ ]] || { echo "slt.sh: $1 needs a name" >&2; exit 2; }
             if [ "$1" = --save ]; then
@@ -39,7 +42,7 @@ done
 # Do not wrap this script in heavy.sh: the build goes through it, and the runner itself starts no process
 # while memory is low.
 # The runner is copied so that a build by a later call cannot replace it under a running one.
-scripts/heavy.sh blood build slt.main -o target/slt/slt >/dev/null
+scripts/heavy.sh blood build slt.main $mode -o target/slt/slt >/dev/null
 exe=target/slt/slt.$$
 cp target/slt/slt "$exe"
 trap 'rm -f "$exe"' EXIT

@@ -12,6 +12,7 @@ scripts/slt.sh aggregate array/              # files whose path contains one of 
 scripts/slt.sh cte.slt:123 --show            # one query, with SQL, expected and actual result
 scripts/slt.sh --save before                 # keep the results as `before`
 scripts/slt.sh --compare before              # list what newly fails and newly passes since then
+scripts/slt.sh --release                     # optimized: a build of minutes, for measuring time
 ```
 
 `--engine`, `--jobs` (default 4), `--timeout` (seconds for each file, default 120), `--sqlite`,
