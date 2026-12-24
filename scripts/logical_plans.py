@@ -51,6 +51,14 @@ def records(lines):
         yield place, parts
 
 
+def same_plan(want, got):
+    """Whether the plans are the same; <slt:ignore> in the test stands for any text."""
+    if got is None:
+        return False
+    pattern = ".*".join(re.escape(part) for part in "\n".join(want).split("<slt:ignore>"))
+    return re.fullmatch(pattern, "\n".join(got), re.DOTALL) is not None
+
+
 def main():
     verbose = "-v" in sys.argv
     each = "--config" in sys.argv
@@ -64,7 +72,7 @@ def main():
         file = re.sub(r".*test_files/", "", place).rsplit(":", 1)[0]
         got = logical(parts["[got]"])
         total[file] += 1
-        if got == want:
+        if same_plan(want, got):
             same[file] += 1
             continue
         text = "\n".join(parts["[got]"])

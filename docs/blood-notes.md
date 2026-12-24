@@ -70,6 +70,7 @@ Say so if you did not find the cause.
   A binding in a pattern cannot be `mut`: write `let r = r` below it.
 - `for a in args` lends `a` from the loop variable, so views of `a` cannot be kept in a list. Index `args[i]` instead.
 - `\$` is not an escape. A dollar sign in a string is `$$`, which matters in patterns like `"^a$$"`.
+  A dollar sign right before an interpolation takes three: `"$$$n"` gives `$1` when `n` is 1, while two give the text `$n`.
 - `x.to_u64()`, `x.to_u8()` and the like wrap and extend the sign. There is no `wrapping_to_u64`.
 - An enum variant with several values needs names for them: `.Uniform { n: 2, types: [..] }`.
 - `priv fn Type.name` cannot be called from other files of the package. Leave out `priv`, or use a free function.
