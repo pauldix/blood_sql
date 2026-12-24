@@ -1,0 +1,253 @@
+/// Logical plans in the formats `pgjson` and `graphviz` of `EXPLAIN`.
+namespace expr
+
+/// A value of a JSON object, already as text except for lists, which are indented when they are written.
+priv enum JsonValue { Text(str), Raw(str), List(Vec<str>) }
+
+priv struct JsonField { name: str, value: JsonValue }
+
+/// JSON that the visualizers of Postgres plans can read, with the names of the output columns.
+pub fn LogicalPlan.display_pg_json(p: LogicalPlan) -> str {
+    let s: str = "[\n  {\n    \"Plan\": "
+    push_json_plan(p, 2, mut s)
+    s.push("\n  }\n]")
+    s
+}
+
+/// Write the object of a node; `depth` is the indentation of the line it starts on.
+priv fn push_json_plan(p: LogicalPlan, depth: u64, mut s: str) {
+    push_json_object(p.json_fields(), p.json_children(depth + 2), p.schema().field_names(), depth, mut s)
+}
+
+/// The objects below a node: the plans of its subqueries, then its inputs.
+priv fn LogicalPlan.json_children(p: LogicalPlan, depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    p.each_expr { e => push_json_subqueries(e, depth, mut out) }
+    for q in p.inputs {
+        let s: str = ""
+        push_json_plan(q, depth, mut s)
+        out.push(s)
+    }
+    out
+}
+
+priv fn push_json_subqueries(e: Expr, depth: u64, mut out: Vec<str>) {
+    if e.subquery() is .Some(q) {
+        let inner: str = ""
+        push_json_plan(q.plan, depth + 2, mut inner)
+        let s: str = ""
+        push_json_object([text_field("Node Type", "Subquery")], [inner], q.plan.schema().field_names(), depth, mut s)
+        out.push(s)
+    }
+    for a in e.args { push_json_subqueries(a, depth, mut out) }
+}
+
+priv fn push_json_object(fields: [JsonField], children: [str], columns: [str], depth: u64, mut s: str) {
+    s.push("{")
+    for f in fields {
+        start_line(depth + 1, mut s)
+        s.push("\"${f.name}\": ")
+        match f.value {
+            .Text(t) => s.push(json_text(t))
+            .Raw(t) => s.push(t)
+            .List(items) => {
+                let texts: Vec<str> = [json_text(x) for x in items]
+                push_json_list(texts, depth + 1, mut s)
+            }
+        }
+        s.push(",")
+    }
+    start_line(depth + 1, mut s)
+    s.push("\"Plans\": ")
+    push_json_list(children, depth + 1, mut s)
+    s.push(",")
+    start_line(depth + 1, mut s)
+    s.push("\"Output\": ")
+    let names: Vec<str> = [json_text(c) for c in columns]
+    push_json_list(names, depth + 1, mut s)
+    start_line(depth, mut s)
+    s.push("}")
+}
+
+priv fn push_json_list(items: [str], depth: u64, mut s: str) {
+    s.push("[")
+    for i in 0..items.len() {
+        if i > 0 { s.push(",") }
+        start_line(depth + 1, mut s)
+        s.push(items[i])
+    }
+    if items.len() > 0 { start_line(depth, mut s) }
+    s.push("]")
+}
+
+priv fn start_line(depth: u64, mut s: str) {
+    s.push("\n")
+    for _ in 0..depth { s.push("  ") }
+}
+
+/// The text as a JSON string.
+priv fn json_text(t: str) -> str {
+    let body = t.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$body\""
+}
+
+priv fn text_field(name: str, value: str) -> JsonField { JsonField { name: name.clone(), value: .Text(value.clone()) } }
+
+priv fn raw_field(name: str, value: str) -> JsonField { JsonField { name: name.clone(), value: .Raw(value.clone()) } }
+
+priv fn list_field(name: str, es: [Expr]) -> JsonField { JsonField { name: name.clone(), value: .List(["$e" for e in es]) } }
+
+priv fn LogicalPlan.json_fields(p: LogicalPlan) -> Vec<JsonField> {
+    match p.node {
+        .EmptyRelation { .. } => [text_field("Node Type", "EmptyRelation")]
+        .RecursiveQuery { distinct, .. } => [text_field("Node Type", "RecursiveQuery"), raw_field("Is Distinct", "$distinct")]
+        .Values { .. } => {
+            // The line without its label.
+            let line = p.line()
+            [text_field("Node Type", "Values"), text_field("Values", line["Values: ".len()..].clone())]
+        }
+        .TableScan(t) => t.json_fields()
+        .Projection { exprs } => [text_field("Node Type", "Projection"), list_field("Expressions", exprs)]
+        .Dml(d) => {
+            let out: Vec<JsonField> = [text_field("Node Type", "Dml"), text_field("Operation", d.op.name()), text_field("Table Name", d.table.table)]
+            if d.op is .MergeInto(m) { out.push(text_field("On", "${m.on}")) }
+            out
+        }
+        .Copy(c) => [
+            text_field("Node Type", "CopyTo"), text_field("Output URL", c.output_url), text_field("File Type", c.format)
+            text_field("Options", std.text.join(["${o.0}=${o.1}" for o in c.options], ", "))
+        ]
+        .Ddl(d) => [text_field("Node Type", "Ddl"), text_field("Operation", d.line())]
+        .Filter { predicate } => [text_field("Node Type", "Filter"), text_field("Condition", "$predicate")]
+        .Window { exprs } => [text_field("Node Type", "WindowAggr"), text_field("Expressions", show_exprs(exprs))]
+        .Aggregate { group, aggr } =>
+            [text_field("Node Type", "Aggregate"), text_field("Group By", show_exprs(group)), text_field("Aggregates", show_exprs(aggr))]
+        .Sort { exprs, fetch } => {
+            let out: Vec<JsonField> = [text_field("Node Type", "Sort"), text_field("Sort Key", show_sorts(exprs))]
+            if fetch is .Some(n) { out.push(raw_field("Fetch", "$n")) }
+            out
+        }
+        .Join(j) => [
+            text_field("Node Type", "${j.join_type} Join"), text_field("Join Constraint", if j.using { "Using" } else { "On" })
+            text_field("Join Keys", show_pairs(j.on)), text_field("Filter", match j.filter { .Some(f) => " Filter: $f", .None => "" })
+        ]
+        .AsOfJoin { on, match_left, match_op, match_right, using } => [
+            text_field("Node Type", "AsOf Join"), text_field("Join Constraint", if using { "Using" } else { "On" })
+            text_field("Join Keys", show_pairs(on)), text_field("Match Condition", "$match_left $match_op $match_right")
+        ]
+        .Repartition(how) => how.json_fields()
+        .Limit { skip, fetch } => {
+            let out: Vec<JsonField> = [text_field("Node Type", "Limit")]
+            if skip is .Some(e) { out.push(text_field("Skip", "$e")) }
+            if fetch is .Some(e) { out.push(text_field("Fetch", "$e")) }
+            out
+        }
+        .Subquery { .. } => [text_field("Node Type", "Subquery")]
+        .SubqueryAlias { alias } => [text_field("Node Type", "Subquery"), text_field("Alias", alias.table)]
+        .Statement(x) => [text_field("Node Type", "Statement"), text_field("Statement", x.line())]
+        .Distinct => [text_field("Node Type", "DistinctAll")]
+        .DistinctOn { on, select, sort } => {
+            let out: Vec<JsonField> = [text_field("Node Type", "DistinctOn"), text_field("On", show_exprs(on)), text_field("Select", show_exprs(select))]
+            if sort is .Some(o) { out.push(text_field("Sort", show_sorts(o))) }
+            out
+        }
+        .Explain { .. } => [text_field("Node Type", "Explain")]
+        .Analyze { .. } => [text_field("Node Type", "Analyze")]
+        .Union => [text_field("Node Type", "Union")]
+        .MaterializedCte { name, .. } => [text_field("Node Type", "MaterializedCte"), text_field("Name", name)]
+        .MaterializedCteScan { name, .. } => [text_field("Node Type", "MaterializedCteScan"), text_field("Name", name)]
+        .Show(_) => [text_field("Node Type", p.line())]
+        .Unnest(u) => {
+            let s = p.inputs[0].schema()
+            [
+                text_field("Node Type", "Unnest")
+                text_field("ListColumn", std.text.join(["${s.column(l.input_index)}|depth=${l.depth}" for l in u.list_columns], ", "))
+                text_field("StructColumn", std.text.join(["${s.column(i)}" for i in u.struct_columns], ", "))
+            ]
+        }
+    }
+}
+
+priv fn TableScan.json_fields(t: TableScan) -> Vec<JsonField> {
+    let out: Vec<JsonField> = [text_field("Node Type", "TableScan"), text_field("Relation Name", t.name.table)]
+    if t.name.schema is .Some(x) { out.push(text_field("Schema", x)) }
+    if t.name.catalog is .Some(x) { out.push(text_field("Catalog", x)) }
+    t.push_json_filters(.Exact, "Full Filters", mut out)
+    t.push_json_filters(.Inexact, "Partial Filters", mut out)
+    t.push_json_filters(.Unsupported, "Unsupported Filters", mut out)
+    if t.fetch is .Some(n) { out.push(raw_field("Fetch", "$n")) }
+    if t.skip is .Some(n) { out.push(raw_field("Skip", "$n")) }
+    out
+}
+
+priv fn TableScan.push_json_filters(t: TableScan, want: FilterPushdown, name: str, mut out: Vec<JsonField>) {
+    let found: Vec<str> = []
+    for f in t.filters { if t.source.supports_filter(f) == want { found.push("$f") } }
+    if found.len() > 0 { out.push(text_field(name, std.text.join(found, ", "))) }
+}
+
+priv fn Partitioning.json_fields(x: Partitioning) -> Vec<JsonField> {
+    let out: Vec<JsonField> = [text_field("Node Type", "Repartition")]
+    match x {
+        .RoundRobin(n) => {
+            out.push(text_field("Partitioning Scheme", "RoundRobinBatch"))
+            out.push(raw_field("Partition Count", "$n"))
+        }
+        .Hash { exprs, n } => {
+            out.push(text_field("Partitioning Scheme", "Hash"))
+            out.push(raw_field("Partition Count", "$n"))
+            out.push(list_field("Partitioning Key", exprs))
+        }
+        .DistributeBy(es) => {
+            out.push(text_field("Partitioning Scheme", "DistributeBy"))
+            out.push(list_field("Partitioning Key", es))
+        }
+        .Range { order, splits } => {
+            out.push(text_field("Partitioning Scheme", "Range"))
+            out.push(raw_field("Partition Count", "${splits.len() + 1}"))
+            out.push(JsonField { name: "Partitioning Key", value: .List(["$o" for o in order]) })
+        }
+    }
+    out
+}
+
+/// Two graphs in the language of Graphviz: the nodes, and the nodes with their output columns.
+pub fn LogicalPlan.display_graphviz(p: LogicalPlan) -> str {
+    let s: str = "\n// Begin DataFusion GraphViz Plan,\n// display it online here: https://dreampuf.github.io/GraphvizOnline\n\ndigraph {\n"
+    let ids: u64 = 0
+    push_cluster(p, "LogicalPlan", false, mut ids, mut s)
+    push_cluster(p, "Detailed LogicalPlan", true, mut ids, mut s)
+    s.push("}\n// End DataFusion GraphViz Plan\n")
+    s
+}
+
+priv fn push_cluster(p: LogicalPlan, title: str, with_schema: bool, mut ids: u64, mut s: str) {
+    ids += 1
+    s.push("  subgraph cluster_$ids\n  {\n    graph[label=\"$title\"]\n")
+    push_graph_node(p, .None, with_schema, mut ids, mut s)
+    s.push("  }\n")
+}
+
+priv fn push_graph_node(p: LogicalPlan, parent: Option<u64>, with_schema: bool, mut ids: u64, mut s: str) {
+    let id = push_box(p.line(), p.schema().schema, parent, with_schema, mut ids, mut s)
+    // `exprs` copies the subqueries, so it is only for nodes that have one.
+    if p.has_subquery() { for e in p.exprs() { push_graph_subqueries(e, id, with_schema, mut ids, mut s) } }
+    for q in p.inputs { push_graph_node(q, .Some(id), with_schema, mut ids, mut s) }
+}
+
+priv fn push_graph_subqueries(e: Expr, parent: u64, with_schema: bool, mut ids: u64, mut s: str) {
+    if e.subquery() is .Some(q) {
+        let id = push_box("Subquery:", q.plan.schema().schema, .Some(parent), with_schema, mut ids, mut s)
+        push_graph_node(q.plan, .Some(id), with_schema, mut ids, mut s)
+    }
+    for a in e.args { push_graph_subqueries(a, parent, with_schema, mut ids, mut s) }
+}
+
+/// A node and the edge from its parent; answers its id.
+priv fn push_box(line: str, sc: col.Schema, parent: Option<u64>, with_schema: bool, mut ids: u64, mut s: str) -> u64 {
+    ids += 1
+    let label: str = if with_schema { "$line\\nSchema: ${show_schema(sc)}" } else { line.clone() }
+    s.push("    $ids[shape=box label=\"${label.replace("\"", "_")}\"]\n")
+    if parent is .Some(up) { s.push("    $up -> $ids [arrowhead=none, arrowtail=normal, dir=back]\n") }
+    ids
+}

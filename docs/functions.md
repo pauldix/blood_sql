@@ -83,3 +83,16 @@ The field comments in `pkg/expr/func.blood` name the matching DataFusion trait m
   `agg_order_by` in `pkg/expr/parts.blood`. `reversed` names the function to use on reversed input.
 - Accumulators are found by `code` as well. Their interface belongs to the author of the family;
   the planner does not depend on it.
+
+`signature.parameter_names` allows named arguments, `corr(x => a, y => b)`. Without names a call that uses
+them fails with "does not support named arguments".
+
+## Hooks of the registry
+
+The planner evaluates constants without depending on the packages that can:
+
+- `Registry.cast` casts a constant, for `return_field` functions whose type depends on a constant argument.
+  `func` sets it. Without it, constants of another type count as not constant.
+- `Registry.fold` computes a constant expression, for table functions, whose arguments must be literals.
+  The session sets it to `opt.fold_constant`.
+- `Registry.time_zone` is the session's time zone, for functions whose result type contains it.

@@ -1,0 +1,179 @@
+/// What a plan must satisfy so that it can run. Most of these rules are about where subqueries may stand and which
+/// columns of the enclosing query they may read.
+namespace expr
+
+/// What every plan must satisfy, also before the analyzer: no two output columns have the same name.
+pub fn LogicalPlan.check_always(p: LogicalPlan) fails { SqlError } { p.schema().check_names()? }
+
+/// Fails when an output has two columns of the same name or when a subquery stands or reads where it may not.
+pub fn LogicalPlan.check_executable(p: LogicalPlan) fails { SqlError } {
+    p.check_always()?
+    p.check_subqueries()?
+}
+
+priv fn LogicalPlan.check_subqueries(p: LogicalPlan) fails { SqlError } {
+    // `exprs` copies the subqueries, so it is only for nodes that have one.
+    if p.has_subquery() {
+        for e in p.exprs() { check_in_expr(p, e)? }
+    }
+    for q in p.inputs { q.check_subqueries()? }
+}
+
+priv fn check_in_expr(outer: LogicalPlan, e: Expr) fails { SqlError } {
+    if e.subquery() is .Some(q) { check_subquery(outer, e, q)? }
+    for a in e.args { check_in_expr(outer, a)? }
+}
+
+priv fn check_subquery(outer: LogicalPlan, e: Expr, q: Subquery) fails { SqlError } {
+    q.plan.check_subqueries()?
+    let columns = q.plan.schema().len()
+    if e.kind is .ScalarSubquery(_) {
+        if columns > 1 { fail too_wide("Scalar subquery", q) }
+        if q.outer_refs.len() > 0 {
+            check_one_row(q.plan)?
+            check_scalar_place(outer, e)?
+        }
+    } else {
+        if e.kind is .InSubquery { .. } {
+            if columns > 1 && tuple_values(e.args[0], columns)?.is_none() { fail too_wide("InSubquery", q) }
+        }
+        if e.kind is .SetComparison { .. } {
+            if columns > 1 { fail too_wide("Set comparison subquery", q) }
+        }
+        if !takes_subqueries(outer.node) {
+            fail SqlError.Plan("In/Exist/SetComparison subquery can only be used in Projection, Filter, TableScan, Window functions, Aggregate and Join plan nodes, but was used in [${outer.line()}]")
+        }
+    }
+    check_outer_reads(q.plan)?
+}
+
+priv fn too_wide(what: str, q: Subquery) -> SqlError {
+    let s = q.plan.schema()
+    SqlError.Plan("$what should only return one column, but found ${s.len()}: ${std.text.join(s.field_names(), ", ")}")
+}
+
+/// Whether `IN`, `EXISTS` and `ANY` subqueries may stand in the node.
+priv fn takes_subqueries(n: PlanNode) -> bool {
+    match n {
+        .Projection { .. } | .Filter { .. } | .TableScan(_) | .Window { .. } | .Aggregate { .. } | .Join(_) => true
+        .Dml(d) => d.op is .MergeInto(_)
+        _ => false
+    }
+}
+
+priv fn check_scalar_place(outer: LogicalPlan, e: Expr) fails { SqlError } {
+    match outer.node {
+        .Projection { .. } | .Filter { .. } => return
+        .Dml(d) => if d.op is .MergeInto(_) { return }
+        .Aggregate { group, aggr } => {
+            if group.contains(e) && !aggr.contains(e) {
+                fail SqlError.Plan("Correlated scalar subquery in the GROUP BY clause must also be in the aggregate expressions")
+            }
+            return
+        }
+        _ => {}
+    }
+    fail SqlError.Plan("Correlated scalar subquery can only be used in Projection, Filter, Aggregate and MERGE DML plan nodes")
+}
+
+/// Fails unless a correlated scalar subquery gives at most one row for each outer row.
+priv fn check_one_row(plan: LogicalPlan) fails { SqlError } {
+    // Projections and aliases above the aggregate do not matter, and neither does one HAVING.
+    if plan.node is .Projection { .. } | .SubqueryAlias { .. } { return check_one_row_below(plan, plan.inputs[0])? }
+    check_one_row_below(plan, plan)?
+}
+
+priv fn check_one_row_below(whole: LogicalPlan, p: LogicalPlan) fails { SqlError } {
+    match p.node {
+        .Projection { .. } | .SubqueryAlias { .. } => return check_one_row_below(whole, p.inputs[0])?
+        .Aggregate { group, aggr } => return check_groups(whole, group, aggr, p.inputs[0].schema())?
+        .Filter { .. } => {
+            let q = p.inputs[0]
+            if q.node is .Aggregate { group, aggr } { return check_groups(whole, group, aggr, q.inputs[0].schema())? }
+        }
+        _ => {}
+    }
+    if whole.max_rows() is .Some(n) { if n <= 1 { return } }
+    fail not_aggregated()
+}
+
+priv fn not_aggregated() -> SqlError {
+    SqlError.Plan("Correlated scalar subquery must be aggregated to return at most one row")
+}
+
+/// The groups must be made of columns that the correlation fixes, so that one group is left.
+priv fn check_groups(whole: LogicalPlan, group: [Expr], aggr: [Expr], input: DFSchema) fails { SqlError } {
+    if aggr.len() == 0 { fail not_aggregated() }
+    if group.len() == 0 { return }
+    let fixed: Vec<Column> = []
+    whole.push_correlated_columns(mut fixed)
+    for g in group {
+        for c in g.column_refs() {
+            if !fixed.contains(c) || !input.has_column(c) {
+                fail SqlError.Plan("A GROUP BY clause in a scalar correlated subquery cannot contain non-correlated columns")
+            }
+        }
+    }
+}
+
+/// Add the columns that stand in a condition together with a column of the enclosing query.
+priv fn LogicalPlan.push_correlated_columns(p: LogicalPlan, mut out: Vec<Column>) {
+    if p.node is .Filter { predicate } {
+        for e in split_and(predicate) {
+            if e.contains_outer() {
+                let own = e.clone()
+                own.strip_outer()
+                own.push_column_refs(mut out)
+            }
+        }
+    }
+    if p.has_subquery() {
+        for e in p.exprs() { push_correlated_in(e, mut out) }
+    }
+    for q in p.inputs { q.push_correlated_columns(mut out) }
+}
+
+priv fn push_correlated_in(e: Expr, mut out: Vec<Column>) {
+    if e.subquery() is .Some(q) { q.plan.push_correlated_columns(mut out) }
+    for a in e.args { push_correlated_in(a, mut out) }
+}
+
+/// Fails when a node that cannot be decorrelated reads a column of the enclosing query.
+priv fn check_outer_reads(p: LogicalPlan) fails { SqlError } {
+    match p.node {
+        .Join(j) => match j.join_type {
+            .Inner => {}
+            .Left | .LeftSemi | .LeftAnti | .LeftMark => {
+                check_outer_reads(p.inputs[0])?
+                return check_no_outer(p.inputs[1])?
+            }
+            .Right | .RightSemi | .RightAnti | .RightMark => {
+                check_no_outer(p.inputs[0])?
+                return check_outer_reads(p.inputs[1])?
+            }
+            .Full => {
+                check_no_outer(p.inputs[0])?
+                return check_no_outer(p.inputs[1])?
+            }
+        }
+        .Window { exprs } => {
+            for e in exprs {
+                if e.contains_outer() && e.column_refs().len() > 0 {
+                    fail SqlError.Plan("Window expressions should not contain a mixed of outer references and inner columns")
+                }
+            }
+        }
+        .Aggregate { .. } | .Filter { .. } | .Projection { .. } | .Distinct | .DistinctOn { .. } | .Sort { .. } | .Union => {}
+        .TableScan(_) | .EmptyRelation { .. } | .Limit { .. } | .Values { .. } | .Subquery { .. } | .SubqueryAlias { .. } | .Unnest(_) => {}
+        .MaterializedCte { .. } | .MaterializedCteScan { .. } => return
+        _ => return check_no_outer(p)?
+    }
+    for q in p.inputs { check_outer_reads(q)? }
+}
+
+/// Only the node itself is looked at, not what is below it.
+priv fn check_no_outer(p: LogicalPlan) fails { SqlError } {
+    let found = false
+    p.each_expr { e => if !found { found = e.contains_outer() } }
+    if found { fail SqlError.Plan("Accessing outer reference columns is not allowed in the plan: ${p.line()}") }
+}
