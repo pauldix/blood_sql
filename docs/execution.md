@@ -33,7 +33,7 @@ The contract between `phys` and `exec`. Keep it current: ask before planning a n
 | Node | State |
 |---|---|
 | `Scan` of `Memory`, `Values` and `Files` (Parquet, CSV, JSON, Arrow), `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with modes `Single`, `Partial` and `Final`, `PlaceholderRow`, `CrossJoin`, `Union`, `RecursiveQuery`, `WorkTable`, `AsOfJoin`, `Aggregate` with grouping sets | runs, tested |
-| `HashJoin`, `NestedLoopJoin`, `SortMergeJoin` | run; tested for all join types but mark joins; `null_aware` tested for `HashJoin` with one key |
+| `HashJoin`, `NestedLoopJoin`, `SortMergeJoin` | run; tested for all join types (mark joins only as `HashJoin`); `null_aware` tested for `HashJoin` with one key |
 | `Empty`, `Scan` of `Streaming`, `CoalescePartitions`, `SortPreservingMerge`, `Repartition`, `LocalLimit`, `OutputRequirement`, `Buffer`, `Cooperative`, `PartialSort`, `SymmetricHashJoin`, `PiecewiseMergeJoin`, `Interleave`, `Unnest`, `MaterializedCte`, `MaterializedCteScan`, `ScalarSubquery`, `AsyncFunc`, `Explain`, `WindowAgg`, `BoundedWindowAgg` | written, no test yet |
 | `Scan` of `Function` | integers only, no test yet |
 | `PartitionedTopK` | not implemented |
@@ -76,7 +76,7 @@ where the tags agree.
 
 ### Aggregation
 
-Every worker groups its rows in a table of at most 65,536 groups.
+Every worker groups its rows in a table of at most 262,144 groups (`ExecContext.local_groups`).
 If that is enough, the tables are merged into one.
 If not, the worker moves its partial states to 64 partitions by hash and starts again, and the partitions are
 merged in parallel.
@@ -95,7 +95,8 @@ right rows a left row may match come first in their group; the last of them, fou
 ### Sorting
 
 Rows are sorted by a 64-bit prefix of the first key; columns are compared only between equal prefixes.
-Position decides last, so sorting is stable. Workers sort runs, which are merged in pairs.
+Position decides last, so sorting is stable. Prefixes are sorted with a radix sort that skips bytes all rows share.
+Large inputs are first divided by prefix, at bounds from a sample, so that workers sort parts with nothing to merge.
 A top-k keeps the best rows per worker and drops rows by prefix before it copies them.
 
 ### Files
@@ -116,3 +117,13 @@ Spilling, dynamic filters, pruning by page index and bloom filter, filtering on 
 `exec_bench [ROWS] [NAME]` (in `pkg/exec_bench`, build with `--release`) times whole operators over tables in memory.
 Build and time it through `scripts/heavy.sh`. For one core, also pin it with `taskset -c N`: it shows work that leaks to
 other threads.
+
+One core, 10 million rows of two 64-bit integers, in million rows per second (measured on 24 December 2026 on a shared machine;
+several cores were too busy to measure well):
+
+| Case | Rate |
+|---|---|
+| `sum`, `count` by 10, 1,000, 100,000 and 6.3 million groups | 261, 226, 67, 11 |
+| join with 1,000, 100,000 and 10 million build rows, one match each, then `sum` | 109, 70, 18 |
+| sort by one random integer | 17 |
+| first 100 by one random integer | 617 |

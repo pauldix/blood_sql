@@ -1,0 +1,71 @@
+/// Sorting many rows by keys of different types and shapes.
+namespace exec
+
+test "sorts are ordered, stable and complete" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_sorts()? } }
+
+/// `c0` text with a long common start, `c1` floats with nulls, `c2` with few values, `c3` mostly one value,
+/// `c4` 64-bit numbers of both signs, `c5` the row number.
+priv fn sort_table(n: u64) -> MemTable {
+    let batches: Vec<col.Batch> = []
+    let at: u64 = 0
+    while at < n {
+        let end: u64 = std.num.min(at + 7000, n)
+        let x = random_ints(end - at, 1000000007, at + 1)
+        let m: u64 = end - at
+        let text = col.Builder.new(.Utf8View, m)
+        for v in x { let _ = try text.push_str(if v % 3 == 0 { "k${v % 50}" } else { "common start ${v % 5000}" }) }
+        let ok: Vec<bool> = [v % 11 != 0 for v in x]
+        batches.push(col.Batch { columns: [
+            text.finish()
+            col.Column.new(.Float64, .Some(col.Bits.from_bools(ok)), .F64([(v % 20011).to_f64() / 7.0 - 500.0 for v in x]))
+            col.Column.new(.Int32, .None, .I32([(v % 5).to_i32() for v in x]))
+            col.Column.new(.Int64, .None, .I64([if v % 100 == 0 { v } else { 42 } for v in x]))
+            col.Column.new(.Int64, .None, .I64([(v - 500000000) * 4000000007 for v in x]))
+            col.Column.new(.Int64, .None, .I64([i.to_i64() for i in at..end]))
+        ], len: m })
+        at = end
+    }
+    MemTable {
+        schema: col.Schema { fields: [
+            col.Field.new("c0", .Utf8View, false), col.Field.new("c1", .Float64, true), col.Field.new("c2", .Int32, false)
+            col.Field.new("c3", .Int64, false), col.Field.new("c4", .Int64, false), col.Field.new("c5", .Int64, false)
+        ] }
+        partitions: [batches]
+    }
+}
+
+priv fn check_sorts() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let cases: Vec<Vec<u64>> = [[0], [1], [2], [3], [4], [2, 0], [3, 1], [1, 4]]
+    // Below and above the size from which sorting is parallel, and small enough to only compare.
+    for n in [300u64, 20000, 200000] {
+        let t = sort_table(n)
+        for keys in cases {
+            for down in [false, true] {
+                let options = phys.SortOptions { descending: down, nulls_first: !down }
+                let ks: Vec<phys.SortKey> = [phys.SortKey { expr: phys.PhysExpr.col(t.schema, k), options } for k in keys]
+                let scan = scan_of(t)
+                scan.node = .Scan(.Memory(all_columns(t)))
+                let b = run_test(phys.PhysicalPlan.new(.Sort(phys.Sort { keys: ks }), [scan], t.schema.clone()), t)?
+                assert b.len == n
+                let id = values_of(b.columns[5])
+                let seen: Vec<bool> = Vec.filled(n, false)
+                for x in id { seen[(x ?? 0).to_u64()] = true }
+                for s in seen { assert s }
+                let o = col.SortOptions { descending: down, nulls_first: !down }
+                for i in 1..n {
+                    let order: Ordering = .Equal
+                    for k in keys { if order is .Equal { order = b.columns[k].cmp_rows(i - 1, b.columns[k], i, o) } }
+                    assert order is .Less || (order is .Equal && (id[i - 1] ?? 0) < (id[i] ?? 0))
+                }
+            }
+        }
+    }
+}
+
+priv fn all_columns(t: MemTable) -> phys.MemoryScan {
+    let refs: Vec<phys.BatchRef> = []
+    for i in 0..t.partitions[0].len() {
+        refs.push(phys.BatchRef { partition: 0, batch: i, size: phys.BatchSize { rows: t.partitions[0][i].len, bytes: 0 } })
+    }
+    phys.MemoryScan { table: 1, partitions: [refs], projection: [0, 1, 2, 3, 4, 5] }
+}
