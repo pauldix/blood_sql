@@ -1,0 +1,143 @@
+/// What SQL syntax stands for when a function does the work: DataFusion's `ExprPlanner` hooks.
+///
+/// They take expressions that are already planned and know nothing of the syntax tree. Package `plan` calls them.
+/// List operators and `ANY`/`ALL` are in `planner_list.blood`.
+namespace func
+
+/// A call of a function that must be registered.
+fn plan_call(name: str, move args: Vec<expr.Expr>, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    let .Some(f) = reg.scalar(name) else { fail expr.SqlError.Internal("function $name is not registered") }
+    expr.Expr.call(move f, move args)
+}
+
+// ---- parts of values
+
+/// `e['name']` and `e.name`.
+pub fn plan_field(move e: expr.Expr, name: str, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    plan_call("get_field", [e, expr.Expr.text(name)], reg)?
+}
+
+/// What is left of `a.b.c` once the column was found: `names` are fields inside of it.
+pub fn plan_compound(move column: expr.Expr, names: [str], reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    let e: expr.Expr = move column
+    for n in names { e = plan_field(move e, n, reg)? }
+    e
+}
+
+/// `e[index]`: an item of a list, the value of a key in a map, or for `array_agg(x)` its nth value.
+pub fn plan_index(move e: expr.Expr, move index: expr.Expr, s: expr.DFSchema, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    if e.kind is .AggregateFn(i) && i.func.name == "array_agg" {
+        let .Some(nth) = reg.aggregate("nth_value") else { fail expr.SqlError.Internal("function nth_value is not registered") }
+        let .Some(p) = (move e).into_aggregate() else { fail expr.SqlError.Internal("not an aggregate") }
+        p.func = nth
+        p.args.push(move index)
+        return expr.Expr.aggregate(p)
+    }
+    if e.data_type(s, reg)? is .Map { .. } { return plan_call("get_field", [e, index], reg)? }
+    plan_call("array_element", [e, index], reg)?
+}
+
+/// `e[low:high:step]`
+pub fn plan_slice(move e: expr.Expr, move low: expr.Expr, move high: expr.Expr, move step: Option<expr.Expr>, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    let by: expr.Expr = (move step) ?? expr.Expr.int(1)
+    plan_call("array_slice", [e, low, high, by], reg)?
+}
+
+// ---- literals
+
+/// `[a, b]`
+pub fn plan_array(move args: Vec<expr.Expr>, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } { plan_call("make_array", move args, reg)? }
+
+/// `STRUCT(a, b)`; if `named`, the arguments are names and values in turn.
+pub fn plan_struct(move args: Vec<expr.Expr>, named: bool, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    plan_call(if named { "named_struct" } else { "struct" }, move args, reg)?
+}
+
+/// `{a: x, 'b': y}`, a struct.
+pub fn plan_dictionary(move keys: Vec<expr.Expr>, move values: Vec<expr.Expr>, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    let args: Vec<expr.Expr> = []
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        args.push(keys[i].take())
+        args.push(values[i].take())
+    }
+    plan_struct(move args, true, reg)?
+}
+
+/// `make_map(k, v, ..)`, `map(k, v, ..)` and `MAP {k: v}` with keys and values in turn, and `map([k, ..], [v, ..])`.
+/// `name` is the function that was written.
+pub fn plan_map(name: str, move args: Vec<expr.Expr>, s: expr.DFSchema, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    if name == "map" {
+        if args.len() == 0 { fail expr.SqlError.Plan("Function 'map' expected at least one argument but received 0") }
+        if args.len() == 2 && is_list_expr(args[0], s, reg) && is_list_expr(args[1], s, reg) { return plan_call("map", move args, reg)? }
+    }
+    if args.len() % 2 != 0 { fail expr.SqlError.Plan("make_map requires an even number of arguments") }
+    let keys: Vec<expr.Expr> = []
+    let values: Vec<expr.Expr> = []
+    for i in 0..args.len() { if i % 2 == 0 { keys.push(args[i].take()) } else { values.push(args[i].take()) } }
+    let k: expr.Expr = plan_array(move keys, reg)?
+    let v: expr.Expr = plan_array(move values, reg)?
+    plan_call("map", [k, v], reg)?
+}
+
+priv fn is_list_expr(e: expr.Expr, s: expr.DFSchema, reg: expr.Registry) -> bool {
+    match try e.data_type(s, reg) {
+        .Ok(t) => t is .List { .. } | .LargeList { .. } | .FixedSizeList { .. }
+        .Err(_) => false
+    }
+}
+
+// ---- syntax of its own
+
+/// `EXTRACT(part FROM e)`
+pub fn plan_extract(part: str, move e: expr.Expr, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    plan_call("date_part", [expr.Expr.text(part), e], reg)?
+}
+
+/// `SUBSTRING(e FROM from FOR length)`
+pub fn plan_substring(move e: expr.Expr, move from: Option<expr.Expr>, move length: Option<expr.Expr>, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    let args: Vec<expr.Expr> = [e, (move from) ?? expr.Expr.int(1)]
+    if move length is .Some(n) { args.push(n) }
+    plan_call("substr", move args, reg)?
+}
+
+/// `POSITION(what IN within)`
+pub fn plan_position(move within: expr.Expr, move what: expr.Expr, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    plan_call("strpos", [within, what], reg)?
+}
+
+/// `OVERLAY(e PLACING what FROM from FOR length)`, whose parts are `args`.
+pub fn plan_overlay(move args: Vec<expr.Expr>, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } { plan_call("overlay", move args, reg)? }
+
+/// `e AT TIME ZONE zone`
+pub fn plan_at_time_zone(move e: expr.Expr, move zone: expr.Expr, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    plan_call("timezone", [zone, e], reg)?
+}
+
+/// `count()` and `count(*)`, plain or `OVER` a window, count the constant 1 and keep their name. `star` is the text
+/// in the parentheses, such as `*`. Other expressions come back as they are.
+pub fn plan_count(move e: expr.Expr, star: Option<str>) -> expr.Expr {
+    let empty: bool = match e.kind {
+        .AggregateFn(i) => i.func.name == "count" && i.n_args == 0
+        .WindowFn(w) => w.view().is_aggregate && w.view().func.name == "count" && w.view().n_args == 0
+        _ => false
+    }
+    if !empty { return e }
+    let name: str = with_star(e.schema_name(), star)
+    if e.kind is .WindowFn(_) {
+        let .Some(w) = (move e).into_window() else { return expr.Expr.null(.Null) }
+        w.args.push(expr.Expr.int(1))
+        return expr.Expr.window(w).alias(name)
+    }
+    let .Some(p) = (move e).into_aggregate() else { return expr.Expr.null(.Null) }
+    p.args.push(expr.Expr.int(1))
+    expr.Expr.aggregate(p).alias(name)
+}
+
+/// The name of a call without arguments, with the star put in: `count(*) FILTER (..)`.
+priv fn with_star(name: str, star: Option<str>) -> str {
+    let .Some(t) = star else { return name.clone() }
+    for (open, skip) in [("()", 1u64), ("(DISTINCT )", 10)] {
+        if (try name.find(open)).ok() is .Some(i) { return "${name[..i + skip]}$t${name[i + skip..]}" }
+    }
+    name.clone()
+}

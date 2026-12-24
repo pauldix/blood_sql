@@ -1,0 +1,75 @@
+/// Operators on lists, and `ANY` and `ALL` over a list, as expressions of functions.
+namespace func
+
+/// `l op r`. `||`, `@>`, `<@` and `&&` on lists are functions.
+pub fn plan_binary(move l: expr.Expr, op: expr.Operator, move r: expr.Expr, s: expr.DFSchema, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    if !(op is .StringConcat | .AtArrow | .ArrowAt | .Overlap) { return expr.Expr.binary(l, op, r) }
+    let a: u64 = list_ndims(l.data_type(s, reg)?)
+    let b: u64 = list_ndims(r.data_type(s, reg)?)
+    if op is .StringConcat {
+        if a + b == 0 { return expr.Expr.binary(l, op, r) }
+        // Only the depths are compared here; the functions check the rest.
+        return plan_call(if a == b { "array_concat" } else if a > b { "array_append" } else { "array_prepend" }, [l, r], reg)?
+    }
+    if a == 0 || b == 0 { return expr.Expr.binary(l, op, r) }
+    match op {
+        .AtArrow => plan_call("array_has_all", [l, r], reg)?
+        .ArrowAt => plan_call("array_has_all", [r, l], reg)?
+        _ => plan_call("array_has_any", [l, r], reg)?
+    }
+}
+
+priv fn when(move c: expr.Expr, move t: expr.Expr) -> (expr.Expr, expr.Expr) { (c, t) }
+
+priv fn negated(move e: expr.Expr) -> expr.Expr { expr.Expr.unary(.Not, move e) }
+
+/// `x op ANY(list)`: null for a null list, false for one without items or with nulls only.
+pub fn plan_any(move x: expr.Expr, op: expr.Operator, move list: expr.Expr, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    if op is .Eq { return plan_call("array_has", [list, x], reg)? }
+    if !(op is .NotEq | .Gt | .Lt | .GtEq | .LtEq) {
+        fail expr.SqlError.Plan("Unsupported AnyOp: '${op.sql()}', only '=', '<>', '>', '<', '>=', '<=' are supported")
+    }
+    let min: expr.Expr = plan_call("array_min", [list.clone()], reg)?
+    let max: expr.Expr = plan_call("array_max", [list.clone()], reg)?
+    // The bound that is the easiest to satisfy.
+    let bound: expr.Expr = if op is .Gt | .GtEq { min.clone() } else { max.clone() }
+    let outcome: expr.Expr = match op {
+        .NotEq => expr.Expr.or(expr.Expr.binary(min, .NotEq, x.clone()), expr.Expr.binary(max, .NotEq, x))
+        .Gt => expr.Expr.binary(min, .Lt, x)
+        .GtEq => expr.Expr.binary(min, .LtEq, x)
+        .Lt => expr.Expr.binary(max, .Gt, x)
+        _ => expr.Expr.binary(max, .GtEq, x)
+    }
+    let whens: Vec<(expr.Expr, expr.Expr)> = [
+        when(expr.Expr.unary(.IsNotNull, bound), outcome)
+        when(expr.Expr.unary(.IsNotNull, list), expr.Expr.bool(false))
+    ]
+    expr.Expr.case(expr.CaseParts { base: .None, whens, otherwise: .Some(expr.Expr.null(.Boolean)) })
+}
+
+/// `x op ALL(list)`: true for a list without items; null if `x` or an item is null, unless another item decides.
+pub fn plan_all(move x: expr.Expr, op: expr.Operator, move list: expr.Expr, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    let min: expr.Expr = plan_call("array_min", [list.clone()], reg)?
+    let max: expr.Expr = plan_call("array_max", [list.clone()], reg)?
+    // When it is certainly false.
+    let refuted: expr.Expr = match op {
+        .NotEq => plan_call("array_has", [list.clone(), x.clone()], reg)?
+        .Eq => negated(expr.Expr.and(expr.Expr.equals(min, x.clone()), expr.Expr.equals(max, x.clone())))
+        .Gt | .GtEq => negated(expr.Expr.binary(x.clone(), op, max))
+        .Lt | .LtEq => negated(expr.Expr.binary(x.clone(), op, min))
+        _ => fail expr.SqlError.Plan("Unsupported AllOp: '${op.sql()}', only '=', '<>', '>', '<', '>=', '<=' are supported")
+    }
+    let zero: expr.Expr = expr.Expr.literal(col.Scalar.new(.UInt64, .UInt(0)))
+    let no_items: expr.Expr = expr.Expr.equals(plan_call("cardinality", [list.clone()], reg)?, zero)
+    // `array_position` finds nulls, unlike `=`.
+    let null_at: expr.Expr = plan_call("array_position", [list.clone(), expr.Expr.null(.Null), expr.Expr.int(1)], reg)?
+    let unknown: expr.Expr = expr.Expr.null(.Boolean)
+    let whens: Vec<(expr.Expr, expr.Expr)> = [
+        when(expr.Expr.unary(.IsNull, list), unknown.clone())
+        when(no_items, expr.Expr.bool(true))
+        when(expr.Expr.unary(.IsNull, x), unknown.clone())
+        when(refuted, expr.Expr.bool(false))
+        when(expr.Expr.unary(.IsNotNull, null_at), unknown)
+    ]
+    expr.Expr.case(expr.CaseParts { base: .None, whens, otherwise: .Some(expr.Expr.bool(true)) })
+}

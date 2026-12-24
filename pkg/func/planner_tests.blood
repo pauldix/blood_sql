@@ -1,0 +1,91 @@
+/// The expressions that SQL syntax is planned to.
+namespace func
+
+fn planner_schema() -> expr.DFSchema {
+    let list: col.DataType = col.DataType.list_of(.Int64)
+    let map: col.DataType = col.DataType.map_of(.Utf8, .Int64)
+    expr.DFSchema.from_schema(col.Schema { fields: [
+        col.Field.new("a", .Int64, true), col.Field.new("t", .Utf8, true), col.Field.new("l", list.clone(), true)
+        col.Field.new("ll", col.DataType.list_of(list), true), col.Field.new("m", map, true),
+    ] }, .None)
+}
+
+fn planner_column(name: str) -> expr.Expr { expr.Expr.column(expr.Column.bare(name)) }
+
+fn planned(r: Result<expr.Expr, expr.SqlError>) -> str {
+    match r {
+        .Ok(e) => "$e"
+        .Err(e) => "$e"
+    }
+}
+
+test "operators on lists become functions" {
+    let r: expr.Registry = registry()
+    let s: expr.DFSchema = planner_schema()
+    for (l, op, x, want) in [
+        ("l", expr.Operator.StringConcat, "l", "array_concat(l, l)"), ("l", .StringConcat, "a", "array_append(l, a)")
+        ("a", .StringConcat, "l", "array_prepend(a, l)"), ("ll", .StringConcat, "l", "array_append(ll, l)")
+        ("t", .StringConcat, "t", "t || t"), ("l", .AtArrow, "l", "array_has_all(l, l)"), ("ll", .ArrowAt, "l", "array_has_all(l, ll)")
+        ("l", .Overlap, "l", "array_has_any(l, l)"), ("a", .Overlap, "l", "a && l"), ("a", .Plus, "a", "a + a"),
+    ] {
+        assert planned(try plan_binary(planner_column(l), op, planner_column(x), s, r)) == want
+    }
+}
+
+test "ANY and ALL over a list" {
+    let r: expr.Registry = registry()
+    let any: fn(expr.Operator) -> str = { op => planned(try plan_any(planner_column("a"), op, planner_column("l"), registry())) }
+    assert any(.Eq) == "array_has(l, a)"
+    assert any(.Gt) == "CASE WHEN array_min(l) IS NOT NULL THEN array_min(l) < a WHEN l IS NOT NULL THEN Boolean(false) ELSE Boolean(NULL) END"
+    assert any(.NotEq) == "CASE WHEN array_max(l) IS NOT NULL THEN array_min(l) != a OR array_max(l) != a WHEN l IS NOT NULL THEN Boolean(false) ELSE Boolean(NULL) END"
+    assert any(.Plus) == "Error during planning: Unsupported AnyOp: '+', only '=', '<>', '>', '<', '>=', '<=' are supported"
+    assert planned(try plan_all(planner_column("a"), .Lt, planner_column("l"), r))
+        == "CASE WHEN l IS NULL THEN Boolean(NULL) WHEN cardinality(l) = UInt64(0) THEN Boolean(true) WHEN a IS NULL THEN Boolean(NULL) WHEN NOT a < array_min(l) THEN Boolean(false) WHEN array_position(l, NULL, Int64(1)) IS NOT NULL THEN Boolean(NULL) ELSE Boolean(true) END"
+}
+
+test "subscripts, slices and fields" {
+    let r: expr.Registry = registry()
+    let s: expr.DFSchema = planner_schema()
+    assert planned(try plan_index(planner_column("l"), expr.Expr.int(2), s, r)) == "array_element(l, Int64(2))"
+    assert planned(try plan_index(planner_column("m"), expr.Expr.text("k"), s, r)) == "get_field(m, Utf8(\"k\"))"
+    assert planned(try plan_slice(planner_column("l"), expr.Expr.int(1), expr.Expr.int(3), .None, r)) == "array_slice(l, Int64(1), Int64(3), Int64(1))"
+    assert planned(try plan_compound(planner_column("a"), ["b", "c"], r)) == "get_field(get_field(a, Utf8(\"b\")), Utf8(\"c\"))"
+    let agg: expr.FuncRef = r.aggregate("array_agg") ?? expr.FuncRef { id: 0, name: "" }
+    let all: expr.Expr = expr.Expr.aggregate(expr.AggregateParts { func: agg, args: [planner_column("a")], distinct: true })
+    assert planned(try plan_index(all, expr.Expr.int(2), s, r)) == "nth_value(DISTINCT a, Int64(2))"
+}
+
+test "literals of maps and structs" {
+    let r: expr.Registry = registry()
+    let s: expr.DFSchema = planner_schema()
+    assert planned(try plan_map("map", [planner_column("l"), planner_column("l")], s, r)) == "map(l, l)"
+    assert planned(try plan_map("make_map", [planner_column("l"), planner_column("l")], s, r)) == "map(make_array(l), make_array(l))"
+    assert planned(try plan_map("map", [expr.Expr.text("k"), expr.Expr.int(1)], s, r)) == "map(make_array(Utf8(\"k\")), make_array(Int64(1)))"
+    assert planned(try plan_map("map", [], s, r)) == "Error during planning: Function 'map' expected at least one argument but received 0"
+    assert planned(try plan_map("make_map", [], s, r)) == "map(make_array(), make_array())"
+    assert planned(try plan_map("map", [planner_column("l")], s, r)) == "Error during planning: make_map requires an even number of arguments"
+    assert planned(try plan_dictionary([expr.Expr.text("x")], [expr.Expr.int(1)], r)) == "named_struct(Utf8(\"x\"), Int64(1))"
+    assert planned(try plan_extract("year", planner_column("a"), r)) == "date_part(Utf8(\"year\"), a)"
+}
+
+test "count without arguments counts a constant" {
+    let r: expr.Registry = registry()
+    let f: expr.FuncRef = r.aggregate("count") ?? expr.FuncRef { id: 0, name: "" }
+    let bare: expr.Expr = expr.Expr.aggregate(expr.AggregateParts { func: f.clone(), args: [] })
+    assert "${plan_count(bare.clone(), .None)}" == "count(Int64(1)) AS count()"
+    assert "${plan_count(bare, .Some("*"))}" == "count(Int64(1)) AS count(*)"
+    let one: expr.Expr = expr.Expr.aggregate(expr.AggregateParts { func: f, args: [planner_column("a")] })
+    assert "${plan_count(one, .None)}" == "count(a)"
+}
+
+test "which argument a struct's field comes from" {
+    let x: col.Scalar = col.Scalar.new(.Utf8, .Str("x"))
+    let .Some(m) = named_struct_mapping([.Some(x.clone()), .None]) else { fail expr.SqlError.Internal("no mapping") }
+    assert m.accessor == "get_field"
+    assert m.fields.len() == 1 && m.fields[0].1 == 1
+    assert named_struct_mapping([.Some(x.clone()), .None, .Some(x), .None]).is_none()
+    assert named_struct_mapping([.None, .None]).is_none()
+    let r: expr.Registry = registry()
+    let bin: expr.FuncRef = r.scalar("date_bin") ?? expr.FuncRef { id: 0, name: "" }
+    assert r.scalar_def(bin).sort_rule == .Argument(1)
+}
