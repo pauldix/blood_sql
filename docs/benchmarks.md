@@ -45,6 +45,33 @@ Where a `LIMIT` cuts through ties, the rows may differ but must come from the re
 
 `bench/report.py NAME` sums up what `--save NAME` kept: queries per suite, geometric means, and which queries are missing.
 
+### The shell keeps freed memory
+
+`pkg/cli` tells glibc to keep up to 1 GB of freed memory (`mallopt`, `M_TRIM_THRESHOLD` and `M_MMAP_THRESHOLD`).
+By default every large buffer goes back to the kernel at once, which clears its pages again for the next one.
+This is a setting of the program, not of the library: whoever embeds the engine does not get it, and sees the times
+"without".
+All comparisons with DataFusion from 93f165f on are with the setting.
+DataFusion runs with the allocator that its Python package comes with.
+
+CPU time in ms and peak memory of a run, the same program with and without the setting, at a load of 30 to 40:
+
+| Query | Threads | CPU without | CPU with | Peak without | Peak with |
+|---|---:|---:|---:|---:|---:|
+| clickbench/q18 | 1 | 139.8 | 95.5 | 101 MB | 105 MB |
+| tpch/q18 | 1 | 248.9 | 199.2 | 125 MB | 125 MB |
+| clickbench/q33 | 1 | 209.6 | 185.4 | 106 MB | 105 MB |
+| clickbench/q12 | 1 | 32.8 | 31.8 | 25 MB | 25 MB |
+| micro/group_1m | 1 | 559.8 | 566.9 | 297 MB | 297 MB |
+| clickbench/q18 | 8 | 160.8 | 157.6 | 208 MB | 188 MB |
+| tpch/q18 | 8 | 276.8 | 274.9 | 218 MB | 212 MB |
+| clickbench/q33 | 8 | 265.8 | 265.6 | 312 MB | 299 MB |
+| micro/group_1m | 8 | 740.6 | 732.8 | 703 MB | 652 MB |
+
+So it matters on one thread, for queries that build large tables.
+During small scans after `micro/group_1m`, the process still held 271 MB without the setting and 280 MB with it on one
+thread, and 535 MB and 550 MB on eight.
+
 ## Searching for wrong results
 
 ```sh
