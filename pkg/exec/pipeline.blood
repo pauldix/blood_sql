@@ -46,8 +46,8 @@ pub enum Op {
     /// Pair every row with every build row.
     Nested { join: view JoinSpec, build: view col.Batch, slot: u64 }
     Unnest { spec: view phys.Unnest, schema: view col.Schema }
-    /// Count the rows that a node gives, for `EXPLAIN ANALYZE`.
-    Count { at: view NodeMeter }
+    /// Count the rows that a node gives, for `EXPLAIN ANALYZE`, which the node `to` takes.
+    Count { at: view NodeMeter, to: view NodeMeter }
     /// Add the columns of the nearest right row.
     AsOf { join: view AsOfSpec, build: view AsOfBuild }
 }
@@ -93,6 +93,8 @@ pub struct Local {
     pub topk: Vec<TopKLocal> = []
     /// For the sink `Sorted`.
     pub sorting: Collected = Collected {}
+    /// Since when this worker has been busy with the same node, if the run counts.
+    pub clock: u64 = 0
     /// Per join with a `slot`: what this worker found out about the build rows.
     pub marks: Vec<Marks> = []
     pub lookup: LookupBuffers = LookupBuffers {}
@@ -194,6 +196,8 @@ pub fn run_source(source: Source, ops: [Op], sink: Sink, env: Env, mut run: Run)
     let total: u64 = 0
     for n in sizes { total += n }
     let few = total <= FEW_ROWS && !(source is .Files(_))
+    // The workers have clocks of their own.
+    let node: u64 = env.turn_to(0)
     if run.locals.len() == 1 || morsels.len() == 1 || few {
         work(mut run.locals[0], source, morsels, ops, sink, cx, base, shared, progress)
     } else {
@@ -201,6 +205,7 @@ pub fn run_source(source: Source, ops: [Op], sink: Sink, env: Env, mut run: Run)
             work(mut l[0], source, morsels, ops, sink, cx, base, shared, progress)
         })
     }
+    let _ = env.turn_to(node)
     let p = std.sync.Mutex.into_inner(move progress)
     run.seq = base + morsels.len()
     // The error of the first morsel that failed is the one a single thread would have met.
@@ -264,6 +269,8 @@ priv fn work(
 /// Run a morsel, and see that what is kept stays within the memory limit.
 priv fn finish_morsel(mut l: Local, source: Source, m: Morsel, ops: [Op], sink: Sink, cx: EvalCx)
     needs { std.sys.Fs } fails { expr.SqlError } {
+    let counts = ops.len() > 0 && ops[ops.len() - 1] is .Count { .. }
+    if counts { l.clock = now_ns() }
     run_morsel(mut l, source, m, ops, sink, cx)?
     if sink is .Aggregate { spec } && spec.pool is .Some(pool) { l.agg[0].settle(spec, pool)? }
     if sink is .Sorted { keys, pool } { l.settle_rows(keys, pool, cx)? }
@@ -362,9 +369,12 @@ pub fn push(at: u64, move c: Chunk, ops: [Op], sink: Sink, cx: EvalCx, mut l: Lo
         .Probe { join, build, slot } => probe_push(i, move c, join, build, slot, ops, sink, cx, mut l)?
         .Nested { join, build, slot } => nested_push(i, move c, join, build, slot, ops, sink, cx, mut l)?
         .AsOf { join, build } => asof_push(i, move c, join, build, ops, sink, cx, mut l)?
-        .Count { at } => {
-            at.add(c.len, 1)
+        .Count { at, to } => {
+            at.add_chunk(c)
+            l.lap(at)
             push(i, move c, ops, sink, cx, mut l)?
+            // What the nodes further on have not noted was done by the next one, or by the sink for it.
+            l.lap(to)
         }
         .Unnest { spec, schema } => {
             let col.Batch { columns, len } = unnest_chunk(c, spec, schema)?
