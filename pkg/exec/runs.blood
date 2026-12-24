@@ -9,7 +9,9 @@ namespace exec
 const CHUNK_ROWS: u64 = 4096
 const LEAST_CHUNK: u64 = 64
 /// Runs that are merged at a time, even if more fit.
-const MOST_RUNS: u64 = 64
+const MOST_RUNS: u64 = 256
+/// What it takes to sort a row besides the row itself: its place, a key, and twice a prefix with a row number.
+const SORT_BYTES: u64 = 48
 
 /// Runs and the memory for the rows that are not in one.
 struct Collected {
@@ -26,12 +28,17 @@ struct Collected {
 
 /// The keys of rows whose last column says where they were in the input: it decides between equal rows.
 priv fn chunk_keys(b: col.Batch, keys: [phys.SortKey], cx: EvalCx) -> SortKeys fails { expr.SqlError } {
+    placed_keys(b, keys, b.columns[b.columns.len() - 1].clone(), cx)?
+}
+
+/// The keys of rows with their places as the last one.
+priv fn placed_keys(b: col.Batch, keys: [phys.SortKey], move places: col.Column, cx: EvalCx) -> SortKeys fails { expr.SqlError } {
     let c = Chunk.borrow(b)
     let st = EvalState.new()
     let k = SortKeys.eval(keys, c, cx, mut st)?
     // The same for all chunks, so that their prefixes can be compared.
     k.with_null_bit()
-    k.columns.push(b.columns[b.columns.len() - 1].clone())
+    k.columns.push(places)
     k.options.push(col.SortOptions { descending: false, nulls_first: false })
     k
 }
@@ -39,7 +46,7 @@ priv fn chunk_keys(b: col.Batch, keys: [phys.SortKey], cx: EvalCx) -> SortKeys f
 /// Count what the worker collected last, and write everything to a run if that is too much.
 fn Local.settle_rows(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) needs { std.sys.Fs } fails { expr.SqlError } {
     let more: u64 = 0
-    for i in l.sorting.counted..l.batches.len() { more += sum_bytes(l.batches[i].batch.columns) + l.batches[i].batch.len * 8 }
+    for i in l.sorting.counted..l.batches.len() { more += sum_bytes(l.batches[i].batch.columns) + l.batches[i].batch.len * SORT_BYTES }
     if m.try_grow_share(l.sorting.held, more) {
         l.sorting.held += more
         l.sorting.counted = l.batches.len()
@@ -50,7 +57,9 @@ fn Local.settle_rows(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: Eval
 
 /// Sort the rows collected so far, and write them to a file.
 fn Local.write_run(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) needs { std.sys.Fs } fails { expr.SqlError } {
-    let places: Vec<u64> = []
+    let n: u64 = 0
+    for t in l.batches { n += t.batch.len }
+    let places: Vec<u64> = Vec.with_capacity(n)
     let rows: Vec<col.Batch> = []
     let last: u64 = l.sorting.seq
     let at: u64 = l.sorting.at
@@ -75,11 +84,14 @@ fn Local.write_run(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx
 priv fn write_rows(move rows: Vec<col.Batch>, move places: Vec<u64>, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) -> SpillFile
     needs { std.sys.Fs } fails { expr.SqlError } {
     let all = concat_all(move rows)?
-    all.columns.push(col.Column.new(.UInt64, .None, .U64(places)))
-    let k = chunk_keys(all, keys, cx)?
-    let order = sort_alone(k, all.len)
+    let order = {
+        let k = placed_keys(all, keys, col.Column.new(.UInt64, .None, .U64(places)), cx)?
+        let rows = sort_alone(k, all.len)
+        if k.columns.try_pop() is .Some(c) { all.columns.push(c) }
+        rows
+    }
     let size: u64 = sum_bytes(all.columns) / all.len + 1
-    let step: u64 = std.num.max(LEAST_CHUNK, std.num.min(CHUNK_ROWS, m.limit / 32 / size))
+    let step: u64 = std.num.max(LEAST_CHUNK, std.num.min(CHUNK_ROWS, m.limit / 128 / size))
     let path = m.new_path()
     let fd = open_temporary(path)?
     let done = try {
@@ -126,7 +138,9 @@ priv fn collect_runs(
         spilled = spilled || l.sorting.runs.len() > 0
     }
     if ran is .Err(e) { fail e.clone() }
-    if !spilled && held <= most { return Unsorted { batches: run.into_batches(), held, runs: [] } }
+    let own: u64 = 0
+    for l in run.locals { for t in l.batches { own += sum_bytes(t.batch.columns) } }
+    if !spilled && own <= most { return Unsorted { batches: run.into_batches(), held, runs: [] } }
     let files: Vec<SpillFile> = []
     let cx = env.eval_cx()
     for l in mut run.locals {
@@ -163,7 +177,12 @@ fn sorted_side(plan: phys.PhysicalPlan, keys: [phys.SortKey], m: MemoryPool, env
     let counts = SpillCounts {}
     let Unsorted { batches, held, runs } = collect_runs(plan.inputs[0], keys, m.limit / 2, m, env, mut paths, mut counts)?
     let side: Side = if runs.len() == 0 {
-        Side { batches: env.counted(plan, sort_batches(move batches, keys, .None, env)?), held, file: .None }
+        let sorted = sort_batches(move batches, keys, .None, env)?
+        let own: u64 = 0
+        for b in sorted { own += sum_bytes(b.columns) }
+        own = std.num.min(own, held)
+        m.shrink(held - own)
+        Side { batches: env.counted(plan, move sorted), held: own, file: .None }
     } else {
         let none: Vec<col.Batch> = []
         let .Some(f) = merge_all(move runs, keys, .None, true, m, env, mut paths, mut counts, mut none)? else {
@@ -208,8 +227,8 @@ priv fn merge_all(
         let rest: Vec<SpillFile> = []
         let held: u64 = 0
         for f in move files {
-            // A chunk, and the rows that a step takes from it.
-            let need: u64 = f.bytes / std.num.max(1, f.chunks) * 2
+            // A chunk with its keys, and the rows that a step takes from it.
+            let need: u64 = (f.bytes * 2 + f.rows * SORT_BYTES) / std.num.max(1, f.chunks)
             if rest.len() == 0 && some.len() < MOST_RUNS && m.try_grow(need) {
                 held += need
                 some.push(f)
