@@ -160,6 +160,7 @@ class Case:
             elif a is not None:
                 # Not all errors of DataFusion are intended.
                 internal = re.search(r"crashed|panic|internal error|not implemented|not supported|invalid comparison operation", a, re.I)
+                self.fuzz.unchecked += internal is not None
                 found.append(None if internal else ("no error", "the reference says: " + a))
             else:
                 x, y = results_cmp.Result(o + ".ours"), results_cmp.Result(o + ".ref")
@@ -184,7 +185,7 @@ class Fuzz:
         self.out = opts.out or engines.DATA + "/fuzz"
         self.temp = "%s/tmp_%d" % (self.out, os.getpid())
         os.makedirs(self.temp)
-        self.count = self.errors = 0
+        self.count = self.errors = self.unchecked = 0
         self.types = opts.types
         self.ref = Reference(1, 8192)
         self.ours = Mutant(opts.mutate) if opts.mutate else Blood(opts.threads)
@@ -353,8 +354,8 @@ def main():
             seed += 1
     finally:
         f.finish()
-    print("%d queries, %d failed in both engines, %d kinds of differences (%s); seeds %d to %d; %.0f s" % (
-        n, f.errors, len(seen), ", ".join("%s ×%d" % (k[0][0], c) for k, c in seen.items()) or "none", opts.seed, seed - 1, time.time() - start))
+    print("%d queries, %d failed in both engines, %d only in the reference by an internal error, %d kinds of differences (%s); seeds %d to %d; %.0f s" % (
+        n, f.errors, f.unchecked, len(seen), ", ".join("%s ×%d" % (k[0][0], c) for k, c in seen.items()) or "none", opts.seed, seed - 1, time.time() - start))
     return 1 if seen else 0
 
 

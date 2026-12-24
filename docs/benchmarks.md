@@ -74,13 +74,53 @@ original; `--mutate X=X` must find nothing.
 ### Differences where DataFusion 56 is wrong
 
 The fuzzer reports these too, because it cannot know which engine is right.
-Compare a new difference with this list first:
+Compare a new difference with this list first.
+Each query below was run in DataFusion 56.0.0 by itself.
 
-- `CASE WHEN false THEN x END` compared with a constant, or in `ILIKE` or `NOT IN`, is NULL, and yet a filter lets the
-  row through.
-- The output of a window function with a `ROWS` frame is taken for sorted when it is not.
-  A final `ORDER BY` is then left out, or a `GROUP BY` with one partition returns a group twice.
-- Rows with timestamps are lost when a cast to another time zone changes their order.
-- `avg` and `median` of decimals round differently from 57.0.0-dev, which our tests follow.
-- A comparison of `Decimal(38, 0)` with `Decimal(20, 0)` is refused.
-- `-0.0` and `0.0` are different sort keys, which decides which rows a `LIMIT` keeps.
+1. A condition that is never true is pushed below an aggregate without `GROUP BY`, which makes a row from no input.
+   This returns one row instead of none:
+   `SELECT a FROM (SELECT 1 AS a, count(*) AS n FROM (VALUES (5)) AS t(v)) WHERE a = 2`
+2. The output of a window function is taken for sorted when it is not, and `ORDER BY` is left out.
+   It ignores leading NULLs and the start of a new partition.
+   This returns NULL, 5 instead of 5, NULL:
+   `SELECT min(v) OVER (ORDER BY id) AS c FROM (VALUES (1, NULL), (2, 5)) AS t(id, v) ORDER BY c DESC NULLS LAST`
+   This returns 1, 2, 1:
+   `SELECT count(*) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS c
+   FROM (VALUES (1, 1), (2, 1), (3, 2)) AS t(id, g) ORDER BY c`
+   A `GROUP BY` over such a column can return a group twice.
+3. A filter that casts a timestamp column of a Parquet file to a time zone fails or loses rows if the cast changes the
+   order, as in the hour that a change to daylight saving time skips.
+   With `datafusion.execution.time_zone = 'America/New_York'` and a file whose column `ts` has 02:45 and 03:15 of
+   2024-03-10, this fails with an internal error about the bounds of an interval:
+   `SELECT ts FROM t WHERE CAST(ts AS TIMESTAMP WITH TIME ZONE) < TIMESTAMP WITH TIME ZONE '2024-03-10 07:30:00+00:00'`
+   In a file with a page index, 122 rows were missing without an error.
+   So the fuzzer lets DataFusion copy its files into memory first.
+4. Sorting puts `-0.0` before `0.0`, but with a `LIMIT` a row with `-0.0` can be missing.
+   With `u` as `SELECT * FROM (VALUES (0.0::DOUBLE, -0.5::DOUBLE), (0.0::DOUBLE, 0.0::DOUBLE)) AS t(a, f)`, the row
+   `(-0.0, 0.0)` comes first without the limit and is not in the result with it:
+   `SELECT a AS x, f AS y FROM u UNION ALL SELECT f * -1.0::DOUBLE, f FROM u ORDER BY 1, 2 LIMIT 2`
+5. Comparing two decimals of different precision can be refused, here `Decimal128(20, 0) >= Decimal128(38, 0)`:
+   `SELECT row_number() OVER (ORDER BY a) * 0 >= 1 AS c FROM (VALUES (1)) AS t(a)`
+
+One difference is a matter of rounding, and we follow 57.0.0-dev, as the tests do.
+The median of two decimals is -4245.93 in 56 and -4245.92 here, for an exact value of -4245.925:
+`SELECT median(a) AS m FROM (VALUES (-1.25::DECIMAL(9,2)), (-8490.60::DECIMAL(9,2))) AS t(a)`
+
+### Long runs so far
+
+| Date | Program | Queries | Refused by both | Kinds of differences | Our errors |
+|---|---|---:|---:|---:|---:|
+| 2026-12-24 | 74ed164 | 239950 | 260 | 24 | 4, now fixed |
+| 2026-12-24 | f744102 | 440175 | 195 | 7 | 0 |
+
+A kind is the smallest query found, without its names and constants, so one error can give several.
+Each kind was looked at:
+
+- First run: 15 kinds came from the four errors of ours, which are now cases in `bench/fuzz_cases`.
+  Seven are DataFusion's: one of number 1 above, three of number 3, one of number 4 and two of number 5.
+  One is the rounding of the median, and one is a window over 14.9 million rows that needs more than the 2000 MB that the
+  fuzzer allows.
+- Second run: three are of number 1 and four of number 2.
+
+A query that DataFusion refuses with an internal error, or as not implemented, counts as compared although only we have a
+result; the runs above did not count those.
