@@ -8,8 +8,8 @@
 ///   While such keys lie close together, a table for grouping does not hash them at all: the key minus the least
 ///   one is a position in an array of group numbers.
 /// - For all others a slot holds 32 bits of the hash and the group number. A batch is probed in rounds: find
-///   for each row the first slot that is empty or has its tag, append the keys of the new groups together,
-///   compare the rest with their groups column by column, and let the few that differ go on. Text is
+///   for each row the first slot that is empty or has its tag, compare the keys of those with a tag column by
+///   column, and let the few that differ go on. Then append the keys of the new groups together. Text is
 ///   therefore compared only when 32 bits of the hash agree, which is nearly always a match.
 ///
 /// Null equals null here. Joins that want otherwise leave rows with null keys out.
@@ -49,6 +49,8 @@ pub struct GroupTable {
     priv slots: Vec<u64>
     /// The rows that were looked up since the table was empty.
     priv seen: u64 = 0
+    /// Whether few rows of the last block had a group already.
+    priv few_known: bool = true
     priv hashes: Vec<u64>
     priv columns: Vec<col.Column>
     /// The texts of each column once more, if there are many groups.
@@ -936,11 +938,18 @@ priv fn move_tagged(old: [u64], mut slots: [u64], mask: u64) {
     }
 }
 
+/// Rows whose groups are found together, of one call.
+const ROUND_ROWS: u64 = 16384
+
+/// Whole hashes are compared while at most one of so many rows has a group already.
+const KNOWN_SHARE: u64 = 32
+
 /// Rows with the tag of a key that is not theirs go on to the next slot in another round. A new key among them gets its
 /// number only then, after those of later rows, which `put_in_order` corrects.
 priv fn GroupTable.assign_columns(mut t: GroupTable, keys: [view col.Column], known: [u64], mut groups: [u32])
     fails { expr.SqlError } {
     let n: u64 = groups.len()
+    // No slot moves from here on.
     t.reserve_tagged(n)
     t.seen += n
     let made = std.mem.replace(mut t.scratch.hashes, [])
@@ -954,65 +963,91 @@ priv fn GroupTable.assign_columns(mut t: GroupTable, keys: [view col.Column], kn
     start_slots(hashes, t.mask, mut at)
     if t.shorts.len() == 0 && t.len >= SHORT_GROUPS { t.shorts = [short_texts(c) for c in t.columns] }
     let shorts: Vec<Vec<ShortText>> = if t.shorts.len() > 0 { [short_texts(k) for k in keys] } else { [] }
-    let rows: Vec<u32> = col.identity(n)
+    // The first row of each group from `before` on. Their keys are added to the table at the end.
     let before: u64 = t.len
-    // The first row of each new group, by number.
     let firsts: Vec<u32> = []
-    let late = false
-    while rows.len() > 0 {
-        let added: Vec<u32> = []
-        let check: Vec<u32> = Vec.with_capacity(rows.len())
-        t.len = claim(mut t.slots, t.mask, t.len, rows, hashes, mut at, mut groups, mut added, mut check)
-        if added.len() > 0 {
-            for k in 0..keys.len() { append_column(mut t.columns[k], keys[k].take(added))? }
-            for r in added { t.hashes.push(hashes[r.to_u64()]) }
-            for k in 0..shorts.len() { if shorts[k].len() > 0 { for r in added { t.shorts[k].push(shorts[k][r.to_u64()]) } } }
-            if firsts.len() == 0 { firsts = move added } else {
-                late = true
-                for r in added { firsts.push(r) }
+    let check: Vec<u32> = Vec.filled(std.num.min(n, ROUND_ROWS), 0u32)
+    let found: Vec<u32> = Vec.filled(check.len(), 0u32)
+    let from: u64 = 0
+    while from < n {
+        let to: u64 = std.num.min(from + ROUND_ROWS, n)
+        let rows: Vec<u32> = Vec.filled(to - from, 0u32)
+        for i in 0..rows.len() { rows[i] = (from + i).to_u32() }
+        let start: u64 = firsts.len()
+        // The new groups of the first round, which come in the order of the rows.
+        let ordered: u64 = 0
+        // Comparing whole hashes takes another look into memory for each row that has a group, but saves `put_in_order`,
+        // so it pays while there are few such rows.
+        let whole = t.few_known
+        let first_round = true
+        while rows.len() > 0 {
+            let theirs: Option<[u64]> = if whole { .Some(t.hashes) } else { .None }
+            let had: u64 = firsts.len()
+            let old: u64 = claim(mut t.slots, t.mask, before, rows, hashes, theirs, mut at, mut groups, mut firsts, mut check, mut found)
+            t.len = before + firsts.len()
+            let taken: u64 = rows.len() - (firsts.len() - had)
+            if first_round {
+                t.few_known = taken * KNOWN_SHARE <= to - from
+                ordered = firsts.len()
+                first_round = false
             }
+            let last: u64 = rows.len()
+            rows = mismatches(column_refs(t.columns), t.shorts, keys, shorts, check[..old], found[..old])
+            if taken > old {
+                // The keys of new groups are not in the table yet.
+                let own: Vec<u32> = [firsts[g.to_u64() - before] for g in found[last - (taken - old)..last]]
+                let more = mismatches(keys, shorts, keys, shorts, check[last - own.len()..last], own)
+                if more.len() > 0 {
+                    for r in more { rows.push(r) }
+                    rows.sort()
+                }
+            }
+            for r in rows { at[r.to_u64()] = (at[r.to_u64()] + 1) & t.mask }
         }
-        rows = mismatches(t.columns, t.shorts, keys, shorts, check, groups)
-        for r in rows { at[r.to_u64()] = (at[r.to_u64()] + 1) & t.mask }
+        if firsts.len() > ordered { put_in_order(mut t.slots, before, mut firsts, start, ordered, at, mut groups, to) }
+        from = to
     }
-    if late { t.put_in_order(before, firsts, keys, shorts, hashes, at, mut groups)? }
+    if firsts.len() > 0 {
+        for k in 0..keys.len() { append_column(mut t.columns[k], keys[k].take(firsts))? }
+        col.append_slice(mut t.hashes, col.gather(hashes, firsts, 0u64))
+        for k in 0..shorts.len() { if shorts[k].len() > 0 {
+            col.append_slice(mut t.shorts[k], col.gather(shorts[k], firsts, ShortText { a: 0, b: 0 }))
+        } }
+    }
     t.scratch.hashes = move made
     t.scratch.at = move at
 }
 
-/// Number the groups from `before` on by their first rows, which are in `firsts` as they are numbered now. `at` has the
-/// slot of each of these rows.
-priv fn GroupTable.put_in_order(
-    mut t: GroupTable, before: u64, firsts: [u32], keys: [view col.Column], shorts: [Vec<ShortText>], hashes: [u64], at: [u64],
-    mut groups: [u32],
-) fails { expr.SqlError } {
-    let of_row: Vec<u32> = Vec.filled(groups.len(), NO_GROUP)
-    for j in 0..firsts.len() { of_row[firsts[j].to_u64()] = j.to_u32() }
-    let number: Vec<u32> = Vec.filled(firsts.len(), 0u32)
-    let sorted: Vec<u32> = Vec.with_capacity(firsts.len())
-    for i in 0..of_row.len() {
-        if of_row[i] == NO_GROUP { continue }
-        number[of_row[i].to_u64()] = (before + sorted.len()).to_u32()
-        sorted.push(i.to_u32())
+/// Number the groups whose first rows are `firsts[start..]` in the order of these rows. Up to `ordered` they are so
+/// already; the few others came late. The group of `firsts[j]` has the number `before + j`. `at` has the slot of each
+/// first row, and no row from `to` on has a group yet.
+priv fn put_in_order(
+    mut slots: [u64], before: u64, mut firsts: [u32], start: u64, ordered: u64, at: [u64], mut groups: [u32], to: u64,
+) {
+    let late: Vec<(u32, u32)> = [(firsts[j], j.to_u32()) for j in ordered..firsts.len()]
+    late.sort()
+    // Groups whose first rows are before the first late one keep their numbers.
+    let same: u64 = start
+    while same < ordered && firsts[same] < late[0].0 { same += 1 }
+    let old: Vec<u32> = firsts[same..ordered].to_vec()
+    let number: Vec<u32> = Vec.filled(firsts.len() - same, 0u32)
+    let i: u64 = 0
+    let j: u64 = 0
+    for new in same..firsts.len() {
+        let is_late = i == old.len() || (j < late.len() && late[j].0 < old[i])
+        let r: u32 = if is_late { late[j].0 } else { old[i] }
+        let was: u64 = if is_late { late[j].1.to_u64() } else { same + i }
+        if is_late { j += 1 } else { i += 1 }
+        let g: u64 = before + new
+        number[was - same] = g.to_u32()
+        firsts[new] = r
+        let s: u64 = at[r.to_u64()]
+        slots[s] = (slots[s] & TAG) | (g + 1)
     }
-    for j in 0..firsts.len() {
-        let s: u64 = at[firsts[j].to_u64()]
-        t.slots[s] = (t.slots[s] & TAG) | (number[j].to_u64() + 1)
-    }
-    for g in mut groups { if g.to_u64() >= before { g = number[g.to_u64() - before] } }
-    // The keys up to the first one that came late are where they belong.
-    let same: u64 = 0
-    while same < sorted.len() && sorted[same] == firsts[same] { same += 1 }
-    let rest: [u32] = sorted[same..]
-    t.hashes.truncate(before + same)
-    for r in rest { t.hashes.push(hashes[r.to_u64()]) }
-    for k in 0..keys.len() {
-        truncate_column(mut t.columns[k], before + same)
-        append_column(mut t.columns[k], keys[k].take(rest))?
-        if k < shorts.len() && shorts[k].len() > 0 {
-            t.shorts[k].truncate(before + same)
-            for r in rest { t.shorts[k].push(shorts[k][r.to_u64()]) }
-        }
+    let least: u64 = before + same
+    for r in firsts[same].to_u64()..to {
+        let g: u64 = groups[r].to_u64()
+        if g >= least { groups[r] = number[g - least] }
     }
 }
 
@@ -1020,14 +1055,20 @@ priv fn start_slots(hashes: [u64], mask: u64, mut at: [u64]) {
     for i in 0..at.len() { at[i] = first_slot(hashes[i], mask) }
 }
 
-/// Move each row to the first slot that is empty or has its tag. An empty slot becomes a new group, and the
-/// row goes to `added`; the others go to `check`. Returns the new number of groups.
+/// Move each row to the first slot that is empty or has its tag. An empty slot becomes a new group, and the row goes to
+/// `added`, which has the first rows of all groups from `before` on. The other rows go to `check` and their groups to
+/// `found`: from the start for the groups before `before`, whose number is returned, and from `rows.len()` down for the
+/// others. They come in turns that a processor could not guess, so each row is written to both ends. With `theirs`, the
+/// hashes of the groups before `before`, a row passes slots of keys whose hash differs in the other half.
 @overflow(wrap)
 priv fn claim(
-    mut slots: [u64], mask: u64, groups_before: u64, rows: [u32], hashes: [u64],
-    mut at: [u64], mut groups: [u32], mut added: Vec<u32>, mut check: Vec<u32>,
+    mut slots: [u64], mask: u64, before: u64, rows: [u32], hashes: [u64], theirs: Option<[u64]>,
+    mut at: [u64], mut groups: [u32], mut added: Vec<u32>, mut check: [u32], mut found: [u32],
 ) -> u64 {
-    let len: u64 = groups_before
+    let len: u64 = before + added.len()
+    let least: u32 = before.to_u32()
+    let low: u64 = 0
+    let high: u64 = rows.len() - 1
     let first: [u64; 128] = [0u64; 128]
     for j in 0..rows.len() {
         // Load the first slots of a block of rows at once, as `AHEAD` explains.
@@ -1052,43 +1093,61 @@ priv fn claim(
                 break
             }
             if e & TAG == tag {
-                groups[i] = (e - 1).to_u32()
-                check.push(r)
+                if theirs is .Some(old) {
+                    let g: u64 = (e & ~TAG) - 1
+                    let h: u64 = if g < old.len() { old[g] } else { hashes[added[g - old.len()].to_u64()] }
+                    if h != hashes[i] {
+                        s = (s + 1) & mask
+                        continue
+                    }
+                }
+                let g: u32 = (e - 1).to_u32()
+                groups[i] = g
+                check[low] = r
+                found[low] = g
+                check[high] = r
+                found[high] = g
+                let is_old: u64 = if g < least { 1 } else { 0 }
+                low += is_old
+                high -= 1 - is_old
                 break
             }
             s = (s + 1) & mask
         }
         at[i] = s
     }
-    len
+    low
 }
 
-/// The rows of `check` whose keys are not those of their groups.
+/// The rows of `check` whose keys are not those in the rows `theirs` of `columns`.
 priv fn mismatches(
-    columns: [col.Column], shorts: [Vec<ShortText>], keys: [view col.Column], own: [Vec<ShortText>], check: [u32], groups: [u32],
+    columns: [view col.Column], shorts: [Vec<ShortText>], keys: [view col.Column], own: [Vec<ShortText>], check: [u32], theirs: [u32],
 ) -> Vec<u32> {
     let n: u64 = check.len()
     if n == 0 { return [] }
-    let theirs: Vec<u32> = Vec.filled(n, 0u32)
-    for k in 0..n { theirs[k] = groups[check[k].to_u64()] }
     let same: Vec<bool> = Vec.filled(n, true)
     for k in 0..keys.len() {
-        if k >= own.len() || own[k].len() == 0 {
-            keys[k].eq_pairs(check, columns[k], theirs, mut same)
-            continue
+        if k >= own.len() || own[k].len() == 0 { keys[k].eq_pairs(check, columns[k], theirs, mut same) } else {
+            eq_texts(keys[k], own[k], check, columns[k], shorts[k], theirs, mut same)
         }
-        let rest: Vec<u32> = []
-        compare_shorts(own[k], check, shorts[k], theirs, mut same, mut rest)
-        if rest.len() == 0 { continue }
-        let long: Vec<bool> = Vec.filled(rest.len(), true)
-        let a: Vec<u32> = [check[j.to_u64()] for j in rest]
-        let b: Vec<u32> = [theirs[j.to_u64()] for j in rest]
-        keys[k].eq_pairs(a, columns[k], b, mut long)
-        for j in 0..rest.len() { if !long[j] { same[rest[j].to_u64()] = false } }
     }
     let out: Vec<u32> = []
     for k in 0..n { if !same[k] { out.push(check[k]) } }
     out
+}
+
+/// `eq_pairs` for texts whose beginnings are at hand.
+priv fn eq_texts(
+    a: col.Column, short_a: [ShortText], rows_a: [u32], b: col.Column, short_b: [ShortText], rows_b: [u32], mut same: [bool],
+) {
+    let rest: Vec<u32> = []
+    compare_shorts(short_a, rows_a, short_b, rows_b, mut same, mut rest)
+    if rest.len() == 0 { return }
+    let long: Vec<bool> = Vec.filled(rest.len(), true)
+    let x: Vec<u32> = [rows_a[j.to_u64()] for j in rest]
+    let y: Vec<u32> = [rows_b[j.to_u64()] for j in rest]
+    a.eq_pairs(x, b, y, mut long)
+    for j in 0..rest.len() { if !long[j] { same[rest[j].to_u64()] = false } }
 }
 
 @overflow(wrap)
@@ -1122,7 +1181,7 @@ priv fn GroupTable.lookup_columns(t: GroupTable, keys: [view col.Column], mut b:
             }
             b.at[i] = s
         }
-        rows = mismatches(t.columns, t.shorts, keys, shorts, check, groups)
+        rows = mismatches(column_refs(t.columns), t.shorts, keys, shorts, check, col.gather(groups, check, 0u32))
         for r in rows { b.at[r.to_u64()] = (b.at[r.to_u64()] + 1) & t.mask }
     }
 }
