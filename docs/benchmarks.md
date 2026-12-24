@@ -307,6 +307,8 @@ Each query below was run in DataFusion 56.0.0 by itself.
 
 Sums and averages of floats over a frame that slides differ in the last digits, because both engines add and subtract, in
 another order.
+`ORDER BY` puts `-0.0` before `0.0`, but `=` takes them as equal, in both engines.
+So after `ON f = g`, `ORDER BY g, i` can come out in the order of `f, i`, and rows with zeros of both signs in `g` are mixed.
 Two more differences are a matter of rounding, and we follow 57.0.0-dev, as the tests do.
 The average of the decimals 1, 0 and 1 is 0.666666 in 56, which cuts digits off, and 0.666667 here:
 `SELECT avg(a) AS m FROM (VALUES (1::DECIMAL(9,2)), (0::DECIMAL(9,2)), (1::DECIMAL(9,2))) AS t(a)`
@@ -321,7 +323,7 @@ The median of two decimals is -4245.93 in 56 and -4245.92 here, for an exact val
 | 2026-12-24 | f744102 | 440175 | 195 | 7 | 0 |
 | 2026-12-24 | 61bbf44 | 194500 | 237 | 6 | 1, now fixed |
 | 2026-12-24 | 557ddd1 | 700625 | 898 | 18 | 2, one fixed |
-| 2026-12-24 | 557ddd1, `--nested` | 281300 | 49 | 3 | 1, open |
+| 2026-12-24 | 557ddd1, `--nested` | 281300 | 49 | 3 | 1, now fixed |
 
 A kind is the smallest query found, without its names and constants, so one error can give several.
 Each kind was looked at:
@@ -339,8 +341,10 @@ Each kind was looked at:
   Two are joins on keys that repeat a lot: all pairs of a batch are written down at once, 14.7 GB in one case where
   DataFusion needs 0.2 GB.
   The results are right.
-- Nested run: one query is refused by DataFusion for number 10 and by us with `SanityCheckPlan`, which is the open error.
-  Two need more than 2000 MB, and DataFusion refuses both, so nothing says how much they should need.
+- Nested run: one query was refused by DataFusion for number 10 and by us with `SanityCheckPlan`.
+  The order was right, but the optimizer had lost what shows it.
+  Two need more than 2000 MB, and DataFusion refuses both.
+  Their results alone have 0.9 and 1.4 GB, and we take about four times that.
 
 Before that, 173,400 nested queries ran on the commits 3322132 to 8d72bb3.
 They found two errors of ours, now fixed: one in the optimizer (58ed0bd) and one in the top-k of a scan (8d72bb3).
