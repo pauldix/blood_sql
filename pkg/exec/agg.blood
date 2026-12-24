@@ -59,6 +59,8 @@ pub struct AggLocal {
     held: u64 = 0
     spilled: Vec<SpillFile> = []
     codes: CodeBuffers = CodeBuffers {}
+    /// Texts that `table` knows by number.
+    numbers: KeyNumbers = KeyNumbers {}
     last_seq: u64 = 0xffff_ffff_ffff_ffff
     row_base: u64 = 0
 }
@@ -155,18 +157,33 @@ pub fn AggLocal.push(mut l: AggLocal, p: AggPlan, c: Chunk, seq: u64, cx: EvalCx
                 }
             }
         }
-        if has_codes(keys, p.key_types) && (l.skip || !codes_fit(keys)) {
-            let plain: Vec<col.Column> = []
-            for i in 0..keys.len() {
-                if keys[i].data is .Dict(_) && !(p.key_types[i].layout() is .Dict) { plain.push(keys[i].flatten()) }
+        let coded = has_codes(keys, p.key_types)
+        if coded && !l.skip && l.table.len == 0 && l.numbers.columns.len() == 0 && p.pool.is_none() {
+            let which = numbered_keys(keys, p.key_types, c.len)
+            if which.len() > 0 {
+                let (table, numbers) = numbered_table(p.key_types, p.key_nullable, move which)
+                l.table = table
+                l.numbers = numbers
             }
-            let next: u64 = 0
-            for i in 0..keys.len() {
-                if keys[i].data is .Dict(_) && !(p.key_types[i].layout() is .Dict) {
-                    keys[i] = plain[next]
-                    next += 1
+        }
+        let numbered = !l.skip && l.numbers.columns.len() > 0
+        if numbered || (coded && (l.skip || !codes_fit(keys))) {
+            // Other columns take the place of those in codes.
+            let made: Vec<col.Column> = []
+            let at: Vec<u64> = []
+            if numbered {
+                for j in 0..l.numbers.columns.len() {
+                    let i: u64 = l.numbers.columns[j]
+                    made.push(l.numbers.texts[j].number(keys[i])?)
+                    at.push(i)
                 }
             }
+            for i in 0..keys.len() {
+                if among(at, i) || !(keys[i].data is .Dict(_)) || p.key_types[i].layout() is .Dict { continue }
+                made.push(keys[i].flatten())
+                at.push(i)
+            }
+            for j in 0..at.len() { keys[at[j]] = made[j] }
             l.add(p, keys, args, filters, c, seq)?
         } else {
             l.add(p, keys, args, filters, c, seq)?
@@ -227,6 +244,13 @@ priv fn AggLocal.add(
     }
 }
 
+/// The keys of all groups in the table, which is empty afterwards.
+priv fn AggLocal.take_keys(mut l: AggLocal) -> Vec<col.Column> {
+    let keys = l.table.take_keys()
+    put_texts(mut keys, l.numbers)
+    keys
+}
+
 priv fn AggLocal.groups(l: AggLocal) -> u64 { if l.skip { l.raw_len } else { l.table.len } }
 
 priv fn note_first(mut first: Vec<u64>, ids: [u32], groups: u64, at: u64) {
@@ -245,7 +269,8 @@ priv fn note_first(mut first: Vec<u64>, ids: [u32], groups: u64, at: u64) {
 fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
     let n: u64 = l.groups()
     if n == 0 { return }
-    let keys = if l.skip { std.mem.replace(mut l.raw, []) } else { l.table.take_keys() }
+    let keys = if l.skip { std.mem.replace(mut l.raw, []) } else { l.take_keys() }
+    l.numbers.trim(p.local_groups)
     // Blocks of keys keep the tables small, but then few groups with much state can all be in one partition. With a
     // memory limit each partition must be a small part of the whole.
     let blocks: Option<Vec<u64>> = if p.pool.is_none() { block_hashes(keys) } else { .None }
@@ -417,10 +442,23 @@ priv fn merge_small(p: AggPlan, move locals: Vec<AggLocal>) -> AggDone fails { e
     let head: Option<AggLocal> = .None
     for l in move used { if head.is_none() { head = .Some(l) } else { rest.push(l) } }
     let .Some(h) = head else { fail expr.SqlError.Internal("no groups") }
+    if h.numbers.columns.len() > 0 {
+        // What the others have cannot be found by these numbers.
+        let n: u64 = h.table.len
+        let keys = h.take_keys()
+        if rest.len() == 0 {
+            let AggLocal { accs, first, .. } = move h
+            return AggDone { keys, accs, first, len: n }
+        }
+        // All keys are different, so each group keeps its number.
+        let ids: Vec<u32> = Vec.filled(n, 0u32)
+        h.table = GroupTable.for_groups(p.key_types, p.key_nullable)
+        h.table.assign(column_refs(keys), mut ids)?
+    }
     let AggLocal { table, accs, first, .. } = move h
     for l in mut rest {
         let n: u64 = l.table.len
-        let keys = l.table.take_keys()
+        let keys = l.take_keys()
         let states: Vec<Vec<col.Column>> = []
         for k in 0..l.accs.len() {
             l.accs[k].seal()?

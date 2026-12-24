@@ -40,7 +40,7 @@ priv fn check_assign_codes() fails { expr.SqlError } {
 
 test "scans that keep dictionary codes" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_code_scans()? } }
 
-/// `a` has 3 values and nulls, `b` 40, `c` one for each row, `v` is the row number.
+/// `a` has 3 values and nulls, `b` 40, `c` one for each row, `v` is the row number, `k` has 7 values and nulls.
 priv fn text_rows(from: u64, to: u64) -> col.Batch {
     let a = col.Builder.new(.Utf8View, to - from)
     let b = col.Builder.new(.Utf8View, to - from)
@@ -51,13 +51,16 @@ priv fn text_rows(from: u64, to: u64) -> col.Batch {
         let _ = try c.push_str("${i}")
     }
     let v: Vec<i64> = [i.to_i64() for i in from..to]
-    col.Batch { columns: [a.finish(), b.finish(), c.finish(), col.Column.new(.Int64, .None, .I64(v))], len: to - from }
+    let k: Vec<i64> = [(i / 5 % 7).to_i64() for i in from..to]
+    let there: Vec<bool> = [i % 17 != 3 for i in from..to]
+    let last = col.Column.new(.Int64, .Some(col.Bits.from_bools(there)), .I64(k))
+    col.Batch { columns: [a.finish(), b.finish(), c.finish(), col.Column.new(.Int64, .None, .I64(v)), last], len: to - from }
 }
 
 priv fn text_table() -> col.Schema {
     col.Schema { fields: [
         col.Field.new("a", .Utf8View, true), col.Field.new("b", .Utf8View, false), col.Field.new("c", .Utf8View, false)
-        col.Field.new("v", .Int64, false)
+        col.Field.new("v", .Int64, false), col.Field.new("k", .Int64, true)
     ] }
 }
 
@@ -80,7 +83,7 @@ priv fn grouped_by(move input: phys.PhysicalPlan, r: expr.Registry, keys: [u64],
         })
     }
     let several = sets.len() > 1
-    let fields: Vec<col.Field> = [col.Field.new(s.fields[k].name, .Utf8View, true) for k in keys]
+    let fields: Vec<col.Field> = [col.Field.new(s.fields[k].name, s.fields[k].data_type.clone(), true) for k in keys]
     if several { fields.push(col.Field.new("__grouping_id", .UInt8, false)) }
     fields.push(col.Field.new("sum", .Int64, true))
     fields.push(col.Field.new("count", .Int64, true))
@@ -123,6 +126,7 @@ priv fn shaped(move p: phys.PhysicalPlan, shape: u64) -> phys.PhysicalPlan {
     let from: [u64] = if shape == 1 { [0, 1, 2] } else { [0, 1, 1] }
     let exprs: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(s, k), name: s.fields[k].name.clone() } for k in from]
     exprs.push(phys.NamedExpr { expr: more, name: "v" })
+    exprs.push(phys.NamedExpr { expr: phys.PhysExpr.col(s, 4), name: "k" })
     phys.PhysicalPlan.new(.Projection { exprs }, [p], s)
 }
 
@@ -133,14 +137,14 @@ priv fn check_code_scans() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.Sq
     write_text("$dir/2.parquet", 30000, 40000, 12000)?
     let t = text_table()
     let memory = MemTable { schema: t.clone(), partitions: [[text_rows(0, 30000), text_rows(30000, 40000)]] }
-    let columns: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in 0..4u64]
+    let columns: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in 0..5u64]
     let files: Vec<phys.FilePart> = [phys.FilePart { location: "$dir/$i.parquet", path: "$dir/$i.parquet", size: 0, partition_values: [] } for i in 1..3u64]
     let from_files = phys.PhysicalPlan.new(.Scan(.Files(phys.FileScan {
         table: 2, format: .Parquet(phys.ParquetScan {}), groups: [files], table_schema: t.clone(), n_partition_cols: 0, projection: columns
-        statistics: phys.Statistics.unknown(4)
+        statistics: phys.Statistics.unknown(5)
     })), [], t.clone())
     let refs: Vec<phys.BatchRef> = [phys.BatchRef { partition: 0, batch: i, size: phys.BatchSize { rows: 0, bytes: 0 } } for i in 0..2u64]
-    let from_memory = phys.PhysicalPlan.new(.Scan(.Memory(phys.MemoryScan { table: 1, partitions: [refs], projection: [0, 1, 2, 3] })), [], t.clone())
+    let from_memory = phys.PhysicalPlan.new(.Scan(.Memory(phys.MemoryScan { table: 1, partitions: [refs], projection: [0, 1, 2, 3, 4] })), [], t.clone())
 
     let a = phys.PhysExpr.col(t, 0)
     let b = phys.PhysExpr.col(t, 1)
@@ -162,7 +166,7 @@ priv fn check_code_scans() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.Sq
         .Some(phys.PhysExpr.predicate(a.clone(), .Lt, b.clone()))
     ]
     let registry = func.registry()
-    let keys: Vec<Vec<u64>> = [[0], [1], [0, 1], [2], [2, 0]]
+    let keys: Vec<Vec<u64>> = [[0], [1], [0, 1], [2], [2, 0], [4, 1], [0, 4, 1], [1, 2, 4]]
     // The aggregation reads the scan, or a projection that adds to `v`, or one that also passes `b` on twice.
     let shape: u64 = 0
     for f in filters {
@@ -195,7 +199,7 @@ test "readers go on from piece to piece, but not from table to table" {
 priv fn check_pieces() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     std.sys.Fs.make_dir_all("/pieces") catch { e => fail expr.SqlError.Io("$e") }
     let t = text_table()
-    let columns: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in 0..4u64]
+    let columns: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in 0..5u64]
     let v = phys.PhysExpr.col(t, 3)
     let last = phys.PhysExpr { kind: .Binary { op: .Modulo, fail_on_overflow: false }, args: [v, int(1000)], data_type: .Int64, nullable: false }
     let each: Vec<phys.PhysicalPlan> = []
@@ -204,7 +208,7 @@ priv fn check_pieces() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlErr
         let part = phys.FilePart { location: "/pieces/$i.parquet", path: "/pieces/$i.parquet", size: 0, partition_values: [] }
         let scan = phys.PhysicalPlan.new(.Scan(.Files(phys.FileScan {
             table: 2 + i, format: .Parquet(phys.ParquetScan {}), groups: [[part]], table_schema: t.clone(), n_partition_cols: 0
-            projection: columns.clone(), statistics: phys.Statistics.unknown(4)
+            projection: columns.clone(), statistics: phys.Statistics.unknown(5)
         })), [], t.clone())
         each.push(filtered(move scan, phys.PhysExpr.predicate(last.clone(), .Eq, int(7))))
     }

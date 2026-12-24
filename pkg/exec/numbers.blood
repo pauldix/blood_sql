@@ -1,0 +1,141 @@
+/// Grouping by several keys of which some are texts in dictionary codes.
+///
+/// Each worker numbers the texts of such a column, and its table groups by the numbers. They often fit into one
+/// integer with the other keys, and the text of a row is neither hashed nor compared: only that of each value of a
+/// dictionary. The texts come back when the groups leave the worker.
+namespace exec
+
+/// The texts of one key column, in the order in which they were seen.
+struct TextNumbers {
+    texts: GroupTable
+    /// The dictionary of the last batch, and the number of each of its values, or `NO_GROUP` as long as no row had it.
+    /// One more item for null.
+    last: col.Column
+    of: Vec<u32>
+}
+
+/// The numbered keys of a table, if it has any: which columns they are, and their texts.
+struct KeyNumbers { columns: Vec<u64> = [], texts: Vec<TextNumbers> = [] }
+
+/// Which keys should be numbered: texts of which a batch has few. None if there is a shorter way.
+fn numbered_keys(keys: [view col.Column], types: [col.DataType], rows: u64) -> Vec<u64> {
+    if keys.len() < 2 || codes_fit(keys) { return [] }
+    let out: Vec<u64> = []
+    for i in 0..keys.len() {
+        let .Dict(d) = keys[i].data else { continue }
+        if types[i].layout() is .Bytes && d.values.view().len * 4 <= rows { out.push(i) }
+    }
+    out
+}
+
+/// A table for groups with these keys, and the numbers for the columns that are `numbered`.
+fn numbered_table(types: [col.DataType], nullable: [bool], move numbered: Vec<u64>) -> (GroupTable, KeyNumbers) {
+    let own: Vec<col.DataType> = []
+    let nulls: Vec<bool> = []
+    let texts: Vec<TextNumbers> = []
+    for i in 0..types.len() {
+        if among(numbered, i) {
+            own.push(.UInt32)
+            nulls.push(false)
+            let one: Vec<col.DataType> = [types[i].clone()]
+            texts.push(TextNumbers { texts: GroupTable.for_groups(one, [true]), last: col.Column.new_null(.Null, 0), of: [] })
+        } else {
+            own.push(types[i].clone())
+            nulls.push(nullable[i])
+        }
+    }
+    (GroupTable.for_groups(own, nulls), KeyNumbers { columns: numbered, texts })
+}
+
+/// The number of each row's text. Null has one as well.
+fn TextNumbers.number(mut t: TextNumbers, k: col.Column) -> col.Column fails { expr.SqlError } {
+    let n: u64 = k.len
+    let out: Vec<u32> = Vec.filled(n, 0u32)
+    match k.data {
+        .Dict(d) => {
+            t.meet(d.values.view())
+            t.add_new(d.keys, k.nulls)?
+            let of: [u32] = t.of
+            let keys: [u32] = d.keys[0..n]
+            let null: u32 = of[of.len() - 1]
+            match k.nulls {
+                .None => for i in 0..n { out[i] = of[keys[i].to_u64()] }
+                .Some(b) => for i in 0..n { out[i] = if b.get(i) { of[keys[i].to_u64()] } else { null } }
+            }
+        }
+        _ => {
+            let one: Vec<view col.Column> = [k]
+            t.texts.assign(one, mut out)?
+        }
+    }
+    col.Column.new(.UInt32, .None, .U32(out))
+}
+
+/// Get ready for the codes of a dictionary. Batches of one file mostly share theirs.
+priv fn TextNumbers.meet(mut t: TextNumbers, values: col.Column) {
+    if t.of.len() == values.len + 1 && same_texts(t.last, values) { return }
+    t.last = values.clone()
+    t.of = Vec.filled(values.len + 1, NO_GROUP)
+}
+
+priv fn same_texts(a: col.Column, b: col.Column) -> bool {
+    if a.len != b.len || a.nulls.is_some() || b.nulls.is_some() { return false }
+    let .Bytes(x) = a.data else { return false }
+    let .Bytes(y) = b.data else { return false }
+    x.offsets == y.offsets && x.bytes == y.bytes
+}
+
+/// Number the values that rows have for the first time.
+priv fn TextNumbers.add_new(mut t: TextNumbers, keys: [u32], nulls: Option<col.Bits>) fails { expr.SqlError } {
+    let null: u64 = t.of.len() - 1
+    let new: Vec<u32> = []
+    let null_new = false
+    for i in 0..keys.len() {
+        if nulls is .Some(b) && !b.get(i) {
+            if t.of[null] == NO_GROUP { null_new = true }
+            continue
+        }
+        let c: u64 = keys[i].to_u64()
+        if t.of[c] == NO_GROUP {
+            // Anything else, so that it is not found again.
+            t.of[c] = 0
+            new.push(c.to_u32())
+        }
+    }
+    if new.len() > 0 {
+        let texts = t.last.take(new)
+        let found: Vec<u32> = Vec.filled(new.len(), 0u32)
+        let one: Vec<view col.Column> = [texts]
+        t.texts.assign(one, mut found)?
+        for i in 0..new.len() { t.of[new[i].to_u64()] = found[i] }
+    }
+    if null_new {
+        let none = col.Column.new_null(t.texts.types[0].clone(), 1)
+        let found: Vec<u32> = [0u32]
+        let one: Vec<view col.Column> = [none]
+        t.texts.assign(one, mut found)?
+        t.of[null] = found[0]
+    }
+}
+
+/// Put the texts back in the place of their numbers, in keys that a numbered table gave.
+fn put_texts(mut keys: Vec<col.Column>, numbers: KeyNumbers) {
+    for j in 0..numbers.columns.len() {
+        let i: u64 = numbers.columns[j]
+        let texts: col.Column = match keys[i].data {
+            .U32(v) => numbers.texts[j].texts.key_column(0).take(v)
+            _ => { continue }
+        }
+        keys[i] = texts
+    }
+}
+
+/// Forget the texts if there are many. Only for an empty table.
+fn KeyNumbers.trim(mut k: KeyNumbers, most: u64) {
+    for t in mut k.texts {
+        if t.texts.len <= most { continue }
+        t.texts.clear()
+        t.last = col.Column.new_null(.Null, 0)
+        t.of = []
+    }
+}
