@@ -1,0 +1,122 @@
+/// Aggregates that depend on order, grouping sets, and mark joins.
+namespace exec
+
+test "first_value with an order, as DISTINCT ON uses it" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_first()? } }
+
+/// `f(v ORDER BY v)` by `k`, sorted by `k`.
+priv fn first_by(t: MemTable, registry: expr.Registry, name: str, descending: bool) -> phys.PhysicalPlan {
+    let p = grouped(scan_of(t), registry)
+    if p.node is .Aggregate(a) {
+        let v = phys.PhysExpr.col(t.schema, 1)
+        let order = phys.SortKey { expr: v.clone(), options: phys.SortOptions { descending, nulls_first: false } }
+        let call = phys.AggExpr {
+            func: registry.aggregate(name) ?? expr.FuncRef { id: 0, name: "" }
+            arg_fields: [phys.arg_field(v)], args: [v], return_field: col.Field.new(name, .Int64, true), name: name.clone(), order_by: [order]
+        }
+        p.node = .Aggregate(phys.Aggregate { mode: .Single, group: a.group.clone(), aggs: [call], input_schema: t.schema.clone() })
+        p.schema = schema_of(["k", "first"], .Int64)
+    }
+    sorted_by(p, 0, false, .None)
+}
+
+priv fn check_first() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    // Few groups, and more than a worker's table holds.
+    for groups in [7u64, 150000] {
+        let n: u64 = 400000
+        let t = numbers(n, groups, 5000)
+        // The answer by a plain loop: null keys are one more group, at the end.
+        let least: Vec<i64> = Vec.filled(groups + 1, -1)
+        let most: Vec<i64> = Vec.filled(groups + 1, -1)
+        for i in 0..n {
+            let g: u64 = if i % 10 == 9 { groups } else { i % groups }
+            if least[g] < 0 { least[g] = i.to_i64() }
+            most[g] = i.to_i64()
+        }
+        for name in ["first_value", "last_value"] {
+            for descending in [false, true] {
+                let b = run_test(first_by(t, registry, name, descending), t)?
+                let got: Vec<i64> = [x ?? -2 for x in values_of(b.columns[1])]
+                let want: Vec<i64> = if (name == "first_value") != descending { [x for x in least if x >= 0] } else { [x for x in most if x >= 0] }
+                assert got == want
+            }
+        }
+    }
+}
+
+test "grouping sets" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_sets()? } }
+
+priv fn check_sets() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let t = numbers(100000, 7, 5000)
+    let p = grouped(scan_of(t), registry)
+    if p.node is .Aggregate(a) {
+        // By k, and twice over everything: a repeated set gives its rows again.
+        p.node = .Aggregate(phys.Aggregate {
+            mode: .Single, input_schema: t.schema.clone(), aggs: a.aggs.clone()
+            group: phys.GroupBy {
+                exprs: a.group.exprs.clone(), sets: [[false], [true], [true]], has_grouping_set: true
+                null_exprs: [phys.NamedExpr { expr: phys.PhysExpr.lit(col.Scalar.new(.Int64, .Null)), name: "k" }]
+            }
+        })
+        p.schema = schema_of(["k", "__grouping_id", "sum", "count"], .Int64)
+        p.schema.fields[1] = col.Field.new("__grouping_id", .UInt8, false)
+    }
+    let b = run_test(p, t)?
+    // Seven keys, the null key, and two totals.
+    assert b.len == 10
+    let count = values_of(b.columns[b.columns.len() - 1])
+    let sum = values_of(b.columns[b.columns.len() - 2])
+    let k = values_of(b.columns[0])
+    let nulls: u64 = 0
+    let all_rows: i64 = 0
+    let all_sum: i64 = 0
+    for i in 0..b.len {
+        if k[i] is .None { nulls += 1 }
+        // Bit 0 is set for the totals, and the second one has the ordinal 1 above it.
+        assert b.columns[1].value(i) is .UInt(id) && (id == 0 || (k[i] is .None && count[i] == .Some(100000) && (id == 1 || id == 3)))
+        all_rows += count[i] ?? 0
+        all_sum += sum[i] ?? 0
+    }
+    assert nulls == 3
+    assert all_rows == 300000
+    assert all_sum == 14999850000
+}
+
+test "mark joins" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_marks()? } }
+
+priv fn check_marks() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let t = numbers(1000, 40, 64)
+    for jt in [expr.JoinType.LeftMark, .RightMark] {
+        for residual in [false, true] {
+            // Left v < 60, right 30 <= v < 50, equal in k, and with `residual` also left v < right v.
+            let j = joined(between(t, 0, 60), between(t, 30, 50), jt, ["k", "v", "mark"])
+            j.schema.fields[2] = col.Field.new("mark", .Boolean, false)
+            if residual {
+                let two = schema_of(["v", "w"], .Int64)
+                let e = phys.PhysExpr.predicate(phys.PhysExpr.col(two, 0), .Lt, phys.PhysExpr.col(two, 1))
+                if j.node is .HashJoin(h) {
+                    j.node = .HashJoin(phys.HashJoin {
+                        on: h.on.clone(), join_type: jt, mode: .CollectLeft
+                        filter: .Some(phys.JoinFilter { expr: e, columns: [(.Left, 1), (.Right, 1)], schema: two })
+                    })
+                }
+            }
+            let b = run_test(sorted_by(j, 1, false, .None), t)?
+            let v = values_of(b.columns[1])
+            let (from, to): (u64, u64) = if jt is .LeftMark { (0, 60) } else { (30, 50) }
+            assert b.len == to - from
+            for i in from..to {
+                let (other, end): (u64, u64) = if jt is .LeftMark { (30, 50) } else { (0, 60) }
+                let any = false
+                for x in other..end {
+                    if i % 10 == 9 || x % 10 == 9 || i % 40 != x % 40 { continue }
+                    let less = if jt is .LeftMark { i < x } else { x < i }
+                    if !residual || less { any = true }
+                }
+                assert v[i - from] == .Some(i.to_i64())
+                assert b.columns[2].value(i - from) is .Bool(m) && m == any
+            }
+        }
+    }
+}

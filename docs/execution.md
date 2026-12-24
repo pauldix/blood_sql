@@ -32,11 +32,11 @@ The contract between `phys` and `exec`. Keep it current: ask before planning a n
 
 | Node | State |
 |---|---|
-| `Scan` of `Memory`, `Values` and `Files` (Parquet, CSV, JSON, Arrow), `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with modes `Single`, `Partial` and `Final`, `PlaceholderRow`, `CrossJoin`, `Union`, `RecursiveQuery`, `WorkTable` | runs, tested |
+| `Scan` of `Memory`, `Values` and `Files` (Parquet, CSV, JSON, Arrow), `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with modes `Single`, `Partial` and `Final`, `PlaceholderRow`, `CrossJoin`, `Union`, `RecursiveQuery`, `WorkTable`, `AsOfJoin`, `Aggregate` with grouping sets | runs, tested |
 | `HashJoin`, `NestedLoopJoin`, `SortMergeJoin` | run; tested for all join types but mark joins; `null_aware` tested for `HashJoin` with one key |
-| `Aggregate` with grouping sets, `Empty`, `Scan` of `Streaming`, `CoalescePartitions`, `SortPreservingMerge`, `Repartition`, `LocalLimit`, `OutputRequirement`, `Buffer`, `Cooperative`, `PartialSort`, `SymmetricHashJoin`, `PiecewiseMergeJoin`, `Interleave`, `Unnest`, `MaterializedCte`, `MaterializedCteScan`, `ScalarSubquery`, `AsyncFunc`, `Explain`, `WindowAgg`, `BoundedWindowAgg` | written, no test yet |
+| `Empty`, `Scan` of `Streaming`, `CoalescePartitions`, `SortPreservingMerge`, `Repartition`, `LocalLimit`, `OutputRequirement`, `Buffer`, `Cooperative`, `PartialSort`, `SymmetricHashJoin`, `PiecewiseMergeJoin`, `Interleave`, `Unnest`, `MaterializedCte`, `MaterializedCteScan`, `ScalarSubquery`, `AsyncFunc`, `Explain`, `WindowAgg`, `BoundedWindowAgg` | written, no test yet |
 | `Scan` of `Function` | integers only, no test yet |
-| `PartitionedTopK`, `AsOfJoin` | not implemented |
+| `PartitionedTopK` | not implemented |
 | `DataSink`, `MemDelete`, `MemUpdate`, `Analyze` | the engine's |
 
 Things that a planner should know:
@@ -89,6 +89,9 @@ Rows with equal keys are a range in one array; with unique keys the array is lef
 Matches of build rows are marked in a bitmap per worker, and the rows that depend on them come after the last probe
 row. A sort-merge join runs as a hash join that probes with the side whose order it keeps.
 
+An `ASOF JOIN` indexes the right side by its keys and streams the left side. The planner sorts both sides so that the
+right rows a left row may match come first in their group; the last of them, found by binary search, is the nearest.
+
 ### Sorting
 
 Rows are sorted by a 64-bit prefix of the first key; columns are compared only between equal prefixes.
@@ -105,4 +108,11 @@ Float bounds leave out NaN, which is the greatest value in SQL, so they do not r
 
 ### Not done yet
 
-Spilling, dynamic filters, pruning by page index and bloom filter, filtering on dictionary codes, `ASOF JOIN`.
+Spilling, dynamic filters, pruning by page index and bloom filter, filtering on dictionary codes.
+`DISTINCT ON` needs no operator: the optimizer turns it into `first_value` with an order.
+
+### Speed
+
+`exec_bench [ROWS] [NAME]` (in `pkg/exec_bench`, build with `--release`) times whole operators over tables in memory.
+Build and time it through `scripts/heavy.sh`. For one core, also pin it with `taskset -c N`: it shows work that leaks to
+other threads.

@@ -1,0 +1,122 @@
+/// `ASOF JOIN`: each left row with the nearest right row of its group.
+///
+/// Both inputs come sorted by the equal keys and then by the match value: ascending for `>=` and `>`, descending
+/// for `<=` and `<`. So the right rows of a group that a left row may match are always the first ones, and the
+/// last of those is the nearest. The right side is indexed by its keys and searched, while the left side
+/// streams through in parallel and keeps its order. Rows with a null in a key or in the match value match nothing.
+namespace exec
+
+/// An `ASOF JOIN` as the executor sees it.
+pub struct AsOfSpec {
+    pub left_keys: Vec<view phys.PhysExpr>
+    pub match_left: view phys.PhysExpr
+    /// `left op right`: one of `>=`, `>`, `<=`, `<`.
+    pub op: expr.Operator
+    /// Positions in the left columns followed by the right ones.
+    pub projection: Option<[u64]>
+}
+
+/// The right side.
+pub struct AsOfBuild {
+    batch: col.Batch
+    /// The match value of each row.
+    values: col.Column
+    /// The rows by key; nothing without keys.
+    part: Option<BuildPart>
+    /// The rows that can match at all, when there are no keys.
+    rows: Vec<u32>
+}
+
+/// Index the right side.
+pub fn AsOfBuild.new(move batch: col.Batch, right_keys: [view phys.PhysExpr], match_right: phys.PhysExpr, env: Env) -> AsOfBuild
+    fails { expr.SqlError } {
+    let keys: Vec<col.Column> = []
+    let values: col.Column = {
+        let c = Chunk.borrow(batch)
+        let cx = env.eval_cx()
+        let st = EvalState.new()
+        for k in right_keys { keys.push(eval_column(k, c, cx, mut st)?) }
+        eval_column(match_right, c, cx, mut st)?
+    }
+    let valid: Option<col.Bits> = col.union_nulls(valid_keys(column_refs(keys)), values.nulls)
+    if keys.len() == 0 {
+        let rows: Vec<u32> = match valid {
+            .Some(v) => v.indices()
+            .None => col.identity(batch.len)
+        }
+        return AsOfBuild { batch: move batch, values, part: .None, rows }
+    }
+    let types: Vec<col.DataType> = [k.data_type.clone() for k in keys]
+    let nullable: Vec<bool> = [k.nulls.is_some() for k in keys]
+    let part = build_part(types, nullable, column_refs(keys), valid, .None)?
+    AsOfBuild { batch: move batch, values, part: .Some(part), rows: [] }
+}
+
+/// Whether the left value may match the right one.
+priv fn eligible(op: expr.Operator, o: Ordering) -> bool {
+    match op {
+        .GtEq => o != .Less
+        .Gt => o == .Greater
+        .LtEq => o != .Greater
+        _ => o == .Less
+    }
+}
+
+/// The nearest right row for left value `i` among `rows`, whose order makes the eligible ones come first.
+priv fn nearest(b: AsOfBuild, rows: [u32], op: expr.Operator, left: col.Column, i: u64) -> u32 {
+    let from: u64 = 0
+    let to: u64 = rows.len()
+    while from < to {
+        let mid: u64 = (from + to) / 2
+        let o = left.cmp_rows(i, b.values, rows[mid].to_u64(), col.SortOptions { descending: false, nulls_first: false })
+        if eligible(op, o) { from = mid + 1 } else { to = mid }
+    }
+    if from == 0 { col.NULL_ROW } else { rows[from - 1] }
+}
+
+/// Add the right columns to a chunk of left rows, and pass it on.
+pub fn asof_push(at: u64, move c: Chunk, j: AsOfSpec, b: AsOfBuild, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local)
+    fails { expr.SqlError } {
+    let keys: Vec<col.Column> = []
+    for k in j.left_keys { keys.push(eval_column(k, c, cx, mut l.eval)?) }
+    let left: col.Column = eval_column(j.match_left, c, cx, mut l.eval)?
+    let refs = column_refs(keys)
+    let valid: Option<col.Bits> = col.union_nulls(valid_keys(refs), left.nulls)
+    let picked: Vec<u32> = Vec.filled(c.len, col.NULL_ROW)
+    let groups: Vec<u32> = Vec.filled(c.len, NO_GROUP)
+    if b.part is .Some(p) { p.table.lookup(refs, mut l.lookup, mut groups)? }
+    for i in 0..c.len {
+        if valid is .Some(v) && !v.get(i) { continue }
+        match b.part {
+            .None => { picked[i] = nearest(b, b.rows, j.op, left, i) }
+            .Some(p) => {
+                if groups[i] == NO_GROUP { continue }
+                let g: u64 = groups[i].to_u64()
+                if p.starts.len() == 0 {
+                    // Group `g` is only row `g`.
+                    let one: [u32; 1] = [groups[i]]
+                    picked[i] = nearest(b, one, j.op, left, i)
+                } else {
+                    picked[i] = nearest(b, p.rows[p.starts[g].to_u64()..p.starts[g + 1].to_u64()], j.op, left, i)
+                }
+            }
+        }
+    }
+    let n_left: u64 = c.width()
+    let cols: Vec<ColRef> = []
+    match j.projection {
+        .Some(ps) => { for k in ps { add_asof_column(mut c, mut cols, k, n_left, b.batch, picked) } }
+        .None => { for k in 0..n_left + b.batch.columns.len() { add_asof_column(mut c, mut cols, k, n_left, b.batch, picked) } }
+    }
+    c.cols = move cols
+    push(at, move c, ops, sink, cx, mut l)?
+}
+
+priv fn add_asof_column(mut c: Chunk, mut cols: Vec<ColRef>, k: u64, n_left: u64, right: col.Batch, picked: [u32]) {
+    if k < n_left {
+        cols.push(c.cols[k])
+        return
+    }
+    cols.push(ColRef { own: true, at: c.own.len().to_u32() })
+    c.own.push(right.columns[k - n_left].take_or_null(picked))
+}

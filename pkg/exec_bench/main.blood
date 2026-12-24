@@ -1,0 +1,130 @@
+/// Times whole operators over tables in memory: `exec_bench [ROWS] [NAME]`.
+/// Each case runs three times with one worker and with all of them; the fastest run counts.
+namespace exec_bench
+
+priv fn one_schema(names: [str]) -> col.Schema { col.Schema { fields: [col.Field.new(n, .Int64, false) for n in names] } }
+
+/// Random keys below `groups` and a payload, in batches of 8192.
+priv fn table(rows: u64, groups: u64, seed: u64) -> exec.MemTable {
+    let batches: Vec<col.Batch> = []
+    let at: u64 = 0
+    while at < rows {
+        let n: u64 = std.num.min(8192, rows - at)
+        let k = exec.random_ints(n, groups, seed + at)
+        let v = exec.random_ints(n, 1000, seed + at + 7)
+        batches.push(col.Batch { columns: [col.Column.new(.Int64, .None, .I64(k)), col.Column.new(.Int64, .None, .I64(v))], len: n })
+        at += n
+    }
+    exec.MemTable { schema: one_schema(["k", "v"]), partitions: [batches] }
+}
+
+/// Keys `0..rows`, each once, in a mixed order.
+priv fn unique_table(rows: u64) -> exec.MemTable {
+    let batches: Vec<col.Batch> = []
+    let at: u64 = 0
+    while at < rows {
+        let n: u64 = std.num.min(8192, rows - at)
+        // The multiplier is prime and larger than any table here, so it has no factor in common with the size.
+        let k: Vec<i64> = [((i * 2654435761) % rows).to_i64() for i in at..at + n]
+        batches.push(col.Batch { columns: [col.Column.new(.Int64, .None, .I64(k.clone())), col.Column.new(.Int64, .None, .I64(k))], len: n })
+        at += n
+    }
+    exec.MemTable { schema: one_schema(["k", "v"]), partitions: [batches] }
+}
+
+priv fn scan(id: u64, t: exec.MemTable) -> phys.PhysicalPlan {
+    let refs: Vec<phys.BatchRef> = []
+    for i in 0..t.partitions[0].len() {
+        refs.push(phys.BatchRef { partition: 0, batch: i, size: phys.BatchSize { rows: t.partitions[0][i].len, bytes: 0 } })
+    }
+    phys.PhysicalPlan.new(.Scan(.Memory(phys.MemoryScan { table: id, partitions: [refs], projection: [0, 1] })), [], t.schema.clone())
+}
+
+/// Aggregates of column 1, by column 0 if `by_key`.
+priv fn aggregate(move input: phys.PhysicalPlan, r: expr.Registry, names: [str], by_key: bool) -> phys.PhysicalPlan {
+    let s = input.schema.clone()
+    let aggs: Vec<phys.AggExpr> = []
+    for i in 0..names.len() {
+        let v = phys.PhysExpr.col(s, 1)
+        aggs.push(phys.AggExpr {
+            func: r.aggregate(names[i]) ?? expr.FuncRef { id: 0, name: "" }
+            arg_fields: [phys.arg_field(v)], args: [v], return_field: col.Field.new(names[i], .Int64, true), name: names[i].clone()
+        })
+    }
+    let exprs: Vec<phys.NamedExpr> = if by_key { [phys.NamedExpr { expr: phys.PhysExpr.col(s, 0), name: "k" }] } else { [] }
+    let set: Vec<bool> = Vec.filled(exprs.len(), false)
+    let out: Vec<str> = if by_key { ["k"] } else { [] }
+    for n in names { out.push(n.clone()) }
+    phys.PhysicalPlan.new(.Aggregate(phys.Aggregate {
+        mode: .Single, group: phys.GroupBy { exprs, sets: [set] }, aggs, input_schema: s
+    }), [input], one_schema(out))
+}
+
+/// Milliseconds of the fastest of three runs, and the number of rows that came out.
+priv fn time(p: phys.PhysicalPlan, tables: [exec.MemTable], r: expr.Registry, workers: Option<u64>) -> (f64, u64)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { expr.SqlError } {
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let refs: Vec<exec.TableRef> = []
+    for i in 0..tables.len() { refs.push(exec.TableRef { id: i, table: tables[i] }) }
+    let cx = exec.ExecContext { registry: r, config, options, tables: refs, workers }
+    let best: f64 = 1e18
+    let rows: u64 = 0
+    for _ in 0..3 {
+        let start = std.sys.Clock.now()
+        let out = exec.collect(p, cx)?
+        let ms: f64 = (std.sys.Clock.now() - start).to_f64() / 1e6
+        if ms < best { best = ms }
+        rows = 0
+        for b in out { rows += b.len }
+    }
+    (best, rows)
+}
+
+priv fn report(name: str, p: phys.PhysicalPlan, tables: [exec.MemTable], r: expr.Registry, rows: u64, only: str)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { expr.SqlError } {
+    if !name.contains(only) { return }
+    let (one, n) = time(p, tables, r, .Some(1))?
+    let (all, _) = time(p, tables, r, .None)?
+    let rate: f64 = rows.to_f64() / 1000.0
+    std.sys.Stdio.eprintln("$name: 1 worker ${(rate / one).round()} M rows/s, all ${(rate / all).round()} M rows/s ($n rows out)")
+}
+
+priv fn run(rows: u64, only: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { expr.SqlError } {
+    let r = func.registry()
+    let sizes: Vec<u64> = [10, 1000, 100000, 10000000]
+    for g in sizes {
+        let t: Vec<exec.MemTable> = [table(rows, g, 1)]
+        report("group by $g, sum and count", aggregate(scan(0, t[0]), r, ["sum", "count"], true), t, r, rows, only)?
+    }
+    let builds: Vec<u64> = [1000, 100000, 10000000]
+    for n in builds {
+        // Every probe row has one match.
+        let t: Vec<exec.MemTable> = [unique_table(n), table(rows, n, 3)]
+        let on: Vec<(phys.PhysExpr, phys.PhysExpr)> = [(phys.PhysExpr.col(t[0].schema, 0), phys.PhysExpr.col(t[1].schema, 0))]
+        let j = phys.PhysicalPlan.new(
+            .HashJoin(phys.HashJoin { on, join_type: .Inner, mode: .CollectLeft }), [scan(0, t[0]), scan(1, t[1])], one_schema(["k", "v", "k2", "v2"]),
+        )
+        report("join with $n build rows, sum", aggregate(move j, r, ["sum"], false), t, r, rows + n, only)?
+    }
+    let t: Vec<exec.MemTable> = [table(rows, 0xffff_ffff, 5)]
+    let key = phys.SortKey { expr: phys.PhysExpr.col(t[0].schema, 0), options: phys.SortOptions { descending: false, nulls_first: false } }
+    let sort = phys.PhysicalPlan.new(.Sort(phys.Sort { keys: [key.clone()] }), [scan(0, t[0])], t[0].schema.clone())
+    report("sort by one integer", sort, t, r, rows, only)?
+    let top = phys.PhysicalPlan.new(.Sort(phys.Sort { keys: [key], fetch: .Some(100) }), [scan(0, t[0])], t[0].schema.clone())
+    report("top 100 by one integer", top, t, r, rows, only)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        let rows: u64 = if args.len() > 0 { args[0].parse_u64() ?? 10000000 } else { 10000000 }
+        try {
+            run(rows, if args.len() > 1 { args[1] } else { "" })?
+            0
+        } catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            1
+        } }
+    }
+}
