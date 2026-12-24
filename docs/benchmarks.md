@@ -151,3 +151,20 @@ Each kind was looked at:
 
 A query that DataFusion refuses with an internal error, or as not implemented, counts as compared although only we have a
 result; the runs above did not count those.
+
+## Damaged files and hostile statements
+
+```sh
+bench/damage.py --seed 1 --cases 2000               # parquet, arrow, csv, json, avro and sql
+bench/damage.py parquet --check --errors
+bench/damage.py --replay FINDING.sql...
+```
+
+The script changes small valid files: cut off, bytes flipped, numbers replaced by extreme ones, wrong metadata.
+Each has to end in an SQL error or a result within 10 seconds and 3 GB.
+A trap, a signal, a hang or more memory is a finding, and its file is kept.
+`sql` makes statements that are nested deeply, have very long lists, or are cut off.
+A damaged recursive query can really have no end, such as `n + 1` that became `n * + 1`.
+With `--check`, results that differ from those of the intact file are compared with pyarrow's.
+Most of what that lists is no error: a flipped bit in a value of a file without checksums cannot be noticed, and pyarrow
+also refuses values that do not fit their type.
