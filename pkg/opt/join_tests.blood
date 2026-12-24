@@ -1,0 +1,86 @@
+/// Tests of the join and subquery rules that `pkg/opt_tool/cases.txt` cannot hold, from DataFusion's.
+namespace opt
+
+/// A table `name` with columns `a`, `b`, `c`, all nullable.
+priv fn nullable(name: str) -> expr.LogicalPlan fails { expr.SqlError } { table(name, [("a", .UInt32), ("b", .UInt32), ("c", .UInt32)])? }
+
+priv fn inner(move l: expr.LogicalPlan, move r: expr.LogicalPlan, on: [(expr.Expr, expr.Expr)], nulls: bool) -> expr.LogicalPlan fails { expr.SqlError } {
+    expr.new_join(expr.Join { on: [(p.0.clone(), p.1.clone()) for p in on], null_equals_null: nulls, join_type: .Inner }, l, r)?
+}
+
+/// The keys of the join, and whether nulls are equal.
+priv fn keys_of(p: expr.LogicalPlan) -> str {
+    let .Join(j) = p.node else { return "no join" }
+    let out = if j.null_equals_null { "nulls equal" } else { "nulls differ" }
+    for x in j.on {
+        let l = x.0
+        let r = x.1
+        out.push(", $l = $r")
+    }
+    out
+}
+
+/// What the rule `eliminate_cross_join` makes of the filter over the plan: the filter condition and the plan below.
+priv fn without_cross(move p: expr.LogicalPlan, move cond: expr.Expr, reg: expr.Registry) -> (str, expr.LogicalPlan) fails { expr.SqlError } {
+    let q = p.filter(cond, reg)?
+    let config = expr.PlanConfig {}
+    let ids: u64 = 0
+    let _ = Rule.EliminateCrossJoin.apply(mut q, Env { reg, config }, mut ids)?
+    let .Filter { predicate, .. } = q.node else { return ("no filter", q) }
+    ("$predicate", q.inputs[0].clone())
+}
+
+test "join keys keep how they compare nulls" {
+    let reg = func.registry()
+    let residual = bin(c("t2.c"), .Lt, scalar(.UInt32, .UInt(20)))
+    let keys = [(c("t1.a"), c("t2.a"))]
+
+    // The equality of a filter does not take over the setting of a join without keys.
+    let cond = bin(bin(c("t1.a"), .Eq, c("t2.a")), .And, residual.clone())
+    let (left, p) = without_cross(inner(nullable("t1")?, nullable("t2")?, [], true)?, cond, reg)?
+    assert left == "t2.c < UInt32(20)"
+    assert keys_of(p) == "nulls differ, t1.a = t2.a"
+
+    // A key that takes nulls for equal still does when the join is made again.
+    let (rest, q) = without_cross(inner(nullable("t1")?, nullable("t2")?, keys, true)?, residual.clone(), reg)?
+    assert rest == "t2.c < UInt32(20)"
+    assert keys_of(q) == "nulls equal, t1.a = t2.a"
+
+    // The outer and the inner join each keep their own.
+    for below in [true, false] {
+        let first = inner(nullable("t1")?, nullable("t2")?, keys, below)?
+        let both = inner(first, nullable("t3")?, [(c("t1.b"), c("t3.b"))], !below)?
+        let (over, top) = without_cross(both, residual.clone(), reg)?
+        assert over == "t2.c < UInt32(20)"
+        assert keys_of(top) == if below { "nulls differ, t1.b = t3.b" } else { "nulls equal, t1.b = t3.b" }
+        assert keys_of(top.inputs[0]) == if below { "nulls equal, t1.a = t2.a" } else { "nulls differ, t1.a = t2.a" }
+    }
+}
+
+/// `l JOIN r ON l.id = r.id`, where `id` is the primary key of `r`.
+priv fn keyed() -> expr.LogicalPlan fails { expr.SqlError } {
+    let l = columns("l", ["id", "x"])?
+    let schema = col.Schema { fields: [col.Field.new("id", .UInt32, false), col.Field.new("y", .UInt32, false)] }
+    let source = expr.TableSource { id: 7, schema, constraints: [.PrimaryKey([0])] }
+    let r = expr.new_table_scan(expr.TableScan { name: expr.TableRef.bare("r"), source })?
+    inner(l, r, [(c("l.id"), c("r.id"))], false)?
+}
+
+test "a join side that a repartitioning needs stays" {
+    let reg = func.registry()
+    let plain = after(.EliminateJoin, keyed()?.project([c("l.x")], reg)?, reg)
+    check_text(plain, "Projection: l.x\n  LeftSemi Join: l.id = r.id\n    TableScan: l\n    TableScan: r")
+
+    let hashed = expr.pass1(.Repartition(.Hash { exprs: [c("r.y")], n: 4 }), keyed()?)
+    let got = after(.EliminateJoin, hashed.project([c("l.x")], reg)?, reg)
+    check_text(got, "Projection: l.x\n  Repartition: Hash(r.y) partition_count=4\n    Inner Join: l.id = r.id\n      TableScan: l\n      TableScan: r")
+}
+
+test "a correlated IN under a limit stays in the projection" {
+    let reg = func.registry()
+    let outer = expr.Expr { kind: .OuterRef { field: Box.new(col.Field.new("a", .UInt32, false)), column: expr.Column.from_qualified_name("t.a") } }
+    let below = abc("s")?.filter(bin(outer.clone(), .Eq, c("s.b")), reg)?.limit(.None, .Some(int(1))).project([c("s.b")], reg)?
+    let is_in = expr.Expr { kind: .InSubquery { subquery: Box.new(expr.Subquery { plan: below, outer_refs: [outer] }), negated: false }, args: [c("t.a")] }
+    let p = abc("t")?.project([expr.Expr.alias(is_in, "present")], reg)?
+    check_text(after(.DecorrelatePredicateSubquery, p.clone(), reg), p.display_indent(false))
+}
