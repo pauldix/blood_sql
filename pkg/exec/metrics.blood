@@ -1,0 +1,68 @@
+/// Counting what each node of a plan does, for `EXPLAIN ANALYZE`.
+///
+/// A counting run executes the plan node by node as it is written: a `Final` aggregation does not take its `Partial`
+/// one over, and filters do not run inside of scans. So the counts are those of the plan that is printed, and such a
+/// run can take longer. Other runs pay nothing.
+namespace exec
+
+/// What one node of a plan did.
+pub struct NodeMetrics {
+    /// Rows that came out of it, and in how many batches.
+    pub rows: u64
+    pub batches: u64
+    /// Wall time, 0 if not measured.
+    pub nanos: u64 = 0
+    /// Other counts by the names that DataFusion gives them.
+    pub counts: Vec<(str, u64)> = []
+}
+
+/// The rows of one node so far. All workers add to it.
+pub struct NodeMeter { rows: std.sync.Atomic<u64>, batches: std.sync.Atomic<u64> }
+
+/// The counters of a run, by the node's `id` minus 1.
+pub struct Meter { nodes: Vec<NodeMeter> }
+
+/// Count rows.
+fn NodeMeter.add(m: NodeMeter, rows: u64, batches: u64) {
+    let _ = m.rows.fetch_add(rows, .Relaxed)
+    let _ = m.batches.fetch_add(batches, .Relaxed)
+}
+
+/// Run a plan like `collect`, and count what its nodes do. There is one entry per node in the order in which a plan is
+/// printed: a node, then its inputs from left to right.
+pub fn collect_measured(plan: phys.PhysicalPlan, cx: ExecContext) -> (Vec<col.Batch>, Vec<NodeMetrics>)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let own = plan.clone()
+    let n: u64 = 0
+    number_nodes(mut own, mut n)
+    let nodes: Vec<NodeMeter> = []
+    for _ in 0..n { nodes.push(NodeMeter { rows: std.sync.Atomic.new(0), batches: std.sync.Atomic.new(0) }) }
+    let meter = Meter { nodes }
+    let rows: Vec<col.Batch> = {
+        let env = Env { cx, workers: worker_count(cx), subqueries: [], meter: .Some(meter) }
+        rows_of(own, env, .None)?
+    }
+    let found: Vec<NodeMetrics> = []
+    for i in 0..n {
+        let m: view NodeMeter = meter.nodes[i]
+        found.push(NodeMetrics { rows: m.rows.load(.Relaxed), batches: m.batches.load(.Relaxed) })
+    }
+    (rows, found)
+}
+
+priv fn number_nodes(mut p: phys.PhysicalPlan, mut n: u64) {
+    n += 1
+    p.id = n
+    for x in mut p.inputs { number_nodes(mut x, mut n) }
+}
+
+/// Count the finished rows of a node, if this run counts.
+fn Env.counted(e: Env, plan: phys.PhysicalPlan, move rows: Vec<col.Batch>) -> Vec<col.Batch> {
+    if e.meter is .Some(m) && plan.id > 0 {
+        let n: u64 = 0
+        for b in rows { n += b.len }
+        let at: view NodeMeter = m.nodes[plan.id - 1]
+        at.add(n, rows.len())
+    }
+    rows
+}

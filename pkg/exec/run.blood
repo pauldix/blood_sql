@@ -5,9 +5,13 @@ namespace exec
 /// cores; the first error, in the order a single thread would meet it, stops the query.
 pub fn collect(plan: phys.PhysicalPlan, cx: ExecContext) -> Vec<col.Batch>
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
-    let width: u64 = std.tasks.Tasks.width()
-    let env = Env { cx, workers: std.num.max(1, std.num.min(width, cx.workers ?? width)), subqueries: [] }
+    let env = Env { cx, workers: worker_count(cx), subqueries: [] }
     rows_of(plan, env, .None)?
+}
+
+fn worker_count(cx: ExecContext) -> u64 needs { std.tasks.Tasks } {
+    let width: u64 = std.tasks.Tasks.width()
+    std.num.max(1, std.num.min(width, cx.workers ?? width))
 }
 
 /// All rows of a plan, or the first `need`, in order.
@@ -16,12 +20,12 @@ pub fn rows_of(plan: phys.PhysicalPlan, env: Env, need: Option<u64>) -> Vec<col.
     if need is .Some(0) { return [] }
     match plan.node {
         // Breakers whose result needs no pass through a sink.
-        .Sort(s) => { return limit_batches(sort_node(plan, s.keys, min_fetch(s.fetch, need), env)?, 0, need) }
-        .Aggregate(a) => { return limit_batches(aggregate_node(plan, a, env)?, 0, need) }
+        .Sort(s) => { return env.counted(plan, limit_batches(sort_node(plan, s.keys, min_fetch(s.fetch, need), env)?, 0, need)) }
+        .Aggregate(a) => { return env.counted(plan, limit_batches(aggregate_node(plan, a, env)?, 0, need)) }
         .GlobalLimit { skip, fetch } => {
             let want = min_fetch(fetch, need)
             let from = rows_of(plan.inputs[0], env, plus(want, skip))?
-            return limit_batches(move from, skip, want)
+            return env.counted(plan, limit_batches(move from, skip, want))
         }
         _ => {}
     }
@@ -57,6 +61,15 @@ priv fn with_op(ops: view [Op], move op: Op) -> Vec<Op> from { ops, op } {
 pub fn drive(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     if run.finished { return }
+    // `rows_of` counts the rows of these three.
+    if env.meter is .Some(m) && plan.id > 0 && !(plan.node is .Sort(_) | .Aggregate(_) | .GlobalLimit { .. }) {
+        let at: view NodeMeter = m.nodes[plan.id - 1]
+        drive_node(plan, env, with_op(ops, .Count { at }), sink, mut run)?
+    } else { drive_node(plan, env, ops, sink, mut run)? }
+}
+
+priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     match plan.node {
         .Scan(s) => scan(plan, s, env, ops, sink, mut run)?
         .Empty => {}
@@ -77,8 +90,8 @@ pub fn drive(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: 
                 send(limit_batches(move got, 0, fetch), env, ops, sink, mut run)?
                 return
             }
-            // A scan of files filters while it reads.
-            if plan.inputs[0].node is .Scan(s) && s is .Files(f) && f.limit is .None && f.format is .Parquet(_) {
+            // A scan of files filters while it reads. Nobody could tell then how many rows the scan itself gives.
+            if env.meter.is_none() && plan.inputs[0].node is .Scan(s) && s is .Files(f) && f.limit is .None && f.format is .Parquet(_) {
                 let keep: Option<[u64]> = match projection {
                     .Some(p) => .Some(p)
                     .None => .None
@@ -275,7 +288,7 @@ fn Env.nested(e: view Env) -> Env from { e } {
     for i in 0..e.ctes.len() { let t: NumberedBatches = e.ctes[i]; ctes.push(t) }
     let learned: Vec<Learned> = []
     for i in 0..e.learned.len() { let l: Learned = e.learned[i]; learned.push(l) }
-    Env { cx: e.cx, workers: e.workers, subqueries: e.subqueries, work_tables: work, ctes, learned }
+    Env { cx: e.cx, workers: e.workers, subqueries: e.subqueries, work_tables: work, ctes, learned, meter: e.meter }
 }
 
 /// Send finished rows on.
@@ -418,7 +431,7 @@ priv fn aggregate_node(plan: phys.PhysicalPlan, a: phys.Aggregate, env: Env) -> 
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let is_final = a.mode is .Final | .FinalPartitioned
     let ordered = !(a.order_mode is .Linear)
-    if is_final {
+    if is_final && env.meter.is_none() {
         if partial_below(plan.inputs[0]) is .Some(below) && below.node is .Aggregate(part) {
             let p = agg_plan(part, below.inputs[0], false, false, ordered, plan.schema, env)?
             return run_aggregate(p, below.inputs[0], env)?

@@ -1,0 +1,38 @@
+/// Row counts per node.
+namespace exec
+
+test "a counting run counts the rows of every node" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_metrics()? } }
+
+/// Limit > Sort > Aggregate Final > Aggregate Partial > Filter > Scan.
+priv fn check_metrics() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let t = numbers(100000, 7, 1000)
+    let low = filtered(scan_of(t), phys.PhysExpr.predicate(phys.PhysExpr.col(t.schema, 1), .Lt, int(50000)))
+    let whole = grouped(low, registry)
+    let .Aggregate(a) = whole.node else { return }
+    // Two states: a sum and a count.
+    let below = phys.PhysicalPlan.new(.Aggregate(phys.Aggregate {
+        mode: .Partial, group: a.group.clone(), aggs: a.aggs.clone(), input_schema: t.schema.clone()
+    }), [whole.inputs[0].clone()], schema_of(["k", "sum", "count"], .Int64))
+    let final = phys.PhysicalPlan.new(.Aggregate(phys.Aggregate {
+        mode: .Final, group: a.group.clone(), aggs: a.aggs.clone(), input_schema: t.schema.clone()
+    }), [below], whole.schema.clone())
+    let sorted = sorted_by(final, 0, false, .None)
+    let schema = sorted.schema.clone()
+    let plan = phys.PhysicalPlan.new(.GlobalLimit { skip: 1, fetch: .Some(3) }, [sorted], schema)
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    // One worker, so that there is one partial result.
+    let cx = ExecContext { registry, config, options, tables: [TableRef { id: 1, table: t }], workers: .Some(1) }
+    let (rows, counts) = collect_measured(plan, cx)?
+    assert count_rows(rows) == 3
+    // Seven keys and null.
+    let got: Vec<u64> = [c.rows for c in counts]
+    let want: Vec<u64> = [3, 4, 8, 8, 50000, 100000]
+    assert got == want
+    assert counts[5].batches == 100
+    // The same plan without counting.
+    let plain = concat_all(collect(plan, cx)?)?
+    let counted = concat_all(move rows)?
+    for c in 0..3 { assert values_of(plain.columns[c]) == values_of(counted.columns[c]) }
+}
