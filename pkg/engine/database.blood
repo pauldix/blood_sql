@@ -1,0 +1,55 @@
+/// The short way in: a session with the built-in functions, and tables from files and from memory.
+namespace engine
+
+/// A `Session` and the functions that its statements can call.
+///
+///     let db = engine.Database.new()?
+///     db.register_file("orders", "data/orders.parquet")?
+///     let result = db.sql("select count(*) from orders")?
+///
+/// Running a statement needs a task pool: `provide { std.tasks.PoolTasks } { .. }`.
+pub struct Database {
+    pub session: Session
+    pub registry: expr.Registry
+}
+
+/// No tables, the default settings, and relative file names from the current directory.
+pub fn Database.new() -> Database needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => fail .Io("cannot find the current directory") }
+    Database { session: Session.new(std.num.max(std.tasks.Tasks.width(), 1), here), registry: func.registry() }
+}
+
+/// Run one statement.
+pub fn Database.sql(mut db: Database, text: str) -> QueryResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    db.session.sql(mut db.registry, text)?
+}
+
+/// Make a file, or all files of a directory, available as a table. The name's extension tells the format:
+/// `parquet`, `arrow`, `csv`, `json` or `avro`. `CREATE EXTERNAL TABLE` has options for everything else.
+pub fn Database.register_file(mut db: Database, table: str, path: str) needs { std.sys.Fs } fails { expr.SqlError } {
+    let found = Location.parse(path, db.session.base_dir)?.list("", false)?
+    if found.is_empty() { fail .Plan("No files found at '$path'") }
+    let extension = file_extension(found[0].path)
+    let format: str = if extension.is_empty() { "" } else { extension[1..].clone() }
+    if FileKind.named(format).is_none() { fail .Plan("The extension of '${found[0].path}' does not name a known format") }
+    let c = expr.CreateExternalTable { name: expr.TableRef.bare(table), locations: [path.clone()], file_type: format }
+    db.session.create_external(move c, col.Schema.new([]))?
+}
+
+/// Make rows in memory available as a table. Each batch has one column per field of the schema, of the field's type.
+pub fn Database.register_batches(mut db: Database, table: str, move schema: col.Schema, move batches: Vec<col.Batch>)
+    fails { expr.SqlError } {
+    for b in batches {
+        if b.columns.len() != schema.fields.len() {
+            fail .Plan("A batch of table '$table' has ${b.columns.len()} columns, and its schema ${schema.fields.len()}")
+        }
+        for i in 0..b.columns.len() {
+            let f: view col.Field = schema.fields[i]
+            let c: view col.Column = b.columns[i]
+            if c.data_type != f.data_type { fail .Plan("Column '${f.name}' of table '$table' is ${c.data_type} and not ${f.data_type}") }
+            if !f.nullable && c.null_count() > 0 { fail .Plan("Column '${f.name}' of table '$table' has nulls, but its field is not nullable") }
+        }
+    }
+    db.session.register_table(expr.TableRef.bare(table), exec.MemTable { schema, partitions: [move batches] })?
+}

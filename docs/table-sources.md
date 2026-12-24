@@ -5,6 +5,9 @@ engine does not know.
 It says what the table is like, and gives the rows piece by piece when a query asks for them.
 Built-in tables do not go through any of this.
 
+Programs that use `engine.Database` call `db.session.register_source(..)` and
+`db.session.sql_with_sources(mut db.registry, text)`.
+
 ## An example
 
 A table `ticks` with one partition per sensor.
