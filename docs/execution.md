@@ -75,7 +75,7 @@ There are no locks per batch; only an ordered `LIMIT` takes one per morsel.
 `GroupTable` (`hashtable.blood`) numbers distinct keys; aggregation, joins, `UNION` and recursive queries use it.
 It works a batch at a time on a flat open-addressing table.
 Integer keys, and several fixed-width keys that pack into 64 bits, sit in the slot itself.
-In a table for grouping such keys are not hashed while their range is at most 8 times the number of groups: the key minus
+In a table for grouping such keys are not hashed while their range is at most 16 times the number of groups: the key minus
 the least key is then a position in an array, as in the joins.
 Keys that lie close together only in places get a page of the array for each block of 4096 keys (`pages.blood`).
 Columns of 64 bits that do not fit together get fewer bits each, because whole numbers are rarely large.
@@ -98,7 +98,7 @@ The groups of several grouping sets come set by set for each chunk of rows.
 ### Joins
 
 The left input is the build side.
-A single key of whole numbers whose range is at most 8 times the number of rows needs no hash table: the key minus the
+A single key of whole numbers whose range is at most 16 times the number of rows needs no hash table: the key minus the
 least key is a position in an array (`dense.blood`).
 Otherwise there is a hash table, and above 100,000 rows 16 of them by hash, built in parallel. Keys that fit into
 64 bits are looked up in all 16 in one loop, others by first dividing the probe rows.
