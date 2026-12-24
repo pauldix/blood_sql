@@ -1,0 +1,129 @@
+/// Sorting rows whose keys begin alike.
+///
+/// The prefix that rows are sorted by first says nothing about them any more. So they get the next eight bytes of the
+/// key, or the next key, as their new prefix and are sorted by that, and so on. Numbers are compared all the way, and
+/// the keys themselves only where a few rows are left.
+namespace exec
+
+/// Fewer rows are sorted by comparing their keys.
+const TIE_ROWS: u64 = 20
+
+/// Sort rows with the same prefix that come in the order of their numbers.
+fn SortKeys.sort_run(k: SortKeys, mut rows: [SortRow]) {
+    if k.exact {
+        k.sort_ties(mut rows, 1, 0)
+        return
+    }
+    // Where nulls are possible, the prefix has lost a bit, so its last byte does not count.
+    let c: view col.Column = k.columns[0]
+    let known: u64 = if c.nulls.is_some() {
+        0
+    } else if c.data is .Bytes(_) {
+        if k.null_bit { 7 } else { 8 }
+    } else if c.data is .I128(_) && !k.null_bit { 8 } else { 0 }
+    k.sort_ties(mut rows, 0, known)
+}
+
+/// Sort rows that agree in the keys before key `i` and in its first `known` bytes, as far as they are that long.
+priv fn SortKeys.sort_ties(k: SortKeys, mut rows: [SortRow], i: u64, known: u64) {
+    let n: u64 = rows.len()
+    let at: u64 = i
+    let skip: u64 = known
+    loop {
+        if at == k.columns.len() {
+            std.slice.sort_unstable_by(mut rows) { a, b => a.row.cmp(b.row) }
+            return
+        }
+        if n < TIE_ROWS { break }
+        let c: view col.Column = k.columns[at]
+        if skip == 0 && c.nulls is .Some(v) {
+            let there: u64 = 0
+            for r in rows { if v.get(r.row.to_u64()) { there += 1 } }
+            if there == 0 {
+                at += 1
+                continue
+            }
+            if there < n { break }
+        }
+        if skip > 0 {
+            let (least, most) = key_lengths(c, rows)
+            if least == most && most <= skip {
+                at += 1
+                skip = 0
+                continue
+            }
+            // A shorter text is not told from one that goes on with zeros.
+            if least < skip { break }
+        }
+        if !next_words(c, k.options[at].descending, mut rows, skip) { break }
+        std.slice.sort_unstable_by(mut rows) { a, b => word_order(a, b) }
+        skip += 8
+        if rows[0].prefix == rows[n - 1].prefix { continue }
+        let from: u64 = 0
+        while from < n {
+            let to: u64 = from + 1
+            while to < n && rows[to].prefix == rows[from].prefix { to += 1 }
+            if to - from > 1 { k.sort_ties(mut rows[from..to], at, skip) }
+            from = to
+        }
+        return
+    }
+    std.slice.sort_unstable_by(mut rows) { a, b => k.tie_from(at, a.row, b.row) }
+}
+
+@inline(always)
+fn word_order(a: SortRow, b: SortRow) -> Ordering {
+    if a.prefix != b.prefix { return if a.prefix < b.prefix { .Less } else { .Greater } }
+    a.row.cmp(b.row)
+}
+
+/// The least and the greatest number of bytes that the keys of some rows have. None of them is null.
+priv fn key_lengths(c: col.Column, rows: [SortRow]) -> (u64, u64) {
+    match c.data {
+        .Bytes(b) => {
+            let least: u64 = std.u64.MAX
+            let most: u64 = 0
+            let at: [u64] = b.offsets
+            for r in rows {
+                let n: u64 = at[r.row.to_u64() + 1] - at[r.row.to_u64()]
+                least = std.num.min(least, n)
+                most = std.num.max(most, n)
+            }
+            (least, most)
+        }
+        .I128(_) => (16, 16)
+        _ => (8, 8)
+    }
+}
+
+@inline(always)
+priv fn word_each<T: std.Copy + std.Storable>(v: [T], mut rows: [SortRow], f: T -> u64) {
+    for r in mut rows { r.prefix = f(v[r.row.to_u64()]) }
+}
+
+/// Give the rows, none of them null, a prefix that orders like the key without its first `skip` bytes. False, with
+/// nothing done, if there is none for the type.
+@overflow(wrap)
+priv fn next_words(c: col.Column, descending: bool, mut rows: [SortRow], skip: u64) -> bool {
+    match c.data {
+        .Bool(b) => for r in mut rows { r.prefix = if b.get(r.row.to_u64()) { 1 } else { 0 } }
+        .I8(v) => word_each(v, mut rows) { x => x.to_i64().to_u64() ^ SIGN }
+        .I16(v) => word_each(v, mut rows) { x => x.to_i64().to_u64() ^ SIGN }
+        .I32(v) => word_each(v, mut rows) { x => x.to_i64().to_u64() ^ SIGN }
+        .I64(v) => word_each(v, mut rows) { x => x.to_u64() ^ SIGN }
+        .U8(v) => word_each(v, mut rows) { x => x.to_u64() }
+        .U16(v) => word_each(v, mut rows) { x => x.to_u64() }
+        .U32(v) => word_each(v, mut rows) { x => x.to_u64() }
+        .U64(v) => word_each(v, mut rows) { x => x }
+        .F32(v) => word_each(v, mut rows) { x => col.f32_sort_key(x).to_i64().to_u64() ^ SIGN }
+        .F64(v) => word_each(v, mut rows) { x => col.f64_sort_key(x).to_u64() ^ SIGN }
+        .I128(v) => if skip == 0 { word_each(v, mut rows) { x => x.hi.to_u64() ^ SIGN } } else { word_each(v, mut rows) { x => x.lo } }
+        .Bytes(b) => for r in mut rows {
+            let text: [u8] = b.row(r.row.to_u64())
+            r.prefix = bytes_prefix(text[skip..])
+        }
+        _ => { return false }
+    }
+    if descending { for r in mut rows { r.prefix = ~r.prefix } }
+    true
+}
