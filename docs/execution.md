@@ -238,10 +238,16 @@ With a memory limit that is left out, as the texts could not be written to disk.
 
 The input of a window node is sorted by `PARTITION BY` and `ORDER BY`.
 It is cut between partitions into ranges, which the workers evaluate on their own (`windows.blood`).
-Without `PARTITION BY` that works only if every frame is a number of rows before and after its own, up to 4096: each range
-then comes with those rows around it.
-That leaves out sums and averages of floats, which carry rounding errors along the whole partition.
-Otherwise one thread does it all.
+Without `PARTITION BY` the workers share a call only if its results in one range follow from little else:
+
+- Frames of some rows before and after their own, up to 4096: each range comes with those rows around it.
+- `row_number`, `rank`, `dense_rank`, `count` and sums of whole numbers from the first row on: what came before a range is
+  added at the end.
+  Ranges do not divide rows with equal sort keys.
+- `first_value` from the first row on is the same everywhere.
+
+Every other call is evaluated by one worker, several calls by several.
+Among them are sums and averages of floats, which carry rounding errors along the whole partition.
 
 ### Not done yet
 

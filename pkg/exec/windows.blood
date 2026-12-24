@@ -1,8 +1,8 @@
 /// Window functions.
 ///
 /// The input comes sorted by `PARTITION BY` and `ORDER BY`. It is cut between partitions into a range for each worker, and
-/// each range is evaluated as if it were the whole input. Without `PARTITION BY` there is only one range, unless every
-/// frame is some rows before and after its own: then a worker gets those rows around its range as well.
+/// each range is evaluated as if it were the whole input. Without `PARTITION BY` that needs calls whose results in one range
+/// follow from that range and little else, see `Share`.
 namespace exec
 
 /// Smaller inputs are evaluated as a whole.
@@ -22,12 +22,12 @@ fn window_node(plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], env: Env) -> V
     let cx = env.eval_cx()
     match partition_order(plan, exprs[0].partition_by, all, env)? {
         .None => {
-            let ranges = window_ranges(exprs[0].partition_by, all, .None, env)?
-            if ranges.len() == 1 && env.workers > 1 && all.len >= PARALLEL_WINDOW_ROWS && reach(exprs) is .Some(near) {
-                return overlapping(exprs, specs, all, near, cx, env)?
+            if exprs[0].partition_by.len() == 0 && env.workers > 1 && all.len >= PARALLEL_WINDOW_ROWS {
+                return one_partition(exprs, specs, move all, cx, env)?
             }
+            let ranges = window_ranges(exprs[0].partition_by, all, .None, env)?
             if ranges.len() == 1 {
-                let made = window_columns(exprs, specs, all, cx)?
+                let made = window_columns(exprs, specs, every(exprs), all, cx)?
                 for m in move made { all.columns.push(m) }
                 return [all]
             }
@@ -50,30 +50,46 @@ fn window_node(plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], env: Env) -> V
     }
 }
 
-/// How many rows before and after its own the calls look at, if the frames say so. None with `PARTITION BY`.
-priv fn reach(exprs: [phys.WindowExpr]) -> Option<(u64, u64)> {
-    let before: u64 = 0
-    let after: u64 = 0
-    for x in exprs {
-        if x.partition_by.len() > 0 || !(x.frame.units is .Rows) { return .None }
-        if !only_frame(x.call) { return .None }
-        match x.frame.start {
-            .Preceding(l) => {
-                let .Some(n) = near_rows(l) else { return .None }
-                before = std.num.max(before, n)
-            }
-            _ => {}
+/// How a call over one partition is evaluated for a range of it.
+@derive(Copy)
+enum Share {
+    /// Not at all: the whole partition must be seen at once.
+    Whole
+    /// From the range and so many rows before and after it.
+    Near { before: u64, after: u64 }
+    /// Every row has the result of the first one.
+    First
+    /// As if the range were everything, and then the number of rows before it is added.
+    Added
+    /// The same, but the last result of the range before is added.
+    Running
+}
+
+/// How a call without `PARTITION BY` can be evaluated, and whether a range must not divide rows with equal sort keys.
+priv fn share_of(x: phys.WindowExpr) -> (Share, bool) {
+    let from_start = is_unbounded(x.frame.start)
+    let to_row = x.frame.end is .CurrentRow
+    let by_rows = x.frame.units is .Rows
+    match x.call {
+        .Function { func: f, ignore_nulls, .. } => {
+            if f.name == "row_number" { return (.Added, false) }
+            if f.name == "rank" { return (.Added, true) }
+            if f.name == "dense_rank" { return (.Running, true) }
+            if f.name == "first_value" && from_start && !ignore_nulls && to_row { return (.First, false) }
         }
-        match x.frame.end {
-            .Following(l) => {
-                let .Some(n) = near_rows(l) else { return .None }
-                after = std.num.max(after, n)
-            }
-            _ => {}
+        .Aggregate(a) => if from_start && to_row && !a.distinct {
+            let whole = a.args.len() == 1 && a.args[0].data_type.layout() is .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64
+            if a.func.name == "count" || (a.func.name == "sum" && whole) { return (.Running, !by_rows) }
         }
     }
-    .Some((before, after))
+    if !by_rows || !only_frame(x.call) { return (.Whole, false) }
+    let before: Option<u64> = if x.frame.start is .Preceding(l) { near_rows(l) } else { .Some(0) }
+    let after: Option<u64> = if x.frame.end is .Following(l) { near_rows(l) } else { .Some(0) }
+    if before is .Some(b) && after is .Some(a) { return (.Near { before: b, after: a }, false) }
+    (.Whole, false)
 }
+
+priv fn is_unbounded(b: expr.FrameBound) -> bool { b is .Preceding(l) && l.value.value is .Null }
 
 /// Whether a result depends on nothing but the rows of the frame. A sum of floats that slides along a partition carries its
 /// rounding errors from row to row, and so do averages and what is made of them. Ranks need the whole partition.
@@ -102,30 +118,160 @@ priv fn near_rows(l: expr.Literal) -> Option<u64> {
     if n <= 4096 { .Some(n) } else { .None }
 }
 
-/// Evaluate ranges of the input that overlap by what the frames reach, and cut the results to size.
-priv fn overlapping(exprs: [phys.WindowExpr], specs: [func.WindowSpec], all: view col.Batch, near: (u64, u64), cx: EvalCx, env: Env)
+/// The numbers of all calls.
+priv fn every(exprs: [phys.WindowExpr]) -> Vec<u64> { [i for i in 0..exprs.len()] }
+
+/// What there is to do for a single partition: all calls that can be shared for one range, or one other call for all rows.
+@derive(Copy)
+enum WindowTask { Range(u64, u64), Call(u64) }
+
+/// Evaluate calls over one partition with all workers.
+priv fn one_partition(exprs: [phys.WindowExpr], specs: [func.WindowSpec], move all: col.Batch, cx: EvalCx, env: Env)
     -> Vec<col.Batch> needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let shares: Vec<Share> = []
+    let aligned = false
+    let shared = false
+    for x in exprs {
+        let (s, a) = share_of(x)
+        shares.push(s)
+        aligned = aligned || a
+        shared = shared || !(s is .Whole)
+    }
     let n: u64 = all.len
-    let parts: u64 = std.num.min(env.workers * WINDOW_RANGES, n / 8192)
-    let ranges: Vec<(u64, u64)> = [(n * i / parts, n * (i + 1) / parts) for i in 0..parts]
-    let done: Vec<Result<col.Batch, expr.SqlError>> = std.tasks.par_map_dynamic(ranges, 1, { r =>
-        overlapping_piece(exprs, specs, all, r.0, r.1, near, cx)
+    let ranges: Vec<(u64, u64)> = [(0, n)]
+    if shared {
+        if aligned {
+            let keys: Vec<view phys.PhysExpr> = []
+            for i in 0..exprs[0].order_by.len() { let e: view phys.PhysExpr = exprs[0].order_by[i].expr; keys.push(e) }
+            ranges = ranges_between(keys, all, .None, env)?
+        } else {
+            let parts: u64 = std.num.min(env.workers * WINDOW_RANGES, n / 8192)
+            ranges = [(n * i / parts, n * (i + 1) / parts) for i in 0..parts]
+        }
+    }
+    if ranges.len() == 1 && exprs.len() == 1 {
+        let made = window_columns(exprs, specs, [0], all, cx)?
+        for m in move made { all.columns.push(m) }
+        return [all]
+    }
+    let tasks: Vec<WindowTask> = []
+    // What takes longest goes first.
+    for i in 0..exprs.len() { if shares[i] is .Whole { tasks.push(.Call(i)) } }
+    let alone: u64 = tasks.len()
+    if shared { for r in ranges { tasks.push(.Range(r.0, r.1)) } }
+    let done: Vec<Result<Vec<col.Column>, expr.SqlError>> = std.tasks.par_map_dynamic(tasks, 1, { t =>
+        match t {
+            .Call(i) => .Ok((try window_columns(exprs, specs, [i], all, cx))?)
+            .Range(from, to) => .Ok((try range_columns(exprs, specs, shares, all, from, to, cx))?)
+        }
     })
-    complete(move done)?
+    let made: Vec<Vec<col.Column>> = []
+    for d in move done { match move d { .Ok(c) => made.push(c), .Err(e) => { fail e } } }
+    // What each range adds to its results.
+    let carried: Vec<Vec<Option<u64>>> = []
+    if shared {
+        let now: Vec<Option<u64>> = [.None for _ in exprs]
+        for k in 0..ranges.len() {
+            carried.push(now.clone())
+            let at: u64 = 0
+            for i in 0..exprs.len() {
+                if shares[i] is .Whole { continue }
+                if shares[i] is .Running { now[i] = plus_last(now[i], made[alone + k][at]) }
+                if shares[i] is .Added { now[i] = .Some(ranges[k].1) }
+                at += 1
+            }
+        }
+    }
+    let numbers: Vec<u64> = [k for k in 0..ranges.len()]
+    std.tasks.par_map_dynamic(numbers, 1, { k =>
+        let (from, to): (u64, u64) = ranges[k]
+        let out = all.slice(from, to - from)
+        let whole: u64 = 0
+        let at: u64 = 0
+        for i in 0..shares.len() {
+            if shares[i] is .Whole {
+                out.columns.push(made[whole][0].slice(from, to - from))
+                whole += 1
+            } else {
+                out.columns.push(raised(made[alone + k][at], carried[k][i]))
+                at += 1
+            }
+        }
+        out
+    })
 }
 
-priv fn overlapping_piece(
-    exprs: [phys.WindowExpr], specs: [func.WindowSpec], all: view col.Batch, from: u64, to: u64, near: (u64, u64), cx: EvalCx,
-) -> Result<col.Batch, expr.SqlError> {
-    let low: u64 = from - std.num.min(from, near.0)
-    let high: u64 = std.num.min(to + near.1, all.len)
-    try {
-        let wide = all.slice(low, high - low)
-        let made = window_columns(exprs, specs, wide, cx)?
-        let out = all.slice(from, to - from)
-        for m in made { out.columns.push(m.slice(from - low, to - from)) }
-        .Ok(out)
-    } catch { e => .Err(e) }
+/// The results of the calls that can be shared, for the rows `from..to`.
+priv fn range_columns(
+    exprs: [phys.WindowExpr], specs: [func.WindowSpec], shares: [Share], all: view col.Batch, from: u64, to: u64, cx: EvalCx,
+) -> Vec<col.Column> fails { expr.SqlError } {
+    let near: Vec<u64> = []
+    let own: Vec<u64> = []
+    let (before, after): (u64, u64) = (0, 0)
+    for i in 0..shares.len() {
+        match shares[i] {
+            .Near { before: b, after: a } => {
+                near.push(i)
+                before = std.num.max(before, b)
+                after = std.num.max(after, a)
+            }
+            .Added | .Running => own.push(i)
+            .First | .Whole => {}
+        }
+    }
+    let made: Vec<Option<col.Column>> = [.None for _ in shares]
+    if near.len() > 0 {
+        let low: u64 = from - std.num.min(from, before)
+        let high: u64 = std.num.min(to + after, all.len)
+        let next: u64 = 0
+        for m in window_columns(exprs, specs, near, all.slice(low, high - low), cx)? {
+            made[near[next]] = .Some(m.slice(from - low, to - from))
+            next += 1
+        }
+    }
+    if own.len() > 0 {
+        let next: u64 = 0
+        for m in move window_columns(exprs, specs, own, all.slice(from, to - from), cx)? {
+            made[own[next]] = .Some(m)
+            next += 1
+        }
+    }
+    for i in 0..shares.len() {
+        if !(shares[i] is .First) { continue }
+        let zeros: Vec<u32> = Vec.filled(to - from, 0)
+        let one = window_columns(exprs, specs, [i], all.slice(0, 1), cx)?
+        made[i] = .Some(one[0].take(zeros))
+    }
+    let out: Vec<col.Column> = []
+    for m in move made { if move m is .Some(c) { out.push(c) } }
+    out
+}
+
+/// A running total after a range: `before` and the range's last result. Nulls do not count.
+@overflow(wrap)
+priv fn plus_last(before: Option<u64>, c: col.Column) -> Option<u64> {
+    if c.len == 0 || c.is_null(c.len - 1) { return before }
+    let last: u64 = match c.data {
+        .I64(v) => v[c.len - 1].to_u64()
+        .U64(v) => v[c.len - 1]
+        _ => 0
+    }
+    .Some((before ?? 0) + last)
+}
+
+/// Add `by` to whole numbers. Where there is none yet, `by` is the result.
+@overflow(wrap)
+priv fn raised(c: col.Column, by: Option<u64>) -> col.Column {
+    let .Some(k) = by else { return c.clone() }
+    let data: col.ColumnData = match c.data {
+        .I64(v) => {
+            let d: i64 = k.to_i64()
+            .I64([(if c.is_null(i) { 0 } else { v[i] }) + d for i in 0..c.len])
+        }
+        .U64(v) => .U64([(if c.is_null(i) { 0 } else { v[i] }) + k for i in 0..c.len])
+        _ => { return c.clone() }
+    }
+    col.Column.new(c.data_type.clone(), .None, data)
 }
 
 /// All batches, or the first error.
@@ -139,7 +285,7 @@ priv fn complete(move done: Vec<Result<col.Batch, expr.SqlError>>) -> Vec<col.Ba
 priv fn window_piece(exprs: [phys.WindowExpr], specs: [func.WindowSpec], move b: col.Batch, with_rows: bool, cx: EvalCx)
     -> Result<col.Batch, expr.SqlError> {
     try {
-        let made = window_columns(exprs, specs, b, cx)?
+        let made = window_columns(exprs, specs, every(exprs), b, cx)?
         if !with_rows { return .Ok(col.Batch { columns: made, len: b.len }) }
         for m in move made { b.columns.push(m) }
         .Ok(b)
@@ -151,11 +297,20 @@ priv fn window_ranges(partition_by: [phys.PhysExpr], all: view col.Batch, order:
     fails { expr.SqlError } {
     let n: u64 = all.len
     if env.workers == 1 || n < PARALLEL_WINDOW_ROWS || partition_by.len() == 0 { return [(0, n)] }
+    let keys: Vec<view phys.PhysExpr> = []
+    for i in 0..partition_by.len() { let e: view phys.PhysExpr = partition_by[i]; keys.push(e) }
+    ranges_between(keys, all, order, env)?
+}
+
+/// Ranges that do not divide rows with equal keys, which are adjacent.
+priv fn ranges_between(keys: [view phys.PhysExpr], all: view col.Batch, order: Option<[u32]>, env: Env) -> Vec<(u64, u64)>
+    fails { expr.SqlError } {
+    let n: u64 = all.len
     let c = Chunk.borrow(all)
     let cx = env.eval_cx()
     let st = EvalState.new()
     let values: Vec<col.Datum> = []
-    for e in partition_by { values.push(eval_plain(e, c, cx, mut st)?) }
+    for e in keys { values.push(eval_plain(e, c, cx, mut st)?) }
     let part = datum_views(c, values)
     let out: Vec<(u64, u64)> = []
     let from: u64 = 0
@@ -163,7 +318,7 @@ priv fn window_ranges(partition_by: [phys.PhysExpr], all: view col.Batch, order:
     for k in 1..ranges {
         let at: u64 = n * k / ranges
         if at <= from { continue }
-        // The first row of the next partition. Rows of one partition are adjacent.
+        // The first row with other keys.
         let low: u64 = at
         let high: u64 = n
         while high - low > 1 {
@@ -205,9 +360,9 @@ priv fn partition_order(plan: phys.PhysicalPlan, partition_by: [phys.PhysExpr], 
 }
 
 /// The results of window calls that share PARTITION BY and ORDER BY, over rows sorted by both. The direction does not
-/// matter for PARTITION BY: only equal keys have to be adjacent.
-priv fn window_columns(exprs: [phys.WindowExpr], specs: [func.WindowSpec], all: view col.Batch, cx: EvalCx) -> Vec<col.Column>
-    fails { expr.SqlError } {
+/// matter for PARTITION BY: only equal keys have to be adjacent. `which` has the numbers of the calls.
+priv fn window_columns(exprs: [phys.WindowExpr], specs: [func.WindowSpec], which: [u64], all: view col.Batch, cx: EvalCx)
+    -> Vec<col.Column> fails { expr.SqlError } {
     let w: view phys.WindowExpr = exprs[0]
     let c = Chunk.borrow(all)
     let st = EvalState.new()
@@ -218,7 +373,7 @@ priv fn window_columns(exprs: [phys.WindowExpr], specs: [func.WindowSpec], all: 
     let options: Vec<col.SortOptions> = [sort_options(k.options) for k in w.order_by]
     let layout = func.WindowLayout.new(datum_views(c, part), datum_views(c, order), options, all.len)
     let out: Vec<col.Column> = []
-    for i in 0..exprs.len() { out.push(window_call(exprs[i], specs[i], c, layout, cx, mut st)?) }
+    for i in which { out.push(window_call(exprs[i], specs[i], c, layout, cx, mut st)?) }
     out
 }
 

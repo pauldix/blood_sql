@@ -322,6 +322,72 @@ priv fn check_near_window() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.S
     }
 }
 
+test "calls over one partition do not depend on the number of workers" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_one_partition()? }
+}
+
+priv fn frame_of(units: expr.FrameUnits, move start: expr.FrameBound, move end: expr.FrameBound) -> expr.WindowFrame {
+    expr.WindowFrame { units, start, end, causal: false }
+}
+
+priv fn rows_away(n: Option<u64>) -> expr.Literal {
+    expr.Literal { value: col.Scalar.new(.UInt64, if n is .Some(x) { .UInt(x) } else { .Null }) }
+}
+
+/// Windows over rows sorted by column `by`, all calls in one node.
+priv fn all_windows(t: MemTable, by: u64, registry: expr.Registry) -> phys.PhysicalPlan {
+    let other = phys.PhysExpr.col(t.schema, 1 - by)
+    let keys: Vec<phys.SortKey> = [
+        phys.SortKey { expr: phys.PhysExpr.col(t.schema, by), options: phys.SortOptions { descending: false, nulls_first: false } }
+    ]
+    let exprs: Vec<phys.WindowExpr> = []
+    let s = t.schema.clone()
+    for name in ["row_number", "rank", "dense_rank", "first_value", "last_value", "ntile"] {
+        let .Some(f) = registry.window(name) else { continue }
+        let t: col.DataType = if name.ends_with("value") { .Int64 } else { .UInt64 }
+        let args: Vec<phys.PhysExpr> = if name == "ntile" { [int(7)] } else if name.ends_with("value") { [other.clone()] } else { [] }
+        exprs.push(phys.WindowExpr {
+            call: .Function { func: f.clone(), args, ignore_nulls: false, reversed: false, facts: phys.window_facts(registry, f, false) }
+            name: name.clone(), field: col.Field.new(name, t, true), partition_by: [], order_by: keys.clone()
+            frame: expr.WindowFrame.default_for(.Some(false))
+        })
+    }
+    let frames: Vec<expr.WindowFrame> = [
+        expr.WindowFrame.default_for(.Some(false))
+        frame_of(.Rows, .Preceding(rows_away(.None)), .CurrentRow)
+        frame_of(.Rows, .Preceding(rows_away(.Some(3))), .Following(rows_away(.Some(2))))
+        frame_of(.Rows, .CurrentRow, .Following(rows_away(.None)))
+    ]
+    for name in ["sum", "count", "max"] {
+        for f in frames {
+            let call = phys.AggExpr {
+                func: registry.aggregate(name) ?? expr.FuncRef { id: 0, name: "" }
+                arg_fields: [phys.arg_field(other)], args: [other.clone()], return_field: col.Field.new(name, .Int64, true), name: name.clone()
+            }
+            exprs.push(phys.WindowExpr {
+                call: .Aggregate(call), name: name.clone(), field: col.Field.new(name, .Int64, true), partition_by: [], order_by: keys.clone(), frame: f.clone()
+            })
+        }
+    }
+    for x in exprs { s.fields.push(x.field.clone()) }
+    phys.PhysicalPlan.new(.WindowAgg { exprs, partition_keys: [] }, [sorted_by(scan_of(t), by, false, .None)], s)
+}
+
+priv fn check_one_partition() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    // Many rows with equal keys, few, and none.
+    for (groups, by) in [(7u64, 0u64), (20000, 0), (100, 1)] {
+        let t = numbers(60000, groups, 5000)
+        let p = all_windows(t, by, registry)
+        let one = concat_all(collect(p, ExecContext { registry, config, options, tables: [TableRef { id: 1, table: t }], workers: .Some(1) })?)?
+        let many = run_test(p, t)?
+        assert one.len == 60000 && one.columns.len() == 20 && many.len == one.len
+        for i in 0..20 { assert many.columns[i].same_rows(one.columns[i]) }
+    }
+}
+
 test "estimates do not depend on the number of workers" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_estimates()? } }
 
 /// The approximate median of 1 to `n`, in batches of `batch` rows.
