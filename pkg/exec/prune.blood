@@ -3,10 +3,12 @@
 /// The conditions include those that a join passes to the scan of its probe side.
 namespace exec
 
-/// What conditions are judged for: each row group of a file, or the cells of one (see `pages.blood`).
+/// What conditions are judged for: each row group of a file, or the cells of one (see `pages.blood`), and by which means.
 struct Zones {
     file: view parquet_io.ParquetFile
     pages: Option<(parquet_io.Source, u64)>
+    /// Judge row groups by their bloom filters, and not by bounds: only those marked here.
+    bloom: Option<(parquet_io.Source, col.Bits)> = .None
     n: u64
 }
 
@@ -17,6 +19,34 @@ priv fn group_filter(f: parquet_io.ParquetFile, columns: [FileColumn], filters: 
     let all = col.Bits.filled(z.n, true)
     for e in filters { all = all.and(may_hold(z, columns, e)?) }
     all
+}
+
+/// Those of the row groups `alive` in which all conditions may be true for some row, going by the bloom filters.
+fn bloom_groups(src: parquet_io.Source, columns: [FileColumn], filters: [phys.PhysExpr], alive: col.Bits) -> col.Bits
+    fails { expr.SqlError } {
+    if !src.info.meta.row_groups.any({ g => g.columns.any({ c => c.bloom_filter.is_some() }) }) { return alive.clone() }
+    let z = Zones { file: src.info, pages: .None, bloom: .Some((src, alive.clone())), n: alive.len }
+    let all = alive.clone()
+    for e in filters { all = all.and(may_hold(z, columns, e)?) }
+    all
+}
+
+/// The row groups whose bloom filter does not rule out the value.
+priv fn may_contain(src: parquet_io.Source, alive: col.Bits, leaf: u64, v: col.Scalar) -> col.Bits fails { expr.SqlError } {
+    let unknown = col.Bits.filled(alive.len, true)
+    // The zeros are equal, but have different hashes.
+    if v.value is .Float(x) && x == 0.0 { return unknown }
+    let one = v.to_column(1) catch { e => fail col_error(e) }
+    let hashes = match try src.info.bloom_hashes(leaf, one) { .Ok(.Some(h)) => h, _ => { return unknown } }
+    let ok: Vec<bool> = [true for _ in 0..alive.len]
+    for g in 0..alive.len {
+        if !alive.get(g) { continue }
+        match try src.bloom_filter(g, leaf) {
+            .Ok(.Some(b)) => ok[g] = b.may_contain(hashes[0])
+            _ => {}
+        }
+    }
+    col.Bits.from_bools(ok)
 }
 
 /// The zones in which a condition may be true for some row, going by the bounds.
@@ -68,6 +98,7 @@ priv fn plain_leaf(z: Zones, columns: [FileColumn], e: phys.PhysExpr) -> Option<
 
 /// The zones that may have a null, or a value.
 priv fn null_zones(z: Zones, columns: [FileColumn], e: phys.PhysExpr, null: bool) -> col.Bits fails { expr.SqlError } {
+    if z.bloom.is_some() { return col.Bits.filled(z.n, true) }
     let .Some((_, leaf)) = plain_leaf(z, columns, e) else { return col.Bits.filled(z.n, true) }
     let .Some(b) = z.bounds(leaf)? else { return col.Bits.filled(z.n, true) }
     let ok: Vec<bool> = [match b.null_count.value(i) {
@@ -98,6 +129,7 @@ priv fn may_compare(z: Zones, columns: [FileColumn], e: phys.PhysExpr, op: expr.
     if !(op is .Eq | .Lt | .LtEq | .Gt | .GtEq) { return unknown }
     // `x op null` is never true.
     if v.is_null() { return col.Bits.filled(z.n, false) }
+    if z.bloom is .Some((src, alive)) { return if op is .Eq { may_contain(src, alive, leaf, v)? } else { unknown } }
     let is_float = v.data_type is .Float16 | .Float32 | .Float64
     if is_float {
         // Bounds leave NaN out, which is below or above all numbers, depending on its sign.

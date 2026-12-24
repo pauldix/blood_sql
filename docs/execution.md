@@ -180,7 +180,7 @@ A worker keeps its column readers and decoded dictionaries for the next piece of
 
 A filter directly above a Parquet scan runs inside it, from the cheapest means to the dearest:
 
-1. Row groups, and then pages, are ruled out by their bounds (`prune.blood`, `pages.blood`).
+1. Row groups are ruled out by their bounds and bloom filters, and then pages by theirs (`prune.blood`, `pages.blood`).
    Pages of different columns end at different rows, so their marks are combined for cells of 1024 rows.
    Bounds of floats leave out NaN, which sorts before or after all numbers, so they rule out only `=`.
 2. Conditions on fixed-width columns go before those on text.
