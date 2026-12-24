@@ -86,6 +86,24 @@ A join measures its build side for that, and probe rows with larger values match
 Grouping guesses equal shares, and goes over to unpacked keys at the first value that does not fit.
 Other keys have a 32-bit hash tag and the group number in the slot, and are compared a column at a time, only
 where the tags agree.
+New groups get their numbers in the order of the rows, always, and joins, aggregations and recursive queries rely on it.
+That was once wrong for a key with the tag of another one, which takes some 10,000 keys to happen by chance.
+
+**Weak tags.** Code that takes keys with equal hashes for equal, or that relies on how rarely that happens, is found by
+builds that keep few bits of each hash:
+
+- `HASH_KEPT` in `pkg/col/hash.blood` set to `0xf000_000f_0000_0000` leaves 16 tags and 16 parts for keys that are hashed by
+  column: texts, floats, and several wide columns.
+- The result of `hash_mix` cut to `0xf000_000f_0000_00ff` does the same for packed keys, pages of keys and `count(DISTINCT)`.
+
+Neither is committed: change the line, build `cli_main.main` and `slt.main` to files with other names, and put it back.
+Unit tests, test files, all modes of the fuzzer and `bench/large.py --size 0.01` then have to give the same as always.
+Only these fail, and by design:
+
+- Tests of the hash itself, in `pkg/col` and one in `hashtable_tests.blood`.
+- What runs out of time, as work grows with the square of the number of keys: three tests of `pkg/exec` need more than 30
+  seconds, and `cte.slt:2159`, `aggregate_memory_spill.slt:493` and query 5 of TPC-H more than the 120 for a file.
+- `ordered_aggregate_spill.slt:128`, whose limit then lacks 3 KB.
 
 ### Aggregation
 
