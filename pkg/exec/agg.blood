@@ -43,6 +43,9 @@ const PARTITIONS: u64 = 64
 /// Bytes of state above which workers share the last step even if there are few groups.
 const HEAVY_STATE: u64 = 4194304
 
+/// Groups for which the table of a partition has room from the start.
+const MOST_EXPECTED: u64 = 32768
+
 /// One worker's groups.
 pub struct AggLocal {
     table: GroupTable
@@ -76,6 +79,8 @@ struct AggPart {
     keys: Vec<col.Column>
     states: Vec<Vec<col.Column>>
     first: Vec<u64>
+    /// The hashes of the keys, if they are known, as `GroupTable.assign_hashed` takes them.
+    hashes: Vec<u64> = []
     len: u64
 }
 
@@ -274,19 +279,22 @@ priv fn note_first(mut first: Vec<u64>, ids: [u32], groups: u64, at: u64) {
 fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
     let n: u64 = l.groups()
     if n == 0 { return }
+    let hashes: Vec<u64> = if l.skip || l.numbers.columns.len() > 0 { [] } else { l.table.take_hashes() }
     let keys = if l.skip { std.mem.replace(mut l.raw, []) } else { l.take_keys() }
     l.numbers.trim(p.local_groups)
     // Blocks of keys keep the tables small, but then few groups with much state can all be in one partition. With a
     // memory limit each partition must be a small part of the whole.
-    let blocks: Option<Vec<u64>> = if p.pool.is_none() { block_hashes(keys) } else { .None }
-    let hashes: Vec<u64> = match blocks {
-        .Some(h) => h
-        .None => {
-            let made: Vec<u64> = Vec.filled(n, 0u64)
-            col.hash_columns(column_refs(keys), mut made)
-            made
-        }
+    let by_block = false
+    if p.pool.is_none() && block_hashes(keys) is .Some(h) {
+        hashes = h
+        by_block = true
     }
+    if hashes.len() != n {
+        hashes = Vec.filled(n, 0u64)
+        col.hash_columns(column_refs(keys), mut hashes)
+    }
+    // Numbers in the table's own slots are hashed in no time.
+    let keep_hashes = !by_block && keys.any({ k => k.data is .Bytes(_) })
     l.raw_len = 0
     let states: Vec<Vec<col.Column>> = []
     for a in mut l.accs {
@@ -296,7 +304,8 @@ fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
         a.clear()
     }
     let first = std.mem.replace(mut l.first, [])
-    let has_first = first.len() == n
+    // Without an order there is no use for it.
+    let has_first = p.keep_order && first.len() == n
     // Rows by partition, with a counting sort.
     let starts: Vec<u64> = Vec.filled(PARTITIONS + 1, 0u64)
     for h in hashes { starts[(h >> (64 - PARTITION_BITS)) + 1] += 1 }
@@ -316,6 +325,7 @@ fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
             keys: [k.take(mine) for k in keys]
             states: [[s.take(mine) for s in a] for a in states]
             first: if has_first { [first[r.to_u64()] for r in mine] } else { [] }
+            hashes: if keep_hashes { [hashes[r.to_u64()] for r in mine] } else { [] }
             len: mine.len()
         })
     }
@@ -409,7 +419,10 @@ priv fn merge_part_rows(p: AggPlan, parts: [AggPart]) -> col.Batch fails { expr.
     let table = GroupTable.for_groups(p.key_types, p.key_nullable)
     let accs = new_accs(p.specs)?
     let first: Vec<u64> = []
-    for d in parts { add_part(mut table, mut accs, mut first, d.keys, d.states, d.first, d.len)? }
+    let rows: u64 = 0
+    for d in parts { rows += d.len }
+    table.expect(std.num.min(rows, MOST_EXPECTED))
+    for d in parts { add_part(mut table, mut accs, mut first, d.keys, d.states, d.first, d.hashes, d.len)? }
     let n: u64 = table.len
     let done = AggDone { keys: table.take_keys(), accs, first, len: n }
     agg_output(p, move done, p.keep_order)?
@@ -418,11 +431,11 @@ priv fn merge_part_rows(p: AggPlan, parts: [AggPart]) -> col.Batch fails { expr.
 /// Add partial results to a table.
 priv fn add_part(
     mut table: GroupTable, mut accs: Vec<func.Accumulator>, mut first: Vec<u64>,
-    keys: [col.Column], states: [Vec<col.Column>], from: [u64], n: u64,
+    keys: [col.Column], states: [Vec<col.Column>], from: [u64], hashes: [u64], n: u64,
 ) fails { expr.SqlError } {
     if n == 0 { return }
     let ids: Vec<u32> = Vec.filled(n, 0u32)
-    table.assign(column_refs(keys), mut ids)?
+    table.assign_hashed(column_refs(keys), hashes, mut ids)?
     let groups: func.GroupIds = if keys.len() == 0 { .One } else { .Ids(ids) }
     for a in 0..accs.len() { accs[a].merge(column_refs(states[a]), groups, table.len)? }
     if from.len() == n {
@@ -482,13 +495,14 @@ priv fn merge_small(p: AggPlan, move locals: Vec<AggLocal>) -> AggDone fails { e
     let AggLocal { table, accs, first, .. } = move h
     for l in mut rest {
         let n: u64 = l.table.len
+        let hashes: Vec<u64> = if l.numbers.columns.len() > 0 { [] } else { l.table.take_hashes() }
         let keys = l.take_keys()
         let states: Vec<Vec<col.Column>> = []
         for k in 0..l.accs.len() {
             l.accs[k].seal()?
             states.push(l.accs[k].state(0, n)?)
         }
-        add_part(mut table, mut accs, mut first, keys, states, l.first, n)?
+        add_part(mut table, mut accs, mut first, keys, states, l.first, hashes, n)?
     }
     let n: u64 = table.len
     AggDone { keys: table.take_keys(), accs, first, len: n }
