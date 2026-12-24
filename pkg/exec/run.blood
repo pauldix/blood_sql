@@ -520,29 +520,53 @@ priv fn window_node(plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], env: Env)
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let rows = rows_of(plan.inputs[0], env, .None)?
     if rows.len() == 0 || exprs.len() == 0 { return rows }
-    // The expressions of a node share PARTITION BY and ORDER BY.
-    let keys: Vec<phys.SortKey> = []
-    let w: view phys.WindowExpr = exprs[0]
-    let sorted: Vec<(phys.PhysExpr, phys.SortOptions)> = []
-    // The input is sorted by the partition columns, but the plan does not say in which direction: only equal
-    // keys have to be adjacent.
     let all = concat_all(move rows)?
-    let made: Vec<col.Column> = {
-        let c = Chunk.borrow(all)
-        let cx = env.eval_cx()
-        let st = EvalState.new()
-        let part: Vec<col.Column> = []
-        for e in w.partition_by { part.push(eval_column(e, c, cx, mut st)?) }
-        let order: Vec<col.Column> = []
-        for k in w.order_by { order.push(eval_column(k.expr, c, cx, mut st)?) }
-        let options: Vec<col.SortOptions> = [sort_options(k.options) for k in w.order_by]
-        let layout = func.WindowLayout.new(column_refs(part), column_refs(order), options, all.len)
-        let out: Vec<col.Column> = []
-        for x in exprs { out.push(window_call(x, c, layout, env, mut st)?) }
-        out
+    let made: Vec<col.Column> = match partition_order(plan, exprs[0].partition_by, all, env)? {
+        .None => window_columns(exprs, all, env)?
+        .Some(order) => {
+            let back: Vec<u32> = Vec.filled(all.len, 0)
+            for i in 0..order.len() { back[order[i].to_u64()] = i.to_u32() }
+            let turned = all.take(order)
+            [m.take(back) for m in window_columns(exprs, turned, env)?]
+        }
     }
     for m in move made { all.columns.push(m) }
     [all]
+}
+
+/// The rows by partition, unless each partition is in one piece already. Where it is not, the input is sorted by
+/// ORDER BY within every partition, and the output keeps the order of the input.
+priv fn partition_order(plan: phys.PhysicalPlan, partition_by: [phys.PhysExpr], all: view col.Batch, env: Env) -> Option<Vec<u32>>
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let in_pieces: bool = match plan.node {
+        .BoundedWindowAgg { mode, .. } => mode is .Sorted
+        _ => true
+    }
+    if in_pieces || partition_by.len() == 0 { return .None }
+    let c = Chunk.borrow(all)
+    let cx = env.eval_cx()
+    let st = EvalState.new()
+    let part: Vec<col.Column> = []
+    for e in partition_by { part.push(eval_column(e, c, cx, mut st)?) }
+    .Some(sort_rows(SortKeys.new(move part, [col.SortOptions {} for _ in partition_by]), all.len, env))
+}
+
+/// The results of window calls that share PARTITION BY and ORDER BY, over rows sorted by both. The direction does not
+/// matter for PARTITION BY: only equal keys have to be adjacent.
+priv fn window_columns(exprs: [phys.WindowExpr], all: view col.Batch, env: Env) -> Vec<col.Column> fails { expr.SqlError } {
+    let w: view phys.WindowExpr = exprs[0]
+    let c = Chunk.borrow(all)
+    let cx = env.eval_cx()
+    let st = EvalState.new()
+    let part: Vec<col.Column> = []
+    for e in w.partition_by { part.push(eval_column(e, c, cx, mut st)?) }
+    let order: Vec<col.Column> = []
+    for k in w.order_by { order.push(eval_column(k.expr, c, cx, mut st)?) }
+    let options: Vec<col.SortOptions> = [sort_options(k.options) for k in w.order_by]
+    let layout = func.WindowLayout.new(column_refs(part), column_refs(order), options, all.len)
+    let out: Vec<col.Column> = []
+    for x in exprs { out.push(window_call(x, c, layout, env, mut st)?) }
+    out
 }
 
 priv fn window_call(x: phys.WindowExpr, c: Chunk, layout: func.WindowLayout, env: Env, mut st: EvalState) -> col.Column
