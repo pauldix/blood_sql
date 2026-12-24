@@ -51,12 +51,39 @@ fn MemoryPool.try_grow_share(m: MemoryPool, held: u64, n: u64) -> bool {
 /// Take `n` more bytes if half of the limit stays free. For operators that can do with less while others wait for rows.
 fn MemoryPool.try_grow_half(m: MemoryPool, n: u64) -> bool { m.used.load(.Relaxed) + n <= m.limit / 2 && m.try_grow(n) }
 
+fn MemoryPool.is_half_full(m: MemoryPool) -> bool { m.used.load(.Relaxed) + 0 > m.limit / 2 }
+
 /// Take `n` more bytes for the operator `who`.
 fn MemoryPool.grow(m: MemoryPool, who: str, n: u64) fails { expr.SqlError } {
     if m.try_grow(n) { return }
     let used: u64 = m.used.load(.Relaxed)
     let left: u64 = if used < m.limit { m.limit - used } else { 0 }
     fail expr.SqlError.ResourcesExhausted("Failed to allocate additional $n B for $who - $left B remain available for the total memory pool of ${m.limit} B")
+}
+
+/// Take `n` more bytes for the operator `who`, which sends its rows into `sink`. If they do not fit, the sink writes what it
+/// has kept to files.
+fn Run.grow(mut run: Run, m: MemoryPool, who: str, n: u64, sink: Sink, env: Env) needs { std.sys.Fs } fails { expr.SqlError } {
+    if m.try_grow(n) { return }
+    run.give_back(sink, env)?
+    m.grow(who, n)?
+}
+
+/// Write what the sink keeps to files, if it can do that.
+fn Run.give_back(mut run: Run, sink: Sink, env: Env) needs { std.sys.Fs } fails { expr.SqlError } {
+    let cx = env.eval_cx()
+    for l in mut run.locals {
+        match sink {
+            .Sorted { keys, pool } => l.write_run(keys, pool, cx)?
+            .Aggregate { spec } => if spec.pool is .Some(m) && spec.key_types.len() > 0 { l.agg[0].spill(spec, m)? }
+            .Spooled { pool, spool, keep, by } => if keep is .Fitting | .Half | .Never {
+                l.sorting.last = true
+                l.settle_spool(pool, spool, .Never, by, cx)?
+                l.sorting.last = false
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Under a tighter limit than this, sort-merge joins may still keep so much of their build sides.
