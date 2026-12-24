@@ -1,0 +1,178 @@
+/// Which text columns of Parquet files become dictionary columns when a table's schema is inferred: the options
+/// `enable_rle_to_dictionary` and `dictionary_read_max_distinct_values`. After DataFusion's `schema_coercion.rs`.
+///
+/// Files are read with plain types here, `Utf8` and `Binary`. `finish_types` turns the columns that did not
+/// become dictionaries into views at the end.
+namespace engine
+
+/// The settings that inference needs.
+struct DictionaryRules {
+    enabled: bool
+    /// Only columns with at most this many distinct values in a file, whose pages all have a dictionary.
+    most: Option<u64>
+}
+
+fn DictionaryRules.new(o: FormatOptions) -> DictionaryRules {
+    let most = o.num("dictionary_read_max_distinct_values")
+    DictionaryRules { enabled: o.flag("enable_rle_to_dictionary", false) || most.is_some(), most }
+}
+
+/// The file's schema with its dictionary encoded text columns as `Dictionary(Int32, _)`.
+fn DictionaryRules.schema(r: DictionaryRules, f: parquet_io.ParquetFile) -> col.Schema {
+    let s = f.schema.schema.clone()
+    if !r.enabled { return s }
+    for i in 0..s.fields.len() {
+        let t = s.fields[i].data_type.clone()
+        if t is .Utf8 | .LargeUtf8 | .Binary | .LargeBinary && r.wants(f.meta, f.schema.nodes[i].first_leaf) {
+            s.fields[i].data_type = col.DataType.dict_of(.Int32, t)
+        }
+    }
+    s
+}
+
+priv fn DictionaryRules.wants(r: DictionaryRules, m: parquet_io.FileMeta, leaf: u64) -> bool {
+    let .Some(most) = r.most else {
+        for g in m.row_groups { if g.columns[leaf].dictionary_page_offset.is_some() { return true } }
+        return false
+    }
+    let sum: u64 = 0
+    for g in m.row_groups {
+        let c: view parquet_io.ColumnChunkMeta = g.columns[leaf]
+        if g.num_rows > 0 && !(c.dictionary_page_offset.is_some() && c.all_pages_dictionary) { return false }
+        // Values that several row groups have count more than once.
+        let distinct: u64 = g.num_rows
+        if c.has_stats {
+            let s: parquet_io.Statistics = c.stats
+            if s.distinct_count is .Some(n) {
+                distinct = n
+            } else if s.null_count is .Some(n) && n <= g.num_rows { distinct = g.num_rows - n }
+        }
+        sum = sum.saturating_add(distinct)
+    }
+    sum <= most
+}
+
+/// Give a column that is a dictionary in some file the same type in all files, if the types allow it.
+fn DictionaryRules.unify(r: DictionaryRules, mut schemas: Vec<col.Schema>) {
+    if !r.enabled { return }
+    let names: Vec<str> = []
+    for s in schemas { for f in s.fields { if f.data_type is .Dictionary { .. } && !names.contains(f.name) { names.push(f.name.clone()) } } }
+    for n in names {
+        let plain = false
+        let common: Option<col.DataType> = .None
+        for s in schemas {
+            for f in s.fields {
+                if f.name != n { continue }
+                if f.data_type is .Dictionary { .. } {
+                    if common.is_none() { common = .Some(f.data_type.clone()) }
+                } else { plain = true }
+            }
+        }
+        let .Some(first) = common else { continue }
+        if plain && r.most.is_some() {
+            // The limit is not met by all files.
+            for s in mut schemas { for f in mut s.fields { if f.name == n { f.data_type = plain_type(f.data_type) } } }
+            continue
+        }
+        let to = first
+        for s in schemas { for f in s.fields { if f.name == n { to = widened(to, f.data_type) } } }
+        for s in mut schemas {
+            for f in mut s.fields { if f.name == n && widened(to, f.data_type) == to && same_family(to, f.data_type) { f.data_type = to.clone() } }
+        }
+    }
+}
+
+/// The value type of a dictionary of text or bytes; other types as they are.
+priv fn plain_type(t: col.DataType) -> col.DataType {
+    match t {
+        .Dictionary { value, .. } => if value.view().layout() is .Bytes { value.view().to_owned() } else { t.clone() }
+        _ => t.clone()
+    }
+}
+
+priv fn same_family(a: col.DataType, b: col.DataType) -> bool {
+    let (x, y) = (plain_type(a), plain_type(b))
+    (x.is_text() && y.is_text()) || (x is .Binary | .LargeBinary && y is .Binary | .LargeBinary)
+}
+
+/// The dictionary type `d` made wide enough for values of type `t`, if both are text or both bytes. A plain
+/// column can have any number of values, so its keys count as `Int32`.
+priv fn widened(d: col.DataType, t: col.DataType) -> col.DataType {
+    let .Dictionary { key, .. } = d else { return d.clone() }
+    let other: col.DataType = match t {
+        .Dictionary { key: k, .. } => k.view().to_owned()
+        _ => .Int32
+    }
+    let keys = wider_key(key.view(), other)
+    if !same_family(d, t) { return d.clone() }
+    let (x, y) = (plain_type(d), plain_type(t))
+    let large = x is .LargeUtf8 | .LargeBinary || y is .LargeUtf8 | .LargeBinary
+    let value: col.DataType = if x.is_text() { if large { .LargeUtf8 } else { .Utf8 } } else if large { .LargeBinary } else { .Binary }
+    col.DataType.dict_of(keys, value)
+}
+
+/// Bits of the largest key, and whether the type is signed.
+priv fn key_room(t: col.DataType) -> (u64, bool) {
+    match t {
+        .Int8 => (7, true)
+        .Int16 => (15, true)
+        .Int32 => (31, true)
+        .Int64 => (63, true)
+        .UInt8 => (8, false)
+        .UInt16 => (16, false)
+        .UInt32 => (32, false)
+        _ => (64, false)
+    }
+}
+
+priv fn wider_key(a: col.DataType, b: col.DataType) -> col.DataType {
+    let (x, y) = (key_room(a), key_room(b))
+    if x.1 == y.1 { return if x.0 >= y.0 { a.clone() } else { b.clone() } }
+    let bits: u64 = std.num.max(x.0, y.0)
+    if bits <= 15 { return .Int16 }
+    if bits <= 31 { return .Int32 }
+    if bits <= 63 { return .Int64 }
+    .UInt64
+}
+
+/// The types that a table shows: bytes as text if the options say so, and plain columns as views.
+fn finish_types(mut s: col.Schema, views: bool, binary_as_string: bool) {
+    for f in mut s.fields {
+        if binary_as_string { f.data_type = as_text(f.data_type) }
+        if views {
+            if f.data_type is .Utf8 | .LargeUtf8 { f.data_type = .Utf8View }
+            if f.data_type is .Binary | .LargeBinary { f.data_type = .BinaryView }
+        }
+    }
+}
+
+priv fn as_text(t: col.DataType) -> col.DataType {
+    match t {
+        .Binary => .Utf8
+        .LargeBinary => .LargeUtf8
+        .BinaryView => .Utf8View
+        .Dictionary { key, value } => if value.view().layout() is .Bytes {
+            col.DataType.dict_of(key.view().to_owned(), as_text(value.view()))
+        } else { t.clone() }
+        _ => t.clone()
+    }
+}
+
+test "a dictionary type that suits all files" {
+    let text: col.DataType = col.DataType.dict_of(.Int8, .Utf8)
+    assert widened(text, .Utf8) == col.DataType.dict_of(.Int32, .Utf8)
+    assert widened(text, col.DataType.dict_of(.Int16, .LargeUtf8)) == col.DataType.dict_of(.Int16, .LargeUtf8)
+    assert widened(text, col.DataType.dict_of(.UInt8, .Utf8)) == col.DataType.dict_of(.Int16, .Utf8)
+    assert widened(text, .Binary) == text
+    let r = DictionaryRules { enabled: true, most: .None }
+    let of = { t: col.DataType => col.Schema { fields: [col.Field.new("a", t.clone(), true)] } }
+    let ss: Vec<col.Schema> = [of(text), of(.Utf8), of(.Binary)]
+    r.unify(mut ss)
+    assert ss[0].fields[0].data_type == col.DataType.dict_of(.Int32, .Utf8)
+    assert ss[1].fields[0].data_type == col.DataType.dict_of(.Int32, .Utf8)
+    assert ss[2].fields[0].data_type == .Binary
+    let limited = DictionaryRules { enabled: true, most: .Some(5) }
+    let two: Vec<col.Schema> = [of(text), of(.Utf8)]
+    limited.unify(mut two)
+    assert two[0].fields[0].data_type == .Utf8
+}
