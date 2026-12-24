@@ -284,10 +284,34 @@ DataFusion does not count the memory of windows, and its aggregations take much 
 
 `bench/memory.py --check` makes its own data, runs these queries under 50 MB with four threads, and fails if one takes
 more than twice the limit and 20 MB for each thread.
+It also fails if a repeated query needs new pages instead of the memory that the query before it freed.
 
 Without a limit nothing is counted.
 Files with spilled rows are not synced to the disk, as nobody reads them after the query.
 Files that `COPY` and `INSERT` write are.
+
+### Memory that the C library keeps
+
+glibc gives large buffers back to the kernel, which clears their pages again when the next query needs them.
+For queries that build large tables on one thread that is up to 40 % of the CPU time
+([benchmarks.md](benchmarks.md#the-shell-keeps-freed-memory)).
+The engine does not change this, because it is a setting of the whole process.
+A program that embeds the engine can do so in two ways, both only with glibc:
+
+- From outside, without a change to the program, through the environment.
+  Blood's runtime leaves such settings alone.
+
+  ```sh
+  GLIBC_TUNABLES=glibc.malloc.trim_threshold=1073741824:glibc.malloc.mmap_threshold=1073741824 program
+  ```
+
+- From inside with `mallopt`, as `keep_freed_memory` in `pkg/cli/main.blood` does.
+  Call it at the start, before there are other threads, and allocate a buffer of 1 MB first.
+  Blood's runtime sets its own limits at the first large buffer, and would otherwise replace yours.
+  The package needs `ffi: Ffi { symbols: ["mallopt"] }`.
+
+The process then holds up to that much memory that no query uses.
+The limit on memory does not count it, so with a limit choose a small part of it.
 
 ### Scalar subqueries and materialized CTEs
 

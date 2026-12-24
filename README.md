@@ -82,6 +82,9 @@ for b in result.batches { .. }                    // b.columns[0].value(row), or
 std.sys.Fs.write("result.arrow", result.arrow_ipc(false)?)?
 ```
 
+A program that runs many large queries can be faster if the C library keeps freed memory, as `bsql` has it do:
+see [docs/execution.md](docs/execution.md#memory-that-the-c-library-keeps).
+
 Queries need a thread pool: `provide { std.tasks.PoolTasks } { .. }`.
 To write encrypted Parquet files, call `db.sql_encrypting`, which also needs `std.sys.Random`.
 Errors are `expr.SqlError`, with a variant for each kind, and print as text.

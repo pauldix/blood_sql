@@ -113,6 +113,25 @@ def same(a, b):
     return all(x == y or abs(float(x) - float(y)) <= 1e-9 * abs(float(y)) for x, y in zip(a.split(","), b.split(",")))
 
 
+def keeps_memory(shell, scratch):
+    """Whether memory that a query frees serves the next one. The shell asks the C library for that, see pkg/cli/main.blood."""
+    path = os.path.join(scratch, "memory_faults.sql")
+    faults = []
+    for times in (2, 6):
+        with open(path, "w") as f:
+            f.write(";\n".join(TABLES + [QUERIES["group by"][1]] * times) + ";\n")
+        p = subprocess.Popen([shell, "--format", "csv", "--file", path], env=dict(os.environ, BLOOD_THREADS="1"),
+                             stdout=subprocess.DEVNULL)
+        _, status, used = os.wait4(p.pid, 0)
+        p.returncode = status
+        faults.append(used.ru_minflt)
+    os.remove(path)
+    each = (faults[1] - faults[0]) * os.sysconf("SC_PAGE_SIZE") / 4e6
+    fine = each < 40
+    print(f"{'ok  ' if fine else 'FAIL'} freed memory is used again: a repeated query takes {each:.0f} MB of new pages", flush=True)
+    return fine
+
+
 def check(shell, scratch):
     path = os.path.join(scratch, "memory_check.parquet")
     make = (f"COPY (SELECT (value * 7919) % {CHECK_ROWS} AS id3, value % 10007 AS id2, value * 0.5 AS v1, value * 0.25 AS v2 "
@@ -128,6 +147,7 @@ def check(shell, scratch):
         bad += not fine
         print(f"{'ok  ' if fine else 'FAIL'} {name}: {most:.0f} MB of {allowed} MB, without a limit {free:.0f} MB"
               + ("" if fine else f": {got} instead of {want}"), flush=True)
+    bad += not keeps_memory(shell, scratch)
     os.remove(path)
     sys.exit(1 if bad else 0)
 

@@ -62,7 +62,7 @@ slower, which queries are missing or still doubtful, and at which load the pairs
 | Threads (N is 1 or 8) | N workers | N partitions, N runtime threads |
 | Limit of the process | 4000 MB | 4000 MB |
 | Limit of the operators | none | none; `--pool MB` sets one |
-| Allocator | glibc, told to keep up to 1 GB of freed memory (below) | mimalloc, as built into the package |
+| Allocator | glibc; since the commit after 8db009d it keeps up to 1 GB of freed memory (below) | mimalloc, as built into the package |
 | Options | defaults | defaults, and the runs below with `--set` |
 
 Both read the same files, and both see the text columns of `hits` as text (`binary_as_string`).
@@ -85,6 +85,8 @@ In all suites that made two queries write to disk, `h2o_groupby` q10 and `h2o_wi
 Without the pool, our ratio for q10 is 0.65 and not 0.25.
 
 ### Results of 61bbf44
+
+Measured without the setting described in [The shell keeps freed memory](#the-shell-keeps-freed-memory).
 
 2026-12-24, 16 cores (AArch64), a machine shared with other work.
 Ratios are ours divided by DataFusion's: below 1 we are faster.
@@ -141,30 +143,61 @@ bench/report.py r61bbf44 --replace r61bbf44-topn,r61bbf44-nopool,r61bbf44-topn-p
 
 ### The shell keeps freed memory
 
-`pkg/cli` tells glibc to keep up to 1 GB of freed memory (`mallopt`, `M_TRIM_THRESHOLD` and `M_MMAP_THRESHOLD`).
-By default every large buffer goes back to the kernel at once, which clears its pages again for the next one.
-This is a setting of the program, not of the library: whoever embeds the engine does not get it, and sees the times
-"without".
-All comparisons with DataFusion from 93f165f on are with the setting.
-DataFusion runs with the allocator that its Python package comes with.
+`pkg/cli` tells glibc to keep up to 1 GB of freed memory (`mallopt`, `M_TRIM_THRESHOLD` and `M_MMAP_THRESHOLD`), or a
+sixteenth of the memory limit if there is one.
+Otherwise large buffers go back to the kernel after each query, which clears their pages again for the next one.
 
-CPU time in ms and peak memory of a run, the same program with and without the setting, at a load of 30 to 40:
+**The table of 61bbf44 above was measured without this setting, although we believed otherwise.**
+Blood's runtime sets limits of its own, 64 MB and 32 MB, at the first large buffer of the process.
+In 61bbf44 and later builds that came after ours and replaced it.
+Since then the shell lets the runtime go first, and `bench/memory.py --check` fails if a repeated query needs new pages.
+Our times on one thread in that table are therefore too high for queries that build large tables.
 
-| Query | Threads | CPU without | CPU with | Peak without | Peak with |
-|---|---:|---:|---:|---:|---:|
-| clickbench/q18 | 1 | 139.8 | 95.5 | 101 MB | 105 MB |
-| tpch/q18 | 1 | 248.9 | 199.2 | 125 MB | 125 MB |
-| clickbench/q33 | 1 | 209.6 | 185.4 | 106 MB | 105 MB |
-| clickbench/q12 | 1 | 32.8 | 31.8 | 25 MB | 25 MB |
-| micro/group_1m | 1 | 559.8 | 566.9 | 297 MB | 297 MB |
-| clickbench/q18 | 8 | 160.8 | 157.6 | 208 MB | 188 MB |
-| tpch/q18 | 8 | 276.8 | 274.9 | 218 MB | 212 MB |
-| clickbench/q33 | 8 | 265.8 | 265.6 | 312 MB | 299 MB |
-| micro/group_1m | 8 | 740.6 | 732.8 | 703 MB | 652 MB |
+CPU time in ms of a run, a build of a304c4d without the setting in force and one of the commit after 8db009d with it, at
+a load of about 20:
+
+| Query | Threads | Without | With | Ratio |
+|---|---:|---:|---:|---:|
+| clickbench/q18 | 1 | 120.6 | 83.6 | 0.69 |
+| clickbench/q34 | 1 | 189.4 | 173.3 | 0.91 |
+| tpch/q18 | 1 | 214.3 | 192.2 | 0.90 |
+| h2o_groupby/q10 | 1 | 2265.1 | 1352.9 | 0.60 |
+| clickbench/q12 | 1 | 31.6 | 31.6 | 1.00 |
+| clickbench/q18 | 8 | 146.4 | 148.2 | 1.01 |
+| clickbench/q34 | 8 | 264.2 | 264.8 | 1.00 |
+| h2o_groupby/q10 | 8 | 3996.8 | 3953.4 | 0.99 |
 
 So it matters on one thread, for queries that build large tables.
-During small scans after `micro/group_1m`, the process still held 271 MB without the setting and 280 MB with it on one
-thread, and 535 MB and 550 MB on eight.
+This is a setting of the program, not of the library: see [execution.md](execution.md#memory-that-the-c-library-keeps)
+for programs that embed the engine.
+DataFusion runs with the allocator that its Python package comes with.
+
+### Extra CPU on eight threads, and what was not done
+
+On eight threads a query takes more CPU than on one, mostly because groups are built twice: by each worker, and again when
+the workers' groups are merged by partition.
+CPU time in ms of ClickBench q32, q14 and q30 before a304c4d, by step:
+
+| Step | q32: 1 thread | 8 threads | q14: 1 | 8 | q30: 1 | 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Looking up keys and growing tables | 7 | 30 | 10 | 12 | 4 | 6 |
+| Dividing groups into partitions | 37 | 42 | 0 | 5 | 0 | 4 |
+| Merging partitions | 29 | 19 | 0 | 1 | 0 | 1 |
+| Reading pages, shared by workers on eight threads | 2 | 2 | 10 | 13 | 11 | 13 |
+| Planning, thread pool | 1 | 9 | 1 | 4 | 1 | 5 |
+| Whole query | 96 | 133 | 32 | 50 | 32 | 49 |
+
+In q32 nearly every row has a key of its own.
+From a304c4d on, workers notice that sooner and stop looking keys up, which takes 0.76 of the CPU on eight threads.
+In q14 and q30 no single step stands out.
+
+**Idea, not built: group keys that refer to the text in the page instead of copying it.**
+A key would be a page and a position, and the page would stay in memory as long as the table does and count for the limit.
+The profile gives an upper limit for the gain, before the cost of following the references.
+All copies of text after the scan take 10 % of the CPU of ClickBench q34 on one thread, and 21 % (q34) and 19 % (q18) on
+eight.
+On eight threads most of that is copying groups into partitions and into the merged table.
+Partitions that refer to the workers' own tables would save that part without keeping any page.
 
 ## Searching for wrong results
 
