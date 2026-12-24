@@ -22,6 +22,8 @@ pub struct NodeMetrics {
     /// counts again for every pass if the left side is in a file. Materialized CTEs have `buffered_rows`; they are never
     /// written to disk.
     ///
+    /// Partial aggregations have `skipped_aggregation_rows`, rows whose keys were not looked up.
+    ///
     /// Hash joins have `matched_rows`, the probe rows whose keys are on the build side, and `matches`, the pairs with
     /// equal keys, both before the join's filter: `probe_hit_rate` is `matched_rows` of the probe side's rows, and
     /// `avg_fanout` is `matches` of `matched_rows`. `array_map_created_count` is 1 if the build side is an array by key
@@ -36,6 +38,8 @@ pub struct NodeMetrics {
     pub learned: Vec<col.Batch> = []
     /// For a projection, the time that each expression took.
     pub expr_nanos: Vec<u64> = []
+    /// Nanoseconds that the phases of an aggregation took, with DataFusion's names and in the order of the names.
+    pub times: Vec<(str, u64)> = []
 }
 
 /// A sum that several workers add to.
@@ -59,7 +63,7 @@ pub struct NodeMeter {
     c: std.sync.Atomic<u64>
     d: std.sync.Atomic<u64>
     e: std.sync.Atomic<u64>
-    /// Time for each expression of a projection.
+    /// Time for each expression of a projection, or what `agg_times` says.
     exprs: Vec<Tally>
 }
 
@@ -267,7 +271,8 @@ pub fn collect_measured(plan: phys.PhysicalPlan, cx: ExecContext) -> (Vec<col.Ba
     let n: u64 = own.number_nodes()
     let nodes: Vec<NodeMeter> = []
     let names: Vec<Vec<str>> = []
-    find_names(own, mut names, mut nodes)
+    let aggs: Vec<Option<AggShape>> = []
+    find_names(own, mut names, mut nodes, mut aggs)
     let meter = Meter {
         nodes, current: std.sync.Atomic.new(0), since: std.sync.Atomic.new(0), learned: std.sync.Mutex.new([])
         scans: std.sync.Mutex.new([])
@@ -309,7 +314,15 @@ pub fn collect_measured(plan: phys.PhysicalPlan, cx: ExecContext) -> (Vec<col.Ba
             let t: view Tally = m.exprs[k]
             expr_nanos.push(t.sum())
         }
-        found.push(NodeMetrics { rows, batches, bytes, nanos, counts, expr_nanos })
+        let times: Vec<(str, u64)> = []
+        if aggs[i] is .Some(x) {
+            times = agg_times(x, expr_nanos)
+            if x.may_skip {
+                counts.push(("skipped_aggregation_rows", expr_nanos[SKIPPED_ROWS]))
+            }
+            expr_nanos = []
+        }
+        found.push(NodeMetrics { rows, batches, bytes, nanos, counts, expr_nanos, times })
     }
     for l in kept { found[l.node - 1].learned.push(l.rows.clone()) }
     (rows, found)
@@ -319,10 +332,15 @@ pub fn collect_measured(plan: phys.PhysicalPlan, cx: ExecContext) -> (Vec<col.Ba
 fn count_of(a: std.sync.Atomic<u64>) -> u64 { a.load(.Relaxed) + 0 }
 
 /// `count_names` and a meter for each node, in the order of the numbers.
-priv fn find_names(p: phys.PhysicalPlan, mut out: Vec<Vec<str>>, mut meters: Vec<NodeMeter>) {
+priv fn find_names(p: phys.PhysicalPlan, mut out: Vec<Vec<str>>, mut meters: Vec<NodeMeter>, mut aggs: Vec<Option<AggShape>>) {
     out.push(count_names(p.node))
-    meters.push(NodeMeter.new(if p.node is .Projection { exprs } { exprs.len() } else { 0 }))
-    for x in p.inputs { find_names(x, mut out, mut meters) }
+    aggs.push(if p.node is .Aggregate(a) { .Some(AggShape.of(a)) } else { .None })
+    meters.push(NodeMeter.new(match p.node {
+        .Projection { exprs } => exprs.len()
+        .Aggregate(a) => agg_counters(a.aggs.len())
+        _ => 0
+    }))
+    for x in p.inputs { find_names(x, mut out, mut meters, mut aggs) }
 }
 
 /// The counters of a node, if this run counts.

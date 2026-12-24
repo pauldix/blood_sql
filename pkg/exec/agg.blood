@@ -41,6 +41,8 @@ pub struct AggPlan {
     pub split: Option<u64>
     /// Where memory is counted, if the query has a limit.
     pub pool: Option<view MemoryPool>
+    /// Where the time is counted, see `agg_times`. Empty unless the run is measured.
+    pub times: [Tally]
 }
 
 const PARTITION_BITS: u64 = 6
@@ -140,11 +142,14 @@ pub fn AggLocal.push(mut l: AggLocal, p: AggPlan, c: Chunk, seq: u64, cx: EvalCx
         l.row_base = 0
     }
     let exprs: Vec<col.Datum> = []
+    let clock: u64 = p.start()
     for g in p.group.exprs { exprs.push(eval(g.expr, c, cx, mut st)?) }
+    clock = p.lap(TIME_IDS, clock)
     // The arguments are the same for every grouping set.
     let args: Vec<Vec<col.Datum>> = []
     let filters: Vec<Option<col.Bits>> = []
     if !p.from_state {
+        let since: u64 = clock
         for a in p.aggs {
             let keep: Option<col.Bits> = match a.filter {
                 .Some(f) => .Some(eval_filter(f, c, cx, mut st)?)
@@ -155,7 +160,9 @@ pub fn AggLocal.push(mut l: AggLocal, p: AggPlan, c: Chunk, seq: u64, cx: EvalCx
             for k in a.order_by { ds.push(eval_filtered(k.expr, keep, c, cx, mut st)?) }
             args.push(ds)
             filters.push(move keep)
+            clock = p.lap(call_time(args.len() - 1, 0), clock)
         }
+        let _ = p.lap(TIME_ARGS, since)
     }
     let v = AggInputs { keys: exprs, args, filters }
     if p.clusters.len() > 0 { return l.push_runs(p, v, c, seq)? }
@@ -230,6 +237,7 @@ priv fn AggLocal.add(
     let ids = std.mem.replace(mut l.ids, [])
     if ids.len() > n { ids.truncate(n) }
     if ids.len() < n { ids = Vec.filled(n, 0u32) }
+    let clock: u64 = p.start()
     let before: u64 = l.groups()
     if l.skip {
         for i in 0..n { ids[i] = (before + i).to_u32() }
@@ -239,6 +247,8 @@ priv fn AggLocal.add(
     } else if !assign_codes(mut l.table, p.key_types, keys, mut l.codes, mut ids)? {
         l.table.assign(keys, mut ids)?
     }
+    let _ = p.lap(TIME_IDS, clock)
+    if l.skip { p.note(SKIPPED_ROWS, n) }
     let after: u64 = l.groups()
     // Rows are in order, so a new group's first row is the first one with its number.
     let at: u64 = (seq << 40) | l.row_base
@@ -275,6 +285,8 @@ fn add_rows(
     p: AggPlan, mut accs: Vec<func.Accumulator>, ids: [u32], total: u64, args: [Vec<col.Datum>], filters: [Option<col.Bits>], c: Chunk,
 ) fails { expr.SqlError } {
     let n: u64 = c.len
+    let since: u64 = p.start()
+    let clock: u64 = since
     for a in 0..accs.len() {
         let one = p.key_types.len() == 0
         let groups: func.GroupIds = if one { .One } else { .Ids(ids) }
@@ -285,6 +297,7 @@ fn add_rows(
                 states.push(s)
             }
             accs[a].merge(states, groups, total)?
+            clock = p.lap(call_time(a, 2), clock)
         } else {
             let xs: Vec<col.Arg> = [c.arg(d) for d in args[a]]
             let input = func.AggInput { args: xs, to: n, groups, filter: match filters[a] {
@@ -292,8 +305,10 @@ fn add_rows(
                 .None => .None
             } }
             accs[a].update(input, total)?
+            clock = p.lap(call_time(a, 1), clock)
         }
     }
+    let _ = p.lap(TIME_AGGS, since)
 }
 
 /// The keys of all groups in the table, which is empty afterwards.
@@ -392,6 +407,71 @@ priv fn divide_all(p: AggPlan, mut locals: [AggLocal], env: Env) needs { std.tas
         }
     }
     for l in locals { if l.failed is .Some(e) { fail e.clone() } }
+}
+
+// Positions in `AggPlan.times`.
+const TIME_IDS: u64 = 0
+const TIME_ARGS: u64 = 1
+const TIME_AGGS: u64 = 2
+const TIME_OUT: u64 = 3
+/// Rows whose keys were not looked up.
+const SKIPPED_ROWS: u64 = 4
+
+/// Times of each aggregate: arguments, update, merge, evaluate and state.
+const CALL_TIMES: u64 = 5
+
+priv fn call_time(call: u64, which: u64) -> u64 { 5 + call * CALL_TIMES + which }
+
+/// How many counters `AggPlan.times` has for so many calls.
+fn agg_counters(calls: u64) -> u64 { call_time(calls, 0) }
+
+/// What the counters of an aggregation depend on.
+@derive(Copy)
+struct AggShape {
+    calls: u64
+    grouped: bool
+    /// A partial one that would stop looking keys up if there are hardly fewer groups than rows.
+    may_skip: bool
+}
+
+fn AggShape.of(a: phys.Aggregate) -> AggShape {
+    let grouped = a.group.exprs.len() > 0
+    let may_skip = grouped && a.mode is .Partial && a.order_mode is .Linear && !a.group.has_grouping_set
+    AggShape { calls: a.aggs.len(), grouped, may_skip }
+}
+
+/// The times that an aggregation took, with DataFusion's names for them in the order of the names.
+fn agg_times(a: AggShape, counts: [u64]) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for i in 0..a.calls {
+        for (name, k) in [("arguments", 0u64), ("evaluate", 3), ("merge", 2), ("state", 4), ("update", 1)] {
+            out.push(("agg_expr_${i}_${name}_time", counts[call_time(i, k)]))
+        }
+    }
+    if a.grouped {
+        out.push(("aggregate_arguments_time", counts[TIME_ARGS]))
+        out.push(("aggregation_time", counts[TIME_AGGS]))
+        out.push(("emitting_time", counts[TIME_OUT]))
+        out.push(("time_calculating_group_ids", counts[TIME_IDS]))
+    }
+    out
+}
+
+/// The time now, if this run is measured.
+fn AggPlan.start(p: AggPlan) -> u64 { if p.times.len() > 0 { now_ns() } else { 0 } }
+
+/// Count the time since `since` and give the time now.
+fn AggPlan.lap(p: AggPlan, which: u64, since: u64) -> u64 {
+    if p.times.len() == 0 { return 0 }
+    let now: u64 = now_ns()
+    p.note(which, now.saturating_sub(since))
+    now
+}
+
+priv fn AggPlan.note(p: AggPlan, which: u64, n: u64) {
+    if p.times.len() == 0 { return }
+    let t: view Tally = p.times[which]
+    t.add(n)
 }
 
 /// Groups that are complete.
@@ -566,6 +646,9 @@ priv fn AggLocal.first_at(l: AggLocal) -> u64 { if l.first.len() > 0 { l.first[0
 /// The results or states of all aggregates for `n` groups.
 fn results_of(p: AggPlan, mut accs: Vec<func.Accumulator>, n: u64) -> Vec<col.Column> fails { expr.SqlError } {
     let out: Vec<col.Column> = []
+    let since: u64 = p.start()
+    let clock: u64 = since
+    let i: u64 = 0
     for a in mut accs {
         a.resize(n)
         a.seal()?
@@ -574,7 +657,10 @@ fn results_of(p: AggPlan, mut accs: Vec<func.Accumulator>, n: u64) -> Vec<col.Co
         } else {
             out.push(a.evaluate(0, n)?)
         }
+        clock = p.lap(call_time(i, if p.to_state { 4 } else { 3 }), clock)
+        i += 1
     }
+    let _ = p.lap(TIME_OUT, since)
     out
 }
 
