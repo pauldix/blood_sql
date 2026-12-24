@@ -14,16 +14,17 @@ Of their records, without the sqlite corpus, this many pass (2026-12-24):
 
 | Kind | Passed | Total |
 |---|---|---|
-| queries | 16,032 | 16,040 |
+| queries | 16,034 | 16,040 |
 | statements | 14,522 | 14,539 |
-| expected errors | 1,747 | 1,748 |
-| `EXPLAIN` | 2,640 | 2,749 |
+| expected errors | 1,748 | 1,748 |
+| `EXPLAIN` | 2,705 | 2,749 |
 
 [docs/slt-results.md](docs/slt-results.md) has the history and the reasons for what fails.
 165 of the expected errors only show that something failed, not that the message is right.
 Most of the failing `EXPLAIN` records compare metrics.
-The sqlite corpus (5.8 million records) ran as a whole once, on an older build: no query returned wrong rows, 2 stopped
-with an error, and 2,618 statements failed as they should, but with another message than DataFusion's.
+All of the sqlite corpus passes: 5,778,446 records, and 2 more that it marks as not for DataFusion.
+Those files use small tables. `bench/large.py` compares 261 queries on tables of up to 3 million rows with DataFusion, and
+random queries are compared as well; see [docs/benchmarks.md](docs/benchmarks.md).
 
 What to know before you use it:
 
