@@ -26,6 +26,8 @@ pub struct FileSource {
     outputs: Vec<view phys.PhysExpr>
     output_columns: Vec<u64>
     table_schema: view col.Schema
+    /// Give the rows of each piece from last to first. The pieces are in the wanted order.
+    reverse_rows: bool
     text: TextFormat
     /// The columns to read from text and Arrow files: positions in the table.
     text_columns: Vec<u64>
@@ -76,24 +78,25 @@ priv fn parquet_error(e: parquet_io.Error) -> expr.SqlError {
 }
 
 /// Read the files of a scan. `filter` is a condition on the scan's output that the caller leaves to the scan;
-/// `keep` then picks from the scan's output columns.
+/// `keep` then picks from the scan's output columns. With `only`, this group of files alone.
 pub fn file_scan(
-    s: phys.FileScan, filter: Option<view phys.PhysExpr>, keep: Option<[u64]>, env: Env, ops: [Op], sink: Sink, mut run: Run,
+    s: phys.FileScan, only: Option<u64>, filter: Option<view phys.PhysExpr>, keep: Option<[u64]>, env: Env, ops: [Op], sink: Sink, mut run: Run,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let maps: Vec<std.ReadMap> = []
     // The maps must be closed whatever happens.
-    let done = try scan_mapped(s, filter, keep, env, ops, sink, mut run, mut maps)
+    let done = try scan_mapped(s, only, filter, keep, env, ops, sink, mut run, mut maps)
     for m in move maps { let _ = try m.close() }
     done?
 }
 
 priv fn scan_mapped(
-    s: phys.FileScan, filter: Option<view phys.PhysExpr>, keep: Option<[u64]>, env: Env, ops: [Op], sink: Sink, mut run: Run,
+    s: phys.FileScan, only: Option<u64>, filter: Option<view phys.PhysExpr>, keep: Option<[u64]>, env: Env, ops: [Op], sink: Sink, mut run: Run,
     mut maps: Vec<std.ReadMap>,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let parts: Vec<view phys.FilePart> = []
     let locations: Vec<str> = []
     for g in 0..s.groups.len() {
+        if only is .Some(o) && o != g { continue }
         for i in 0..s.groups[g].len() {
             let p: view phys.FilePart = s.groups[g][i]
             parts.push(p)
@@ -186,12 +189,15 @@ priv fn scan_mapped(
                 let f = parquet_io.open(bytes, options) catch { e => fail parquet_error(e) }
                 let columns = match_columns(s.table_schema, s.n_partition_cols, f.schema.schema)
                 let alive = if o.pruning { group_filter(f, columns, hints)? } else { col.Bits.filled(f.meta.row_groups.len(), true) }
+                let mine: Vec<Piece> = []
                 for g in 0..f.meta.row_groups.len() {
                     if !alive.get(g) || !in_range(parts[i], f.meta.row_groups[g]) { continue }
                     let n: u64 = f.meta.row_groups[g].num_rows
                     let cuts: u64 = std.num.max(1, n / PIECE_ROWS)
-                    for k in 0..cuts { pieces.push(Piece { file: i, group: g, from: n * k / cuts, to: n * (k + 1) / cuts }) }
+                    for k in 0..cuts { mine.push(Piece { file: i, group: g, from: n * k / cuts, to: n * (k + 1) / cuts }) }
                 }
+                if s.reverse_rows { mine.reverse() }
+                pieces.append_copy(mine)
                 files.push(OpenFile { parquet: .Some(f), columns })
             }
             .Csv(o) => {
@@ -226,6 +232,7 @@ priv fn scan_mapped(
     let source = FileSource {
         text: text_format(s), text_columns: stored
         files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], filters, outputs, output_columns, table_schema: s.table_schema
+        reverse_rows: s.reverse_rows
     }
     run_source(.Files(source), ops, sink, env, mut run)?
 }
@@ -325,6 +332,8 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     let first: u64 = 0
     for g in 0..p.group { first += q.meta.row_groups[g].num_rows }
     let r = PieceReader { readers: [.None for _ in 0..width], behind: Vec.filled(width, p.from) }
+    // The columns and lengths of the batches, if the last one is wanted first.
+    let turned: Vec<(Vec<col.Column>, u64)> = []
     let at: u64 = p.from
     while at < p.to {
         let n: u64 = std.num.min(FILE_BATCH, p.to - at)
@@ -352,8 +361,20 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
             for x in f.output_columns { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, mut r, mut c, mut have)? }
         }
         for x in 0..width { if !have[x] { r.behind[x] += n } }
+        if f.reverse_rows {
+            let back: Vec<u32> = [(c.len - 1 - i).to_u32() for i in 0..c.len]
+            let columns: Vec<col.Column> = []
+            for x in 0..width { columns.push(if have[x] { c.own[x].take(back) } else { col.Column.new_null(.Null, 0) }) }
+            turned.push((columns, c.len))
+            continue
+        }
         if c.len > 0 { push_outputs(f, move c, ops, sink, cx, mut l)? }
         // A limit may need no more than the rows so far.
+        if sink is .Collect { need } && need is .Some(most) && l.morsel_rows >= most { return }
+    }
+    while turned.try_pop() is .Some(t) {
+        let (columns, n) = move t
+        if n > 0 { push_outputs(f, Chunk.own(columns, n), ops, sink, cx, mut l)? }
         if sink is .Collect { need } && need is .Some(most) && l.morsel_rows >= most { return }
     }
 }

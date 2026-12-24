@@ -32,18 +32,23 @@ priv fn file_table() -> col.Schema {
     ] }
 }
 
-priv fn file_plan(paths: [str], columns: [u64]) -> phys.PhysicalPlan {
+priv fn files_of(paths: [str], columns: [u64]) -> phys.FileScan {
     let t = file_table()
     let files: Vec<phys.FilePart> = []
     for i in 0..paths.len() {
         files.push(phys.FilePart { location: paths[i].clone(), path: paths[i].clone(), size: 0, partition_values: [col.Scalar.new(.Int64, .Int(i.to_i64()))] })
     }
     let projection: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in columns]
-    let schema = col.Schema { fields: [t.fields[c].clone() for c in columns] }
-    phys.PhysicalPlan.new(.Scan(.Files(phys.FileScan {
+    phys.FileScan {
         table: 1, format: .Parquet(phys.ParquetScan {}), groups: [files], table_schema: t, n_partition_cols: 1, projection
         statistics: phys.Statistics.unknown(5)
-    })), [], schema)
+    }
+}
+
+priv fn file_plan(paths: [str], columns: [u64]) -> phys.PhysicalPlan {
+    let t = file_table()
+    let schema = col.Schema { fields: [t.fields[c].clone() for c in columns] }
+    phys.PhysicalPlan.new(.Scan(.Files(files_of(paths, columns))), [], schema)
 }
 
 /// A function without arguments that scans answer.
@@ -264,4 +269,45 @@ priv fn check_formats() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlEr
     let packed = text_io.compress(csv, .Gzip, .None) catch { e => fail text_error(e) }
     std.sys.Fs.write("/formats/a.csv.gz", packed) catch { e => fail expr.SqlError.Io("$e") }
     check_rows("gzip", formats_plan("/formats/a.csv.gz", .Csv(phys.CsvScan { compression: .Gzip }), .Int64, .None), n)?
+}
+
+test "scans from last to first, and limits of each group of files" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_reversed_scan()? }
+}
+
+priv fn check_reversed_scan() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let dir: str = "/turned"
+    std.sys.Fs.make_dir_all(dir) catch { e => fail expr.SqlError.Io("$e") }
+    let paths: Vec<str> = ["$dir/a.parquet", "$dir/b.parquet"]
+    write_file(paths[0], 0, 200000)?
+    write_file(paths[1], 200000, 250000)?
+    let none = MemTable { schema: schema_of([], .Int64), partitions: [] }
+
+    // Each file from its end, the files in the order given.
+    let all = run_test(turned_plan(paths, true, false, .None), none)?
+    assert all.len == 250000
+    for i in 0..all.len {
+        let want: i64 = if i < 200000 { 199999 - i.to_i64() } else { 449999 - i.to_i64() }
+        assert all.columns[0].value(i) is .Int(v) && v == want
+    }
+
+    // One group: the limit is for all files. Two groups: a merge above gets the last rows of both.
+    let few = run_test(turned_plan(paths, true, false, .Some(3)), none)?
+    assert few.len == 3 && few.columns[0].value(0) is .Int(v) && v == 199999
+    let both = turned_plan(paths, true, true, .Some(3))
+    let schema = both.schema.clone()
+    let by = phys.SortKey { expr: phys.PhysExpr.col(schema, 0), options: phys.SortOptions { descending: true, nulls_first: true } }
+    let top = run_test(phys.PhysicalPlan.new(.SortPreservingMerge { keys: [by], fetch: .Some(3) }, [both], schema), none)?
+    assert top.len == 3
+    for i in 0u64..3 { assert top.columns[0].value(i) is .Int(v) && v == 249999 - i.to_i64() }
+}
+
+/// Column `v` of the files, each in a group of its own if `apart`.
+priv fn turned_plan(paths: [str], reverse_rows: bool, apart: bool, limit: Option<u64>) -> phys.PhysicalPlan {
+    let f = files_of(paths, [2])
+    f.reverse_rows = reverse_rows
+    f.limit = limit
+    if apart { f.groups = [[x.clone()] for x in f.groups[0]] }
+    let schema = col.Schema { fields: [file_table().fields[2].clone()] }
+    phys.PhysicalPlan.new(.Scan(.Files(f)), [], schema)
 }

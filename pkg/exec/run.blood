@@ -66,7 +66,7 @@ pub fn drive(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: 
         }
         .Projection { exprs } => drive(plan.inputs[0], env, with_op(ops, .Project { exprs }), sink, mut run)?
         .Filter { predicate, projection, fetch, .. } => {
-            if fetch is .Some(_) {
+            if fetch is .Some(_) && plan.partitions() == 1 {
                 let got: Vec<col.Batch> = {
                     let inner: Sink = .Collect { need: fetch }
                     let own = Run.new(env, inner)?
@@ -83,7 +83,7 @@ pub fn drive(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: 
                     .Some(p) => .Some(p)
                     .None => .None
                 }
-                file_scan(f, .Some(predicate), keep, env, ops, sink, mut run)?
+                file_scan(f, .None, .Some(predicate), keep, env, ops, sink, mut run)?
                 return
             }
             drive(plan.inputs[0], env, with_op(ops, .Filter { predicate, projection }), sink, mut run)?
@@ -104,11 +104,17 @@ pub fn drive(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: 
                 drive(plan.inputs[0], env, ops, sink, mut run)?
             }
         }
-        // There is one stream of rows, so nothing has to be repartitioned. The limit that counts is above.
-        .Repartition { .. } | .LocalLimit { .. } | .Buffer { .. } | .Cooperative =>
+        // There is one stream of rows for all partitions. So a limit of each partition of several cannot be applied
+        // here, and need not be: such a limit only saves work for one above, which counts.
+        .LocalLimit { fetch } => {
+            if plan.partitions() > 1 { drive(plan.inputs[0], env, ops, sink, mut run)? } else {
+                send(rows_of(plan.inputs[0], env, .Some(fetch))?, env, ops, sink, mut run)?
+            }
+        }
+        .Repartition { .. } | .Buffer { .. } | .Cooperative =>
             drive(plan.inputs[0], env, ops, sink, mut run)?
         .HashJoin(j) => {
-            if j.fetch is .Some(_) {
+            if j.fetch is .Some(_) && plan.partitions() == 1 {
                 let got: Vec<col.Batch> = {
                     let inner: Sink = .Collect { need: j.fetch }
                     let own = Run.new(env, inner)?
@@ -288,7 +294,8 @@ priv fn scan(plan: phys.PhysicalPlan, s: phys.ScanSource, env: Env, ops: [Op], s
         .Memory(m) => {
             let picks: Vec<phys.BatchRef> = []
             for p in m.partitions { for b in p { picks.push(b) } }
-            memory_scan(m.table, picks, m.projection, m.fetch, env, ops, sink, mut run)?
+            let fetch: Option<u64> = if m.partitions.len() > 1 { .None } else { m.fetch }
+            memory_scan(m.table, picks, m.projection, fetch, env, ops, sink, mut run)?
         }
         .Streaming(x) => {
             let table = x.table
@@ -299,7 +306,8 @@ priv fn scan(plan: phys.PhysicalPlan, s: phys.ScanSource, env: Env, ops: [Op], s
                     picks.push(phys.BatchRef { partition: p, batch: b, size: phys.BatchSize { rows: t.partitions[p][b].len, bytes: 0 } })
                 }
             }
-            memory_scan(table, picks, x.projection, x.fetch, env, ops, sink, mut run)?
+            let fetch: Option<u64> = if t.partitions.len() > 1 { .None } else { x.fetch }
+            memory_scan(table, picks, x.projection, fetch, env, ops, sink, mut run)?
         }
         .Values { rows } => {
             let one = Chunk { base: .None, own: [], cols: [], len: 1 }
@@ -322,13 +330,17 @@ priv fn scan(plan: phys.PhysicalPlan, s: phys.ScanSource, env: Env, ops: [Op], s
         }
         .Files(f) => {
             if f.limit is .Some(_) {
-                let inner: Sink = .Collect { need: f.limit }
-                let own = Run.new(env, inner)?
-                file_scan(f, .None, .None, env, [], inner, mut own)?
-                send(limit_batches(own.into_batches(), 0, f.limit), env, ops, sink, mut run)?
+                // The limit is for each group of files, and a merge above may need the first rows of all.
+                for g in 0..f.groups.len() {
+                    if run.finished { return }
+                    let inner: Sink = .Collect { need: f.limit }
+                    let own = Run.new(env, inner)?
+                    file_scan(f, .Some(g), .None, .None, env, [], inner, mut own)?
+                    send(limit_batches(own.into_batches(), 0, f.limit), env, ops, sink, mut run)?
+                }
                 return
             }
-            file_scan(f, .None, .None, env, ops, sink, mut run)?
+            file_scan(f, .None, .None, .None, env, ops, sink, mut run)?
         }
     }
 }
