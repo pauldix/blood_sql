@@ -12,6 +12,8 @@ enum Keep {
     /// While half of the limit stays free, for operators that can work with a file as well.
     Half
     Never
+    /// Always. If they do not fit, the query ends.
+    Must { who: view str }
 }
 
 /// A file that all workers write their rows to.
@@ -25,8 +27,19 @@ struct Spool {
     rows: u64 = 0
 }
 
+/// Partitions of a join whose build side does not fit, and what a worker collects before it divides rows among them.
+const JOIN_PART_BITS: u64 = 6
+const JOIN_PARTS: u64 = 1 << JOIN_PART_BITS
+const DIVIDED_BYTES: u64 = 4194304
+
+/// The partition for a hash. The hash tables of a join use the same hash, so its bits are mixed again.
+@overflow(wrap)
+priv fn join_part(hash: u64) -> u64 { (hash * 0x9e3779b97f4a7c15) >> (64 - JOIN_PART_BITS) }
+
 /// A finished file with its chunks in the order of the plan's rows.
-struct Spooled { file: SpillFile, order: Vec<u64> }
+///
+/// Rows that were divided by their keys come partition by partition; `tags` has that of each chunk.
+pub struct Spooled { file: SpillFile, order: Vec<u64>, tags: Vec<u64> = [] }
 
 /// The rows of one side: in memory, with the bytes taken from the pool for them, or in a file.
 struct Side { batches: Vec<col.Batch>, held: u64, file: Option<Spooled> }
@@ -45,14 +58,35 @@ priv fn append_locked(spool: std.sync.Mutex<Spool>, b: col.Batch, seq: u64) -> R
 }
 
 /// Count what the worker collected in the last morsel, and write all it has to the file if that is too much.
-fn Local.settle_spool(mut l: Local, m: MemoryPool, spool: std.sync.Mutex<Spool>, keep: Keep) needs { std.sys.Fs } fails { expr.SqlError } {
+///
+/// With keys `by`, the file has the rows by the partition that their keys hash to.
+fn Local.settle_spool(
+    mut l: Local, m: MemoryPool, spool: std.sync.Mutex<Spool>, keep: Keep, by: [view phys.PhysExpr], cx: EvalCx,
+) needs { std.sys.Fs } fails { expr.SqlError } {
     let more: u64 = 0
     for i in l.sorting.counted..l.batches.len() { more += sum_bytes(l.batches[i].batch.columns) }
-    let fits = match keep { .Fitting => m.try_grow(more), .Half => m.try_grow_half(more), .Never => false }
+    let fits = match keep {
+        .Fitting => m.try_grow(more)
+        .Half => m.try_grow_half(more)
+        .Never => false
+        .Must { who } => { m.grow(who, more)?; true }
+    }
     if fits {
         l.sorting.held += more
         l.sorting.counted = l.batches.len()
         return
+    }
+    if by.len() > 0 {
+        // Rows that go to the file anyway wait for more of them, so that its chunks are not too small.
+        let waiting: u64 = 0
+        for t in l.batches { waiting += sum_bytes(t.batch.columns) }
+        let few = keep is .Never && !l.sorting.last && waiting < DIVIDED_BYTES
+        if few && m.try_grow_half(more) {
+            l.sorting.held += more
+            l.sorting.counted = l.batches.len()
+            return
+        }
+        divide_batches(std.mem.replace(mut l.batches, []), by, m, spool, cx)?
     }
     for t in move std.mem.replace(mut l.batches, []) {
         let n: u64 = t.batch.len
@@ -72,10 +106,51 @@ fn Local.settle_spool(mut l: Local, m: MemoryPool, spool: std.sync.Mutex<Spool>,
     l.sorting.counted = 0
 }
 
+/// Write rows to the partitions that their keys hash to.
+priv fn divide_batches(
+    move batches: Vec<Tagged>, by: [view phys.PhysExpr], m: MemoryPool, spool: std.sync.Mutex<Spool>, cx: EvalCx,
+) needs { std.sys.Fs } fails { expr.SqlError } {
+    let rows: Vec<col.Batch> = []
+    for t in move batches { if t.batch.len > 0 { rows.push(t.batch.clone()) } }
+    if rows.len() == 0 { return }
+    let all = concat_all(move rows)?
+    let c = Chunk.borrow(all)
+    let st = EvalState.new()
+    let keys: Vec<col.Column> = []
+    for e in by { keys.push(eval_column(e, c, cx, mut st)?) }
+    let hashes: Vec<u64> = Vec.filled(all.len, 0u64)
+    col.hash_columns(column_refs(keys), mut hashes)
+    let lists: Vec<Vec<u32>> = [[] for _ in 0..JOIN_PARTS]
+    for i in 0..all.len { lists[join_part(hashes[i])].push(i.to_u32()) }
+    let size: u64 = sum_bytes(all.columns) / all.len + 1
+    let step: u64 = std.num.max(LEAST_CHUNK, m.limit / 16 / size)
+    for q in 0..JOIN_PARTS {
+        let mine: [u32] = lists[q]
+        let from: u64 = 0
+        while from < mine.len() {
+            let to: u64 = std.num.min(from + step, mine.len())
+            append_locked(spool, all.take(mine[from..to]), q)?
+            from = to
+        }
+    }
+}
+
+/// Where rows for a file come from.
+@derive(Copy)
+enum SideRows { Plan(view phys.PhysicalPlan), Batches([col.Batch]) }
+
 /// Run a plan. Its rows go to a file if they do not fit.
-fn read_side(p: phys.PhysicalPlan, keep: Keep, m: MemoryPool, env: Env, mut paths: Vec<str>, mut counts: SpillCounts) -> Side
+fn read_side(p: view phys.PhysicalPlan, keep: Keep, m: MemoryPool, env: Env, mut paths: Vec<str>, mut counts: SpillCounts) -> Side
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
-    let fields: Vec<col.Field> = [col.Field.new("", f.data_type.clone(), true) for f in p.schema.fields]
+    write_side(.Plan(p), types_of(p), keep, [], m, env, mut paths, mut counts)?
+}
+
+/// Rows in memory, or if they do not fit, in a file, divided by the keys `by` if there are any.
+fn write_side(
+    from: SideRows, types: [col.DataType], keep: Keep, by: [view phys.PhysExpr], m: MemoryPool, env: Env, mut paths: Vec<str>,
+    mut counts: SpillCounts,
+) -> Side needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let fields: Vec<col.Field> = [col.Field.new("", t.clone(), true) for t in types]
     let path = m.new_path()
     paths.push(path.clone())
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) catch { e => fail spill_error(e) }
@@ -83,7 +158,7 @@ fn read_side(p: phys.PhysicalPlan, keep: Keep, m: MemoryPool, env: Env, mut path
     let buffer = std.bytes.Bytes.new()
     writer.start(mut buffer)
     let spool = std.sync.Mutex.new(Spool { fd, writer, buffer })
-    let ran = try collect_side(p, keep, m, spool, env)
+    let ran = try collect_side(from, keep, by, m, spool, env)
     let Spool { fd: f, writer: w, buffer: b, order, bytes, rows } = std.sync.Mutex.into_inner(move spool)
     let ended = try end_file(f, mut w, mut b)
     let closed = try std.sys.Fs.close(move f)
@@ -98,7 +173,8 @@ fn read_side(p: phys.PhysicalPlan, keep: Keep, m: MemoryPool, env: Env, mut path
     counts.bytes += bytes + b.len()
     counts.rows += rows
     let chunks: u64 = order.len()
-    Side { batches: [], held: 0, file: .Some(Spooled { file: SpillFile { path, parts: [], chunks, bytes, rows }, order: at }) }
+    let tags: Vec<u64> = if by.len() > 0 { [order[i] for i in at] } else { [] }
+    Side { batches: [], held: 0, file: .Some(Spooled { file: SpillFile { path, parts: [], chunks, bytes, rows }, order: at, tags }) }
 }
 
 priv fn end_file(fd: std.os.Fd, mut w: ipc_io.IpcWriter, mut b: std.bytes.Bytes) needs { std.sys.Fs } fails { expr.SqlError } {
@@ -107,11 +183,15 @@ priv fn end_file(fd: std.os.Fd, mut w: ipc_io.IpcWriter, mut b: std.bytes.Bytes)
 }
 
 /// The rows of a plan and the bytes held for them, or nothing if they went to the file.
-priv fn collect_side(p: phys.PhysicalPlan, keep: Keep, m: MemoryPool, spool: std.sync.Mutex<Spool>, env: Env) -> (Vec<col.Batch>, u64)
-    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
-    let sink: Sink = .Spooled { pool: m, spool, keep }
+priv fn collect_side(
+    from: SideRows, keep: Keep, by: [view phys.PhysExpr], m: MemoryPool, spool: std.sync.Mutex<Spool>, env: Env,
+) -> (Vec<col.Batch>, u64) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let sink: Sink = .Spooled { pool: m, spool, keep, by }
     let run = Run.new(env, sink)?
-    drive(p, env, [], sink, mut run)?
+    match from {
+        .Plan(p) => drive(p, env, [], sink, mut run)?
+        .Batches(b) => send(b, env, [], sink, mut run)?
+    }
     let held: u64 = 0
     let rows: u64 = 0
     for l in run.locals {
@@ -119,9 +199,13 @@ priv fn collect_side(p: phys.PhysicalPlan, keep: Keep, m: MemoryPool, spool: std
         for t in l.batches { rows += t.batch.len }
     }
     let written: u64 = spool.with { mut s => s.rows + 0 }
-    if written == 0 { return (run.into_batches(), held) }
+    if written == 0 && !(keep is .Never) { return (run.into_batches(), held) }
     // What is still in memory follows.
-    for l in mut run.locals { l.settle_spool(m, spool, .Never)? }
+    let cx = env.eval_cx()
+    for l in mut run.locals {
+        l.sorting.last = true
+        l.settle_spool(m, spool, .Never, by, cx)?
+    }
     ([], 0)
 }
 

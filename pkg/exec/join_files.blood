@@ -1,0 +1,192 @@
+/// Hash joins and materialized CTEs within a memory limit.
+///
+/// A hash join keeps its build side while that takes no more than half of the limit and its table fits as well. Otherwise
+/// both sides go to a file each, divided by a hash of their keys, and the parts are joined one after the other. That
+/// changes the order of the rows, so it is not done if the plan says that the probe side is sorted; and it does not work
+/// for `NOT IN`, which asks about all build rows at once. Those joins end the query if the build side does not fit.
+namespace exec
+
+/// The rows of a plan and the bytes held for them. If they do not fit, `who` ends the query.
+fn counted_rows(p: view phys.PhysicalPlan, who: view str, env: Env) -> (Vec<col.Batch>, u64)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let .Some(m) = env.pool else { return (rows_of(p, env, .None)?, 0) }
+    let paths: Vec<str> = []
+    let counts = SpillCounts {}
+    let done = try read_side(p, .Must { who }, m, env, mut paths, mut counts)
+    remove_files(paths)
+    let Side { batches, held, .. } = done?
+    (batches, held)
+}
+
+/// `equi_join` for a hash join with a memory limit.
+fn join_limited(
+    build: view phys.PhysicalPlan, probe: view phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec, m: MemoryPool,
+    env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let paths: Vec<str> = []
+    let done = try join_sides(build, probe, left_keys, spec, m, env, ops, sink, mut run, mut paths)
+    remove_files(paths)
+    done?
+}
+
+priv fn join_sides(
+    build: view phys.PhysicalPlan, probe: view phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec, m: MemoryPool,
+    env: Env, ops: [Op], sink: Sink, mut run: Run, mut paths: Vec<str>,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let types = types_of(build)
+    let counts = SpillCounts {}
+    let divides = !spec.null_aware && left_keys.len() > 0 && probe.output_order().len() == 0
+    let keep: Keep = if divides { .Half } else { .Must { who: "HashJoinInput" } }
+    let none: Vec<view phys.PhysExpr> = []
+    let by: [view phys.PhysExpr] = if divides { left_keys } else { none }
+    let Side { batches, held, file } = write_side(.Plan(build), types, keep, by, m, env, mut paths, mut counts)?
+    let left: Option<Spooled> = file
+    if left is .None {
+        let b = JoinBuild.new(one_batch(build.schema, move batches)?, left_keys, spec, env)?
+        let more: u64 = b.memory().saturating_sub(held)
+        let fits = m.try_grow(more)
+        if !fits && !divides { m.grow("HashJoinInput", more)? }
+        if fits || !divides {
+            join_built(b, probe, left_keys, spec, env, ops, sink, mut run)?
+            m.shrink(held + more)
+            return
+        }
+        // The rows fit, but not the table as well.
+        m.shrink(held)
+        let again = write_side(.Batches([b.batch.clone()]), types, .Never, left_keys, m, env, mut paths, mut counts)?
+        left = again.file
+    }
+    let right = write_side(.Plan(probe), types_of(probe), .Never, spec.right_keys, m, env, mut paths, mut counts)?
+    let .Some(x) = left else { fail expr.SqlError.Internal("a divided join without a left file") }
+    let .Some(y) = right.file else { fail expr.SqlError.Internal("a divided join without a right file") }
+    let maps: Vec<std.ReadMap> = []
+    // The maps must be closed whatever happens.
+    let done = try join_parts(build, probe, left_keys, spec, x, y, m, env, ops, sink, mut run, mut maps)
+    for one in move maps { let _ = try one.close() }
+    done?
+}
+
+/// Join the two files part by part.
+priv fn join_parts(
+    build: view phys.PhysicalPlan, probe: view phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec, x: Spooled, y: Spooled,
+    m: MemoryPool, env: Env, ops: [Op], sink: Sink, mut run: Run, mut maps: Vec<std.ReadMap>,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let readers = open_files([x.file.clone(), y.file.clone()], mut maps)?
+    let left = BlockFile { reader: readers[0], bytes: maps[0].view_of(), order: x.order, schema: build.schema }
+    let right = BlockFile { reader: readers[1], bytes: maps[1].view_of(), order: y.order, schema: probe.schema }
+    let right_keys: Vec<view phys.PhysExpr> = []
+    for i in 0..spec.right_keys.len() { let k: view phys.PhysExpr = spec.right_keys[i]; right_keys.push(k) }
+    let one = JoinSpec {
+        join_type: spec.join_type, right_keys, filter: spec.filter, projection: spec.projection, null_equals_null: spec.null_equals_null
+        null_aware: false, value_keys: spec.value_keys, node: spec.node, left_types: spec.left_types.clone()
+        right_types: spec.right_types.clone()
+    }
+    let needs_build = spec.join_type is .Inner | .Left | .LeftSemi | .LeftAnti | .LeftMark | .RightSemi
+    let most: u64 = 0
+    for q in 0..JOIN_PARTS {
+        if run.finished { break }
+        let probes: Vec<u64> = [i for i in 0..y.tags.len() if y.tags[i] == q]
+        if probes.len() == 0 && !marks_build(spec.join_type) { continue }
+        let rows: Vec<col.Batch> = []
+        let held: u64 = 0
+        for i in 0..x.tags.len() {
+            if x.tags[i] != q { continue }
+            let c = left.chunk(i)?
+            let need: u64 = sum_bytes(c.columns)
+            m.grow("HashJoinInput", need)?
+            held += need
+            rows.push(c)
+        }
+        if rows.len() == 0 && needs_build { continue }
+        let b = JoinBuild.new(one_batch(build.schema, move rows)?, left_keys, one, env)?
+        let more: u64 = b.memory().saturating_sub(held)
+        m.grow("HashJoinInput", more)?
+        held += more
+        most = std.num.max(most, held)
+        let slot = add_marks(one, b.batch.len, mut run)
+        let at: u64 = 0
+        while at < probes.len() && !run.finished {
+            let next: Vec<col.Batch> = []
+            while at < probes.len() && next.len() < env.workers * 2 {
+                next.push(right.chunk(probes[at])?)
+                at += 1
+            }
+            send(next, env, with_op(ops, .Probe { join: one, build: b, slot }), sink, mut run)?
+        }
+        finish_join(one, b.batch, .Some(b), slot, env, ops, sink, mut run)?
+        m.shrink(held)
+    }
+    if env.meter is .Some(meter) && spec.node > 0 {
+        let at: view NodeMeter = meter.nodes[spec.node - 1]
+        at.peak(most)
+    }
+}
+
+/// The rows of a materialized CTE, in memory while they take no more than half of the limit.
+fn cte_side(plan: view phys.PhysicalPlan, m: MemoryPool, env: Env, mut paths: Vec<str>) -> Side
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let counts = SpillCounts {}
+    let side = read_side(plan.inputs[0], .Half, m, env, mut paths, mut counts)?
+    if env.meter_of(plan) is .Some(at) { at.buffered(rows_in(side.batches) + counts.rows, counts.files) }
+    side
+}
+
+priv fn file_of(o: view Option<Spooled>) -> Option<view Spooled> from { o } {
+    match o {
+        .Some(f) => .Some(f)
+        .None => .None
+    }
+}
+
+fn Side.numbered(s: view Side, id: u64) -> NumberedBatches from { s } {
+    NumberedBatches { id, batches: s.batches, file: file_of(s.file) }
+}
+
+/// Run a CTE and then the plan that reads it.
+fn cte_limited(plan: view phys.PhysicalPlan, id: u64, m: MemoryPool, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let paths: Vec<str> = []
+    let done = try {
+        let side = cte_side(plan, m, env, mut paths)?
+        let inner = env.nested()
+        inner.ctes.push(side.numbered(id))
+        drive(plan.inputs[1], inner, ops, sink, mut run)?
+        m.shrink(side.held)
+    }
+    remove_files(paths)
+    done?
+}
+
+/// Send the rows of a file on, in their order.
+fn send_file(f: view Spooled, columns: Option<[u64]>, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let maps: Vec<std.ReadMap> = []
+    // The map must be closed whatever happens.
+    let done = try send_chunks(f, columns, env, ops, sink, mut run, mut maps)
+    for x in move maps { let _ = try x.close() }
+    done?
+}
+
+priv fn send_chunks(f: view Spooled, columns: Option<[u64]>, env: Env, ops: [Op], sink: Sink, mut run: Run, mut maps: Vec<std.ReadMap>)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let readers = open_files([f.file.clone()], mut maps)?
+    let which: Vec<u64> = match columns {
+        .Some(c) => c.to_vec()
+        .None => [k for k in 0..readers[0].schema.fields.len()]
+    }
+    let i: u64 = 0
+    while i < f.order.len() && !run.finished {
+        let next: Vec<col.Batch> = []
+        while i < f.order.len() && next.len() < env.workers * 2 {
+            next.push(readers[0].read(maps[0].view_of(), f.order[i], which) catch { e => fail arrow_error(e) })
+            i += 1
+        }
+        send(next, env, ops, sink, mut run)?
+    }
+}
+
+fn rows_in(bs: [col.Batch]) -> u64 {
+    let n: u64 = 0
+    for b in bs { n += b.len }
+    n
+}

@@ -1,0 +1,81 @@
+/// Hash joins and materialized CTEs that do not fit into memory.
+namespace exec
+
+test "hash joins beyond the memory limit are divided" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        let said: str = match try check_join_files() { .Ok(_) => "", .Err(e) => e.message() }
+        assert said == ""
+    }
+}
+
+test "materialized rows beyond the memory limit are read from a file" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        let said: str = match try check_cte_files() { .Ok(_) => "", .Err(e) => e.message() }
+        assert said == ""
+    }
+}
+
+/// All rows in the order of all their columns.
+priv fn in_order(move rows: Vec<col.Batch>) -> col.Batch fails { expr.SqlError } {
+    let all = concat_all(move rows)?
+    let columns: Vec<col.Column> = [c.clone() for c in all.columns]
+    let options: Vec<col.SortOptions> = [col.SortOptions {} for _ in columns]
+    let order = sort_alone(SortKeys.new(move columns, move options), all.len)
+    all.take(order)
+}
+
+priv fn same_batch(a: col.Batch, b: col.Batch) -> bool {
+    if a.len != b.len || a.columns.len() != b.columns.len() { return false }
+    for i in 0..a.columns.len() { if !a.columns[i].same_rows(b.columns[i]) { return false } }
+    true
+}
+
+priv fn check_join_files() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    let t = numbers(40000, 20011, 2000)
+    let v = phys.PhysExpr.col(t.schema, 1)
+    let low = filtered(scan_of(t), phys.PhysExpr.predicate(v.clone(), .Lt, int(30000)))
+    let high = filtered(scan_of(t), phys.PhysExpr.predicate(v, .GtEq, int(12000)))
+    let types: Vec<expr.JoinType> = [
+        .Inner, .Left, .Right, .Full, .LeftSemi, .RightSemi, .LeftAnti, .RightAnti, .LeftMark, .RightMark
+    ]
+    for j in types {
+        let names: Vec<str> = match j {
+            .Inner | .Left | .Right | .Full => ["a", "b", "c", "d"]
+            .LeftMark | .RightMark => ["a", "b", "mark"]
+            _ => ["a", "b"]
+        }
+        let p = joined(low.clone(), high.clone(), j, names)
+        let want = in_order([run_test(p, t)?])?
+        assert want.len > 0
+        // The rows do not fit, they fit but not the table as well, and all fits.
+        for (limit, workers) in [(300000u64, 1u64), (300000, 4), (1200000, 3), (1000000000, 2)] {
+            let (rows, _) = run_within(p, t, .Some(limit), workers)?
+            assert same_batch(in_order(move rows)?, want)
+        }
+    }
+    // The order of a sorted probe side must stay, so such a join is not divided.
+    let sorted = joined(low.clone(), sorted_by(high.clone(), 1, false, .None), .Inner, ["a", "b", "c", "d"])
+    assert (try run_within(sorted, t, .Some(300000), 2)) is .Err(.ResourcesExhausted(_))
+    let left = std.sys.Fs.list("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    assert left.len() == 0
+}
+
+priv fn check_cte_files() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    let t = numbers(60000, 777, 5000)
+    let s = t.schema.clone()
+    let read = phys.PhysicalPlan.new(.MaterializedCteScan { id: 1, name: "c", projection: .None, partitions: 1, statistics: .None }, [], s.clone())
+    let twice = phys.PhysicalPlan.new(.Union, [read.clone(), read], s.clone())
+    let p = phys.PhysicalPlan.new(.MaterializedCte { id: 1, name: "c" }, [scan_of(t), twice], s)
+    let want = run_test(p, t)?
+    assert want.len == 120000
+    for (limit, workers) in [(400000u64, 1u64), (400000, 4), (1000000000, 4)] {
+        let (rows, counts) = run_within(p, t, .Some(limit), workers)?
+        assert same_batch(concat_all(move rows)?, want)
+        let files: u64 = if limit == 400000 { 1 } else { 0 }
+        assert counts[0].counts[0].1 == files && counts[0].counts[1].1 == 60000
+    }
+    let left = std.sys.Fs.list("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    assert left.len() == 0
+}

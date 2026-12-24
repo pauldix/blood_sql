@@ -80,7 +80,7 @@ priv fn plus(a: Option<u64>, b: u64) -> Option<u64> {
 }
 
 /// `ops` with one more step in front.
-priv fn with_op(ops: view [Op], move op: Op) -> Vec<Op> from { ops, op } {
+fn with_op(ops: view [Op], move op: Op) -> Vec<Op> from { ops, op } {
     let out: Vec<Op> = ops.to_vec()
     out.push(op)
     out
@@ -249,12 +249,12 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
                     return
                 }
             }
-            let rows = rows_of(plan.inputs[0], env, .None)?
-            if env.meter_of(plan) is .Some(at) {
-                let n: u64 = 0
-                for b in rows { n += b.len }
-                at.buffered(n)
+            if env.pool is .Some(m) {
+                cte_limited(plan, id, m, env, ops, sink, mut run)?
+                return
             }
+            let rows = rows_of(plan.inputs[0], env, .None)?
+            if env.meter_of(plan) is .Some(at) { at.buffered(rows_in(rows), 0) }
             let inner = env.nested()
             inner.ctes.push(NumberedBatches { id, batches: rows })
             drive(plan.inputs[1], inner, ops, sink, mut run)?
@@ -266,7 +266,9 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
                     .Some(p) => .Some(p)
                     .None => .None
                 }
-                run_source(.Batches { batches: env.ctes[i].batches, columns }, ops, sink, env, mut run)?
+                if env.ctes[i].file is .Some(f) { send_file(f, columns, env, ops, sink, mut run)? } else {
+                    run_source(.Batches { batches: env.ctes[i].batches, columns }, ops, sink, env, mut run)?
+                }
                 return
             }
             fail expr.SqlError.Internal("materialized CTE $id was not run")
@@ -307,8 +309,10 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
                     .None => .None
                 }
             }
-            let build = AsOfBuild.new(build_batch(plan.inputs[1], env)?, right, match_right, env)?
+            let (rows, held) = counted_rows(plan.inputs[1], "AsOfJoinInput", env)?
+            let build = AsOfBuild.new(one_batch(plan.inputs[1].schema, move rows)?, right, match_right, env)?
             drive(plan.inputs[0], env, with_op(ops, .AsOf { join, build }), sink, mut run)?
+            if env.pool is .Some(m) { m.shrink(held) }
         }
         .DataSink { .. } | .MemDelete { .. } | .MemUpdate { .. } | .Analyze { .. } =>
             { fail expr.SqlError.Internal("the engine runs this statement itself") }
@@ -347,7 +351,7 @@ fn send(batches: [col.Batch], env: Env, ops: [Op], sink: Sink, mut run: Run)
     run_source(.Batches { batches, columns: .None }, ops, sink, env, mut run)?
 }
 
-priv fn types_of(p: phys.PhysicalPlan) -> Vec<col.DataType> { [f.data_type.clone() for f in p.schema.fields] }
+fn types_of(p: phys.PhysicalPlan) -> Vec<col.DataType> { [f.data_type.clone() for f in p.schema.fields] }
 
 // ---- sources
 
@@ -511,7 +515,7 @@ priv fn learn_last(node: u64, rows: [col.Batch], keys: [phys.SortKey], k: u64, e
 }
 
 /// Note the left keys of a join with a dynamic filter.
-priv fn learn_keys(node: u64, build: col.Batch, left_keys: [view phys.PhysExpr], env: Env) fails { expr.SqlError } {
+fn learn_keys(node: u64, build: col.Batch, left_keys: [view phys.PhysExpr], env: Env) fails { expr.SqlError } {
     let st = EvalState.new()
     let cx = env.eval_cx()
     let c = Chunk.borrow(build)
@@ -764,12 +768,15 @@ priv fn hash_join(plan: phys.PhysicalPlan, j: phys.HashJoin, env: Env, ops: [Op]
         null_equals_null: j.null_equals_null
         null_aware: j.null_aware
         value_keys: if j.null_aware_value_keys == 0 { 1 } else { j.null_aware_value_keys }
-        counted: true
         dynamic_filter: if j.dynamic_filter is .Some(id) { .Some(id) } else if aims.len() > 0 { .Some(OWN_FILTERS + plan.id) } else { .None }
         aims
         node: if env.meter.is_some() { plan.id } else { 0 }
         left_types: types_of(plan.inputs[0])
         right_types: types_of(plan.inputs[1])
+    }
+    if env.pool is .Some(m) {
+        join_limited(plan.inputs[0], plan.inputs[1], left, spec, m, env, ops, sink, mut run)?
+        return
     }
     equi_join(plan.inputs[0], plan.inputs[1], left, spec, env, ops, sink, mut run)?
 }
@@ -799,9 +806,14 @@ priv fn join_rows(
     ops: [Op], sink: Sink, mut run: Run,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let b = JoinBuild.new(move build, left_keys, spec, env)?
-    // A sort-merge join could work with less, so it is not held to the limit.
-    let held: u64 = if spec.counted && env.pool.is_some() { b.memory() } else { 0 }
-    if env.pool is .Some(m) { m.grow("HashJoinInput", held)? }
+    join_built(b, probe, left_keys, spec, env, ops, sink, mut run)?
+}
+
+/// Send the probe side through a finished table.
+fn join_built(
+    b: view JoinBuild, probe: phys.PhysicalPlan, left_keys: [view phys.PhysExpr], spec: JoinSpec, env: Env, ops: [Op], sink: Sink,
+    mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     if env.meter is .Some(meter) && spec.node > 0 && spec.right_keys.len() > 0 {
         let at: view NodeMeter = meter.nodes[spec.node - 1]
         at.peak(b.memory())
@@ -820,11 +832,10 @@ priv fn join_rows(
         drive(probe, env, with_op(ops, .Probe { join: spec, build: b, slot }), sink, mut run)?
     }
     finish_join(spec, b.batch, .Some(b), slot, env, ops, sink, mut run)?
-    if env.pool is .Some(m) { m.shrink(held) }
 }
 
 /// Give every worker a bitmap for the build rows, if the join type needs one.
-priv fn add_marks(spec: JoinSpec, n: u64, mut run: Run) -> u64 {
+fn add_marks(spec: JoinSpec, n: u64, mut run: Run) -> u64 {
     let len: u64 = if marks_build(spec.join_type) { n } else { 0 }
     let slot: u64 = run.locals[0].marks.len()
     for l in mut run.locals {
@@ -837,7 +848,7 @@ priv fn add_marks(spec: JoinSpec, n: u64, mut run: Run) -> u64 {
 }
 
 /// Put out the rows that depend on the whole probe side.
-priv fn finish_join(
+fn finish_join(
     spec: JoinSpec, build: col.Batch, index: Option<view JoinBuild>, slot: u64, env: Env, ops: [Op], sink: Sink, mut run: Run,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let all: Option<Marks> = .None
