@@ -1,0 +1,86 @@
+/// Which files a scan reads, in which groups, and in which order.
+namespace phys
+
+/// A file with columns `a` and `b` of type Int32, `rows` rows, and values of `a` from `low` to `high`.
+priv fn part(name: str, rows: u64, low: i64, high: i64) -> FilePart {
+    let s = Statistics.unknown(2)
+    s.num_rows = .Exact(rows)
+    s.columns[0] = ColumnStatistics {
+        null_count: .Exact(0)
+        min_value: .Exact(ScalarBox { value: col.Scalar.new(.Int32, .Int(low)) })
+        max_value: .Exact(ScalarBox { value: col.Scalar.new(.Int32, .Int(high)) })
+    }
+    FilePart { location: name.clone(), path: name.clone(), size: 100, statistics: .Some(s) }
+}
+
+priv fn two_columns() -> col.Schema { col.Schema.new([col.Field.new("a", .Int32, true), col.Field.new("b", .Int32, true)]) }
+
+priv fn by_a() -> Vec<SortKey> { [SortKey { expr: PhysExpr.col(two_columns(), 0), options: SortOptions { nulls_first: false } }] }
+
+priv fn names(groups: [Vec<FilePart>]) -> str {
+    let out: str = ""
+    for g in groups {
+        out.push("[")
+        for f in g { out.push(f.location) }
+        out.push("]")
+    }
+    out
+}
+
+priv fn table(move f: FileTable) -> TableInfo {
+    TableInfo { id: 1, schema: two_columns(), kind: .Files(f), statistics: Statistics.unknown(2) }
+}
+
+priv fn scan_of(f: FileTable, others: [PhysExpr], limit: Option<u64>, options: PhysOptions) -> Option<FileScan> fails { expr.SqlError } {
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let tables = Tables { items: [] }
+    file_scan(table(f.clone()), f, [0, 1], [], others, limit, PlanContext { registry, config, options, tables })?
+}
+
+priv fn a_equals(v: i64) -> PhysExpr { PhysExpr.predicate(PhysExpr.col(two_columns(), 0), .Eq, PhysExpr.lit(col.Scalar.new(.Int32, .Int(v)))) }
+
+test "files are left out that cannot match, or that a limit does not need" {
+    let f = FileTable { format: .Parquet(ParquetScan {}), groups: [[part("x", 10, 1, 5), part("y", 10, 6, 9)]] }
+    let all = scan_of(f, [], .None, PhysOptions {})?
+    assert all is .Some(s) && names(s.groups) == "[x][y]" && s.statistics.num_rows == .Exact(20)
+    let one = scan_of(f, [a_equals(7)], .None, PhysOptions {})?
+    assert one is .Some(s) && names(s.groups) == "[y]"
+    assert scan_of(f, [a_equals(12)], .None, PhysOptions {})?.is_none()
+    // The first file alone has more rows than the limit.
+    let few = scan_of(f, [], .Some(3), PhysOptions {})?
+    assert few is .Some(s) && names(s.groups) == "[x]" && s.statistics.num_rows == .Inexact(10)
+    // A filter may drop rows, so all files are needed.
+    let filtered = scan_of(f, [a_equals(5)], .Some(3), PhysOptions { collect_statistics: false })?
+    assert filtered is .Some(s) && names(s.groups) == "[x][y]"
+}
+
+test "a declared division keeps its groups" {
+    let division: Partitioning = .Hash { exprs: [PhysExpr.col(two_columns(), 0)], n: 3 }
+    let f = FileTable {
+        format: .Parquet(ParquetScan {}), groups: [[part("x", 10, 1, 5), part("y", 10, 6, 9)], [], [part("z", 1, 1, 1)]]
+        partitioning: .Some(division.clone())
+    }
+    let s = scan_of(f, [a_equals(7)], .Some(1), PhysOptions {})?
+    assert s is .Some(x) && names(x.groups) == "[xy][][z]" && x.output_partitioning == .Some(division)
+}
+
+test "the order of files comes from their bounds" {
+    let (x, y, z) = (part("x", 10, 1, 5), part("y", 10, 5, 9), part("z", 10, 7, 12))
+    let s = two_columns()
+    assert order_holds([[x.clone(), y.clone()]], by_a(), s)
+    assert !order_holds([[y.clone(), x.clone()]], by_a(), s)
+    assert !order_holds([[x.clone(), y.clone(), z.clone()]], by_a(), s)
+    // Files may follow each other in a group only if they do not touch.
+    let split = split_by_order([[z.clone(), y.clone(), x.clone()]], by_a(), s, 2)
+    assert split is .Some(g) && names(g) == "[xz][y]"
+    let nowhere = split_by_order([[FilePart { location: "q", path: "q", size: 1 }]], by_a(), s, 2)
+    assert nowhere.is_none()
+}
+
+test "arrays take what appending their values takes in arrow-rs" {
+    assert array_bytes(.Int32, 3, false, 0) == 96 + 16
+    assert array_bytes(.Int64, 5, true, 0) == 96 + 64 + 64
+    assert array_bytes(.Boolean, 1, false, 0) == 88 + 64
+    assert array_bytes(.Utf8, 3, false, 5) == 120 + 16 + 1024
+}
