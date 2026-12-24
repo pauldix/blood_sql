@@ -185,7 +185,9 @@ definition, followed by the subqueries that have all they read. The plan itself 
 
 ### Sorting
 
-Rows are sorted by a 64-bit prefix of the first key; columns are compared only between equal prefixes.
+Rows are sorted by a 64-bit prefix of the first key.
+Rows with equal prefixes get the next eight bytes of the key, or the next key, as their new prefix and are sorted
+again (`ties.blood`), until fewer than 20 are left, whose keys are compared.
 Position decides last, so sorting is stable. Prefixes are sorted with a radix sort that skips bytes all rows share.
 Large inputs are first divided by prefix, at bounds from a sample, so that workers sort parts with nothing to merge.
 A top-k keeps the best rows per worker and drops rows by prefix before it copies them.
@@ -212,6 +214,10 @@ A filter directly above a Parquet scan runs inside it, from the cheapest means t
 Text keys of an aggregation above a scan stay in dictionary codes.
 Each combination of codes in a batch is looked up in the hash table once, so grouping by a few short texts costs about
 as much as grouping by a small number.
+If texts are grouped by together with other keys, or there are too many combinations, each worker numbers the texts and
+groups by the numbers (`numbers.blood`).
+They mostly fit into 64 bits with the other keys, and the texts come back when the groups leave the worker.
+With a memory limit that is left out, as the texts could not be written to disk.
 
 ### Not done yet
 
@@ -224,6 +230,12 @@ SQL leaves open which of several equal rows `ORDER BY .. LIMIT` keeps, and in wh
 DataFusion gives what the binary heap of its top-k leaves behind; ours gives the first ones of the input, in its order.
 The records `limit.slt:891` and `918`, `window.slt:4618` and `4637`, and `clickbench_extended.slt:66` depend on that.
 Copying it would mean one heap for all rows instead of one per worker.
+
+A few records of `EXPLAIN ANALYZE` show how DataFusion works through data that does not fit into memory:
+
+- `nested_loop_join_spill.slt:297`, `312`, `343` and `356` count the batches of its passes over the right side.
+- `nested_loop_join_spill.slt:154` and `sort_merge_join_spill.slt:252` expect a spill where our rows fit.
+- `cte_materialized.slt:459` expects a CTE to be written to disk.
 
 ### Speed
 
