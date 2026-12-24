@@ -251,6 +251,11 @@ Each query below was run in DataFusion 56.0.0 by itself.
    With `e` as `SELECT * FROM (VALUES (1)) AS t(a) WHERE false`, this fails:
    `SELECT a AS x, a AS y FROM e UNION ALL SELECT abs(a), abs(a) FROM e ORDER BY 1, 2`
    The fuzzer does not report these any more.
+8. The dynamic filter of a join drops rows if the key is a struct or a list with a NULL inside.
+   With `t` as `CREATE TABLE t AS SELECT column1 AS id, named_struct('a', column2) AS s FROM (VALUES (1, NULL), (2, 7))`,
+   this returns 1 instead of 1, 2:
+   `SELECT x.id FROM t AS x LEFT SEMI JOIN t AS y ON x.s = y.s ORDER BY 1`
+   With `datafusion.optimizer.enable_join_dynamic_filter_pushdown = false` it returns both, so `--nested` sets that.
 
 Two differences are a matter of rounding, and we follow 57.0.0-dev, as the tests do.
 The average of the decimals 1, 0 and 1 is 0.666666 in 56, which cuts digits off, and 0.666667 here:

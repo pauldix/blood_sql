@@ -130,6 +130,9 @@ class Case:
         self.setup = ["SET datafusion.execution.time_zone = '%s'" % layout["zone"]]
         # The reference copies the files into memory first, so that it cannot rule out parts of them.
         self.ref_setup = list(self.setup)
+        if any(nest.nested(kind) for cols, _ in tables.values() for _, kind in cols):
+            # It loses rows whose keys have NULLs inside.
+            self.ref_setup.append("SET datafusion.optimizer.enable_join_dynamic_filter_pushdown = false")
         if layout.get("split"):
             # Otherwise all partitions but one get their rows from an exchange, and conditions stay out of the scan.
             self.setup.append("SET datafusion.optimizer.repartition_file_min_size = 0")
