@@ -53,6 +53,8 @@ pub struct ColumnReader {
     pub rows_left: u64
     priv leaves: Vec<Leaf>
     priv flat: bool
+    /// What is read of the column, if not all.
+    priv part: Option<Part> = .None
     priv opts: ReadOptions
 }
 
@@ -60,18 +62,40 @@ pub struct ColumnReader {
 pub fn ColumnReader.new(s: Source, group: u64, column: u64, opts: ReadOptions) -> ColumnReader fails { Error } {
     if group >= s.info.meta.row_groups.len() { fail .Invalid("row group index is out of range") }
     if column >= s.info.schema.nodes.len() { fail .Invalid("column index is out of range") }
-    let g: view RowGroupMeta = s.info.meta.row_groups[group]
     let node: view Node = s.info.schema.nodes[column]
-    let leaves: Vec<Leaf> = Vec.new()
-    for i in node.first_leaf..node.first_leaf + node.leaf_count {
+    let from: Vec<u64> = [i for i in node.first_leaf..node.first_leaf + node.leaf_count]
+    let leaves: Vec<Leaf> = open_leaves(s, group, from, opts)?
+    let flat: bool = node.kind == .Leaf && leaves[0].max_def <= 1 && leaves[0].max_rep == 0
+    ColumnReader { column, rows_left: s.info.meta.row_groups[group].num_rows, leaves: move leaves, flat, opts }
+}
+
+/// Starts reading a part of column `column` of row group `group`. The column has the type of the part then.
+pub fn ColumnReader.of_part(s: Source, group: u64, column: u64, move part: Part, opts: ReadOptions) -> ColumnReader fails { Error } {
+    if group >= s.info.meta.row_groups.len() { fail .Invalid("row group index is out of range") }
+    let leaves: Vec<Leaf> = open_leaves(s, group, part.leaves, opts)?
+    let rows_left: u64 = s.info.meta.row_groups[group].num_rows
+    ColumnReader { column, rows_left, leaves: move leaves, flat: false, part: .Some(move part), opts }
+}
+
+priv fn open_leaves(s: Source, group: u64, from: [u64], opts: ReadOptions) -> Vec<Leaf> fails { Error } {
+    let g: view RowGroupMeta = s.info.meta.row_groups[group]
+    let leaves: Vec<Leaf> = Vec.with_capacity(from.len())
+    for i in from {
         let info: view LeafColumn = s.info.schema.leaves[i]
         let l: Leaf = Leaf.new(s.bytes, g.columns[i], info, g.num_rows, opts.check_crc, s.info.meta.marks_v2_wrongly())?
         l.lock = s.info.meta.chunk_lock(group, i, info.path)?
         l.want_codes = info.as_dictionary
         leaves.push(move l)
     }
-    let flat: bool = node.kind == .Leaf && leaves[0].max_def <= 1 && leaves[0].max_rep == 0
-    ColumnReader { column, rows_left: g.num_rows, leaves: move leaves, flat, opts }
+    leaves
+}
+
+/// The stored size of the pages that were read so far, with their headers and dictionaries. A page that was passed over
+/// is not in it, although its header was read.
+pub fn ColumnReader.bytes_read(r: ColumnReader) -> u64 {
+    let n: u64 = 0
+    for l in r.leaves { n += l.bytes_read }
+    n
 }
 
 /// Reads the next `n` rows.
@@ -101,9 +125,9 @@ pub fn ColumnReader.skip(mut r: ColumnReader, s: Source, n: u64) fails { Error }
 priv fn read_rows(mut r: ColumnReader, s: Source, n: u64, rows: [u32], picked: bool) -> col.Column fails { Error } {
     if n > r.rows_left { fail .Invalid("read past the end of the row group") }
     r.rows_left -= n
-    let node: view Node = s.info.schema.nodes[r.column]
     let m: u64 = if picked { rows.len() } else { n }
     if r.flat {
+        let node: view Node = s.info.schema.nodes[r.column]
         let t: view col.DataType = node.field.data_type
         let hinted: bool = t is .Dictionary { .. }
         if !hinted { r.leaves[0].want_codes = r.opts.keep_dictionaries && r.leaves[0].worth_codes(s.bytes, m)? }
@@ -114,7 +138,13 @@ priv fn read_rows(mut r: ColumnReader, s: Source, n: u64, rows: [u32], picked: b
         return col.Column { data_type: move out, len: m, nulls: move nulls, data: move data }
     }
     for l in mut r.leaves { l.read_nested(s.bytes, n, rows, picked)? }
-    let c: col.Column = assemble(node, mut r.leaves, node.first_leaf)?
+    let c: col.Column = match r.part {
+        .Some(p) => assemble(p.node, mut r.leaves, 0)?
+        .None => {
+            let node: view Node = s.info.schema.nodes[r.column]
+            assemble(node, mut r.leaves, node.first_leaf)?
+        }
+    }
     if c.len != m { fail .Malformed("nested column has another number of rows") }
     c
 }

@@ -281,3 +281,69 @@ test "a limit of bytes ends row groups within a batch" {
         }
     }
 }
+
+priv fn struct_of(move names: Vec<str>, move columns: Vec<col.Column>, nulls: Option<col.Bits>) -> col.Column {
+    let fields: Vec<col.Field> = [col.Field.new(names[i], columns[i].data_type.clone(), true) for i in 0..names.len()]
+    col.Column.new(.Struct { fields }, nulls.clone(), .Struct(move columns))
+}
+
+priv fn some_field(name: str, move t: col.DataType) -> col.Field { col.Field.new(name, move t, true) }
+
+test "a part of a column has the wanted fields only" {
+    provide { std.tasks.PoolTasks } {
+        // c: struct<a, b: struct<c, d>, e: list<struct<f, g>>>, null in every fifth row; lists have two items.
+        let n: u64 = 3000
+        let valid: Vec<bool> = [i % 5 != 2 for i in 0..n]
+        let known: Option<col.Bits> = .Some(col.Bits.from_bools(valid))
+        let items: col.Column = struct_of(["f", "g"], [sample(.Utf8, n * 2, 900)?, sample(.Int64, n * 2, 5000)?], .None)
+        let lists: col.Column = col.Column.new(
+            .List { item: Box.new(col.Field.item(items.data_type.clone())) }, .None,
+            .List(col.ListData { offsets: [i * 2 for i in 0..n + 1], items: Box.new(items.clone()) })
+        )
+        let inner: col.Column = struct_of(["c", "d"], [sample(.Utf8, n, 700)?, sample(.Int32, n, 50)?], known)
+        let t: Rows = Rows { schema: col.Schema.new([]), batch: col.Batch { columns: [], len: 0 } }
+        add(mut t, "c", struct_of(["a", "b", "e"], [sample(.Float64, n, 3000)?, move inner, move lists], known))
+        let file: Vec<u8> = encode(t, WriteOptions { data_page_rows: 500, write_batch_size: 100 }, n)?
+        expect_same(file, t, 700)?
+        let f: ParquetFile = open(file, plain_views())?
+        let s: Source = f.source(file)
+        let wanted: col.DataType = .Struct { fields: [
+            some_field("e", .List { item: Box.new(col.Field.item(.Struct { fields: [some_field("g", .Int64)] })) })
+            some_field("new", .Int64), some_field("b", .Struct { fields: [some_field("d", .Int64), some_field("new", .Utf8)] })
+        ] }
+        let .Some(part) = f.schema.part(0, wanted) else { fail Error.Invalid("nothing to leave out") }
+        assert part.leaves == [2u64, 4]
+        assert f.schema.part(0, t.schema.fields[0].data_type).is_none()
+        let whole: ColumnReader = ColumnReader.new(s, 0, 0, ReadOptions {})?
+        let some: ColumnReader = ColumnReader.of_part(s, 0, 0, move part, ReadOptions {})?
+        let row: u64 = 0
+        while whole.rows_left > 0 {
+            let k: u64 = std.num.min(whole.rows_left, 700)
+            let a: col.Column = whole.read(s, k)?
+            let b: col.Column = some.read(s, k)?
+            let .Struct(x) = a.data else { fail Error.Invalid("no struct") }
+            let .Struct(y) = b.data else { fail Error.Invalid("no struct") }
+            assert y.len() == 2
+            let .Struct(x1) = x[1].data else { fail Error.Invalid("no struct") }
+            let .Struct(y0) = y[0].data else { fail Error.Invalid("no struct") }
+            let .List(x2) = x[2].data else { fail Error.Invalid("no list") }
+            let .List(y1) = y[1].data else { fail Error.Invalid("no list") }
+            assert x2.offsets == y1.offsets && x2.items.view().len == y1.items.view().len
+            let .Struct(xi) = x2.items.view().data else { fail Error.Invalid("no struct") }
+            let .Struct(yi) = y1.items.view().data else { fail Error.Invalid("no struct") }
+            for i in 0..k {
+                assert a.is_null(i) == b.is_null(i) && x[1].is_null(i) == y[0].is_null(i)
+                assert y0[0].is_null(i) == x1[1].is_null(i) && (y0[0].is_null(i) || y0[0].eq_rows(i, x1[1], i))
+            }
+            for i in 0..yi[0].len { assert yi[0].is_null(i) == xi[1].is_null(i) && (yi[0].is_null(i) || yi[0].eq_rows(i, xi[1], i)) }
+            row += k
+        }
+        let g: view RowGroupMeta = f.meta.row_groups[0]
+        let sizes: Vec<u64> = [c.total_compressed_size for c in g.columns]
+        assert whole.bytes_read() == sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4]
+        assert some.bytes_read() == sizes[2] + sizes[4]
+        // Passing over all rows reads no page but dictionaries.
+        let none: ColumnReader = ColumnReader.new(s, 0, 0, ReadOptions {})?
+        assert none.bytes_read() == 0
+    }
+}
