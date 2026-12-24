@@ -3,7 +3,8 @@
 /// The left input is the build side. Its rows are kept in one batch, a `GroupTable` numbers their distinct keys,
 /// and `rows[starts[g]..starts[g + 1]]` are the rows with key `g`. When all keys differ, group `g` is row
 /// `g` and the two arrays are not needed. Large build sides are divided by hash into parts with a table each,
-/// which are built in parallel; the part of a probe row follows from its hash.
+/// which are built in parallel; the part of a probe row follows from its hash. A single key of whole numbers in a small
+/// range needs no hash table: see `dense.blood`.
 ///
 /// The right input streams through. Joins that put out build rows without a match, or only those with one,
 /// mark the matches and do so after the last probe row.
@@ -31,6 +32,8 @@ pub struct JoinBuild {
     parts: Vec<BuildPart>
     /// `hash >> shift` is the part, unless there is only one.
     shift: u64
+    /// Finds the rows instead of the hash table of the only part.
+    dense: Option<DenseIndex>
     /// For `NOT IN`.
     nulls: Option<NullIndex>
 }
@@ -48,7 +51,7 @@ struct NullIndex {
 
 struct BuildPart {
     table: GroupTable
-    /// Empty when group `g` is row `g`.
+    /// Empty when the keys differ and looking one up gives the build row.
     starts: Vec<u32>
     rows: Vec<u32>
 }
@@ -79,15 +82,20 @@ pub fn JoinBuild.new(move batch: col.Batch, left_keys: [view phys.PhysExpr], spe
     let types: Vec<col.DataType> = [k.data_type.clone() for k in made]
     let nullable: Vec<bool> = [k.nulls.is_some() for k in made]
     let n: u64 = batch.len
+    if made.len() == 1 && (!spec.null_equals_null || made[0].null_count() == 0) {
+        if build_dense(made[0]) is .Some(found) {
+            let (dense, part) = move found
+            return JoinBuild { batch: move batch, parts: [part], shift: 0, dense: .Some(dense), nulls }
+        }
+    }
     if n < PARALLEL_BUILD_ROWS || env.workers == 1 {
         let part = build_part(types, nullable, keys, valid, .None)?
-        return JoinBuild { batch: move batch, parts: [part], shift: 0, nulls }
+        return JoinBuild { batch: move batch, parts: [part], shift: 0, dense: .None, nulls }
     }
     // Divide the rows by hash, then index each part on its own.
     let bits: u64 = 4
     let shift: u64 = 64 - bits
-    let hashes: Vec<u64> = Vec.filled(n, 0u64)
-    col.hash_columns(keys, mut hashes)
+    let hashes = part_hashes(GroupTable.new(types, nullable), keys, n)
     let lists: Vec<Vec<u32>> = []
     for _ in 0..(1u64 << bits) { lists.push(Vec.with_capacity((n >> bits) + (n >> (bits + 3)))) }
     for i in 0..n {
@@ -104,7 +112,14 @@ pub fn JoinBuild.new(move batch: col.Batch, left_keys: [view phys.PhysExpr], spe
             .Err(e) => { fail e }
         }
     }
-    JoinBuild { batch: move batch, parts, shift, nulls }
+    JoinBuild { batch: move batch, parts, shift, dense: .None, nulls }
+}
+
+/// The hash that decides about the part of each row.
+priv fn part_hashes(t: GroupTable, keys: [view col.Column], n: u64) -> Vec<u64> {
+    let hashes: Vec<u64> = Vec.filled(n, 0u64)
+    if !t.hash_packed(keys, mut hashes) { col.hash_columns(keys, mut hashes) }
+    hashes
 }
 
 priv fn null_index(keys: [col.Column], spec: JoinSpec) -> NullIndex fails { expr.SqlError } {
@@ -154,7 +169,7 @@ priv fn build_part(
         if rows is .Some(r) { positions = r.to_vec() }
     }
     let identity = positions.len() == 0
-    if identity && table.len == ids.len() { return BuildPart { table, starts: [], rows: [] } }
+    if table.len == ids.len() && (identity || table.renumber(positions)) { return BuildPart { table, starts: [], rows: [] } }
     // Counting sort of the rows by group, which keeps their order within a group.
     let starts: Vec<u32> = Vec.filled(table.len + 1, 0u32)
     for g in ids { starts[g.to_u64() + 1] += 1 }
@@ -175,13 +190,24 @@ struct Pairs {
     probe: Vec<u32> = []
 }
 
+priv fn all_found(groups: [u32]) -> bool {
+    let missing: u32 = 0
+    for g in groups { missing |= if g == NO_GROUP { 1 } else { 0 } }
+    missing == 0
+}
+
 /// Add the pairs of one part. `rows` are the probe rows that `groups` is about, if not all.
 @overflow(wrap)
 priv fn add_pairs(p: BuildPart, groups: [u32], rows: Option<[u32]>, mut out: Pairs) {
     let unique = p.starts.len() == 0
     if unique && rows.is_none() && out.build.len() == 0 {
-        // At most one pair for each row: write all, and step only over matches.
         let n: u64 = groups.len()
+        if all_found(groups) {
+            out.build = groups.to_vec()
+            out.probe = col.identity(n)
+            return
+        }
+        // At most one pair for each row: write all, and step only over matches.
         let build: Vec<u32> = Vec.filled(n, 0u32)
         let probe: Vec<u32> = Vec.filled(n, 0u32)
         let k: u64 = 0
@@ -222,15 +248,30 @@ priv fn find_pairs(b: JoinBuild, keys: [view col.Column], n: u64, null_equals_nu
     let valid: Option<col.Bits> = if null_equals_null { .None } else { valid_keys(keys) }
     let groups: Vec<u32> = Vec.filled(n, NO_GROUP)
     if b.parts.len() == 1 {
-        b.parts[0].table.lookup(keys, mut l.lookup, mut groups)?
+        if b.dense is .Some(d) {
+            d.find(keys[0], mut groups)
+        } else {
+            b.parts[0].table.lookup(keys, mut l.lookup, mut groups)?
+        }
         if valid is .Some(v) { for i in 0..n { if !v.get(i) { groups[i] = NO_GROUP } } }
         out.build.reserve(n)
         out.probe.reserve(n)
         add_pairs(b.parts[0], groups, .None, mut out)
         return out
     }
-    let hashes: Vec<u64> = Vec.filled(n, 0u64)
-    col.hash_columns(keys, mut hashes)
+    let tables: Vec<view GroupTable> = []
+    for i in 0..b.parts.len() { let t: view GroupTable = b.parts[i].table; tables.push(t) }
+    let part_of: Vec<u32> = Vec.filled(n, 0u32)
+    if lookup_packed_parts(tables, b.shift, keys, mut l.lookup, mut groups, mut part_of) {
+        if valid is .Some(v) { for i in 0..n { if !v.get(i) { groups[i] = NO_GROUP } } }
+        let unique = true
+        for p in b.parts { if p.starts.len() > 0 { unique = false } }
+        if unique {
+            add_pairs(b.parts[0], groups, .None, mut out)
+        } else { add_part_pairs(b.parts, groups, part_of, mut out) }
+        return out
+    }
+    let hashes = part_hashes(b.parts[0].table, keys, n)
     let lists: Vec<Vec<u32>> = []
     for _ in 0..b.parts.len() { lists.push([]) }
     for i in 0..n {
@@ -238,7 +279,6 @@ priv fn find_pairs(b: JoinBuild, keys: [view col.Column], n: u64, null_equals_nu
         lists[hashes[i] >> b.shift].push(i.to_u32())
     }
     // Look each part up, then go through the probe rows in order again.
-    let part_of: Vec<u32> = Vec.filled(n, 0u32)
     for p in 0..b.parts.len() {
         if lists[p].len() == 0 { continue }
         let mine: Vec<col.Column> = [k.take(lists[p]) for k in keys]
@@ -249,16 +289,26 @@ priv fn find_pairs(b: JoinBuild, keys: [view col.Column], n: u64, null_equals_nu
             part_of[lists[p][i].to_u64()] = p.to_u32()
         }
     }
-    for i in 0..n {
+    add_part_pairs(b.parts, groups, part_of, mut out)
+    out
+}
+
+/// Add the pairs of rows whose keys are in different parts.
+priv fn add_part_pairs(parts: [BuildPart], groups: [u32], part_of: [u32], mut out: Pairs) {
+    for i in 0..groups.len() {
         if groups[i] == NO_GROUP { continue }
-        let p: view BuildPart = b.parts[part_of[i].to_u64()]
+        let p: view BuildPart = parts[part_of[i].to_u64()]
+        if p.starts.len() == 0 {
+            out.build.push(groups[i])
+            out.probe.push(i.to_u32())
+            continue
+        }
         let g: u64 = groups[i].to_u64()
         for k in p.starts[g].to_u64()..p.starts[g + 1].to_u64() {
             out.build.push(p.rows[k])
             out.probe.push(i.to_u32())
         }
     }
-    out
 }
 
 /// Keep the pairs for which the join filter is true.

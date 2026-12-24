@@ -1,0 +1,113 @@
+/// `DenseIndex`: a join's build side by the value of its only key, for whole numbers in a small range.
+///
+/// The key minus the least key is a position in an array, so nothing is hashed or compared. Keys like that are
+/// common: the numbers that identify rows of a dimension table.
+namespace exec
+
+pub struct DenseIndex {
+    /// The least key, as `key_words` gives it.
+    min: u64
+    /// By key: the build row if all keys differ, else the key's position in `starts` of the build part. The last
+    /// item, for all keys outside the range, is `NO_GROUP`.
+    slots: Vec<u32>
+}
+
+/// Positions for each build row that a range may have. A hash table takes at least 32 bytes for a row.
+const DENSE_FACTOR: u64 = 8
+const DENSE_MAX: u64 = 0x800_0000
+
+/// Whether the layout is a whole number of at most 64 bits.
+pub fn is_whole(l: col.Layout) -> bool { l is .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 }
+
+@inline(always) @overflow(wrap)
+priv fn find_each<T: std.Copy + std.Storable>(v: [T], d: DenseIndex, mut out: [u32], f: T -> u64) {
+    let n: u64 = out.len()
+    let xs: [T] = v[0..n]
+    let slots: [u32] = d.slots
+    let last: u64 = slots.len() - 1
+    for i in 0..n {
+        let at: u64 = f(xs[i]) - d.min
+        out[i] = slots[if at < last { at } else { last }]
+    }
+}
+
+/// The slot of each key, or `NO_GROUP`. Nulls get anything.
+pub fn DenseIndex.find(d: DenseIndex, key: col.Column, mut out: [u32]) {
+    match key.data {
+        .I8(v) => find_each(v, d, mut out) { x => x.to_i64().to_u64() }
+        .I16(v) => find_each(v, d, mut out) { x => x.to_i64().to_u64() }
+        .I32(v) => find_each(v, d, mut out) { x => x.to_i64().to_u64() }
+        .I64(v) => find_each(v, d, mut out) { x => x.to_u64() }
+        .U8(v) => find_each(v, d, mut out) { x => x.to_u64() }
+        .U16(v) => find_each(v, d, mut out) { x => x.to_u64() }
+        .U32(v) => find_each(v, d, mut out) { x => x.to_u64() }
+        .U64(v) => find_each(v, d, mut out) { x => x }
+        _ => for o in mut out { o = NO_GROUP }
+    }
+}
+
+/// The keys as 64-bit numbers, with their sign if they have one.
+priv fn key_words(key: col.Column) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(key.len, 0u64)
+    match key.data {
+        .I8(v) => pack_each(v, mut out) { x => x.to_i64().to_u64() }
+        .I16(v) => pack_each(v, mut out) { x => x.to_i64().to_u64() }
+        .I32(v) => pack_each(v, mut out) { x => x.to_i64().to_u64() }
+        .I64(v) => pack_each(v, mut out) { x => x.to_u64() }
+        .U8(v) => pack_each(v, mut out) { x => x.to_u64() }
+        .U16(v) => pack_each(v, mut out) { x => x.to_u64() }
+        .U32(v) => pack_each(v, mut out) { x => x.to_u64() }
+        .U64(v) => pack_each(v, mut out) { x => x }
+        _ => {}
+    }
+    out
+}
+
+/// Index build rows by a key of whole numbers, if its range is small enough. Rows with a null key are left out.
+@overflow(wrap)
+priv fn build_dense(key: col.Column) -> Option<(DenseIndex, BuildPart)> {
+    if !is_whole(key.data_type.layout()) || key.len == 0 { return .None }
+    let words = key_words(key)
+    // Compared as signed numbers. For unsigned ones beyond that range the difference is still right.
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    let some = false
+    for i in 0..words.len() {
+        if key.nulls is .Some(v) && !v.get(i) { continue }
+        let x: i64 = words[i].to_i64()
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+        some = true
+    }
+    if !some { return .None }
+    let range: u64 = hi.to_u64() - lo.to_u64()
+    if range >= DENSE_MAX || range >= std.num.max(1024, key.len * DENSE_FACTOR) { return .None }
+    let min: u64 = lo.to_u64()
+    let slots: Vec<u32> = Vec.filled(range + 2, NO_GROUP)
+    let unique = true
+    for i in 0..words.len() {
+        if key.nulls is .Some(v) && !v.get(i) { continue }
+        let at: u64 = words[i] - min
+        if slots[at] != NO_GROUP { unique = false }
+        slots[at] = i.to_u32()
+    }
+    let none: Vec<col.DataType> = []
+    if unique { return .Some((DenseIndex { min, slots }, BuildPart { table: GroupTable.new(none, []), starts: [], rows: [] })) }
+    // The rows of each key, in order, with a counting sort.
+    let starts: Vec<u32> = Vec.filled(range + 2, 0u32)
+    for i in 0..words.len() {
+        if key.nulls is .Some(v) && !v.get(i) { continue }
+        starts[words[i] - min + 1] += 1
+    }
+    for g in 0..range + 1 { starts[g + 1] += starts[g] }
+    let at = starts.clone()
+    let rows: Vec<u32> = Vec.filled(starts[range + 1].to_u64(), 0u32)
+    for i in 0..words.len() {
+        if key.nulls is .Some(v) && !v.get(i) { continue }
+        let g: u64 = words[i] - min
+        rows[at[g].to_u64()] = i.to_u32()
+        at[g] += 1
+    }
+    for g in 0..range + 1 { if slots[g] != NO_GROUP { slots[g] = g.to_u32() } }
+    .Some((DenseIndex { min, slots }, BuildPart { table: GroupTable.new(none, []), starts, rows }))
+}

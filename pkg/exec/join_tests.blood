@@ -1,0 +1,134 @@
+/// Hash joins with every way to index the build side: by value, in one hash table, and in parts.
+namespace exec
+
+test "hash joins, keys: near" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_join_keys(.Near)? } }
+test "hash joins, keys: far" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_join_keys(.Far)? } }
+test "hash joins, keys: 32 bits" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_join_keys(.Small)? } }
+test "hash joins, keys: unsigned" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_join_keys(.Unsigned)? } }
+test "hash joins, keys: two packed" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_join_keys(.Pair)? } }
+test "hash joins, keys: two wide" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_join_keys(.Wide)? } }
+test "hash joins, keys: text" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_join_keys(.Text)? } }
+
+@derive(Copy, Eq, Show)
+priv enum JoinKeys {
+    /// Whole numbers next to each other, some negative.
+    Near
+    /// Whole numbers far from each other.
+    Far
+    /// 32-bit numbers.
+    Small
+    /// Unsigned numbers around the middle of their range, where the sign bit changes.
+    Unsigned
+    /// Two columns that fit into 64 bits, and two that do not.
+    Pair
+    Wide
+    Text
+}
+
+/// The key columns for these values. A null for every value that is `None`, with something else in its place.
+priv fn join_keys(kind: JoinKeys, v: [Option<u64>]) -> Vec<col.Column> {
+    let ok: Vec<bool> = [x.is_some() for x in v]
+    let some: Vec<u64> = [x ?? 3 for x in v]
+    let nulls: Option<col.Bits> = if ok.contains(false) { .Some(col.Bits.from_bools(ok)) } else { .None }
+    match kind {
+        .Near => [col.Column.new(.Int64, nulls, .I64([x.to_i64() - 50 for x in some]))]
+        .Far => [col.Column.new(.Int64, nulls, .I64([(x.to_i64() - 50) * 1000003 for x in some]))]
+        .Small => [col.Column.new(.Int32, nulls, .I32([x.to_i32() - 50 for x in some]))]
+        .Unsigned => [col.Column.new(.UInt64, nulls, .U64([0x7fff_ffff_ffff_fff0 + x for x in some]))]
+        .Pair => [
+            col.Column.new(.Int32, nulls.clone(), .I32([x.to_i32() * 7 for x in some]))
+            col.Column.new(.Int16, .None, .I16([(x % 100).to_i16() for x in some]))
+        ]
+        .Wide => [
+            col.Column.new(.Int64, nulls.clone(), .I64([x.to_i64() * 1000003 for x in some]))
+            col.Column.new(.Int64, .None, .I64([(x % 100).to_i64() for x in some]))
+        ]
+        .Text => {
+            let b = col.Builder.new(.Utf8View, v.len())
+            for x in v { if x is .Some(n) { let _ = try b.push_str("a key that is long $n") } else { b.push_null() } }
+            [b.finish()]
+        }
+    }
+}
+
+/// Keys and then the row number, in batches.
+priv fn keyed_table(kind: JoinKeys, v: [Option<u64>]) -> MemTable {
+    let batches: Vec<col.Batch> = []
+    let at: u64 = 0
+    while at < v.len() {
+        let end: u64 = std.num.min(at + 6000, v.len())
+        let columns = join_keys(kind, v[at..end])
+        columns.push(col.Column.new(.Int64, .None, .I64([i.to_i64() for i in at..end])))
+        batches.push(col.Batch { columns, len: end - at })
+        at = end
+    }
+    let types: Vec<col.DataType> = [c.data_type.clone() for c in batches[0].columns]
+    MemTable { schema: col.Schema { fields: [col.Field.new("c", t.clone(), true) for t in types] }, partitions: [batches] }
+}
+
+priv fn scan_table(t: MemTable, id: u64) -> phys.PhysicalPlan {
+    let p = scan_of(t)
+    let columns: Vec<u64> = [i for i in 0..t.schema.fields.len()]
+    if p.node is .Scan(s) && s is .Memory(m) {
+        p.node = .Scan(.Memory(phys.MemoryScan { table: id, partitions: m.partitions.clone(), projection: columns }))
+    }
+    p
+}
+
+priv fn check_join_keys(kind: JoinKeys) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    // Build rows, distinct keys: one table and parts, with keys that differ and that repeat.
+    let sizes: Vec<(u64, u64)> = [(0, 1), (900, 900), (900, 200), (120000, 120000), (120000, 30000)]
+    for (n, distinct) in sizes {
+        for null_equals_null in [false, true] {
+            // Three build keys are null; probe keys go beyond the build keys on both ends.
+            let build: Vec<Option<u64>> = [if i % (n / 3 + 1) == 5 { .None } else { .Some(10 + i * 7919 % distinct) } for i in 0..n]
+            let probe: Vec<Option<u64>> = [if i % 13 == 4 { .None } else { .Some(i * 31 % (distinct + 20)) } for i in 0..20000]
+            check_join_pairs(kind, build, probe, null_equals_null)?
+        }
+    }
+}
+
+priv fn check_join_pairs(kind: JoinKeys, build: [Option<u64>], probe: [Option<u64>], null_equals_null: bool)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    // Without build rows, a table of one row gives the types.
+    let one: Vec<Option<u64>> = [.Some(0)]
+    let l = if build.len() == 0 { keyed_table(kind, one) } else { keyed_table(kind, build) }
+    if build.len() == 0 { l.partitions = [[]] }
+    let r = keyed_table(kind, probe)
+    let width: u64 = l.schema.fields.len()
+    let on: Vec<(phys.PhysExpr, phys.PhysExpr)> = [(phys.PhysExpr.col(l.schema, k), phys.PhysExpr.col(r.schema, k)) for k in 0..width - 1]
+    let j = phys.HashJoin { on, join_type: .Right, mode: .CollectLeft, null_equals_null, projection: .Some([width - 1, 2 * width - 1]) }
+    let p = phys.PhysicalPlan.new(.HashJoin(j), [scan_table(l, 1), scan_table(r, 2)], schema_of(["l", "r"], .Int64))
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let cx = ExecContext { registry, config, options, tables: [TableRef { id: 1, table: l }, TableRef { id: 2, table: r }] }
+    let b = concat_all(collect(p, cx)?)?
+    let x = values_of(b.columns[0])
+    let y = values_of(b.columns[1])
+    // The build rows of each key, in order; those with a null at the end.
+    let top: u64 = 0
+    for k in build { top = std.num.max(top, (k ?? 0) + 1) }
+    let rows: Vec<Vec<u64>> = [[] for _ in 0..top + 1]
+    for i in 0..build.len() { rows[build[i] ?? top].push(i) }
+    let at: u64 = 0
+    for i in 0..probe.len() {
+        let key: Option<u64> = match probe[i] {
+            .Some(k) => if k < top { .Some(k) } else { .None }
+            .None => if null_equals_null { .Some(top) } else { .None }
+        }
+        let any = false
+        if key is .Some(k) {
+            for m in rows[k] {
+                assert x[at] == .Some(m.to_i64()) && y[at] == .Some(i.to_i64())
+                at += 1
+                any = true
+            }
+        }
+        if !any {
+            assert x[at] == .None && y[at] == .Some(i.to_i64())
+            at += 1
+        }
+    }
+    assert "$kind ${build.len()} $null_equals_null $at" == "$kind ${build.len()} $null_equals_null ${b.len}"
+}

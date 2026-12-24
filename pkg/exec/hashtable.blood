@@ -181,6 +181,69 @@ pub fn GroupTable.lookup(t: GroupTable, keys: [view col.Column], mut buffers: Lo
     t.lookup_columns(keys, mut buffers, mut groups)?
 }
 
+/// Hash packed keys, for dividing rows into parts. False if the keys are not packed. A null in a column without
+/// nulls gets some hash.
+pub fn GroupTable.hash_packed(t: GroupTable, keys: [view col.Column], mut hashes: [u64]) -> bool {
+    if t.packing.len() == 0 { return false }
+    if !pack_keys(t.packing, keys, mut hashes) {
+        for h in mut hashes { h = 0 }
+        let _ = pack_valid(t.packing, keys, mut hashes)
+    }
+    for h in mut hashes { h = col.hash_mix(col.HASH_SEED, h) }
+    // What a column has in the place of a null is arbitrary.
+    if keys.len() == 1 && keys[0].nulls is .Some(b) { for i in 0..hashes.len() { if !b.get(i) { hashes[i] = 0 } } }
+    true
+}
+
+/// Let `lookup` give `rows[g]` instead of `g`. False if the table cannot do that, as it needs the numbers itself.
+pub fn GroupTable.renumber(mut t: GroupTable, rows: [u32]) -> bool {
+    if t.packing.len() == 0 { return false }
+    for s in mut t.int_slots { if s.group != 0 { s.group = rows[s.group - 1].to_u64() + 1 } }
+    if t.null_group != NO_GROUP { t.null_group = rows[t.null_group.to_u64()] }
+    true
+}
+
+/// Look keys up in tables that each have the keys of one part, by the hash of `hash_packed`. False if the keys are
+/// not packed, or a table has a group of nulls, which is outside its slots.
+@overflow(wrap)
+pub fn lookup_packed_parts(
+    tables: [view GroupTable], shift: u64, keys: [view col.Column], mut buffers: LookupBuffers, mut groups: [u32],
+    mut part_of: [u32],
+) -> bool {
+    let first: view GroupTable = tables[0]
+    if first.packing.len() == 0 { return false }
+    for t in tables { if t.null_group != NO_GROUP { return false } }
+    let n: u64 = groups.len()
+    resize_u64(mut buffers.words, n)
+    if !pack_keys(first.packing, keys, mut buffers.words) {
+        for i in 0..n { buffers.words[i] = 0 }
+        let _ = pack_valid(first.packing, keys, mut buffers.words)
+    }
+    for i in 0..n {
+        let key: u64 = buffers.words[i]
+        let h: u64 = col.hash_mix(col.HASH_SEED, key)
+        let q: u64 = h >> shift
+        let t: view GroupTable = tables[q]
+        let s: u64 = h & t.mask
+        loop {
+            let e: IntSlot = t.int_slots[s]
+            if e.key == key || e.group == 0 {
+                groups[i] = (e.group - 1).to_u32()
+                break
+            }
+            s = (s + 1) & t.mask
+        }
+        part_of[i] = q.to_u32()
+    }
+    // Rows with a null that the tables do not know match nothing.
+    for k in 0..keys.len() {
+        if (keys.len() == 1 || !first.packing[k].nullable) && keys[k].nulls is .Some(b) {
+            for i in 0..n { if !b.get(i) { groups[i] = NO_GROUP } }
+        }
+    }
+    true
+}
+
 /// Buffers for `lookup`, one per worker.
 pub struct LookupBuffers {
     priv words: Vec<u64> = []
