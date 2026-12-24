@@ -25,6 +25,10 @@ Blood repo, plus `blood guide <topic>`. Blood is new: do not guess syntax, check
   line per build and run. Look there after your push. If the build fails in your code, fixing it comes first.
 - To run your own unpushed changes you need one build, `blood build slt.main --dev`. It checks everything that it
   reaches, so do not run `blood check` on `pkg/engine` or `pkg/slt` as well.
+- Never put a dollar sign followed by an opening brace, as in Blood's string interpolation, into a shell command, not
+  even in a quoted heredoc or a `sed` script. The safety check cannot read such a command with certainty and asks a
+  person to approve it. Nobody sees the question, and you hang for good. Write such text with the Edit and Write
+  tools. If a command is refused, never work around it: resend it in plain syntax only if it deletes nothing.
 - Several agents share one scratchpad directory. Keep scratch files in a subdirectory named after your clone
   (`scratchpad/<clone>/`), never source a script from outside it, and use `git -C ~/blood_sql_wt/<clone>` with
   explicit paths in `git add`, so that a wrong working directory cannot commit someone else's work.
