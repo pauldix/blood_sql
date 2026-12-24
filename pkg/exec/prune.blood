@@ -3,37 +3,78 @@
 /// The conditions include those that a join passes to the scan of its probe side.
 namespace exec
 
+/// What conditions are judged for: each row group of a file, or the cells of one (see `pages.blood`).
+struct Zones {
+    file: view parquet_io.ParquetFile
+    pages: Option<(parquet_io.Source, u64)>
+    n: u64
+}
+
 /// The row groups in which all conditions may be true for some row.
 priv fn group_filter(f: parquet_io.ParquetFile, columns: [FileColumn], filters: [phys.PhysExpr]) -> col.Bits
     fails { expr.SqlError } {
-    let all = col.Bits.filled(f.meta.row_groups.len(), true)
-    for e in filters { all = all.and(may_hold(f, columns, e)?) }
+    let z = Zones { file: f, pages: .None, n: f.meta.row_groups.len() }
+    let all = col.Bits.filled(z.n, true)
+    for e in filters { all = all.and(may_hold(z, columns, e)?) }
     all
 }
 
-/// The row groups in which a condition may be true for some row, going by the bounds.
-priv fn may_hold(f: parquet_io.ParquetFile, columns: [FileColumn], e: phys.PhysExpr) -> col.Bits fails { expr.SqlError } {
-    let n: u64 = f.meta.row_groups.len()
+/// The zones in which a condition may be true for some row, going by the bounds.
+fn may_hold(z: Zones, columns: [FileColumn], e: phys.PhysExpr) -> col.Bits fails { expr.SqlError } {
     match e.kind {
-        .Literal(v) => col.Bits.filled(n, v.value.value is .Bool(true))
+        .Literal(v) => col.Bits.filled(z.n, v.value.value is .Bool(true))
         .Binary { op, .. } => {
-            if op is .And { return may_hold(f, columns, e.args[0])?.and(may_hold(f, columns, e.args[1])?) }
-            if op is .Or { return may_hold(f, columns, e.args[0])?.or(may_hold(f, columns, e.args[1])?) }
-            if e.args[1].as_literal() is .Some(v) { return may_compare(f, columns, e.args[0], op, v)? }
-            if e.args[0].as_literal() is .Some(v) && flip(op) is .Some(o) { return may_compare(f, columns, e.args[1], o, v)? }
-            col.Bits.filled(n, true)
+            if op is .And { return may_hold(z, columns, e.args[0])?.and(may_hold(z, columns, e.args[1])?) }
+            if op is .Or { return may_hold(z, columns, e.args[0])?.or(may_hold(z, columns, e.args[1])?) }
+            if e.args[1].as_literal() is .Some(v) { return may_compare(z, columns, e.args[0], op, v)? }
+            if e.args[0].as_literal() is .Some(v) && flip(op) is .Some(o) { return may_compare(z, columns, e.args[1], o, v)? }
+            col.Bits.filled(z.n, true)
         }
+        .IsNull => null_zones(z, columns, e.args[0], true)
+        .IsNotNull => null_zones(z, columns, e.args[0], false)
         .InList { negated } => {
-            if negated { return col.Bits.filled(n, true) }
-            let any = col.Bits.filled(n, false)
+            if negated { return col.Bits.filled(z.n, true) }
+            let any = col.Bits.filled(z.n, false)
             for i in 1..e.args.len() {
-                let .Some(v) = e.args[i].as_literal() else { return col.Bits.filled(n, true) }
-                any = any.or(may_compare(f, columns, e.args[0], .Eq, v)?)
+                let .Some(v) = e.args[i].as_literal() else { return col.Bits.filled(z.n, true) }
+                any = any.or(may_compare(z, columns, e.args[0], .Eq, v)?)
             }
             any
         }
-        _ => col.Bits.filled(n, true)
+        _ => col.Bits.filled(z.n, true)
     }
+}
+
+/// The bounds of a leaf column in each row group, or in each page of one.
+priv fn Zones.bounds(z: Zones, leaf: u64) -> Option<parquet_io.Bounds> fails { expr.SqlError } {
+    let .Some((src, group)) = z.pages else { return .Some(z.file.group_bounds(leaf) catch { e => fail parquet_error(e) }) }
+    match try src.page_bounds(group, leaf) { .Ok(b) => b, .Err(_) => .None }
+}
+
+/// Marks of the containers that `bounds` describes as marks of the zones.
+priv fn Zones.marks(z: Zones, move ok: col.Bits, b: parquet_io.Bounds) -> col.Bits {
+    if z.pages.is_none() { ok } else { spread(ok, b.rows, z.n) }
+}
+
+/// The place in the file of a column that is stored in the table's type, and its leaf.
+priv fn plain_leaf(z: Zones, columns: [FileColumn], e: phys.PhysExpr) -> Option<(u64, u64)> {
+    let index = e.as_column()?
+    if index >= columns.len() { return .None }
+    let .Stored { at, cast } = columns[index] else { return .None }
+    let node: view parquet_io.Node = z.file.schema.nodes[at]
+    if cast || node.kind != .Leaf { return .None }
+    .Some((at, node.first_leaf))
+}
+
+/// The zones that may have a null, or a value.
+priv fn null_zones(z: Zones, columns: [FileColumn], e: phys.PhysExpr, null: bool) -> col.Bits fails { expr.SqlError } {
+    let .Some((_, leaf)) = plain_leaf(z, columns, e) else { return col.Bits.filled(z.n, true) }
+    let .Some(b) = z.bounds(leaf)? else { return col.Bits.filled(z.n, true) }
+    let ok: Vec<bool> = [match b.null_count.value(i) {
+        .UInt(k) => if null { k > 0 } else { k < b.rows[i] }
+        _ => true
+    } for i in 0..b.rows.len()]
+    z.marks(col.Bits.from_bools(ok), b)
 }
 
 /// The operator with its sides exchanged.
@@ -48,31 +89,27 @@ priv fn flip(op: expr.Operator) -> Option<expr.Operator> {
     }
 }
 
-priv fn may_compare(
-    f: parquet_io.ParquetFile, columns: [FileColumn], e: phys.PhysExpr, op: expr.Operator, v: col.Scalar,
-) -> col.Bits fails { expr.SqlError } {
-    let n: u64 = f.meta.row_groups.len()
-    let unknown = col.Bits.filled(n, true)
-    let .Column { index, .. } = e.kind else { return unknown }
+priv fn may_compare(z: Zones, columns: [FileColumn], e: phys.PhysExpr, op: expr.Operator, v: col.Scalar) -> col.Bits
+    fails { expr.SqlError } {
+    let unknown = col.Bits.filled(z.n, true)
     // Bounds are in the order of the stored type, so only for columns that are used as they are.
-    let .Stored { at, cast } = columns[index] else { return unknown }
-    let node: view parquet_io.Node = f.schema.nodes[at]
-    if cast || node.kind != .Leaf || v.data_type != node.field.data_type { return unknown }
+    let .Some((at, leaf)) = plain_leaf(z, columns, e) else { return unknown }
+    if v.data_type != z.file.schema.nodes[at].field.data_type { return unknown }
     if !(op is .Eq | .Lt | .LtEq | .Gt | .GtEq) { return unknown }
     // `x op null` is never true.
-    if v.is_null() { return col.Bits.filled(n, false) }
+    if v.is_null() { return col.Bits.filled(z.n, false) }
     let is_float = v.data_type is .Float16 | .Float32 | .Float64
     if is_float {
         // Bounds leave NaN out, which is below or above all numbers, depending on its sign.
         if !(op is .Eq) { return unknown }
         if v.value is .Float(x) && x != x { return unknown }
     }
-    let b = f.group_bounds(node.first_leaf) catch { e => fail parquet_error(e) }
+    let .Some(b) = z.bounds(leaf)? else { return unknown }
     if b.min.data_type.layout() != v.data_type.layout() { return unknown }
-    let ok = unknown
+    let ok = col.Bits.filled(b.rows.len(), true)
     if op is .Eq | .Lt | .LtEq { ok = ok.and(not_false(if op is .Lt { .Lt } else { .Le }, b.min, v)?) }
     if op is .Eq | .Gt | .GtEq { ok = ok.and(not_false(if op is .Gt { .Gt } else { .Ge }, b.max, v)?) }
-    ok
+    z.marks(ok, b)
 }
 
 /// Where `c op v` is true, or null because the bound is unknown.

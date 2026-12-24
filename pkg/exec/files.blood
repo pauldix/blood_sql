@@ -20,6 +20,10 @@ pub struct FileSource {
     pieces: Vec<Piece>
     /// Conditions that every row must meet, in terms of the table's schema. Lent by the frame that made them.
     filters: [phys.PhysExpr]
+    /// Conditions that may be judged by the bounds of pages.
+    page_hints: [phys.PhysExpr]
+    /// The top-k that takes the rows.
+    top: Option<TopScan>
     /// The input columns of each condition.
     filter_columns: Vec<Vec<u64>>
     /// Joins that rows must have a partner in.
@@ -268,8 +272,10 @@ priv fn scan_mapped(
     for i in 0..outputs.len() { if outputs[i].as_column() is .Some(c) { codes[c] = takes[i] } }
     // A column may be put out twice.
     for i in 0..outputs.len() { if !takes[i] { for c in outputs[i].columns() { codes[c] = false } } }
+    let by_page = s.format is .Parquet(o) && o.pruning && o.enable_page_index
     let source = FileSource {
         codes
+        page_hints: if by_page { hints.view_of() } else { [] }, top: top_scan(outputs, ops, sink, width)
         text: text_format(s), text_columns: stored
         files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
         reverse_rows: s.reverse_rows
@@ -367,6 +373,10 @@ pub struct PieceReader {
     /// By join of `members`: rows tested, and rows with a partner.
     tested: Vec<u64>
     kept: Vec<u64>
+    /// Cells of the row group with rows that may pass the conditions, if not all.
+    alive: Option<col.Bits>
+    /// See `TopScan.page_limits`.
+    top_pages: Vec<(u64, u64)>
 }
 
 /// Read a piece and push its rows through the steps.
@@ -403,6 +413,11 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         _ => PieceReader {
             file: p.file, group: p.group, next: 0, readers: [.None for _ in 0..width], dictionaries: [Dictionary.none() for _ in 0..width]
             behind: Vec.filled(width, 0u64), tested: Vec.filled(f.members.len(), 0u64), kept: Vec.filled(f.members.len(), 0u64)
+            alive: if f.page_hints.len() > 0 { page_filter(src, p.group, file.columns, f.page_hints)? } else { .None }
+            top_pages: match f.top {
+                .Some(t) => t.page_limits(src, p.group, file.columns, f.table_schema.fields[t.column].data_type)
+                .None => []
+            }
         }
     }
     for x in 0..width { r.behind[x] += p.from - r.next }
@@ -413,6 +428,13 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     while at < p.to {
         let n: u64 = std.num.min(FILE_BATCH, p.to - at)
         at += n
+        // The top-k has its rows already if the others come after this prefix.
+        let limit: u64 = if f.top.is_some() && l.topk.len() > 0 { l.topk[0].limit } else { std.u64.MAX }
+        let dead = r.alive is .Some(cells) && !any_alive(cells, at - n, at)
+        if dead || (limit < std.u64.MAX && all_after(r.top_pages, at - n, at, limit)) {
+            for x in 0..width { r.behind[x] += n }
+            continue
+        }
         // Columns that are not read yet are empty, and nobody looks at them.
         let c = Chunk.own([col.Column.new_null(.Null, 0) for _ in 0..width], n)
         let have: Vec<bool> = Vec.filled(width, false)
@@ -454,6 +476,11 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
             let ok: col.Bits = f.members[m].build.has_keys(keys, c.len, mut l.lookup)? ?? col.Bits.filled(c.len, true)
             r.tested[m] += c.len
             r.kept[m] += ok.count()
+            if !ok.all() { narrow(ok, have, mut c, mut rows) }
+        }
+        if c.len > 0 && limit < std.u64.MAX && f.top is .Some(t) {
+            read_column(f, file, src, p.file, p.group, t.column, first + at - n, n, rows, false, mut r, mut c, mut have)?
+            let ok = t.within(c.own[t.column], limit)
             if !ok.all() { narrow(ok, have, mut c, mut rows) }
         }
         if c.len > 0 {

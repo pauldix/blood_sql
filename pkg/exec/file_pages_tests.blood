@@ -1,0 +1,95 @@
+/// Scans that pass over pages give what scans of tables in memory give.
+namespace exec
+
+test "conditions and top-k over pages with bounds" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_page_scans()? } }
+
+const PAGED_ROWS: u64 = 60000
+
+/// `near` rises with some disorder and has nulls in places, `far` is anywhere, `f` has NaN, `t` is text.
+priv fn paged_rows() -> col.Batch {
+    let near: Vec<i64> = [(i + (i * 7919) % 500).to_i64() for i in 0..PAGED_ROWS]
+    let far: Vec<i64> = [((i * 7919 + i * i) % 50000).to_i64() for i in 0..PAGED_ROWS]
+    let ok: Vec<bool> = [!(i / 3000 == 4 || i % 997 == 5) for i in 0..PAGED_ROWS]
+    let f: Vec<f64> = [if i == 41000 { 0.0 / 0.0 } else { (i / 10).to_f64() } for i in 0..PAGED_ROWS]
+    let t = col.Builder.new(.Utf8View, PAGED_ROWS)
+    for i in 0..PAGED_ROWS { let _ = try t.push_str("text ${(i * 31) % 20000}") }
+    col.Batch {
+        columns: [
+            col.Column.new(.Int64, col.Bits.from_bools(ok).into_nulls(), .I64(near)), col.Column.new(.Int64, .None, .I64(far))
+            col.Column.new(.Float64, .None, .F64(f)), t.finish()
+        ]
+        len: PAGED_ROWS
+    }
+}
+
+priv fn check_page_scans() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let t = col.Schema { fields: [
+        col.Field.new("near", .Int64, true), col.Field.new("far", .Int64, false), col.Field.new("f", .Float64, false)
+        col.Field.new("t", .Utf8View, false)
+    ] }
+    let rows = paged_rows()
+    let options = parquet_io.WriteOptions { row_group_rows: 40000, data_page_rows: 1500 }
+    let w = parquet_io.ParquetWriter.new(t, options) catch { e => fail parquet_error(e) }
+    w.write(rows) catch { e => fail parquet_error(e) }
+    w.finish() catch { e => fail parquet_error(e) }
+    let bytes = w.take_bytes()
+    std.sys.Fs.write("/paged.parquet", bytes) catch { e => fail expr.SqlError.Io("$e") }
+    check_page_marks(bytes, t)?
+
+    let memory = MemTable { schema: t.clone(), partitions: [[rows]] }
+    let part = phys.FilePart { location: "/paged.parquet", path: "/paged.parquet", size: 0, partition_values: [] }
+    let from_file = phys.PhysicalPlan.new(.Scan(.Files(phys.FileScan {
+        table: 2, format: .Parquet(phys.ParquetScan {}), groups: [[part]], table_schema: t.clone(), n_partition_cols: 0
+        projection: [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in 0..4u64]
+        statistics: phys.Statistics.unknown(4)
+    })), [], t.clone())
+    let batch = phys.BatchRef { partition: 0, batch: 0, size: phys.BatchSize { rows: 0, bytes: 0 } }
+    let from_memory = phys.PhysicalPlan.new(.Scan(.Memory(phys.MemoryScan { table: 1, partitions: [[batch]], projection: [0, 1, 2, 3] })), [], t.clone())
+    let near = phys.PhysExpr.col(t, 0)
+    let filters: Vec<Option<phys.PhysExpr>> = [
+        .None
+        .Some(phys.PhysExpr.join_and([
+            phys.PhysExpr.predicate(near.clone(), .GtEq, int(38000)), phys.PhysExpr.predicate(near.clone(), .Lt, int(41000))
+        ]))
+        .Some(phys.PhysExpr { kind: .IsNull, args: [near.clone()], data_type: .Boolean, nullable: false })
+        .Some(phys.PhysExpr.predicate(phys.PhysExpr.col(t, 3), .Eq, phys.PhysExpr.lit(col.Scalar.new(.Utf8View, .Str("text 77")))))
+    ]
+    for f in filters {
+        for key in 0..5u64 {
+            for o in 0..4u64 {
+                let both: Vec<col.Batch> = []
+                for from in 0..2u64 {
+                    let scan = if from == 0 { from_file.clone() } else { from_memory.clone() }
+                    let input = if f is .Some(e) { filtered(move scan, e.clone()) } else { move scan }
+                    let plan = if key == 4 { move input } else {
+                        let options = phys.SortOptions { descending: o & 1 == 1, nulls_first: o & 2 == 2 }
+                        let keys: Vec<phys.SortKey> = [phys.SortKey { expr: phys.PhysExpr.col(t, key), options }]
+                        phys.PhysicalPlan.new(.Sort(phys.Sort { keys, fetch: .Some(37) }), [move input], t.clone())
+                    }
+                    both.push(run_test(move plan, memory)?)
+                }
+                assert both[0].len == both[1].len
+                for c in 0..4u64 {
+                    let (a, b): (view col.Column, view col.Column) = (both[0].columns[c], both[1].columns[c])
+                    for i in 0..a.len { assert if a.is_null(i) { b.is_null(i) } else { a.eq_rows(i, b, i) } }
+                }
+            }
+        }
+    }
+}
+
+/// The bounds do rule out pages.
+priv fn check_page_marks(bytes: [u8], t: col.Schema) fails { expr.SqlError } {
+    let f = parquet_io.open(bytes, parquet_io.SchemaOptions {}) catch { e => fail parquet_error(e) }
+    let columns = match_columns(t, 0, f.schema.schema)
+    let near = phys.PhysExpr.col(t, 0)
+    let wanted: Vec<phys.PhysExpr> = [phys.PhysExpr.predicate(near.clone(), .Lt, int(3000))]
+    let .Some(alive) = page_filter(f.source(bytes), 0, columns, wanted)? else { fail expr.SqlError.Internal("no page was ruled out") }
+    assert any_alive(alive, 0, 3000) && !any_alive(alive, 6000, 40000)
+    let null: Vec<phys.PhysExpr> = [phys.PhysExpr { kind: .IsNotNull, args: [near], data_type: .Boolean, nullable: false }]
+    let .Some(some) = page_filter(f.source(bytes), 0, columns, null)? else { fail expr.SqlError.Internal("no page of nulls was ruled out") }
+    assert some.count() < some.len
+    let top = TopScan { column: 0, options: col.SortOptions { descending: true, nulls_first: false }, null_bit: true }
+    let pages = top.page_limits(f.source(bytes), 0, columns, .Int64)
+    assert pages.len() == 27 && pages[0].0 == 0 && pages[1].0 == 1500 && pages[0].1 > pages[26].1
+}
