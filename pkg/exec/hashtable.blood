@@ -629,9 +629,21 @@ priv fn GroupTable.reserve_int(mut t: GroupTable, more: u64) {
     if need <= t.int_slots.len() { return }
     let size: u64 = t.int_slots.len()
     while size < need { size *= 2 }
-    t.int_slots = Vec.filled(size, EMPTY_INT)
+    let old = std.mem.replace(mut t.int_slots, Vec.filled(size, EMPTY_INT))
     t.mask = size - 1
-    refill_ints(mut t.int_slots.slice_mut(0, size), t.mask, t.int_keys, t.null_group)
+    move_ints(old, mut t.int_slots.slice_mut(0, size), t.mask)
+}
+
+/// Fill a larger table from a smaller one. A key's place in both has the same low bits, so this goes through both from
+/// the start to the end, whatever their size.
+@overflow(wrap)
+priv fn move_ints(old: [IntSlot], mut slots: [IntSlot], mask: u64) {
+    for e in old {
+        if e.group == 0 { continue }
+        let s: u64 = col.hash_mix(col.HASH_SEED, e.key) & mask
+        while slots[s].group != 0 { s = (s + 1) & mask }
+        slots[s] = e
+    }
 }
 
 @overflow(wrap)
@@ -644,10 +656,35 @@ priv fn refill_ints(mut slots: [IntSlot], mask: u64, keys: [u64], skip: u32) {
     }
 }
 
-/// Find or add one key.
+/// Rows whose slots are loaded in one go. Large tables are not in the cache, and a loop that only loads waits for many
+/// slots at the same time, where one that decides something in between waits for each.
+const AHEAD: u64 = 128
+
+/// The first slot of each key and what is in it.
+priv struct FirstSlots { at: [u64; 128], key: [u64; 128], group: [u64; 128] }
+
+priv fn FirstSlots.new() -> FirstSlots { FirstSlots { at: [0u64; 128], key: [0u64; 128], group: [0u64; 128] } }
+
 @inline(always) @overflow(wrap)
+priv fn FirstSlots.load(mut f: FirstSlots, slots: [IntSlot], mask: u64, keys: [u64]) {
+    for k in 0..std.num.min(keys.len(), AHEAD) {
+        let s: u64 = col.hash_mix(col.HASH_SEED, keys[k]) & mask
+        let e: IntSlot = slots[s]
+        f.at[k] = s
+        f.key[k] = e.key
+        f.group[k] = e.group
+    }
+}
+
+/// Find or add one key.
+@inline(always)
 priv fn assign_int(mut slots: [IntSlot], mask: u64, mut keys: Vec<u64>, key: u64) -> u32 {
-    let s: u64 = col.hash_mix(col.HASH_SEED, key) & mask
+    assign_int_at(mut slots, mask, mut keys, key, col.hash_mix(col.HASH_SEED, key) & mask)
+}
+
+@inline(always) @overflow(wrap)
+priv fn assign_int_at(mut slots: [IntSlot], mask: u64, mut keys: Vec<u64>, key: u64, from: u64) -> u32 {
+    let s: u64 = from
     loop {
         let e: IntSlot = slots[s]
         if e.key == key && e.group != 0 { return (e.group - 1).to_u32() }
@@ -667,7 +704,20 @@ priv fn GroupTable.assign_ints(mut t: GroupTable, words: [u64], mut groups: [u32
     let slots: [IntSlot] = t.int_slots.slice_mut(0, size)
     let n: u64 = groups.len()
     let xs: [u64] = words[0..n]
-    for i in 0..n { groups[i] = assign_int(mut slots, mask, mut t.int_keys, xs[i]) }
+    let first = FirstSlots.new()
+    let at: u64 = 0
+    while at < n {
+        let m: u64 = std.num.min(AHEAD, n - at)
+        let block: [u64] = xs[at..at + m]
+        first.load(slots, mask, block)
+        for k in 0..m {
+            // A slot that is taken stays as it is.
+            groups[at + k] = if first.group[k] != 0 && first.key[k] == block[k] { (first.group[k] - 1).to_u32() } else {
+                assign_int_at(mut slots, mask, mut t.int_keys, block[k], first.at[k])
+            }
+        }
+        at += m
+    }
     t.len = t.int_keys.len()
 }
 
@@ -694,18 +744,24 @@ priv fn GroupTable.assign_ints_or_null(mut t: GroupTable, words: [u64], valid: c
 priv fn lookup_ints(slots: [IntSlot], mask: u64, words: [u64], mut groups: [u32]) {
     let n: u64 = groups.len()
     let xs: [u64] = words[0..n]
-    for i in 0..n {
-        let key: u64 = xs[i]
-        let s: u64 = col.hash_mix(col.HASH_SEED, key) & mask
-        loop {
-            let e: IntSlot = slots[s]
-            if e.key == key || e.group == 0 {
-                // For an empty slot this is NO_GROUP.
-                groups[i] = (e.group - 1).to_u32()
-                break
+    let first = FirstSlots.new()
+    let at: u64 = 0
+    while at < n {
+        let m: u64 = std.num.min(AHEAD, n - at)
+        let block: [u64] = xs[at..at + m]
+        first.load(slots, mask, block)
+        for k in 0..m {
+            let key: u64 = block[k]
+            let e = IntSlot { key: first.key[k], group: first.group[k] }
+            let s: u64 = first.at[k]
+            while e.key != key && e.group != 0 {
+                s = (s + 1) & mask
+                e = slots[s]
             }
-            s = (s + 1) & mask
+            // For an empty slot this is NO_GROUP.
+            groups[at + k] = (e.group - 1).to_u32()
         }
+        at += m
     }
 }
 
@@ -804,17 +860,24 @@ priv fn GroupTable.reserve_tagged(mut t: GroupTable, more: u64) {
     if need <= t.slots.len() { return }
     let size: u64 = t.slots.len()
     while size < need { size *= 2 }
-    t.slots = Vec.filled(size, 0u64)
+    let old = std.mem.replace(mut t.slots, Vec.filled(size, 0u64))
     t.mask = size - 1
-    refill_tagged(mut t.slots.slice_mut(0, size), t.mask, t.hashes)
+    move_tagged(old, mut t.slots.slice_mut(0, size), t.mask)
 }
 
+/// Where a hash belongs. This takes the lowest bits of its tag, so that a slot knows its place in a larger table too.
+/// The highest bits would not do: they choose the partition, and are the same for all keys of one.
+@inline(always)
+priv fn first_slot(hash: u64, mask: u64) -> u64 { (hash >> 32) & mask }
+
+/// Fill a larger table from a smaller one, both from the start to the end, as `move_ints` does.
 @overflow(wrap)
-priv fn refill_tagged(mut slots: [u64], mask: u64, hashes: [u64]) {
-    for g in 0..hashes.len() {
-        let s: u64 = hashes[g] & mask
+priv fn move_tagged(old: [u64], mut slots: [u64], mask: u64) {
+    for e in old {
+        if e == 0 { continue }
+        let s: u64 = first_slot(e, mask)
         while slots[s] != 0 { s = (s + 1) & mask }
-        slots[s] = (hashes[g] & TAG) | (g + 1)
+        slots[s] = e
     }
 }
 
@@ -851,7 +914,7 @@ priv fn GroupTable.assign_columns(mut t: GroupTable, keys: [view col.Column], kn
 }
 
 priv fn start_slots(hashes: [u64], mask: u64, mut at: [u64]) {
-    for i in 0..at.len() { at[i] = hashes[i] & mask }
+    for i in 0..at.len() { at[i] = first_slot(hashes[i], mask) }
 }
 
 /// Move each row to the first slot that is empty or has its tag. An empty slot becomes a new group, and the
@@ -862,12 +925,22 @@ priv fn claim(
     mut at: [u64], mut groups: [u32], mut added: Vec<u32>, mut check: Vec<u32>,
 ) -> u64 {
     let len: u64 = groups_before
-    for r in rows {
+    let first: [u64; 128] = [0u64; 128]
+    for j in 0..rows.len() {
+        // Load the first slots of a block of rows at once, as `AHEAD` explains.
+        if j % AHEAD == 0 {
+            let block: [u32] = rows[j..std.num.min(j + AHEAD, rows.len())]
+            for k in 0..block.len() { first[k & (AHEAD - 1)] = slots[at[block[k].to_u64()]] }
+        }
+        let r: u32 = rows[j]
         let i: u64 = r.to_u64()
         let tag: u64 = hashes[i] & TAG
         let s: u64 = at[i]
+        let ahead: u64 = first[j & (AHEAD - 1)]
         loop {
-            let e: u64 = slots[s]
+            // A slot that is taken stays as it is, an empty one may have been taken since.
+            let e: u64 = if ahead != 0 { ahead } else { slots[s] }
+            ahead = 0
             if e == 0 {
                 len += 1
                 slots[s] = tag | len
@@ -897,8 +970,18 @@ priv fn mismatches(
     for k in 0..n { theirs[k] = groups[check[k].to_u64()] }
     let same: Vec<bool> = Vec.filled(n, true)
     for k in 0..keys.len() {
-        if k < own.len() && own[k].len() > 0 && compare_shorts(own[k], check, shorts[k], theirs, mut same) { continue }
-        keys[k].eq_pairs(check, columns[k], theirs, mut same)
+        if k >= own.len() || own[k].len() == 0 {
+            keys[k].eq_pairs(check, columns[k], theirs, mut same)
+            continue
+        }
+        let rest: Vec<u32> = []
+        compare_shorts(own[k], check, shorts[k], theirs, mut same, mut rest)
+        if rest.len() == 0 { continue }
+        let long: Vec<bool> = Vec.filled(rest.len(), true)
+        let a: Vec<u32> = [check[j.to_u64()] for j in rest]
+        let b: Vec<u32> = [theirs[j.to_u64()] for j in rest]
+        keys[k].eq_pairs(a, columns[k], b, mut long)
+        for j in 0..rest.len() { if !long[j] { same[rest[j].to_u64()] = false } }
     }
     let out: Vec<u32> = []
     for k in 0..n { if !same[k] { out.push(check[k]) } }

@@ -176,6 +176,7 @@ pub fn AggLocal.push(mut l: AggLocal, p: AggPlan, c: Chunk, seq: u64, cx: EvalCx
                 l.numbers = numbers
             }
         }
+        if !l.skip && l.numbers.columns.any({ i => !(keys[i].data is .Dict(_)) }) { l.stop_numbers(p)? }
         let numbered = !l.skip && l.numbers.columns.len() > 0
         if numbered || (coded && (l.skip || !codes_fit(keys))) {
             // Other columns take the place of those in codes.
@@ -245,8 +246,10 @@ priv fn AggLocal.add(
     }
     l.rows += n
     l.ids = move ids
-    // A lone worker has nobody to merge with, and close keys come fast from one large array as well.
-    if after >= p.local_groups && p.key_types.len() > 0 && !(p.alone && !l.skip && l.table.is_direct()) {
+    // A lone worker has nobody to merge with, close keys come fast from one large array as well, and to divide texts
+    // means to copy them.
+    let one_table = p.alone && !l.skip && (l.table.is_direct() || p.has_text_key())
+    if after >= p.local_groups && p.key_types.len() > 0 && !one_table {
         // Barely fewer groups than rows: looking them up here is a waste.
         let distinct = after * 10 >= l.rows * 8
         l.divide(p)?
@@ -254,11 +257,29 @@ priv fn AggLocal.add(
     }
 }
 
+/// Go on without numbers for texts: the file has no codes for them any more, so each row would be looked up twice.
+priv fn AggLocal.stop_numbers(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
+    let n: u64 = l.table.len
+    let keys = l.take_keys()
+    l.numbers = KeyNumbers {}
+    l.table = GroupTable.for_groups(p.key_types, p.key_nullable)
+    if n == 0 { return }
+    // All keys are different, so each group keeps its number.
+    let ids: Vec<u32> = Vec.filled(n, 0u32)
+    l.table.expect(n)
+    l.table.assign(column_refs(keys), mut ids)?
+}
+
 /// The keys of all groups in the table, which is empty afterwards.
 priv fn AggLocal.take_keys(mut l: AggLocal) -> Vec<col.Column> {
     let keys = l.table.take_keys()
     put_texts(mut keys, l.numbers)
     keys
+}
+
+priv fn AggPlan.has_text_key(p: AggPlan) -> bool {
+    for t in p.key_types { if t.layout() is .Bytes { return true } }
+    false
 }
 
 priv fn AggLocal.groups(l: AggLocal) -> u64 { if l.skip { l.raw_len } else { l.table.len } }
@@ -481,16 +502,13 @@ priv fn merge_small(p: AggPlan, move locals: Vec<AggLocal>) -> AggDone fails { e
     let .Some(h) = head else { fail expr.SqlError.Internal("no groups") }
     if h.numbers.columns.len() > 0 {
         // What the others have cannot be found by these numbers.
-        let n: u64 = h.table.len
-        let keys = h.take_keys()
         if rest.len() == 0 {
+            let n: u64 = h.table.len
+            let keys = h.take_keys()
             let AggLocal { accs, first, .. } = move h
             return AggDone { keys, accs, first, len: n }
         }
-        // All keys are different, so each group keeps its number.
-        let ids: Vec<u32> = Vec.filled(n, 0u32)
-        h.table = GroupTable.for_groups(p.key_types, p.key_nullable)
-        h.table.assign(column_refs(keys), mut ids)?
+        h.stop_numbers(p)?
     }
     let AggLocal { table, accs, first, .. } = move h
     for l in mut rest {
