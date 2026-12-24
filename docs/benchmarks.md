@@ -248,6 +248,13 @@ With that error put back, four of seven runs of a minute found it: from the seed
 1600 and 1625 queries.
 Those from 1, 7000 and 10000 did not, in 1875, 2150 and 2400 queries.
 So it takes about 2500 queries, or two minutes, to find an error of this kind.
+The error was on `main` from b3d44ad, the first scans of Parquet files (2026-12-24, 00:21), to the push that ended with
+f493d56 (10:58).
+That it was there at 06:37 was tried; that it began with b3d44ad is from reading the code.
+
+Our process is stopped at 2000 MB.
+Then DataFusion runs the query in a process of its own, and the case is a difference if that has less than 500 MB, or if
+DataFusion refuses the query.
 
 ### Differences where DataFusion 56 is wrong
 
@@ -291,8 +298,16 @@ Each query below was run in DataFusion 56.0.0 by itself.
    this returns 1 instead of 1, 2:
    `SELECT x.id FROM t AS x LEFT SEMI JOIN t AS y ON x.s = y.s ORDER BY 1`
    With `datafusion.optimizer.enable_join_dynamic_filter_pushdown = false` it returns both, so `--nested` sets that.
+9. A constant of an input that is always empty is not NULL after an outer join.
+   With `e` as `SELECT * FROM (VALUES (1)) AS t(a) WHERE a > 1`, this returns one row instead of none:
+   `SELECT r.n FROM (SELECT 1 AS c FROM e LIMIT 0) AS l RIGHT JOIN (SELECT count(*) AS n FROM e) AS r ON l.c = r.n
+   WHERE l.c = 1`
+10. Over a Parquet file, a join on an element of a list in a struct is refused, because a column is not found:
+    `SELECT x.id FROM f AS x JOIN f AS y ON x.s['a'][2] = y.s['a'][2]`
 
-Two differences are a matter of rounding, and we follow 57.0.0-dev, as the tests do.
+Sums and averages of floats over a frame that slides differ in the last digits, because both engines add and subtract, in
+another order.
+Two more differences are a matter of rounding, and we follow 57.0.0-dev, as the tests do.
 The average of the decimals 1, 0 and 1 is 0.666666 in 56, which cuts digits off, and 0.666667 here:
 `SELECT avg(a) AS m FROM (VALUES (1::DECIMAL(9,2)), (0::DECIMAL(9,2)), (1::DECIMAL(9,2))) AS t(a)`
 The median of two decimals is -4245.93 in 56 and -4245.92 here, for an exact value of -4245.925:
@@ -305,6 +320,8 @@ The median of two decimals is -4245.93 in 56 and -4245.92 here, for an exact val
 | 2026-12-24 | 74ed164 | 239950 | 260 | 24 | 4, now fixed |
 | 2026-12-24 | f744102 | 440175 | 195 | 7 | 0 |
 | 2026-12-24 | 61bbf44 | 194500 | 237 | 6 | 1, now fixed |
+| 2026-12-24 | 557ddd1 | 700625 | 898 | 18 | 2, one fixed |
+| 2026-12-24 | 557ddd1, `--nested` | 281300 | 49 | 3 | 1, open |
 
 A kind is the smallest query found, without its names and constants, so one error can give several.
 Each kind was looked at:
@@ -316,6 +333,17 @@ Each kind was looked at:
 - Second run: three are of number 1 and four of number 2.
 - Third run: one of number 2, one of number 6, two of number 7 and the average of decimals.
   The error of ours was in the optimizer: a join that lost a side below another join kept its old columns (2cd02da).
+- Fourth run: three of number 1, three of number 2, one of number 5, one of number 6, two of number 9 and four of rounding.
+  Four are ours.
+  Two are a trap in the optimizer, for a top-k by the `min` of a constant (56055db).
+  Two are joins on keys that repeat a lot: all pairs of a batch are written down at once, 14.7 GB in one case where
+  DataFusion needs 0.2 GB.
+  The results are right.
+- Nested run: one query is refused by DataFusion for number 10 and by us with `SanityCheckPlan`, which is the open error.
+  Two need more than 2000 MB, and DataFusion refuses both, so nothing says how much they should need.
+
+Before that, 173,400 nested queries ran on the commits 3322132 to 8d72bb3.
+They found two errors of ours, now fixed: one in the optimizer (58ed0bd) and one in the top-k of a scan (8d72bb3).
 
 A query that DataFusion refuses with an internal error, or as not implemented, counts as compared although only we have a
 result; the first two runs did not count those.
