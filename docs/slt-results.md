@@ -3,6 +3,31 @@
 Pass counts of DataFusion's test files, without the sqlite corpus: `scripts/slt.sh --save NAME`.
 Newest first.
 
+## 2026-12-24: the whole sqlite corpus
+
+The 595 files of `--sqlite`, run in parts by an optimized build of 426c8ff with 4 jobs, while other work kept all
+16 cores of the machine busy. `docs/slt.md` says how to run them.
+
+| Part | Files | Passed | Total | Failed | Skipped | Wall s | CPU s |
+|---|---|---|---|---|---|---|---|
+| `random/aggregates` | 130 | 1,292,348 | 1,292,350 | 0 | 2 | 1149 | 867 |
+| `random/expr`, `random/groupby` | 134 | 1,333,702 | 1,333,704 | 2 | 0 | 413 | 656 |
+| `random/select` | 127 | 1,244,323 | 1,244,323 | 0 | 0 | 836 | 841 |
+| `index` | 199 | 1,894,763 | 1,897,365 | 2,602 | 0 | 2798 | 2089 |
+| `select1` to `select5` | 5 | 10,690 | 10,706 | 16 | 0 | - | - |
+| all | 595 | 5,775,826 | 5,778,448 | 2,620 | 2 | | |
+
+- No query returned wrong rows.
+- 2,618 failures are `CREATE INDEX`, which has to fail and did, but with another message than DataFusion's.
+  dbc70ae corrects the message.
+- 2 failures are queries that stopped with "Divide by zero error".
+- The 2 skipped records are marked `skipif Datafusion` in the corpus.
+- The corpus was not run again as a whole. 6 of the 595 files were, with the unoptimized build of 6f71c9a: all their
+  44,981 records pass, among them 56 of the 2,620 that had failed, including both divisions.
+- `index` ran with `BLOOD_THREADS=1`, see `docs/slt.md`. `select1` to `select5` ran as part of samples, so they have
+  no time of their own.
+- No process took more than 619 MB of memory.
+
 ## 2026-12-24: CREATE TABLE, CREATE EXTERNAL TABLE, INSERT and the other statements; string functions
 
 | Kind | Passed | Total | Loose |

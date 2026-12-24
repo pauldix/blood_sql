@@ -25,6 +25,31 @@ Records left out are `skipped`.
 `--compare` looks only at files the new run covered, so a filtered run can be held against a full
 one. A record that used to pass and is now failed, skipped or gone counts as newly failing.
 
+### The sqlite corpus
+
+`--sqlite` adds the files below `datafusion-testing/data/sqlite` to the others: 595 files with 5,778,448 records.
+A filter that starts with `sqlite/` selects only from them.
+Use an optimized build and run the corpus in parts, each saved under its own name:
+
+```
+scripts/slt.sh --release --sqlite --quiet --jobs 4 --timeout 900 --save sqlite-aggregates sqlite/random/aggregates
+scripts/slt.sh --release --sqlite --quiet --jobs 4 --timeout 900 --save sqlite-expr sqlite/random/expr sqlite/random/groupby
+scripts/slt.sh --release --sqlite --quiet --jobs 4 --timeout 900 --save sqlite-select sqlite/random/select
+scripts/slt.sh --release --sqlite --quiet --jobs 4 --timeout 900 --save sqlite-index sqlite/index
+scripts/slt.sh --release --sqlite --quiet --jobs 4 --timeout 900 --save sqlite-selects sqlite/select
+```
+
+The parts took between 7 and 47 minutes on a busy machine; `docs/slt-results.md` has the numbers.
+The slowest index file needed 118 seconds, so the default limit of 120 seconds for each file is too close.
+Results are written when a run ends, so a run that is stopped leaves none.
+
+For a quick look, take one file of each directory below `sqlite/index` and `sqlite/random`, and `sqlite/select1.slt`.
+The files of one directory are much alike, so failures come in groups.
+A line filter saves less time than elsewhere, because all `INSERT`s of the file still run.
+
+The index files fill tables with one `INSERT` for each row, so a table has as many batches as rows.
+Builds before 9e5bf1e gave each of these batches to the thread pool; with them, set `BLOOD_THREADS=1`.
+
 ### Results
 
 One TSV line per record in `target/slt/last.tsv`, or `target/slt/NAME.tsv` with `--save NAME`.
