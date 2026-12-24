@@ -36,6 +36,9 @@ pub struct AggSpec {
     pub order: Vec<col.SortOptions> = []
     /// The rows of each group already arrive in the order of the keys.
     pub input_ordered: bool = false
+    /// The planner turned the call around to read its rows in reversed order. `order` is that of the rows, and
+    /// the result is still that of the call as written.
+    pub reversed: bool = false
     /// The arguments that are constants, by position, for functions with parameters, as
     /// `approx_percentile_cont(x, 0.5)`. May be shorter than the arguments.
     pub constants: Vec<Option<col.Scalar>> = []
@@ -234,13 +237,16 @@ priv fn agg_new_buffer(s: AggSpec) -> AggState fails { expr.SqlError } {
         set: if s.distinct { .Some(AggSet {}) } else { .None }
     }
     match s.code {
-        AGG_ARRAY_AGG => { b.skip_nulls = s.ignore_nulls && s.arg_fields[0].nullable }
+        AGG_ARRAY_AGG => {
+            b.skip_nulls = s.ignore_nulls && s.arg_fields[0].nullable
+            b.backwards = s.reversed
+        }
         AGG_NTH_VALUE => {
             let .Some(n) = agg_constant(s, 1) else { fail expr.SqlError.NotImplemented("nth_value not supported for n: a column") }
             match n.value {
                 .Int(k) => {
                     if k == 0 { fail expr.SqlError.Internal("Nth value indices are 1 based. 0 is invalid index") }
-                    b.param = .Nth(k)
+                    b.param = .Nth(if s.reversed { 0 - k } else { k })
                 }
                 _ => { fail expr.SqlError.NotImplemented("nth_value not supported for n: ${expr.scalar_text(n)}") }
             }
@@ -248,6 +254,7 @@ priv fn agg_new_buffer(s: AggSpec) -> AggState fails { expr.SqlError } {
         AGG_STRING_AGG => {
             let .Some(d) = agg_constant(s, 1) else { fail expr.SqlError.NotImplemented("string_agg delimiter must be a string literal") }
             b.skip_nulls = true
+            b.backwards = s.reversed
             b.param = .Text(match d.value {
                 .Str(x) => x.clone()
                 .Null => ""
@@ -799,9 +806,9 @@ pub fn Accumulator.evaluate(a: Accumulator, from: u64, to: u64) -> col.Column fa
         .Pick(p) => agg_pick_column(p, 0, t, from, to)
         .Buffer(b) => match b.param {
             .Nth(k) => agg_buffer_nth(b, k, t, from, to)
-            .Text(d) => agg_buffer_join(b, d, t, from, to)
+            .Text(d) => agg_buffer_join(b, d, t, b.backwards, from, to)
             .Percentile(p) => agg_percentile_column(b, p, agg_percentile_name(a.spec.code), t, from, to)?
-            .None => agg_buffer_lists(b, 0, t, true, from, to)
+            .None => agg_buffer_lists(b, 0, t, b.backwards, true, from, to)
         }
         .Distinct(p) => p.inner.view().evaluate(from, to)?
         .Hll(p) => col.Column.new(.UInt64, .None, .U64(agg_hll_estimates(p, from, to)))
@@ -889,7 +896,7 @@ pub fn Accumulator.state(a: Accumulator, from: u64, to: u64) -> Vec<col.Column> 
         .TopK(p) => agg_top_k_state(p, from, to)
         .Distinct(p) => {
             let out: Vec<col.Column> = []
-            out.push(agg_buffer_lists(p.seen, 0, col.DataType.list_of(a.spec.arg_fields[0].data_type.clone()), false, from, to))
+            out.push(agg_buffer_lists(p.seen, 0, col.DataType.list_of(a.spec.arg_fields[0].data_type.clone()), false, false, from, to))
             out
         }
         _ => {
@@ -904,7 +911,8 @@ priv fn agg_buffer_state(s: AggSpec, b: AggBuffer, from: u64, to: u64) -> Vec<co
     let out: Vec<col.Column> = []
     let ordered: bool = s.order.len() > 0
     if b.param is .Text(d) && !s.distinct && !ordered {
-        out.push(agg_buffer_join(b, d, s.return_field.data_type, from, to))
+        // Joined text cannot be turned around later.
+        out.push(agg_buffer_join(b, d, s.return_field.data_type, b.backwards, from, to))
         return out
     }
     let item: view col.DataType = s.arg_fields[0].data_type
@@ -913,7 +921,7 @@ priv fn agg_buffer_state(s: AggSpec, b: AggBuffer, from: u64, to: u64) -> Vec<co
             out.push(col.Column.new_null(.Null, to - from))
             return out
         }
-        out.push(agg_buffer_lists(b, 0, col.DataType.list_of(item.to_owned()), false, from, to))
+        out.push(agg_buffer_lists(b, 0, col.DataType.list_of(item.to_owned()), false, false, from, to))
         out.push(match p.fraction {
             .Some(x) => col.Column.new(.Float64, .None, .F64(Vec.filled(to - from, x)))
             .None => agg_retype(agg_buffer_nth(AggBuffer {
@@ -925,7 +933,7 @@ priv fn agg_buffer_state(s: AggSpec, b: AggBuffer, from: u64, to: u64) -> Vec<co
         return out
     }
     let list: col.DataType = if s.code == AGG_ARRAY_AGG { s.return_field.data_type.clone() } else { col.DataType.list_of(item.to_owned()) }
-    out.push(agg_buffer_lists(b, 0, list, s.code != AGG_NTH_VALUE, from, to))
+    out.push(agg_buffer_lists(b, 0, list, false, s.code != AGG_NTH_VALUE, from, to))
     // With `DISTINCT` the key is the value itself.
     if ordered && !s.distinct { out.push(agg_buffer_keys(b, s.order_fields, from, to)) }
     out
