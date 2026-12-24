@@ -20,8 +20,8 @@ pub struct FileSource {
     pieces: Vec<Piece>
     /// Conditions that every row must meet, in terms of the table's schema. Lent by the frame that made them.
     filters: [phys.PhysExpr]
-    /// Conditions that may be judged by the bounds of pages.
-    page_hints: [phys.PhysExpr]
+    /// Conditions that are judged by the bounds of pages.
+    page_hints: Vec<phys.PhysExpr>
     /// The top-k that takes the rows.
     top: Option<TopScan>
     /// The input columns of each condition.
@@ -33,6 +33,8 @@ pub struct FileSource {
     output_columns: Vec<u64>
     /// For each column of the table: whether the consumer takes it in codes.
     codes: Vec<bool>
+    /// The table's columns with only the fields that are read.
+    fields: Vec<col.Field>
     table_schema: view col.Schema
     /// Give the rows of each piece from last to first. The pieces are in the wanted order.
     reverse_rows: bool
@@ -44,6 +46,9 @@ pub struct FileSource {
     /// If rows are counted and a top-k takes them: for each row group of each file, the batches that were read and those
     /// that the top-k did not need.
     met: Vec<Vec<GroupTally>>
+    /// If rows are counted: those that conditions were asked about, and the bytes of the pages that were read.
+    judged: Tally
+    bytes: Tally
 }
 
 struct GroupTally { read: Tally, passed: Tally }
@@ -74,6 +79,15 @@ fn FileSource.gave(f: FileSource, file: u64, rows: u64) {
     one.add(rows)
 }
 
+/// Count what the readers have read since the last time.
+priv fn FileSource.read_so_far(f: FileSource, mut r: PieceReader) {
+    if f.given.len() == 0 { return }
+    let all: u64 = 0
+    for x in r.readers { if x is .Some(c) { all += c.bytes_read() } }
+    f.bytes.add(all - r.counted)
+    r.counted = all
+}
+
 /// How to read text files, if the files are text.
 enum TextFormat {
     None
@@ -89,6 +103,36 @@ struct OpenFile {
     header: Option<col.Schema> = .None
     /// For each column of the table.
     columns: Vec<FileColumn>
+    /// For each column of the table, what is read of a Parquet file.
+    cuts: Vec<ColumnCut> = []
+    /// The row groups of a Parquet file in which every row meets all conditions.
+    full: Option<col.Bits> = .None
+}
+
+/// What is read of a column of a Parquet file.
+struct ColumnCut {
+    /// Some fields, or all of the column.
+    part: Option<parquet_io.Part>
+    /// The table's type is wanted, and not that in `FileSource.fields`.
+    whole: bool
+}
+
+/// See `ColumnCut`. `columns` learns which casts are left.
+priv fn cut_columns(f: parquet_io.ParquetFile, mut columns: Vec<FileColumn>, fields: [col.Field], t: col.Schema) -> Vec<ColumnCut> {
+    let out: Vec<ColumnCut> = []
+    for x in 0..fields.len() {
+        let part: Option<parquet_io.Part> = .None
+        let whole = false
+        if columns[x] is .Stored { at, .. } {
+            let there: view col.DataType = f.schema.nodes[at].field.data_type
+            whole = !has_some_field(there, fields[x].data_type)
+            let wanted: view col.DataType = if whole { t.fields[x].data_type } else { fields[x].data_type }
+            part = f.schema.part(at, wanted)
+            columns[x] = .Stored { at, cast: if part is .Some(p) { p.data_type() != wanted } else { there != wanted } }
+        }
+        out.push(ColumnCut { part, whole })
+    }
+    out
 }
 
 /// Where a column of the table comes from.
@@ -201,6 +245,8 @@ priv fn scan_mapped(
         if by_row { filters.push(k.clone()) }
         hints.push(k.clone())
     }
+    // All conditions that rows are judged by, except for those that a top-k finds.
+    let settled: Vec<phys.PhysExpr> = [h.clone() for h in hints if !(h.kind is .DynamicFilter { .. })]
     filters = cheap_first(filters, s.table_schema)
     let width: u64 = s.table_schema.fields.len()
     let has_rows = s.format is .Parquet(_)
@@ -224,6 +270,14 @@ priv fn scan_mapped(
     }
     let output_columns: Vec<u64> = []
     for e in outputs { e.push_columns(mut output_columns) }
+    let read_by: Vec<view phys.PhysExpr> = []
+    for i in 0..outputs.len() { let e: view phys.PhysExpr = outputs[i]; read_by.push(e) }
+    for i in 0..filters.len() { let e: view phys.PhysExpr = filters[i]; read_by.push(e) }
+    let keys: Vec<u64> = []
+    for m in members { for c in m.columns { keys.push(c) } }
+    let fields = fields_to_read(s.table_schema, read_by, keys)
+    let measured = env.meter.is_some() && node > 0
+    let footer_nanos: u64 = 0
     // Compressed text is unpacked before it is cut.
     let packing: text_io.Compression = match s.format {
         .Csv(o) => packing_of(o.compression)
@@ -255,14 +309,17 @@ priv fn scan_mapped(
                     binary_as_string: o.binary_as_string, int96_unit: o.coerce_int96 ?? .Nanosecond
                     int96_zone: if o.coerce_int96.is_some() { o.coerce_int96_tz.clone() } else { .None }
                 }
+                let begun: u64 = if measured { now_ns() } else { 0 }
                 let f = parquet_io.open(bytes, options) catch { e => fail parquet_error(e) }
+                if measured { footer_nanos += now_ns() - begun }
                 let columns = match_columns(s.table_schema, s.n_partition_cols, f.schema.schema)
                 let alive = if o.pruning { group_filter(f, columns, hints)? } else { col.Bits.filled(f.meta.row_groups.len(), true) }
                 if o.pruning && o.bloom_filter_on_read { alive = bloom_groups(f.source(bytes), columns, hints, alive)? }
-                if any_rows && s.limit is .Some(k) && o.pruning && hints.len() > 0 {
+                let full: Option<col.Bits> = if o.pruning && settled.len() > 0 { .Some(full_groups(f, columns, settled)?) } else { .None }
+                if any_rows && s.limit is .Some(k) && full is .Some(b) && settled.len() == hints.len() {
                     let here = alive.and(groups_in_range(parts[i], f))
                     // Row groups in which every row passes may have enough.
-                    if limit_groups(f, here, full_groups(f, columns, hints)?, k) is .Some(some) { alive = some }
+                    if limit_groups(f, here, b, k) is .Some(some) { alive = some }
                 }
                 let mine: Vec<Piece> = []
                 for g in 0..f.meta.row_groups.len() {
@@ -273,7 +330,8 @@ priv fn scan_mapped(
                 }
                 if s.reverse_rows { mine.reverse() }
                 pieces.append_copy(mine)
-                files.push(OpenFile { parquet: .Some(f), columns })
+                let cuts = cut_columns(f, mut columns, fields, s.table_schema)
+                files.push(OpenFile { parquet: .Some(f), columns, cuts, full })
             }
             .Csv(o) => {
                 let end: Option<u8> = o.terminator
@@ -312,6 +370,7 @@ priv fn scan_mapped(
     }
     let stored: Vec<u64> = []
     for f in filters { f.push_columns(mut stored) }
+    let judges_rows = filters.len() > 0
     for c in output_columns { if !stored.contains(c) { stored.push(c) } }
     stored.retain { c => c < s.table_schema.fields.len() - s.n_partition_cols }
     stored.sort()
@@ -322,24 +381,33 @@ priv fn scan_mapped(
     // A column may be put out twice.
     for i in 0..outputs.len() { if !takes[i] { for c in outputs[i].columns() { codes[c] = false } } }
     let by_page = s.format is .Parquet(o) && o.pruning && o.enable_page_index
+    let page_hints: Vec<phys.PhysExpr> = if by_page { [h.clone() for h in settled if has_bounds(h)] } else { [] }
     let counted: Option<ScanCounts> = .None
     let given: Vec<Tally> = []
-    if env.meter.is_some() && node > 0 && s.format is .Parquet(o) {
+    if measured && s.format is .Parquet(o) {
         for _ in 0..parts.len() { given.push(Tally.new()) }
-        let own: Vec<phys.PhysExpr> = [h.clone() for h in hints if !(h.kind is .DynamicFilter { .. })]
-        let c = ScanCounts { by_row: filters.len() > 0, dynamic: s.predicate is .Some(p) && has_dynamic(p) }
+        let dynamic = s.predicate is .Some(p) && has_dynamic(p)
+        let c = ScanCounts {
+            by_row: judges_rows || s.filter_exact && s.predicate.is_some(), dynamic, late: dynamic || s.predicate.is_some() && s.limit.is_none()
+            footer_nanos
+        }
         let used: Vec<u64> = []
-        for f in filters { f.push_columns(mut used) }
+        if s.filter_exact && s.predicate is .Some(p) { p.push_columns(mut used) }
         for x in 0..width { if used.contains(x) && output_columns.contains(x) { c.shared_columns += 1 } }
         let limit: Option<u64> = if any_rows { s.limit } else { .None }
         for i in 0..parts.len() {
             if files[i].parquet is .Some(q) {
-                c.add_file(ScannedFile { src: q.source(contents[i]), part: parts[i], columns: files[i].columns, options: o, hints: own, limit, read: stored })?
+                c.add_file(ScannedFile {
+                    src: q.source(contents[i]), part: parts[i], columns: files[i].columns, options: o, hints: settled, page_hints, limit
+                    judges_rows: judges_rows && !dynamic
+                })?
             }
         }
         counted = .Some(c)
     }
-    let top = top_scan(outputs, ops, sink, width)
+    // Like joins, a top-k drops rows itself in a run that counts them, unless the plan asks the scan for that.
+    let top_by_row: Option<bool> = if s.filter_exact { .Some(true) } else if env.meter.is_some() { .Some(false) } else { .None }
+    let top = top_scan(outputs, ops, sink, width, top_by_row)
     let met: Vec<Vec<GroupTally>> = []
     if counted.is_some() && top.is_some() {
         for x in files {
@@ -348,8 +416,7 @@ priv fn scan_mapped(
         }
     }
     let source = FileSource {
-        codes, given, met
-        page_hints: if by_page { hints.view_of() } else { [] }, top
+        codes, given, met, judged: Tally.new(), bytes: Tally.new(), fields, page_hints, top
         text: text_format(s), text_columns: stored
         files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
         reverse_rows: s.reverse_rows
@@ -357,6 +424,8 @@ priv fn scan_mapped(
     run_source(.Files(source), ops, sink, env, mut run)?
     if counted is .Some(c) && env.meter is .Some(m) {
         let all = c.clone()
+        all.rows = source.judged.sum()
+        all.bytes = source.bytes.sum()
         all.groups_passed = source.passed_groups()
         all.partition_rows = partition_rows(s, only, source.given)
         m.keep_scan(node, all)
@@ -381,8 +450,22 @@ priv fn partition_rows(s: phys.FileScan, only: Option<u64>, given: [Tally]) -> V
     out
 }
 
-/// How many morsels the scan has.
-pub fn FileSource.piece_count(f: FileSource) -> u64 { f.pieces.len() }
+/// Pieces that a worker takes in one go. Small row groups go together: waking a worker for each costs more than reading
+/// it, and what a top-k learns from one may make the next one unnecessary.
+fn FileSource.morsels(f: FileSource) -> Vec<Morsel> {
+    let out: Vec<Morsel> = []
+    let from: u64 = 0
+    let rows: u64 = 0
+    for i in 0..f.pieces.len() {
+        let p: Piece = f.pieces[i]
+        rows += if f.files[p.file].parquet.is_some() { p.to - p.from } else { MORSEL_ROWS }
+        if rows < MORSEL_ROWS && i + 1 < f.pieces.len() { continue }
+        out.push(Morsel { from, to: i + 1 })
+        from = i + 1
+        rows = 0
+    }
+    out
+}
 
 /// Replace calls of `input_file_name()` and, with `has_rows`, of `file_row_index()` by the columns that follow
 /// the table's `width` own ones.
@@ -477,8 +560,12 @@ pub struct PieceReader {
     /// By join of `members`: rows tested, and rows with a partner.
     tested: Vec<u64>
     kept: Vec<u64>
-    /// Cells of the row group with rows that may pass the conditions, if not all.
-    alive: Option<col.Bits>
+    /// The rows that may pass the conditions, if not all.
+    alive: Option<Alive>
+    /// All rows pass the conditions.
+    full: bool
+    /// The bytes that `FileSource.read_so_far` knows of.
+    counted: u64 = 0
     /// See `TopScan.page_limits`.
     top_pages: Vec<(u64, u64)>
 }
@@ -513,14 +600,16 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     let width: u64 = file.columns.len()
     let first: u64 = 0
     for g in 0..p.group { first += q.meta.row_groups[g].num_rows }
+    let full = file.full is .Some(b) && b.get(p.group)
     let r = match std.mem.replace(mut l.pieces, .None) {
         .Some(old) if old.file == p.file && old.group == p.group && old.next <= p.from => old
         _ => PieceReader {
             file: p.file, group: p.group, next: 0, readers: [.None for _ in 0..width], dictionaries: [Dictionary.none() for _ in 0..width]
             behind: Vec.filled(width, 0u64), tested: Vec.filled(f.members.len(), 0u64), kept: Vec.filled(f.members.len(), 0u64)
-            alive: if f.page_hints.len() > 0 { page_filter(src, p.group, file.columns, f.page_hints)? } else { .None }
+            // Where all rows pass, the page index is not even looked at.
+            alive: if f.page_hints.len() > 0 && !full { page_filter(src, p.group, file.columns, f.page_hints)? } else { .None }, full
             top_pages: match f.top {
-                .Some(t) => t.page_limits(src, p.group, file.columns, f.table_schema.fields[t.column].data_type)
+                .Some(t) => t.page_limits(src, p.group, file.columns)
                 .None => []
             }
         }
@@ -535,7 +624,9 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         at += n
         // The top-k has its rows already if the others come after this prefix.
         let limit: u64 = if f.top.is_some() && l.topk.len() > 0 { l.topk[0].limit } else { std.u64.MAX }
-        let dead = r.alive is .Some(cells) && !any_alive(cells, at - n, at)
+        // The rows that are left, if not all.
+        let rows: Option<Vec<u32>> = if r.alive is .Some(a) { a.rows(at - n, at) } else { .None }
+        let dead = rows is .Some(some) && some.len() == 0
         if dead || (limit < std.u64.MAX && all_after(r.top_pages, at - n, at, limit)) {
             for x in 0..width { r.behind[x] += n }
             if !dead { f.noted(p.file, p.group, false) }
@@ -543,12 +634,11 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         }
         f.noted(p.file, p.group, true)
         // Columns that are not read yet are empty, and nobody looks at them.
-        let c = Chunk.own([col.Column.new_null(.Null, 0) for _ in 0..width], n)
+        let c = Chunk.own([col.Column.new_null(.Null, 0) for _ in 0..width], if rows is .Some(some) { some.len() } else { n })
+        if f.given.len() > 0 { f.judged.add(c.len) }
         let have: Vec<bool> = Vec.filled(width, false)
-        // The rows that are left, if not all.
-        let rows: Option<Vec<u32>> = .None
         let k: u64 = 0
-        while k < f.filters.len() && c.len > 0 {
+        while k < f.filters.len() && c.len > 0 && !r.full {
             // A condition on one text column is decided for the values of the dictionary.
             let one: [u64] = f.filter_columns[k]
             let coded: Option<Coded> = if one.len() == 1 && !have[one[0]] {
@@ -585,9 +675,9 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
             r.kept[m] += ok.count()
             if !ok.all() { narrow(ok, have, mut c, mut rows) }
         }
-        if c.len > 0 && limit < std.u64.MAX && f.top is .Some(t) {
-            read_column(f, file, src, p.file, p.group, t.column, first + at - n, n, rows, false, mut r, mut c, mut have)?
-            let ok = t.within(c.own[t.column], limit)
+        if c.len > 0 && limit < std.u64.MAX && f.top is .Some(t) && t.by_row {
+            for x in t.columns { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, false, mut r, mut c, mut have)? }
+            let ok = t.within(eval_column(t.key, c, cx, mut l.eval)?, limit)
             if !ok.all() { narrow(ok, have, mut c, mut rows) }
         }
         if c.len > 0 {
@@ -604,8 +694,12 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         }
         if c.len > 0 { push_outputs(f, move c, ops, sink, cx, mut l)? }
         // A limit may need no more than the rows so far.
-        if sink is .Collect { need } && need is .Some(most) && l.morsel_rows >= most { return }
+        if sink is .Collect { need } && need is .Some(most) && l.morsel_rows >= most {
+            f.read_so_far(mut r)
+            return
+        }
     }
+    f.read_so_far(mut r)
     l.pieces = .Some(move r)
     while turned.try_pop() is .Some(t) {
         let (columns, n) = move t
@@ -633,11 +727,15 @@ fn FileSource.wanted_later(f: FileSource, x: u64, k: u64) -> bool {
 }
 
 /// The reader of a column of the file, at the current batch.
-priv fn PieceReader.reader(mut r: PieceReader, src: parquet_io.Source, group: u64, x: u64, at: u64, codes: bool) -> parquet_io.ColumnReader
-    fails { expr.SqlError } {
+priv fn PieceReader.reader(mut r: PieceReader, src: parquet_io.Source, group: u64, x: u64, at: u64, cut: ColumnCut, codes: bool)
+    -> parquet_io.ColumnReader fails { expr.SqlError } {
+    let options = parquet_io.ReadOptions { keep_dictionaries: codes }
     let reader = match std.mem.replace(mut r.readers[x], .None) {
         .Some(old) => old
-        .None => parquet_io.ColumnReader.new(src, group, at, parquet_io.ReadOptions { keep_dictionaries: codes }) catch { e => fail parquet_error(e) }
+        .None => match cut.part {
+            .Some(p) => parquet_io.ColumnReader.of_part(src, group, at, p.clone(), options) catch { e => fail parquet_error(e) }
+            .None => parquet_io.ColumnReader.new(src, group, at, options) catch { e => fail parquet_error(e) }
+        }
     }
     if r.behind[x] > 0 {
         reader.skip(src, r.behind[x]) catch { e => fail parquet_error(e) }
@@ -654,7 +752,7 @@ priv fn filter_codes(
 ) -> Option<Coded> fails { expr.SqlError } {
     let .Stored { at, cast } = file.columns[x] else { return .None }
     if cast || !(f.table_schema.fields[x].data_type.layout() is .Bytes) || f.filters[k].is_volatile() { return .None }
-    let reader = r.reader(src, group, x, at, f.codes[x])?
+    let reader = r.reader(src, group, x, at, file.cuts[x], f.codes[x])?
     let out = codes_of(f, src, x, k, n, rows, cx, mut reader, mut r.dictionaries[x], mut st)
     r.readers[x] = .Some(reader)
     out?
@@ -692,7 +790,7 @@ priv fn read_column(
     if have[x] { return }
     have[x] = true
     match file.columns[x] {
-        .Missing => { c.own[x] = col.Column.new_null(f.table_schema.fields[x].data_type.clone(), c.len) }
+        .Missing => { c.own[x] = col.Column.new_null(f.fields[x].data_type.clone(), c.len) }
         .Partition { at } => { c.own[x] = f.partition_values[at_file][at].to_column(c.len) catch { e => fail col_error(e) } }
         .FileName => { c.own[x] = file_name_column(f, at_file, c.len)? }
         .RowIndex => {
@@ -703,14 +801,14 @@ priv fn read_column(
             c.own[x] = col.Column.new(.Int64, .None, .I64(v))
         }
         .Stored { at, cast } => {
-            let reader = r.reader(src, group, x, at, f.codes[x])?
+            let reader = r.reader(src, group, x, at, file.cuts[x], f.codes[x])?
             let v: col.Column = match rows {
                 .Some(some) => reader.read_selected(src, n, some) catch { e => fail parquet_error(e) }
                 .None => reader.read(src, n) catch { e => fail parquet_error(e) }
             }
             r.readers[x] = .Some(reader)
             c.own[x] = if cast {
-                convert(plain_key(move v, .Null), f.table_schema.fields[x])?
+                convert(plain_key(move v, .Null), if file.cuts[x].whole { f.table_schema.fields[x] } else { f.fields[x] })?
             } else if f.codes[x] && !codes { plain_key(move v, .Null) } else { v }
         }
     }

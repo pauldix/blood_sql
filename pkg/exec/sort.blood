@@ -16,7 +16,7 @@ pub struct SortKeys {
     pub options: Vec<col.SortOptions>
     /// The prefix says all there is to say about the first key.
     exact: bool
-    /// The prefix has a bit for nulls, whether or not there are any.
+    /// The prefix has a place for nulls, whether or not there are any.
     null_bit: bool
 }
 
@@ -54,7 +54,7 @@ pub fn SortKeys.new(move columns: Vec<col.Column>, move options: Vec<col.SortOpt
 priv fn exact_prefix(c: col.Column, null_bit: bool) -> bool {
     match c.data {
         .Null | .Bool(_) | .I8(_) | .I16(_) | .I32(_) | .U8(_) | .U16(_) | .U32(_) | .F16(_) | .F32(_) => true
-        // One bit is lost to the nulls.
+        // The place of the nulls is taken from a value.
         .I64(_) | .U64(_) | .F64(_) => !null_bit
         _ => false
     }
@@ -124,14 +124,19 @@ priv fn SortKeys.prefixes_into(k: SortKeys, from: u64, mut out: [u64]) {
     }
     if o.descending { for x in mut out { x = ~x } }
     if k.null_bit {
-        // The top bit separates nulls from values.
-        let top: u64 = if o.nulls_first { SIGN } else { 0 }
-        for x in mut out { x = (x >> 1) | top }
+        // The value at the end where the nulls are shares the prefix of its neighbour.
+        if o.nulls_first { for x in mut out { x = std.num.max(x, 1) } } else { for x in mut out { x = std.num.min(x, std.u64.MAX - 1) } }
         if c.nulls is .Some(b) {
             let null: u64 = if o.nulls_first { 0 } else { std.u64.MAX }
             for i in 0..n { if !b.get(from + i) { out[i] = null } }
         }
     }
+}
+
+/// Whether all rows with this prefix are equal in the first key.
+@inline
+priv fn SortKeys.is_one_value(k: SortKeys, prefix: u64) -> bool {
+    k.exact || (k.columns[0].data is .I64(_) | .U64(_) && prefix > 1 && prefix < std.u64.MAX - 1)
 }
 
 /// Compare two rows whose prefixes are equal.
@@ -363,8 +368,12 @@ pub struct TopKLocal {
     k: u64
     kept: Vec<col.Batch> = []
     rows: u64 = 0
+    /// The `k` least prefixes so far, the greatest of them first: a heap.
+    best: Vec<u64> = []
     /// Rows with a greater prefix cannot be among the best.
     limit: u64 = 0xffff_ffff_ffff_ffff
+    /// Rows that were among the best when they came.
+    taken: u64 = 0
     last_seq: u64 = 0xffff_ffff_ffff_ffff
     /// Rows of the current morsel in earlier chunks.
     row_base: u64 = 0
@@ -372,10 +381,12 @@ pub struct TopKLocal {
 
 pub fn TopKLocal.new(k: u64) -> TopKLocal { TopKLocal { k } }
 
-/// Offer the rows of a chunk.
-pub fn TopKLocal.push(mut t: TopKLocal, keys: [phys.SortKey], k: u64, c: Chunk, seq: u64, cx: EvalCx, mut st: EvalState)
-    fails { expr.SqlError } {
+/// Offer the rows of a chunk. `shared` is the least limit that any worker has found.
+pub fn TopKLocal.push(
+    mut t: TopKLocal, keys: [phys.SortKey], k: u64, shared: std.sync.Atomic<u64>, c: Chunk, seq: u64, cx: EvalCx, mut st: EvalState,
+) fails { expr.SqlError } {
     if k == 0 { return }
+    t.limit = std.num.min(t.limit, shared.load(.Relaxed))
     if seq != t.last_seq {
         t.last_seq = seq
         t.row_base = 0
@@ -385,8 +396,24 @@ pub fn TopKLocal.push(mut t: TopKLocal, keys: [phys.SortKey], k: u64, c: Chunk, 
     let ks = SortKeys.eval(keys[0..1], c, cx, mut st)?
     let prefix = ks.prefixes()
     let rows: Vec<u32> = []
-    for i in 0..c.len { if prefix[i] <= t.limit { rows.push(i.to_u32()) } }
+    for i in 0..c.len {
+        if prefix[i] > t.limit { continue }
+        rows.push(i.to_u32())
+        t.note(prefix[i], k)
+        if t.best.len() < k { continue }
+        // Among rows that are equal, the first ones win.
+        let most: u64 = t.best[0]
+        let first_wins = keys.len() == 1 && most > 0 && ks.is_one_value(most)
+        t.limit = std.num.min(t.limit, if first_wins { most - 1 } else { most })
+    }
     if rows.len() == 0 { return }
+    t.taken += rows.len()
+    if t.best.len() == k {
+        // Later rows of the chunk may have been better than earlier ones.
+        let most: u64 = t.best[0]
+        rows.retain { r => prefix[r.to_u64()] <= most }
+        lower(shared, most)
+    }
     let part = c.take(rows, .None)
     let b = part.into_batch()
     // Where the row came from decides between equal rows.
@@ -396,7 +423,41 @@ pub fn TopKLocal.push(mut t: TopKLocal, keys: [phys.SortKey], k: u64, c: Chunk, 
     t.rows += b.len
     t.kept.push(b)
     // Few rows are kept, as one thread sorts what all workers have in the end.
-    if t.rows > std.num.max(k * 2, 2048) || (t.limit == std.u64.MAX && t.rows >= k * 2) { t.shrink(keys, k, cx, mut st)? }
+    if t.rows > std.num.max(k * 2, 2048) { t.shrink(keys, k, cx, mut st)? }
+}
+
+/// Take a prefix into the heap if it is among the `k` least.
+priv fn TopKLocal.note(mut t: TopKLocal, x: u64, k: u64) {
+    let at: u64 = t.best.len()
+    if at < k {
+        t.best.push(x)
+        while at > 0 && t.best[(at - 1) / 2] < x {
+            t.best[at] = t.best[(at - 1) / 2]
+            at = (at - 1) / 2
+        }
+        t.best[at] = x
+    } else if x < t.best[0] {
+        at = 0
+        loop {
+            let c: u64 = at * 2 + 1
+            if c >= k { break }
+            if c + 1 < k && t.best[c + 1] > t.best[c] { c += 1 }
+            if t.best[c] <= x { break }
+            t.best[at] = t.best[c]
+            at = c
+        }
+        t.best[at] = x
+    }
+}
+
+/// Lower a shared limit.
+priv fn lower(shared: std.sync.Atomic<u64>, to: u64) {
+    let now: u64 = shared.load(.Relaxed)
+    while to < now {
+        let (seen, ok) = shared.compare_exchange(now, to, .Relaxed, .Relaxed)
+        if ok { break }
+        now = seen
+    }
 }
 
 /// Throw away all but the best `k` rows.
@@ -405,11 +466,6 @@ priv fn TopKLocal.shrink(mut t: TopKLocal, keys: [phys.SortKey], k: u64, cx: Eva
     let kept = std.mem.replace(mut t.kept, [])
     let best = best_rows(move kept, keys, k, cx, mut st)?
     t.rows = best.len
-    if best.len == k {
-        let last = Chunk.borrow(best)
-        let ks = SortKeys.eval(keys[0..1], last, cx, mut st)?
-        t.limit = ks.prefixes()[k - 1]
-    }
     t.kept.push(best)
 }
 

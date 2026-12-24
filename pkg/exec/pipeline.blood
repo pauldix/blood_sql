@@ -62,7 +62,7 @@ pub enum Source {
     Table { table: view MemTable, picks: [phys.BatchRef], columns: [u64] }
     /// `n` rows without columns.
     Rows { n: u64 }
-    /// One morsel per piece.
+    /// Each morsel has some pieces.
     Files(view FileSource)
 }
 
@@ -72,7 +72,8 @@ pub enum Sink {
     /// Keep them. With `need`, only the first so many rows are wanted.
     Collect { need: Option<u64> }
     Aggregate { spec: view AggPlan }
-    TopK { keys: [phys.SortKey], k: u64 }
+    /// Keep the first `k` rows in the order of the keys. For `limit` see `TopKLocal.push`.
+    TopK { keys: [phys.SortKey], k: u64, limit: view std.sync.Atomic<u64> }
     /// Keep those that may be among the first ranks of their partition.
     Ranks { top: view phys.PartitionedTopK }
     /// Keep them, but write sorted runs to files if there are too many.
@@ -172,9 +173,9 @@ pub fn Run.new(env: Env, sink: Sink) -> Run fails { expr.SqlError } {
     Run { locals, fixed: split.is_some() }
 }
 
-/// The pieces that a source is handed out in: batch and row range.
+/// The pieces that a source is handed out in: batch and row range, or a range of a file scan's pieces.
 @derive(Copy)
-struct Morsel { batch: u64, from: u64, to: u64 }
+struct Morsel { batch: u64 = 0, from: u64, to: u64 }
 
 priv fn cut(sizes: [u64]) -> Vec<Morsel> {
     let out: Vec<Morsel> = []
@@ -202,9 +203,9 @@ pub fn run_source(source: Source, ops: [Op], sink: Sink, env: Env, mut run: Run)
         .Batches { batches, .. } => [b.len for b in batches]
         .Table { table, picks, .. } => [table.partitions[p.partition][p.batch].len for p in picks]
         .Rows { n } => [n]
-        .Files(f) => Vec.filled(f.piece_count(), 1)
+        .Files(_) => []
     }
-    let morsels = cut(sizes)
+    let morsels = if source is .Files(f) { f.morsels() } else { cut(sizes) }
     if morsels.len() == 0 { return }
     // Workers get only this: the registry holds function pointers, which cannot be shared between tasks.
     let cx = env.eval_cx()
@@ -378,7 +379,10 @@ priv fn run_morsel(mut l: Local, source: Source, m: Morsel, ops: [Op], sink: Sin
         .Rows { .. } => {
             push(ops.len(), Chunk { base: .None, own: [], cols: [], len: m.to - m.from }, ops, sink, cx, mut l)?
         }
-        .Files(f) => read_piece(f, m.batch, ops, sink, cx, mut l)?
+        .Files(f) => for i in m.from..m.to {
+            if i > m.from && sink is .Collect { need } && need is .Some(n) && l.morsel_rows >= n { break }
+            read_piece(f, i, ops, sink, cx, mut l)?
+        }
         .Batches { batches, columns } => {
             let b: view col.Batch = batches[m.batch]
             let c = match columns {
@@ -505,8 +509,8 @@ priv fn sink_push(sink: Sink, move c: Chunk, cx: EvalCx, mut l: Local) fails { e
         .Aggregate { spec } => {
             l.morsel_rows += l.agg[0].push(spec, c, l.seq, cx, mut l.eval)?
         }
-        .TopK { keys, k } => {
-            l.topk[0].push(keys, k, c, l.seq, cx, mut l.eval)?
+        .TopK { keys, k, limit } => {
+            l.topk[0].push(keys, k, limit, c, l.seq, cx, mut l.eval)?
         }
         .Ranks { top } => {
             l.ranks[0].push(top, move c, l.seq, cx, mut l.eval)?

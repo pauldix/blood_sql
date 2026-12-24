@@ -6,7 +6,9 @@
 namespace exec
 
 /// The bounds of a join key on the build side, leaving out nulls, and all its values if there are few.
-pub struct KeyFacts { min: col.Scalar, max: col.Scalar, values: Vec<col.Scalar> }
+///
+/// `null`: there are nulls, and they match those of the other side.
+pub struct KeyFacts { min: col.Scalar, max: col.Scalar, values: Vec<col.Scalar>, null: bool = false }
 
 /// What a join found out for the dynamic filter `id`, for each of its keys. `None` where nothing is known. It holds
 /// for the scans with that filter, and for those of `aims`.
@@ -57,8 +59,8 @@ priv fn before(a: [u8], b: [u8]) -> bool {
     a.len() < b.len()
 }
 
-/// What the build side's key columns say.
-priv fn key_facts(keys: [col.Column]) -> Vec<Option<KeyFacts>> {
+/// What the build side's key columns say. `nulls_match`: nulls equal each other.
+priv fn key_facts(keys: [col.Column], nulls_match: bool) -> Vec<Option<KeyFacts>> {
     let out: Vec<Option<KeyFacts>> = []
     for c in keys {
         let .Some((lo, hi)) = extreme_rows(c) else {
@@ -73,14 +75,14 @@ priv fn key_facts(keys: [col.Column]) -> Vec<Option<KeyFacts>> {
                 if !values.contains(x) { values.push(x) }
             }
         }
-        out.push(.Some(KeyFacts { min: c.scalar(lo), max: c.scalar(hi), values }))
+        out.push(.Some(KeyFacts { min: c.scalar(lo), max: c.scalar(hi), values, null: nulls_match && c.null_count() > 0 }))
     }
     out
 }
 
 /// Replace the dynamic filters among conditions on the columns of a scan by what is known, or by nothing.
 ///
-/// Only for keys that are columns as they are: another expression might fail for a row that the plan drops before
+/// Only for keys that are columns as they are, or fields of them: another expression might fail for a row that the plan drops before
 /// the join.
 priv fn fill_in(move conditions: Vec<phys.PhysExpr>, env: Env) -> Vec<phys.PhysExpr> {
     let out: Vec<phys.PhysExpr> = []
@@ -94,20 +96,27 @@ priv fn fill_in(move conditions: Vec<phys.PhysExpr>, env: Env) -> Vec<phys.PhysE
             for k in 0..std.num.min(l.keys.len(), e.args.len()) {
                 let .Some(f) = l.keys[k] else { continue }
                 let a: view phys.PhysExpr = e.args[k]
-                if a.as_column().is_none() || a.data_type != f.min.data_type { continue }
+                if !is_path(a) || a.data_type != f.min.data_type { continue }
                 if f.values.len() > 0 {
                     let args: Vec<phys.PhysExpr> = [a.to_owned()]
                     for v in f.values { args.push(phys.PhysExpr.lit(v.clone())) }
                     let nullable = a.nullable
-                    out.push(phys.PhysExpr { kind: .InList { negated: false }, args, data_type: .Boolean, nullable })
+                    out.push(or_null(phys.PhysExpr { kind: .InList { negated: false }, args, data_type: .Boolean, nullable }, a, f.null))
                     continue
                 }
-                out.push(phys.PhysExpr.predicate(a.to_owned(), .GtEq, phys.PhysExpr.lit(f.min.clone())))
-                out.push(phys.PhysExpr.predicate(a.to_owned(), .LtEq, phys.PhysExpr.lit(f.max.clone())))
+                out.push(or_null(phys.PhysExpr.predicate(a.to_owned(), .GtEq, phys.PhysExpr.lit(f.min.clone())), a, f.null))
+                out.push(or_null(phys.PhysExpr.predicate(a.to_owned(), .LtEq, phys.PhysExpr.lit(f.max.clone())), a, f.null))
             }
         }
     }
     out
+}
+
+/// The condition, or with `null` also that `a` is null.
+priv fn or_null(move e: phys.PhysExpr, a: phys.PhysExpr, null: bool) -> phys.PhysExpr {
+    if !null { return e }
+    let is_null = phys.PhysExpr { kind: .IsNull, args: [a.clone()], data_type: .Boolean, nullable: false }
+    phys.PhysExpr.predicate(is_null, .Or, move e)
 }
 
 /// A join whose build side rules out rows of a scan: those whose key it does not have.
@@ -153,6 +162,7 @@ priv fn member_columns(conditions: [phys.PhysExpr], env: Env) -> Vec<(u64, Vec<u
             let l: Learned = env.learned[i]
             if l.id != id { continue }
             let .Some(b) = l.build else { continue }
+            if b.null_matches { continue }
             // A list of all values says the same.
             if l.keys.len() == 1 && l.keys[0] is .Some(f) && f.values.len() > 0 { continue }
             let columns: Vec<u64> = []

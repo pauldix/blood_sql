@@ -4,12 +4,23 @@
 /// The page index is only a hint, so one that does not make sense is ignored.
 namespace exec
 
-/// Rows that are judged together. Pages of different columns end at different rows.
+/// Rows that are judged together, at most. Pages of different columns end at different rows.
 const CELL_ROWS: u64 = 1024
 
-/// The cells of a row group in which all conditions may be true for some row. `.None` if that is everywhere.
-fn page_filter(src: parquet_io.Source, group: u64, columns: [FileColumn], filters: [phys.PhysExpr]) -> Option<col.Bits>
-    fails { expr.SqlError } { cells_alive(src, group, columns, filters, CELL_ROWS)? }
+/// A row group has about so many cells, or a row in each if it has fewer rows.
+const MOST_CELLS: u64 = 8192
+
+/// Which rows of a row group conditions may let through, by cells of `cell` rows.
+struct Alive { cells: col.Bits, cell: u64 }
+
+/// The rows for which all conditions may be true. `.None` if those are all.
+fn page_filter(src: parquet_io.Source, group: u64, columns: [FileColumn], filters: [phys.PhysExpr]) -> Option<Alive>
+    fails { expr.SqlError } {
+    let cell: u64 = 1
+    while cell < CELL_ROWS && src.info.meta.row_groups[group].num_rows > cell * MOST_CELLS { cell *= 2 }
+    let cells = cells_alive(src, group, columns, filters, cell)?
+    if cells is .Some(b) { .Some(Alive { cells: b, cell }) } else { .None }
+}
 
 /// `page_filter` for cells of `cell` rows.
 fn cells_alive(src: parquet_io.Source, group: u64, columns: [FileColumn], filters: [phys.PhysExpr], cell: u64) -> Option<col.Bits>
@@ -21,11 +32,15 @@ fn cells_alive(src: parquet_io.Source, group: u64, columns: [FileColumn], filter
     if alive.all() { .None } else { .Some(alive) }
 }
 
-/// Whether a row of `from..to` may be in a cell of `alive`.
-fn any_alive(alive: col.Bits, from: u64, to: u64) -> bool {
-    if from >= to { return false }
-    for i in from / CELL_ROWS..(to - 1) / CELL_ROWS + 1 { if alive.get(i) { return true } }
-    false
+/// Those of the rows `from..to` that are alive, counted from `from`. `.None` if that is all of them.
+fn Alive.rows(a: Alive, from: u64, to: u64) -> Option<Vec<u32>> {
+    if from >= to { return .None }
+    let out: Vec<u32> = []
+    for i in from / a.cell..(to - 1) / a.cell + 1 {
+        if !a.cells.get(i) { continue }
+        for r in std.num.max(i * a.cell, from)..std.num.min((i + 1) * a.cell, to) { out.push((r - from).to_u32()) }
+    }
+    if out.len() == to - from { .None } else { .Some(out) }
 }
 
 /// Turn marks of pages, which have `rows` rows each, into marks of `n` cells of `cell` rows.
@@ -42,23 +57,41 @@ fn spread(ok: col.Bits, rows: [u64], n: u64, cell: u64) -> col.Bits {
 
 // ---- top-k
 
-/// The first sort key of the top-k that a scan feeds, if that is a column of the table.
-@derive(Copy)
+/// The first sort key of the top-k that a scan feeds, in terms of the table's columns.
 struct TopScan {
-    column: u64
+    key: phys.PhysExpr
+    /// The columns in it.
+    columns: Vec<u64>
+    /// Whether the scan judges each row by it, and not only pages.
+    by_row: bool
     options: col.SortOptions
-    /// The key's prefixes have a bit for nulls.
+    /// The key's prefixes have a place for nulls.
     null_bit: bool
 }
 
-fn top_scan(outputs: [view phys.PhysExpr], ops: [Op], sink: Sink, width: u64) -> Option<TopScan> {
+/// `by_row` as in `TopScan`; without a value, if that saves reading other columns.
+fn top_scan(outputs: [view phys.PhysExpr], ops: [Op], sink: Sink, width: u64, by_row: Option<bool>) -> Option<TopScan> {
     // Counting changes nothing about the rows.
     for o in ops { if !(o is .Count { .. }) { return .None } }
     let .TopK { keys, .. } = sink else { return .None }
-    let out = keys[0].expr.as_column()?
-    let column = outputs[out].as_column()?
-    if column >= width { return .None }
-    .Some(TopScan { column, options: sort_options(keys[0].options), null_bit: keys[0].expr.nullable })
+    let key = keys[0].expr.clone()
+    put_outputs(mut key, outputs)
+    // Judging a row must not cost more than the top-k itself, nor give something else.
+    if key.is_volatile() || !(is_path(key) || by_row is .Some(true)) { return .None }
+    let columns = key.columns()
+    if columns.is_empty() || columns.any({ c => c >= width }) { return .None }
+    let others = false
+    for e in outputs { for c in e.columns() { if !columns.contains(c) { others = true } } }
+    .Some(TopScan { key, columns, by_row: by_row ?? others, options: sort_options(keys[0].options), null_bit: keys[0].expr.nullable })
+}
+
+/// From the columns that a scan puts out to those of the table.
+priv fn put_outputs(mut e: phys.PhysExpr, outputs: [view phys.PhysExpr]) {
+    if e.as_column() is .Some(i) {
+        e = outputs[i].to_owned()
+        return
+    }
+    for a in mut e.args { put_outputs(mut a, outputs) }
 }
 
 /// The rows whose key does not come after `limit`, which is a prefix that `TopKLocal` found.
@@ -71,12 +104,10 @@ fn TopScan.within(t: TopScan, c: col.Column, limit: u64) -> col.Bits {
 
 /// The first row of each page of the key's column, and the least prefix that a row of it may have. Without a page
 /// index the row group is one page. Empty if nothing is known.
-fn TopScan.page_limits(t: TopScan, src: parquet_io.Source, group: u64, columns: [FileColumn], data_type: col.DataType) -> Vec<(u64, u64)> {
+fn TopScan.page_limits(t: TopScan, src: parquet_io.Source, group: u64, columns: [FileColumn]) -> Vec<(u64, u64)> {
     // Bounds of floats leave NaN out, which comes before or after all numbers.
-    if data_type is .Float16 | .Float32 | .Float64 { return [] }
-    let .Stored { at, cast } = columns[t.column] else { return [] }
-    let node: view parquet_io.Node = src.info.schema.nodes[at]
-    if cast || node.kind != .Leaf { return [] }
+    if t.key.data_type is .Float16 | .Float32 | .Float64 { return [] }
+    let .Some(node) = plain_leaf(src.info, columns, t.key) else { return [] }
     let whole = false
     let b = match try src.page_bounds(group, node.first_leaf) {
         .Ok(.Some(b)) => b
@@ -86,7 +117,7 @@ fn TopScan.page_limits(t: TopScan, src: parquet_io.Source, group: u64, columns: 
         }
     }
     let bound: col.Column = if t.options.descending { b.max.clone() } else { b.min.clone() }
-    if bound.data_type.layout() != data_type.layout() { return [] }
+    if bound.data_type.layout() != t.key.data_type.layout() { return [] }
     let known = bound.nulls.clone()
     bound.nulls = .None
     let k = SortKeys.new([bound], [t.options])
@@ -123,7 +154,9 @@ test "marks of pages become marks of cells" {
     let cells = spread(ok, [1500, 1000, 3000], 6, CELL_ROWS)
     let got: Vec<bool> = [cells.get(i) for i in 0..6u64]
     assert got == [false, true, true, false, false, false]
-    assert !any_alive(cells, 0, 1024) && any_alive(cells, 0, 1025) && !any_alive(cells, 3072, 5500)
+    let alive = Alive { cells, cell: CELL_ROWS }
+    assert alive.rows(0, 1024) == .Some([]) && alive.rows(1022, 1026) == .Some([2, 3]) && alive.rows(1024, 3072) == .None
+    assert alive.rows(3070, 5500) == .Some([0, 1])
     let pages: Vec<(u64, u64)> = [(0, 9), (1500, 5), (2500, 9)]
     assert all_after(pages, 0, 1500, 8) && !all_after(pages, 0, 1501, 8) && all_after(pages, 2500, 5500, 8)
     assert !all_after(pages, 0, 1500, 9) && !all_after([], 0, 10, 0)
