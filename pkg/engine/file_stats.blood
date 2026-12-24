@@ -1,0 +1,121 @@
+/// What the footer of a Parquet file says about its rows, for the planner.
+namespace engine
+
+/// Statistics of a file for the columns of `table`, of which the last `n_path` are not in the file.
+fn parquet_statistics(f: parquet_io.ParquetFile, table: col.Schema, n_path: u64) -> phys.Statistics {
+    let out = phys.Statistics.unknown(table.fields.len())
+    let rows: u64 = 0
+    let known = false
+    for g in f.meta.row_groups {
+        rows += g.num_rows
+        for c in g.columns { if c.has_stats { known = true } }
+    }
+    out.num_rows = .Exact(rows)
+    let zero = writer_omits_zero_counts(f.meta)
+    for i in 0..table.fields.len() - n_path {
+        let t: col.DataType = table.fields[i].data_type.clone()
+        let leaf = leaf_of(f, table.fields[i].name)
+        let c = phys.ColumnStatistics {}
+        if known {
+            match leaf {
+                .Some(l) => c = leaf_statistics(f, l, expr.plain_type(t), zero)
+                // Readers fill in nulls for a column that this file does not have.
+                .None => if f.schema.schema.index_of(table.fields[i].name).is_none() { c.null_count = .Exact(rows) }
+            }
+        }
+        if phys.value_width(t) is .Some(w) { c.byte_size = .Exact(w * rows) } else if leaf is .Some(l) {
+            let bytes: u64 = 0
+            for g in f.meta.row_groups { bytes += g.columns[l].total_uncompressed_size }
+            c.byte_size = .Inexact(bytes)
+        }
+        out.columns[i] = c
+    }
+    out
+}
+
+/// The leaf of a column that is not nested.
+priv fn leaf_of(f: parquet_io.ParquetFile, name: str) -> Option<u64> {
+    let at = f.schema.schema.index_of(name)?
+    if expr.is_nested(f.schema.schema.fields[at].data_type) { return .None }
+    for i in 0..f.schema.leaves.len() { if f.schema.leaves[i].path == name { return .Some(i) } }
+    .None
+}
+
+/// Old writers left the null count out if it was zero.
+priv fn writer_omits_zero_counts(m: parquet_io.FileMeta) -> bool {
+    let .Some(by) = m.created_by else { return false }
+    let at = by.find(" version ") catch { _ => { return false } }
+    let parts = split_text(by[at + 9..], '.')
+    if parts.len() < 2 { return false }
+    let digits = 0u64
+    while digits < parts[1].len() && parts[1].byte(digits) >= '0' && parts[1].byte(digits) <= '9' { digits += 1 }
+    // Text that is no number counts as a new version.
+    let major: u64 = std.num.parse_u64(parts[0]) ?? 1000
+    let minor: u64 = std.num.parse_u64(parts[1][0..digits]) ?? 1000
+    let writer = by[0..at]
+    if writer == "parquet-rs" { return major < 53 || (major == 53 && minor < 1) }
+    writer == "datafusion" && (major < 42 || (major == 42 && minor < 1))
+}
+
+priv fn leaf_statistics(f: parquet_io.ParquetFile, leaf: u64, t: col.DataType, zero: bool) -> phys.ColumnStatistics {
+    let out = phys.ColumnStatistics {}
+    let b = match try f.group_bounds(leaf) { .Ok(x) => x, .Err(_) => { return out } }
+    let n: u64 = f.meta.row_groups.len()
+    let nulls: u64 = 0
+    let missing: u64 = 0
+    let distinct: u64 = 0
+    let counted: u64 = 0
+    let use_min = true
+    let use_max = true
+    for i in 0..n {
+        let c: parquet_io.ColumnChunkMeta = f.meta.row_groups[i].columns[leaf]
+        match c.stats.null_count {
+            .Some(k) => nulls += k
+            .None => if !zero { missing += 1 }
+        }
+        if c.stats.distinct_count is .Some(d) {
+            counted += 1
+            distinct = std.num.max(distinct, d)
+        }
+        let all_null = c.stats.null_count is .Some(k) && k == c.num_values
+        if f.meta.row_groups[i].num_rows > 0 && !all_null {
+            if b.min.is_null(i) { use_min = false }
+            if b.max.is_null(i) { use_max = false }
+        }
+    }
+    if missing < n || n == 0 { out.null_count = if missing == 0 { .Exact(nulls) } else { .Inexact(nulls) } }
+    if counted > 0 && counted * 4 >= n * 3 { out.distinct_count = .Inexact(distinct) }
+    if use_min { out.min_value = bound(f, leaf, b.min, t, true) }
+    if use_max { out.max_value = bound(f, leaf, b.max, t, false) }
+    out
+}
+
+/// The least or greatest bound of all row groups, as a value of the table's column.
+priv fn bound(f: parquet_io.ParquetFile, leaf: u64, c: col.Column, t: col.DataType, least: bool) -> phys.Precision<phys.ScalarBox> {
+    let best: Option<col.Scalar> = .None
+    let exact = false
+    for i in 0..c.len {
+        if c.is_null(i) { continue }
+        let s = f.meta.row_groups[i].columns[leaf].stats
+        let sure = if least { s.min_exact } else { s.max_exact }
+        let v = c.scalar(i)
+        let better = true
+        if best is .Some(old) {
+            let order = try v.cmp(old)
+            if order is .Ok(.Equal) {
+                exact = exact || sure
+                better = false
+            } else { better = if least { order is .Ok(.Less) } else { order is .Ok(.Greater) } }
+        }
+        if better {
+            best = .Some(v)
+            exact = sure
+        }
+    }
+    let .Some(v) = best else { return .Absent }
+    let same: col.Scalar = if v.data_type == t { v.clone() } else {
+        match try func.cast_scalar(v, t, true) { .Ok(x) => x, .Err(_) => { return .Absent } }
+    }
+    if same.is_null() { return .Absent }
+    if exact { .Exact(phys.ScalarBox { value: same }) } else { .Inexact(phys.ScalarBox { value: same }) }
+}
