@@ -5,6 +5,8 @@
 ///
 /// - Keys that fit in 64 bits (one integer, or several packed) are stored in the slots, so that a lookup
 ///   touches one cache line. Nulls of a single nullable integer have a group outside the table.
+///   While such keys lie close together, a table for grouping does not hash them at all: the key minus the least
+///   one is a position in an array of group numbers.
 /// - For all others a slot holds 32 bits of the hash and the group number. A batch is probed in rounds: find
 ///   for each row the first slot that is empty or has its tag, append the keys of the new groups together,
 ///   compare the rest with their groups column by column, and let the few that differ go on. Text is
@@ -35,6 +37,10 @@ pub struct GroupTable {
     // Packed keys.
     priv int_slots: Vec<IntSlot>
     priv int_keys: Vec<u64>
+    /// Instead of `int_slots`, until `hashed`: the group of the key `base + i`, or `NO_GROUP`.
+    priv direct: Vec<u32> = []
+    priv base: i64 = 0
+    priv hashed: bool = true
     priv null_group: u32
     // Other keys.
     priv slots: Vec<u64>
@@ -102,11 +108,23 @@ pub fn GroupTable.new(types: [col.DataType], nullable: [bool]) -> GroupTable {
     }
 }
 
+/// An empty table that is only asked for `assign`, `take_keys` and `clear`. Keys that lie close together are not hashed.
+pub fn GroupTable.for_groups(types: [col.DataType], nullable: [bool]) -> GroupTable {
+    let t = GroupTable.new(types, nullable)
+    t.hashed = false
+    t
+}
+
+/// Whether the table finds groups without hashing.
+pub fn GroupTable.is_direct(t: GroupTable) -> bool { !t.hashed && t.packing.len() > 0 }
+
 /// Forget all groups, but keep the memory.
 pub fn GroupTable.clear(mut t: GroupTable) {
     t.len = 0
     for s in mut t.int_slots { s = EMPTY_INT }
     t.int_keys.clear()
+    // The next keys may lie elsewhere.
+    t.direct = []
     t.null_group = NO_GROUP
     for s in mut t.slots { s = 0 }
     t.hashes.clear()
@@ -115,7 +133,7 @@ pub fn GroupTable.clear(mut t: GroupTable) {
 
 /// Bytes in use, about.
 pub fn GroupTable.memory(t: GroupTable) -> u64 {
-    let n: u64 = t.int_slots.len() * 16 + t.int_keys.len() * 8 + t.slots.len() * 8 + t.hashes.len() * 8
+    let n: u64 = t.int_slots.len() * 16 + t.direct.len() * 4 + t.int_keys.len() * 8 + t.slots.len() * 8 + t.hashes.len() * 8
     for c in t.columns { n += column_bytes(c) }
     n
 }
@@ -134,11 +152,17 @@ pub fn GroupTable.assign(mut t: GroupTable, keys: [view col.Column], mut groups:
         let words = std.mem.replace(mut t.scratch.words, [])
         resize_u64(mut words, n)
         if pack_keys(t.packing, keys, mut words) {
-            t.reserve_int(n)
-            if keys.len() == 1 && keys[0].nulls is .Some(b) {
-                t.assign_ints_or_null(words, b, mut groups)
+            let valid: Option<view col.Bits> = if keys.len() > 1 { .None } else {
+                match keys[0].nulls {
+                    .Some(b) => .Some(b)
+                    .None => .None
+                }
+            }
+            if !t.hashed && t.cover(words, valid) {
+                t.assign_direct(words, valid, mut groups)
             } else {
-                t.assign_ints(words, mut groups)
+                t.reserve_int(n)
+                if valid is .Some(b) { t.assign_ints_or_null(words, b, mut groups) } else { t.assign_ints(words, mut groups) }
             }
             t.scratch.words = move words
             return
@@ -345,6 +369,94 @@ priv fn pack_more(c: col.Column, p: PackedKey, mut out: [u64]) {
     }
 }
 
+/// Positions that a range of keys may have whatever the number of groups: an array that fits in a core's cache.
+const DIRECT_FREE: u64 = 65536
+/// Keys beyond this are hashed, so that the arithmetic on them cannot overflow.
+const DIRECT_BOUND: i64 = 0x4000_0000_0000_0000
+
+/// Make the array of group numbers cover these keys. If they lie too far apart for the number of groups, let the
+/// table hash them from now on and say false.
+priv fn GroupTable.cover(mut t: GroupTable, words: [u64], valid: Option<view col.Bits>) -> bool {
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    match valid {
+        .None => for w in words {
+            let x: i64 = w.to_i64()
+            lo = if x < lo { x } else { lo }
+            hi = if x > hi { x } else { hi }
+        }
+        .Some(b) => for i in 0..words.len() {
+            if !b.get(i) { continue }
+            let x: i64 = words[i].to_i64()
+            lo = if x < lo { x } else { lo }
+            hi = if x > hi { x } else { hi }
+        }
+    }
+    // Only nulls.
+    if lo > hi { return true }
+    if lo > -DIRECT_BOUND && hi < DIRECT_BOUND {
+        let old: u64 = t.direct.len()
+        let end: i64 = t.base + old.to_i64()
+        if old > 0 && lo >= t.base && hi < end { return true }
+        if old > 0 {
+            lo = std.num.min(lo, t.base)
+            hi = std.num.max(hi, end - 1)
+        }
+        let need: u64 = (hi - lo).to_u64() + 1
+        let most: u64 = std.num.min(DENSE_MAX, std.num.max(DIRECT_FREE, (t.len + words.len()) * DENSE_FACTOR))
+        if need <= most {
+            // Room for more in the direction in which the keys go.
+            let size: u64 = std.num.max(need, std.num.min(most, old * 2))
+            let base: i64 = if old > 0 && lo < t.base { hi + 1 - size.to_i64() } else { lo }
+            let made: Vec<u32> = Vec.filled(size, NO_GROUP)
+            if old > 0 {
+                let from: u64 = (t.base - base).to_u64()
+                for i in 0..old { made[from + i] = t.direct[i] }
+            }
+            t.direct = move made
+            t.base = base
+            return true
+        }
+    }
+    t.hashed = true
+    t.direct = []
+    let size: u64 = MIN_SLOTS
+    while size < (t.len + words.len()) * 2 { size *= 2 }
+    t.int_slots = Vec.filled(size, EMPTY_INT)
+    t.mask = size - 1
+    refill_ints(mut t.int_slots.slice_mut(0, size), t.mask, t.int_keys, t.null_group)
+    false
+}
+
+/// Number keys through the array, which covers them.
+@overflow(wrap)
+priv fn GroupTable.assign_direct(mut t: GroupTable, words: [u64], valid: Option<view col.Bits>, mut groups: [u32]) {
+    let n: u64 = groups.len()
+    let xs: [u64] = words[0..n]
+    let base: u64 = t.base.to_u64()
+    let size: u64 = t.direct.len()
+    let direct: [u32] = t.direct.slice_mut(0, size)
+    for i in 0..n {
+        if valid is .Some(b) && !b.get(i) {
+            if t.null_group == NO_GROUP {
+                t.null_group = t.int_keys.len().to_u32()
+                t.int_keys.push(0)
+            }
+            groups[i] = t.null_group
+            continue
+        }
+        let at: u64 = xs[i] - base
+        let g: u32 = direct[at]
+        if g == NO_GROUP {
+            g = t.int_keys.len().to_u32()
+            t.int_keys.push(xs[i])
+            direct[at] = g
+        }
+        groups[i] = g
+    }
+    t.len = t.int_keys.len()
+}
+
 priv fn GroupTable.reserve_int(mut t: GroupTable, more: u64) {
     let need: u64 = (t.len + more) * 2
     if need <= t.int_slots.len() { return }
@@ -492,6 +604,7 @@ priv fn GroupTable.unpack(mut t: GroupTable) fails { expr.SqlError } {
     t.packing = []
     t.int_slots = []
     t.int_keys = []
+    t.direct = []
     t.null_group = NO_GROUP
     t.slots = Vec.filled(MIN_SLOTS, 0u64)
     t.mask = MIN_SLOTS - 1
