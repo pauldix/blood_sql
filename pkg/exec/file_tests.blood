@@ -158,3 +158,71 @@ priv fn check_text() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError
         assert count_rows(count) == n
     }
 }
+
+test "Arrow scans, byte ranges, compressed text and types that differ" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_formats()? }
+}
+
+/// A scan of `v` (declared as `t`), a column the files lack and the partition column, in ranges of the file if `cut`.
+priv fn formats_plan(path: str, move format: phys.FileFormat, move t: col.DataType, cut: Option<u64>) -> phys.PhysicalPlan {
+    let table = col.Schema { fields: [col.Field.new("s", .Utf8View, true), col.Field.new("v", t, true), col.Field.new("p", .Int64, false)] }
+    let ranges: Vec<Option<phys.ByteRange>> = match cut {
+        .Some(at) => [.Some(phys.ByteRange { start: 0, end: at }), .Some(phys.ByteRange { start: at, end: 1000000000 })]
+        .None => [.None]
+    }
+    let files: Vec<phys.FilePart> = []
+    for r in ranges {
+        files.push(phys.FilePart { location: path.clone(), path: path.clone(), size: 0, range: r, partition_values: [col.Scalar.new(.Int64, .Int(9))] })
+    }
+    let projection: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(table, c), name: table.fields[c].name.clone() } for c in [1u64, 0, 2]]
+    let schema = col.Schema { fields: [table.fields[c].clone() for c in [1u64, 0, 2]] }
+    phys.PhysicalPlan.new(.Scan(.Files(phys.FileScan {
+        table: 1, format, groups: [files], table_schema: table, n_partition_cols: 1, projection, statistics: phys.Statistics.unknown(3)
+    })), [], schema)
+}
+
+/// Whether the scan gives `v = 0..n` in order, with the text and the partition value of each row.
+priv fn check_rows(name: str, p: phys.PhysicalPlan, n: u64) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let b = run_test(p, MemTable { schema: schema_of([], .Int64), partitions: [] })?
+    assert "$name ${b.len}" == "$name $n"
+    let v = values_of(b.columns[0])
+    let q = values_of(b.columns[2])
+    for i in 0..n {
+        assert v[i] == .Some(i.to_i64()) && q[i] == .Some(9)
+        if i % 7 != 3 { assert b.columns[1].value(i) is .Str(s) && s == "s${i % 100}" }
+    }
+}
+
+priv fn check_formats() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/formats") catch { e => fail expr.SqlError.Io("$e") }
+    let n: u64 = 50000
+    // Arrow: ten batches.
+    let schema = col.Schema { fields: [col.Field.new("v", .Int64, false), col.Field.new("s", .Utf8View, true), col.Field.new("f", .Float64, false)] }
+    let w = ipc_io.IpcWriter.new(schema, ipc_io.IpcOptions {})
+    let out = std.bytes.Bytes.new()
+    w.start(mut out)
+    for k in 0..10u64 { w.write(file_rows(k * 5000, (k + 1) * 5000), mut out) catch { e => fail arrow_error(e) } }
+    w.finish(mut out) catch { e => fail arrow_error(e) }
+    let size: u64 = out.len()
+    std.sys.Fs.write_os(std.path.OsPath.from_str("/formats/a.arrow"), out.into_vec()) catch { e => fail expr.SqlError.Io("$e") }
+    check_rows("arrow", formats_plan("/formats/a.arrow", .Arrow { stream: false }, .Int64, .None), n)?
+    check_rows("arrow ranges", formats_plan("/formats/a.arrow", .Arrow { stream: false }, .Int64, .Some(size / 3)), n)?
+    check_rows("arrow cast", formats_plan("/formats/a.arrow", .Arrow { stream: false }, .Int32, .None), n)?
+
+    write_file("/formats/a.parquet", 0, n)?
+    check_rows("parquet ranges", formats_plan("/formats/a.parquet", .Parquet(phys.ParquetScan {}), .Int64, .Some(100000)), n)?
+    check_rows("parquet cast", formats_plan("/formats/a.parquet", .Parquet(phys.ParquetScan {}), .Int32, .None), n)?
+
+    // Text has the columns of the table in order.
+    let csv: Vec<u8> = []
+    csv.push_str("s,v\n")
+    for i in 0..n { csv.push_str("s${i % 100},$i\n") }
+    std.sys.Fs.write("/formats/a.csv", csv) catch { e => fail expr.SqlError.Io("$e") }
+    // Cuts within a line, at its start, and in the header.
+    for at in [1u64, 4, 5, 6, 7, 100000, 100001, 100002, 100003] {
+        check_rows("csv cut at $at", formats_plan("/formats/a.csv", .Csv(phys.CsvScan {}), .Int64, .Some(at)), n)?
+    }
+    let packed = text_io.compress(csv, .Gzip, .None) catch { e => fail text_error(e) }
+    std.sys.Fs.write("/formats/a.csv.gz", packed) catch { e => fail expr.SqlError.Io("$e") }
+    check_rows("gzip", formats_plan("/formats/a.csv.gz", .Csv(phys.CsvScan { compression: .Gzip }), .Int64, .None), n)?
+}

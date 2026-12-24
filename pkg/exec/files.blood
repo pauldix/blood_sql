@@ -25,7 +25,7 @@ pub struct FileSource {
     output_columns: Vec<u64>
     table_schema: view col.Schema
     text: TextFormat
-    /// The columns to read from text files: positions in the file and in the table.
+    /// The columns to read from text and Arrow files: positions in the table.
     text_columns: Vec<u64>
 }
 
@@ -38,6 +38,7 @@ enum TextFormat {
 
 struct OpenFile {
     parquet: Option<parquet_io.ParquetFile>
+    arrow: Option<ipc_io.IpcReader> = .None
     /// For each column of the table.
     columns: Vec<FileColumn>
 }
@@ -180,7 +181,18 @@ priv fn scan_mapped(
                 text_pieces(bytes, parts[i], i, !o.newline_delimited || parts[i].range.is_some(), .None, mut pieces)
                 files.push(OpenFile { parquet: .None, columns: by_position(s) })
             }
-            .Arrow { .. } => { fail expr.SqlError.NotImplemented("reading Arrow files") }
+            .Arrow { .. } => {
+                // A file or a stream, whichever it is.
+                let r = ipc_io.IpcReader.open(bytes) catch { e => fail arrow_error(e) }
+                let columns = match_columns(s.table_schema, s.n_partition_cols, r.schema)
+                for k in 0..r.batches() {
+                    // By place among the batches, so that ranges that cover the file have each batch once.
+                    let at: u64 = bytes.len() * k / r.batches()
+                    if parts[i].range is .Some(x) && (at < x.start || at >= x.end) { continue }
+                    pieces.push(Piece { file: i, group: k, from: 0, to: 0 })
+                }
+                files.push(OpenFile { parquet: .None, arrow: .Some(r), columns })
+            }
         }
     }
     let stored: Vec<u64> = []
@@ -258,6 +270,10 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     let p: Piece = f.pieces[i]
     let file: view OpenFile = f.files[p.file]
     let .Some(q) = file.parquet else {
+        if file.arrow is .Some(r) {
+            read_arrow(f, file, r, p, ops, sink, cx, mut l)?
+            return
+        }
         read_text(f, file, p, ops, sink, cx, mut l)?
         return
     }
@@ -354,6 +370,8 @@ priv fn packing_of(c: phys.Compression) -> text_io.Compression {
     }
 }
 
+priv fn arrow_error(e: ipc_io.Error) -> expr.SqlError { expr.SqlError.Arrow(e.message()) }
+
 priv fn text_error(e: text_io.Error) -> expr.SqlError { expr.SqlError.Arrow(e.message()) }
 
 /// Text files have the table's columns in the table's order, or by name without a list of them.
@@ -436,23 +454,54 @@ priv fn read_text(f: FileSource, file: OpenFile, p: Piece, ops: [Op], sink: Sink
             c.own[f.text_columns[at]] = x
             at += 1
         }
-        for i in 0..file.columns.len() {
-            if file.columns[i] is .Partition { at: k } {
-                c.own[i] = f.partition_values[p.file][k].to_column(b.len) catch { e => fail col_error(e) }
-            }
-        }
-        for e in f.filters {
-            let ok = eval_filter(e, c, cx, mut l.eval)?
-            if ok.all() { continue }
-            let some = ok.indices()
-            // The columns that are not read stay empty.
-            for x in mut c.own { if x.len == c.len { x = x.take(some) } }
-            c.len = some.len()
-            if c.len == 0 { break }
-        }
-        if c.len > 0 { push_outputs(f, move c, ops, sink, cx, mut l)? }
+        push_read(f, file, p.file, move c, ops, sink, cx, mut l)?
         if sink is .Collect { need } && need is .Some(most) && l.morsel_rows >= most { return }
     }
+}
+
+/// Read one record batch. Columns that nobody needs are not decoded.
+priv fn read_arrow(
+    f: FileSource, file: OpenFile, r: ipc_io.IpcReader, p: Piece, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local,
+) fails { expr.SqlError } {
+    let wanted: Vec<u64> = []
+    let targets: Vec<u64> = []
+    for x in f.text_columns {
+        if file.columns[x] is .Stored { at } {
+            wanted.push(at)
+            targets.push(x)
+        }
+    }
+    let b = r.read(f.contents[p.file], p.group, wanted) catch { e => fail arrow_error(e) }
+    let c = Chunk.own([col.Column.new_null(.Null, 0) for _ in file.columns], b.len)
+    for x in f.text_columns {
+        if file.columns[x] is .Missing { c.own[x] = col.Column.new_null(f.table_schema.fields[x].data_type.clone(), b.len) }
+    }
+    let k: u64 = 0
+    for x in move b.columns {
+        c.own[targets[k]] = convert(move x, f.table_schema.fields[targets[k]].data_type)?
+        k += 1
+    }
+    push_read(f, file, p.file, move c, ops, sink, cx, mut l)?
+}
+
+/// Add the partition columns to rows as read, filter them, and pass them on.
+priv fn push_read(f: FileSource, file: OpenFile, at_file: u64, move c: Chunk, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local)
+    fails { expr.SqlError } {
+    for i in 0..file.columns.len() {
+        if file.columns[i] is .Partition { at: k } {
+            c.own[i] = f.partition_values[at_file][k].to_column(c.len) catch { e => fail col_error(e) }
+        }
+    }
+    for i in 0..f.filters.len() {
+        if c.len == 0 { break }
+        let ok = eval_filter(f.filters[i], c, cx, mut l.eval)?
+        if ok.all() { continue }
+        let some = ok.indices()
+        // The columns that are not read stay empty.
+        for x in mut c.own { if x.len == c.len { x = x.take(some) } }
+        c.len = some.len()
+    }
+    if c.len > 0 { push_outputs(f, move c, ops, sink, cx, mut l)? }
 }
 
 // ---- pruning

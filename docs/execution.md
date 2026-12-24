@@ -32,12 +32,11 @@ The contract between `phys` and `exec`. Keep it current: ask before planning a n
 
 | Node | State |
 |---|---|
-| `Scan` of `Memory`, `Values` and `Files` (Parquet, CSV, JSON), `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with modes `Single`, `Partial` and `Final`, `PlaceholderRow`, `CrossJoin`, `Union`, `RecursiveQuery`, `WorkTable` | runs, tested |
+| `Scan` of `Memory`, `Values` and `Files` (Parquet, CSV, JSON, Arrow), `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with modes `Single`, `Partial` and `Final`, `PlaceholderRow`, `CrossJoin`, `Union`, `RecursiveQuery`, `WorkTable` | runs, tested |
 | `HashJoin`, `NestedLoopJoin`, `SortMergeJoin` | run; tested for all join types but mark joins; `null_aware` tested for `HashJoin` with one key |
 | `Aggregate` with grouping sets, `Empty`, `Scan` of `Streaming`, `CoalescePartitions`, `SortPreservingMerge`, `Repartition`, `LocalLimit`, `OutputRequirement`, `Buffer`, `Cooperative`, `PartialSort`, `SymmetricHashJoin`, `PiecewiseMergeJoin`, `Interleave`, `Unnest`, `MaterializedCte`, `MaterializedCteScan`, `ScalarSubquery`, `AsyncFunc`, `Explain`, `WindowAgg`, `BoundedWindowAgg` | written, no test yet |
 | `Scan` of `Function` | integers only, no test yet |
-| `Scan` of `Files` in Arrow format, `PartitionedTopK`, `AsOfJoin` | not implemented |
-| Compressed text files, byte ranges of files (`FilePart.range`), types that differ between file and table | written, no test yet |
+| `PartitionedTopK`, `AsOfJoin` | not implemented |
 | `DataSink`, `MemDelete`, `MemUpdate`, `Analyze` | the engine's |
 
 Things that a planner should know:
@@ -99,7 +98,7 @@ A top-k keeps the best rows per worker and drops rows by prefix before it copies
 ### Files
 
 `files.blood` maps each file and cuts it into pieces: at most about 131,072 rows of a Parquet row group, or 4 MB of
-whole lines of text.
+whole lines of text, or an Arrow record batch.
 A filter directly above a Parquet scan runs inside it. Row groups are ruled out by their bounds.
 Then the columns of the first condition are decoded, and each later column only for the rows that are left.
 Float bounds leave out NaN, which is the greatest value in SQL, so they do not rule out `>` and `>=`.
