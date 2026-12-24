@@ -28,6 +28,7 @@ lowering where parallelism and ordering change; they need not become operators o
 | `phys` | `phys` | PhysicalPlan, physical planner and rules, display | `plan` |
 | `exec` | `exec` | pipelines, operators, sorts, joins, aggregation, windows | `phys`, `func` |
 | `parquet_io`, `ipc_io`, `text_io` | same | Parquet, Arrow IPC, CSV/JSON readers and writers | `col` |
+| `text_tool` | `text_tool.main` | command line tool to check and measure `text_io` and `ipc_io` | `text_io`, `ipc_io` |
 | `engine` | `engine` | session, catalog, config, DDL/DML, COPY, information_schema | all above |
 | `slt` | `slt` | sqllogictest runner | `engine` |
 | `cli` | `cli_main` | command line shell | `engine` |

@@ -23,6 +23,11 @@ Say so if you did not find the cause.
   (`block_expand`). Leave the attribute off the outer function and put it on a helper that has the arithmetic.
 - A `mut` argument of a function that takes a closure must be a variable or a field, not an expression.
 - A borrow of a temporary cannot be passed to a generic inline function (`view_escapes`). Bind it with `let` first.
+- `for x in f(..)` over a temporary fails with `LenderKilled` when the loop body changes something else. Bind the
+  result with a typed `let` first.
+- `for part in xs[..].split(",")` fails with `view_escapes`. Bind the slice first.
+- A layer with state needs a typed `let` and a plain call that is not generic, or `layer_step` is unsupported.
+- A closure cannot get a mutable slice of its caller's local (`cannot_mutate_immutable_borrow`). Let it return the value.
 
 ## Language surprises
 
@@ -47,6 +52,8 @@ Say so if you did not find the cause.
 - Looping over a field while calling a `mut` method on its owner is refused (`LenderKilled`). Clone the list, or loop over
   indexes.
 - `Precision<u64>.add` is not a legal name for a function. Write `Precision.add` and give the type in the parameters.
+- A pattern in a tuple `let` cannot have a type. `[u64]` has no `contains`, `Vec` has it.
+- `if k is .List(inner)` binds a copy, so changing it does not change `k`.
 
 ## Library
 
@@ -54,6 +61,9 @@ Say so if you did not find the cause.
 - There is no unchecked way from `[u8]` to `str`. Work on `[u8]` where speed matters.
 - `std.text.push_f64_shortest` and `push_f32_shortest` change to exponents at other sizes than Rust's `ryu`.
   Use `col.push_f64`, `col.push_f32` and `col.push_f16`, which match arrow-rs.
+- There is no bzip2 decoder, and `std.compress.zstd` has one compression level.
+- When two shortest float texts are equally near, Blood takes the even digit and Rust the larger one.
+- `std.sys.argv_command` sends the output of the child to nowhere unless told otherwise.
 
 ## Speed
 

@@ -17,12 +17,15 @@ const USAGE: str = """
     text_tool json-schema FILE [array]
     text_tool json-copy FILE [array] [nulls] [out-array] [coerce] [type N]   reads it, as type N of `samples`, and writes it
     text_tool json-bench FILE PARTS
-    text_tool csv-bench FILE DELIMITER PARTS [COLUMN...]   speed, with inferred types; `none` reads no column
+    text_tool csv-bench FILE DELIMITER PARTS [COLUMN...]   speed, with inferred types; `none` reads no column.
+    text_tool csv-arrow FILE DELIMITER [lz4|zstd]   the same as an Arrow file
+        The three benchmarks copy the file to memory first, so they do not measure the disk. Parts and
+        batches are read at the same time by BLOOD_THREADS threads.
 
     """
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         try {
             run(args)?
@@ -33,12 +36,15 @@ pub fn main() -> u8 {
     }
 }
 
-fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Stop } {
+fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
     if args.len() < 2 { fail Stop { why: USAGE.clone() } }
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[1])) catch { _ => fail Stop { why: "cannot read ${args[1]}" } }
     let failure: Option<str> = .None
     try {
-        if args[0] == "csv-bench" { bench(map.view_of(), args)? }
+        if args[0].ends_with("-bench") {
+            let file: Vec<u8> = map.view_of().to_vec()
+            if args[0] == "csv-bench" { bench(file, args)? } else if args[0] == "ipc-bench" { ipc(file, args)? } else { json(file, args)? }
+        } else if args[0] == "csv-arrow" { to_arrow(map.view_of(), args)? }
         else if args[0].starts_with("ipc") { ipc(map.view_of(), args)? }
         else if args[0] == "compress" || args[0] == "decompress" { convert(map.view_of(), args)? }
         else if args[0].starts_with("json") { json(map.view_of(), args)? } else { show(map.view_of(), args)? }
@@ -102,7 +108,43 @@ fn convert(data: [u8], args: Vec<str>) needs { std.sys.Stdio } fails { Stop } {
 
 fn bad_ipc(e: ipc_io.Error) -> Stop { Stop { why: e.message() } }
 
-fn ipc(data: [u8], args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } fails { Stop } {
+fn codec_of(args: Vec<str>) -> ipc_io.Codec { if args.contains("lz4") { .Lz4 } else if args.contains("zstd") { .Zstd } else { .None } }
+
+fn to_arrow(data: [u8], args: Vec<str>) needs { std.sys.Stdio } fails { Stop } {
+    let format = text_io.CsvFormat { header: false, delimiter: if args.len() > 2 && !args[2].is_empty() { args[2].byte(0) } else { ',' } }
+    let found = text_io.infer_csv(data, format, 1000) catch { e => fail stopped(e) }
+    let r = text_io.CsvReader.new(found.schema.clone(), format, text_io.all_columns(found.schema), 8192) catch { e => fail stopped(e) }
+    let w = ipc_io.IpcWriter.new(found.schema.clone(), ipc_io.IpcOptions { codec: codec_of(args) })
+    let out = std.bytes.Bytes.new()
+    w.start(mut out)
+    loop {
+        let next = r.next(data, true) catch { e => fail stopped(e) }
+        let .Some(b) = next else { break }
+        w.write(b, mut out) catch { e => fail bad_ipc(e) }
+        std.sys.Stdio.write_out(out) catch { _ => () }
+        out.clear()
+    }
+    w.finish(mut out) catch { e => fail bad_ipc(e) }
+    std.sys.Stdio.write_out(out) catch { _ => () }
+}
+
+fn total(counts: Vec<Option<u64>>, why: str) -> u64 fails { Stop } {
+    let sum: u64 = 0
+    for c in counts {
+        let .Some(n) = c else { fail Stop { why: why.clone() } }
+        sum += n
+    }
+    sum
+}
+
+fn some_rows(r: Result<u64, Stop>) -> Option<u64> { match r { .Ok(n) => .Some(n), .Err(_) => .None } }
+
+fn count_rows(r: ipc_io.IpcReader, data: [u8], i: u64, columns: [u64]) -> Option<u64> {
+    let b = r.read(data, i, columns) catch { _ => return .None }
+    .Some(b.len)
+}
+
+fn ipc(data: [u8], args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
     let out = std.bytes.Bytes.new()
     let start = std.sys.Clock.now()
     let r = ipc_io.IpcReader.open(data) catch { e => fail bad_ipc(e) }
@@ -121,7 +163,7 @@ fn ipc(data: [u8], args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } fails 
             }
         }
     } else if args[0] == "ipc-copy" {
-        let codec: ipc_io.Codec = if args.contains("lz4") { .Lz4 } else if args.contains("zstd") { .Zstd } else { .None }
+        let codec = codec_of(args)
         let w = ipc_io.IpcWriter.new(r.schema.clone(), ipc_io.IpcOptions { codec, stream: args.contains("stream") })
         w.start(mut out)
         for i in 0..r.batches() {
@@ -131,14 +173,17 @@ fn ipc(data: [u8], args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } fails 
         w.finish(mut out) catch { e => fail bad_ipc(e) }
     } else {
         let rows: u64 = 0
-        for i in 0..r.batches() { rows += (r.read(data, i, columns) catch { e => fail bad_ipc(e) }).len }
+        let picks: Vec<u64> = []
+        for i in 0..r.batches() { picks.push(i) }
+        let counts: Vec<Option<u64>> = std.tasks.par_map_dynamic(picks, 1) { i => count_rows(r, data, i, columns) }
+        rows += total(counts, "a batch could not be read")?
         let ns = std.sys.Clock.now() - start
         out.push_str("$rows rows, ${data.len() / 1_000_000} MB, ${ns / 1_000_000} ms, ${data.len() * 1000 / std.num.max(ns, 1)} MB/s\n")
     }
     std.sys.Stdio.write_out(out) catch { _ => () }
 }
 
-fn json(data: [u8], args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } fails { Stop } {
+fn json(data: [u8], args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
     let format = text_io.JsonFormat { array: args.contains("array"), coerce_primitive: args.contains("coerce") }
     let schema: col.Schema = col.Schema.new([])
     if args.len() >= 4 && args[args.len() - 2] == "type" {
@@ -153,7 +198,12 @@ fn json(data: [u8], args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } fails
     if args[0] == "json-bench" {
         let start = std.sys.Clock.now()
         let rows: u64 = 0
-        for (from, to) in text_io.split_lines(data, 0, std.text.parse_u64(args[2]) ?? 1, .None) { rows += read_json(data[..to], from, schema, format, .None, mut out)? }
+        let parts = text_io.split_lines(data, 0, std.text.parse_u64(args[2]) ?? 1, .None)
+        let counts: Vec<Option<u64>> = std.tasks.par_map_dynamic(parts, 1) { p =>
+            let unused = std.bytes.Bytes.new()
+            some_rows(try read_json(data[..p.1], p.0, schema, format, .None, mut unused))
+        }
+        rows += total(counts, "a part of the file could not be read")?
         let ns = std.sys.Clock.now() - start
         out.push_str("$rows rows, ${schema.fields.len()} columns, ${data.len() / 1_000_000} MB, ${ns / 1_000_000} ms, ${data.len() * 1000 / std.num.max(ns, 1)} MB/s\n")
     } else if args[0] == "json-copy" {
@@ -213,7 +263,7 @@ fn show_value(v: col.Value) -> str {
     }
 }
 
-fn bench(data: [u8], args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } fails { Stop } {
+fn bench(data: [u8], args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
     let delimiter: u8 = if args.len() > 2 && !args[2].is_empty() { args[2].byte(0) } else { ',' }
     let threads = if args.len() > 3 { std.text.parse_u64(args[3]) ?? 1 } else { 1 }
     let format = text_io.CsvFormat { delimiter, header: false }
@@ -225,9 +275,11 @@ fn bench(data: [u8], args: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } fail
     if args.len() <= 4 { columns = text_io.all_columns(found.schema) }
     let start = std.sys.Clock.now()
     let rows: u64 = 0
-    for (from, to) in text_io.split_lines(data, 0, threads, .None) {
-        rows += read_all(data[..to], from, found.schema, columns, delimiter)?
+    let parts = text_io.split_lines(data, 0, threads, .None)
+    let counts: Vec<Option<u64>> = std.tasks.par_map_dynamic(parts, 1) { p =>
+        some_rows(try read_all(data[..p.1], p.0, found.schema, columns, delimiter))
     }
+    rows += total(counts, "a part of the file could not be read")?
     let ns = std.sys.Clock.now() - start
     line.push("\n$rows rows, ${data.len() / 1_000_000} MB, ${ns / 1_000_000} ms, ${data.len() * 1000 / std.num.max(ns, 1)} MB/s\n")
     std.sys.Stdio.write_out(line) catch { _ => () }
