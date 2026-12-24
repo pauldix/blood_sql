@@ -1,0 +1,184 @@
+/// `EXPLAIN ANALYZE`: runs the statement and shows its plan with what was measured.
+namespace engine
+
+/// What was measured at one node. `counts` have DataFusion's names.
+struct NodeMetrics { rows: u64, batches: u64, nanos: u64, counts: Vec<(str, u64)> = [] }
+
+/// Which metrics to show.
+struct MetricFilter { rows: bool, timing: bool, dev: bool }
+
+/// Run an `Analyze` plan. Statements that write do write.
+fn Session.run_analyze(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let o = analyze_options(p)?
+    if o.format is .Tree { fail expr.SqlError.Internal("AnalyzeExec does not support tree output format") }
+    if o.format is .Graphviz { fail expr.SqlError.Internal("AnalyzeExec does not support graphviz output format") }
+    let query = p.take_input(0)
+    let writes = query.node is .Dml(_) || query.node is .Copy(_)
+    let made = s.physical(registry, query.clone())?
+    let start = std.sys.Clock.now()
+    let batches: Vec<col.Batch> = if writes { s.run_plan(registry, move query)?.batches } else { s.collect(registry, made, made.plan)? }
+    let rows: u64 = 0
+    for b in batches { rows += b.len }
+    let nanos = std.sys.Clock.now() - start
+    // The executor counts rows only where they leave the plan so far, so only the topmost node is known.
+    let measured: Vec<Option<NodeMetrics>> = [if writes { .None } else { .Some(NodeMetrics { rows, batches: batches.len(), nanos }) }]
+    let which = metric_filter(o, s.config)
+
+    let out = RowBuilder.new(col.Schema.new([text_field("plan_type", false), text_field("plan", false)]))
+    out.text("Plan with Metrics")?
+    if o.format is .PgJson {
+        let next: u64 = 0
+        let text = "[\n  {\n    \"Plan\": "
+        push_json_node(made.plan, measured, which, o.verbose, 2, mut next, mut text)
+        if o.verbose { text.push(",\n    \"Total Rows\": $rows,\n    \"Duration\": \"${duration_text(nanos)}\"") }
+        text.push("\n  }\n]")
+        out.text(text)?
+        return result_of(out.finish())
+    }
+    let how = phys.ShowPlan { verbose: o.verbose, statistics: o.show_statistics ?? s.config.flag("explain.show_statistics") }
+    let text = with_metrics(made.plan, made.plan.text(how), measured, which)
+    out.text(text)?
+    if o.verbose {
+        out.text("Plan with Full Metrics")?
+        out.text(text)?
+        out.text("Output Rows")?
+        out.text("$rows")?
+        out.text("Duration")?
+        out.text(duration_text(nanos))?
+    }
+    result_of(out.finish())
+}
+
+priv fn analyze_options(p: expr.LogicalPlan) -> expr.ExplainOptions fails { expr.SqlError } {
+    if p.node is .Analyze { options } { return options.clone() }
+    fail expr.SqlError.Internal("not EXPLAIN ANALYZE")
+}
+
+priv fn metric_filter(o: expr.ExplainOptions, c: Config) -> MetricFilter {
+    let level: str = o.analyze_level ?? c.text("explain.analyze_level")
+    let wanted: str = o.analyze_categories ?? c.text("explain.analyze_categories")
+    let has = split_text(wanted, ',')
+    let all = wanted == "all"
+    MetricFilter { rows: all || has.contains("rows"), timing: all || has.contains("timing"), dev: level == "dev" }
+}
+
+/// Whether the node never measures anything: as in DataFusion, a scan of rows in memory.
+priv fn unmeasured(p: phys.PhysicalPlan) -> bool { p.node is .Scan(s) && s is .Memory(_) | .Values { .. } }
+
+priv fn unmeasured_nodes(p: phys.PhysicalPlan, mut out: Vec<bool>) {
+    out.push(unmeasured(p))
+    for i in p.inputs { unmeasured_nodes(i, mut out) }
+}
+
+/// Add the metrics to each line of `text`. A line is a node, and nodes are in the order of `measured`.
+fn with_metrics(plan: phys.PhysicalPlan, text: str, measured: [Option<NodeMetrics>], which: MetricFilter) -> str {
+    let skip: Vec<bool> = []
+    unmeasured_nodes(plan, mut skip)
+    let lines = split_text(text, '\n')
+    let out: str = ""
+    for i in 0..lines.len() {
+        if lines[i].is_empty() { continue }
+        out.push(lines[i])
+        out.push(", metrics=[")
+        if i < measured.len() && i < skip.len() && !skip[i] && measured[i] is .Some(m) { out.push(metrics_text(m, which)) }
+        out.push("]\n")
+    }
+    out
+}
+
+/// The metrics of one node, without those that the filter leaves out.
+fn metrics_text(m: NodeMetrics, which: MetricFilter) -> str {
+    let out: Vec<str> = []
+    if which.rows { out.push("output_rows=${count_text(m.rows)}") }
+    if which.timing { out.push("elapsed_compute=${duration_text(m.nanos)}") }
+    if which.dev && which.rows {
+        out.push("output_batches=${count_text(m.batches)}")
+        for c in m.counts { out.push("${c.0}=${count_text(c.1)}") }
+    }
+    join_text(out, ", ")
+}
+
+/// One node of `FORMAT PGJSON`, from its brace on. `next` counts the nodes so far.
+priv fn push_json_node(
+    p: phys.PhysicalPlan, measured: [Option<NodeMetrics>], which: MetricFilter, verbose: bool, depth: u64
+    mut next: u64, mut out: str
+) {
+    let at = next
+    next += 1
+    out.push("{")
+    let details = p.line(phys.ShowPlan { verbose: false }).replace("\n", " ")
+    push_member(depth + 1, "Node Type", json_string(p.name()), true, mut out)
+    push_member(depth + 1, "Details", json_string(details.trim()), false, mut out)
+    if verbose {
+        let names: Vec<str> = [json_string(f.name) for f in p.schema.fields]
+        push_member(depth + 1, "Output", json_list(names, depth + 1), false, mut out)
+    }
+    if at < measured.len() && !unmeasured(p) && measured[at] is .Some(m) {
+        if which.rows { push_member(depth + 1, "Actual Rows", "${m.rows}", false, mut out) }
+        if which.timing { push_member(depth + 1, "Actual Total Time", "${m.nanos.to_f64() / 1e6}", false, mut out) }
+        if which.dev && which.rows {
+            let extras: str = "{"
+            push_member(depth + 2, "output_batches", "${m.batches}", true, mut extras)
+            for c in m.counts { push_member(depth + 2, c.0, "${c.1}", false, mut extras) }
+            push_line(depth + 1, mut extras)
+            extras.push("}")
+            push_member(depth + 1, "Extras", extras, false, mut out)
+        }
+    }
+    push_member(depth + 1, "Plans", "[", false, mut out)
+    for i in 0..p.inputs.len() {
+        if i > 0 { out.push(",") }
+        push_line(depth + 2, mut out)
+        push_json_node(p.inputs[i], measured, which, verbose, depth + 2, mut next, mut out)
+    }
+    if p.inputs.len() > 0 { push_line(depth + 1, mut out) }
+    out.push("]")
+    push_line(depth, mut out)
+    out.push("}")
+}
+
+/// A new line with two spaces for each level.
+priv fn push_line(depth: u64, mut out: str) {
+    out.push("\n")
+    for _ in 0..depth { out.push("  ") }
+}
+
+priv fn push_member(depth: u64, name: str, value: str, first: bool, mut out: str) {
+    if !first { out.push(",") }
+    push_line(depth, mut out)
+    out.push("\"$name\": $value")
+}
+
+priv fn json_list(items: [str], depth: u64) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        push_line(depth + 1, mut out)
+        out.push(items[i])
+    }
+    if items.len() > 0 { push_line(depth, mut out) }
+    out.push("]")
+    out
+}
+
+priv fn json_string(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\"" }
+
+/// `1234567` as `1.23 M`.
+fn count_text(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let x = n.to_f64() / 1000.0
+    for unit in ["K", "M", "B"] {
+        if x < 1000.0 { return "${std.text.fmt_f64_fixed(x, if x >= 100.0 { 1 } else { 2 })} $unit" }
+        x /= 1000.0
+    }
+    "${std.text.fmt_f64_fixed(x, if x >= 100.0 { 1 } else { 2 })} T"
+}
+
+fn duration_text(nanos: u64) -> str {
+    let x = nanos.to_f64()
+    if nanos >= 1_000_000_000 { return "${std.text.fmt_f64_fixed(x / 1e9, 2)}s" }
+    if nanos >= 1_000_000 { return "${std.text.fmt_f64_fixed(x / 1e6, 2)}ms" }
+    if nanos >= 1000 { return "${std.text.fmt_f64_fixed(x / 1e3, 2)}µs" }
+    "${nanos}ns"
+}

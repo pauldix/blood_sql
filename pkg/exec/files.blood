@@ -45,6 +45,7 @@ enum TextFormat {
 struct OpenFile {
     parquet: Option<parquet_io.ParquetFile>
     arrow: Option<ipc_io.IpcReader> = .None
+    avro: Option<avro_io.AvroReader> = .None
     /// For each column of the table.
     columns: Vec<FileColumn>
 }
@@ -230,6 +231,12 @@ priv fn scan_mapped(
                 }
                 files.push(OpenFile { parquet: .None, arrow: .Some(r), columns })
             }
+            .Avro => {
+                let r = avro_io.AvroReader.open(bytes, FILE_BATCH) catch { e => fail avro_error(e) }
+                let columns = match_columns(s.table_schema, s.n_partition_cols, r.schema)
+                for k in 0..r.batches() { pieces.push(Piece { file: i, group: k, from: 0, to: 0 }) }
+                files.push(OpenFile { parquet: .None, avro: .Some(r), columns })
+            }
         }
     }
     let stored: Vec<u64> = []
@@ -337,7 +344,15 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     let file: view OpenFile = f.files[p.file]
     let .Some(q) = file.parquet else {
         if file.arrow is .Some(r) {
-            read_arrow(f, file, r, p, ops, sink, cx, mut l)?
+            let (wanted, targets) = stored_columns(f, file)
+            let b = r.read(f.contents[p.file], p.group, wanted) catch { e => fail arrow_error(e) }
+            push_batch(f, file, p.file, move b, targets, ops, sink, cx, mut l)?
+            return
+        }
+        if file.avro is .Some(r) {
+            let (wanted, targets) = stored_columns(f, file)
+            let b = r.read(f.contents[p.file], p.group, wanted) catch { e => fail avro_error(e) }
+            push_batch(f, file, p.file, move b, targets, ops, sink, cx, mut l)?
             return
         }
         read_text(f, file, p, ops, sink, cx, mut l)?
@@ -484,6 +499,8 @@ priv fn packing_of(c: phys.Compression) -> text_io.Compression {
 
 priv fn arrow_error(e: ipc_io.Error) -> expr.SqlError { expr.SqlError.Arrow(e.message()) }
 
+priv fn avro_error(e: avro_io.Error) -> expr.SqlError { expr.SqlError.Arrow(e.message()) }
+
 priv fn text_error(e: text_io.Error) -> expr.SqlError { expr.SqlError.Arrow(e.message()) }
 
 /// Text files have the table's columns in the table's order, or by name without a list of them.
@@ -573,10 +590,8 @@ priv fn read_text(f: FileSource, file: OpenFile, p: Piece, ops: [Op], sink: Sink
     }
 }
 
-/// Read one record batch. Columns that nobody needs are not decoded.
-priv fn read_arrow(
-    f: FileSource, file: OpenFile, r: ipc_io.IpcReader, p: Piece, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local,
-) fails { expr.SqlError } {
+/// The columns to decode of an Arrow or Avro file: their positions in the file and in the table.
+priv fn stored_columns(f: FileSource, file: OpenFile) -> (Vec<u64>, Vec<u64>) {
     let wanted: Vec<u64> = []
     let targets: Vec<u64> = []
     for x in f.text_columns {
@@ -585,7 +600,14 @@ priv fn read_arrow(
             targets.push(x)
         }
     }
-    let b = r.read(f.contents[p.file], p.group, wanted) catch { e => fail arrow_error(e) }
+    (wanted, targets)
+}
+
+/// Pass on a batch of a file, whose columns are the table's columns `targets`.
+priv fn push_batch(
+    f: FileSource, file: OpenFile, at_file: u64, move b: col.Batch, targets: [u64], ops: [Op], sink: Sink, cx: EvalCx,
+    mut l: Local,
+) fails { expr.SqlError } {
     let c = Chunk.own([col.Column.new_null(.Null, 0) for _ in file.columns], b.len)
     for x in f.text_columns {
         if file.columns[x] is .Missing { c.own[x] = col.Column.new_null(f.table_schema.fields[x].data_type.clone(), b.len) }
@@ -595,7 +617,7 @@ priv fn read_arrow(
         c.own[targets[k]] = convert(move x, f.table_schema.fields[targets[k]])?
         k += 1
     }
-    push_read(f, file, p.file, move c, ops, sink, cx, mut l)?
+    push_read(f, file, at_file, move c, ops, sink, cx, mut l)?
 }
 
 /// Add the partition columns to rows as read, filter them, and pass them on.

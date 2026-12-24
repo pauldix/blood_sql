@@ -9,6 +9,8 @@ pub struct Listing {
     pub extension: str
     /// Columns whose values are in the directory names. They come last in the table's schema.
     pub partitions: Vec<col.Field>
+    /// The location in the statement, if there is only one.
+    pub written: str = ""
 }
 
 /// `CREATE EXTERNAL TABLE`. `declared` are the columns in the statement, none if they are to be inferred.
@@ -24,11 +26,13 @@ fn Session.create_external(mut s: Session, move c: expr.CreateExternalTable, dec
         if c.if_not_exists { return }
         if !c.or_replace { fail expr.SqlError.Execution("External table '${c.name}' already exists") }
     }
-    if std.text.ascii_lower_str(c.file_type) == "avro" { fail expr.SqlError.NotImplemented("Avro files") }
     let .Some(kind) = FileKind.named(c.file_type) else {
         fail expr.SqlError.Execution("Unable to find factory for ${c.file_type}")
     }
-    if c.unbounded { fail expr.SqlError.NotImplemented("unbounded external tables") }
+    if c.unbounded {
+        if old is .Some(i) { s.catalog.remove(i) }
+        return s.add_stream(r, c, declared)?
+    }
     let options = FormatOptions.new(kind, s.config)
     options.apply(c.options)?
     let (schema, listing) = s.open_listing(c, move options, declared)?
@@ -123,8 +127,24 @@ priv fn Session.open_listing(
         schema.fields.retain { f => !names.contains(f.name) }
         check_order_columns(c.order_exprs, schema)?
     }
+    if options.kind is .Arrow { options.arrow_stream = holds_streams(locations, extension, ignore)? }
     for p in partitions { schema.fields.push(p.clone()) }
     (schema, Listing { locations, options, extension, partitions })
+}
+
+/// Whether Arrow files have the format for streams. The first file that has contents tells.
+priv fn holds_streams(locations: [Location], extension: str, ignore: bool) -> bool needs { std.sys.Fs } fails { expr.SqlError } {
+    for l in locations {
+        for f in l.list(extension, ignore)? {
+            if f.size == 0 { continue }
+            let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f.path))? } catch { e => { fail io_error(e, f.path) } }
+            let is_file = ipc_io.is_file(map.view_of())
+            // Failing to unmap a file that was only read loses nothing.
+            let _ = try map.close()
+            return !is_file
+        }
+    }
+    false
 }
 
 priv fn glob_text(l: Location) -> str {
@@ -164,7 +184,7 @@ priv fn check_order_columns(orders: [Vec<expr.SortExpr>], schema: col.Schema) fa
 /// The schema of all files together.
 priv fn infer_schema(o: FormatOptions, c: Config, files: [FoundFile]) -> col.Schema needs { std.sys.Fs } fails { expr.SqlError } {
     if o.kind is .Csv | .Json { return infer_text_schema(o, c, files)? }
-    if o.kind is .Arrow { return infer_arrow_schema(files)? }
+    if o.kind is .Arrow | .Avro { return infer_declared_schema(files, o.kind is .Avro)? }
     let opts = parquet_schema_options(o)
     let schemas: Vec<col.Schema> = []
     for f in files {
@@ -178,20 +198,25 @@ priv fn infer_schema(o: FormatOptions, c: Config, files: [FoundFile]) -> col.Sch
     merge_schemas(schemas, !o.flag("skip_metadata", true))?
 }
 
-/// The schema that Arrow files or streams declare.
-priv fn infer_arrow_schema(files: [FoundFile]) -> col.Schema needs { std.sys.Fs } fails { expr.SqlError } {
+/// The schema that Arrow or Avro files declare.
+priv fn infer_declared_schema(files: [FoundFile], avro: bool) -> col.Schema needs { std.sys.Fs } fails { expr.SqlError } {
     let schemas: Vec<col.Schema> = []
     for f in files {
         let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f.path))? } catch { e => { fail io_error(e, f.path) } }
-        let opened = try ipc_io.IpcReader.open(map.view_of())
+        let opened = try declared_schema(map.view_of(), avro)
         // Failing to unmap a file that was only read loses nothing.
         let _ = try map.close()
         match move opened {
-            .Ok(r) => schemas.push(r.schema.clone())
-            .Err(e) => { fail arrow_error(e) }
+            .Ok(x) => schemas.push(x)
+            .Err(e) => { fail e }
         }
     }
     merge_schemas(schemas, true)?
+}
+
+priv fn declared_schema(data: [u8], avro: bool) -> col.Schema fails { expr.SqlError } {
+    if avro { return try { avro_io.AvroReader.open(data, 1)?.schema.clone() } catch { e => { fail expr.SqlError.Arrow(e.message()) } } }
+    try { ipc_io.IpcReader.open(data)?.schema.clone() } catch { e => { fail arrow_error(e) } }
 }
 
 /// The schema of CSV or JSON files from their first records: at most `schema_infer_max_rec` of all files together.

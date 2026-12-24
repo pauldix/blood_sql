@@ -1,0 +1,132 @@
+/// `CREATE UNBOUNDED EXTERNAL TABLE`: one text file that is read from start to end by every scan, and that
+/// `INSERT` appends to. Plans show it as a source without an end.
+namespace engine
+
+/// Add the table. The file need not exist.
+fn Session.add_stream(mut s: Session, r: expr.TableRef, c: expr.CreateExternalTable, declared: col.Schema)
+    needs { std.sys.Fs } fails { expr.SqlError } {
+    if c.locations.len() != 1 {
+        fail expr.SqlError.Configuration(
+            "Stream tables support exactly one location; use a listing table to read multiple files"
+        )
+    }
+    let format = std.text.ascii_lower_str(c.file_type)
+    let kind: FileKind = match format {
+        "csv" => .Csv
+        "json" => .Json
+        _ => { fail expr.SqlError.Plan("Unrecognized StreamEncoding $format") }
+    }
+    // As in DataFusion, all other options are ignored.
+    let options = FormatOptions.new(kind, s.config)
+    let header = "false"
+    for kv in c.options { if kv.0 == "format.has_header" { header = std.text.ascii_lower_str(kv.1) } }
+    if header != "true" && header != "false" {
+        fail expr.SqlError.Configuration("Valid values for format.has_header option are 'true' or 'false'")
+    }
+    if kind is .Csv { options.set("format.has_header", header)? }
+    let source = expr.TableSource {
+        id: s.catalog.fresh_id()
+        schema: declared.clone()
+        constraints: c.constraints.clone()
+        defaults: c.defaults.clone()
+        definition: c.definition.clone()
+        filter_pushdown: .Unsupported
+    }
+    let at = Location.parse(c.locations[0], s.base_dir)?
+    s.catalog.add(Table {
+        catalog: r.catalog.clone() ?? ""
+        schema: r.schema.clone() ?? ""
+        name: r.table.clone()
+        source
+        storage: .Stream
+        rows: exec.MemTable { schema: declared.clone(), partitions: [] }
+        orders: c.order_exprs.clone()
+        listing: .Some(Listing { locations: [at], options, extension: "", partitions: [], written: c.locations[0].clone() })
+    })?
+}
+
+/// Make rows in memory available as a source that plans read as a stream.
+pub fn Session.register_stream(
+    mut s: Session, name: expr.TableRef, move rows: exec.MemTable, infinite: bool, move ranges: Option<Ranges>
+) fails { expr.SqlError } {
+    let r = s.resolve(name)
+    let source = expr.TableSource { id: s.catalog.fresh_id(), schema: rows.schema.clone(), filter_pushdown: .Unsupported }
+    s.catalog.add(Table {
+        catalog: r.catalog.clone() ?? ""
+        schema: r.schema.clone() ?? ""
+        name: r.table.clone()
+        source
+        storage: .Batches { infinite }
+        rows
+        ranges
+    })?
+}
+
+/// The declared ranges for the physical planner.
+fn range_info(t: Table) -> Option<phys.Partitioning> fails { expr.SqlError } {
+    let .Some(r) = t.ranges else { return .None }
+    let order: Vec<phys.SortKey> = []
+    for k in r.keys {
+        let .Some(i) = t.source.schema.index_of(k) else { fail expr.SqlError.Plan("no column $k to divide table ${t.name} by") }
+        order.push(phys.SortKey {
+            expr: phys.PhysExpr.col(t.source.schema, i), options: phys.SortOptions { descending: false, nulls_first: true }
+        })
+    }
+    let samples: Vec<Vec<expr.Literal>> = []
+    for one in r.samples { samples.push([expr.Literal { value: v.clone() } for v in one]) }
+    .Some(phys.range_partitioning(order, samples, r.partitions))
+}
+
+/// What the physical planner is told about a stream.
+fn stream_info(t: Table, partitions: u64, infinite: bool) -> phys.TableInfo fails { expr.SqlError } {
+    phys.TableInfo {
+        id: t.source.id
+        schema: t.source.schema.clone()
+        kind: .Streaming { partitions, infinite, partitioning: range_info(t)? }
+        statistics: phys.Statistics.unknown(t.source.schema.fields.len())
+        orderings: file_orders(t)
+        constraints: t.source.constraints.clone()
+    }
+}
+
+/// The rows of the file, in its order.
+fn Session.stream_rows(s: Session, registry: expr.Registry, config: expr.PlanConfig, t: Table) -> exec.MemTable
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let schema: col.Schema = t.source.schema.clone()
+    let .Some(l) = t.listing else { fail expr.SqlError.Internal("a stream without a file") }
+    let files = list_parts(s.config, l, schema)?
+    let projection: Vec<phys.NamedExpr> = []
+    for i in 0..schema.fields.len() {
+        projection.push(phys.NamedExpr { expr: phys.PhysExpr.col(schema, i), name: schema.fields[i].name.clone() })
+    }
+    let scan = phys.FileScan {
+        table: t.source.id
+        format: l.options.scan_format(s.config)
+        groups: [files]
+        table_schema: schema.clone()
+        projection
+        preserve_order: true
+        statistics: phys.Statistics.unknown(schema.fields.len())
+    }
+    let plan = phys.PhysicalPlan.new(.Scan(.Files(scan)), [], schema.clone())
+    let none: Vec<exec.TableRef> = []
+    let batches = exec.collect(plan, exec.ExecContext { registry, config, options: s.config.phys_options(), tables: none })?
+    exec.MemTable { schema, partitions: [batches] }
+}
+
+/// Append rows to the file. Only a new file gets a header.
+fn Listing.append(l: Listing, c: Config, schema: col.Schema, batches: [col.Batch])
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let path: str = l.locations[0].path.clone()
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => { fail io_error(e, path) } }
+    let options = l.options.clone()
+    if exists && options.kind is .Csv { options.set("format.has_header", "false")? }
+    let all: Vec<u64> = [i for i in 0..batches.len()]
+    let bytes = encode_file(options, c, schema, [], batches, all)?
+    try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        let written = try std.sys.Fs.write_all(fd, bytes)
+        std.sys.Fs.close(move fd)?
+        if written is .Err(e) { fail e.clone() }
+    } catch { e => { fail io_error(e, path) } }
+}

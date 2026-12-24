@@ -1,0 +1,108 @@
+/// The tables over files that `src/test_context.rs` and `src/test_context/range_partitioning.rs` make. The files go
+/// to the scratch directories of the test file, which no other job sees.
+namespace slt
+
+const RANGE_DIR: str = "test_files/scratch_range_partitioning"
+
+/// Run a statement that sets a table up.
+priv fn run_setup(mut s: engine.Session, sql: str)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let registry = func.registry()
+    let _ = s.sql(mut registry, sql)?
+}
+
+/// Write each part as one Parquet file, and make a table of them whose files are the ranges between `samples`.
+/// `columns` are the declared columns, `parts` the queries that give the rows.
+priv fn add_ranges_of_files(
+    mut s: engine.Session, name: str, columns: str, options: str, parts: [str], keys: [str], samples: [Vec<col.Scalar>]
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    for i in 0..parts.len() {
+        run_setup(mut s, "COPY (${parts[i]}) TO '$RANGE_DIR/$name/part-$i.parquet' STORED AS PARQUET")?
+    }
+    run_setup(mut s, "CREATE EXTERNAL TABLE $name ($columns) STORED AS PARQUET $options LOCATION '$RANGE_DIR/$name/'")?
+    let .Some(i) = s.catalog.find(s.resolve(expr.TableRef.bare(name))) else { fail expr.SqlError.Internal("no table $name") }
+    s.catalog.tables[i].ranges = .Some(engine.Ranges { keys: keys.to_vec(), samples: samples.to_vec(), partitions: parts.len() })
+}
+
+priv fn int_split(values: [i64]) -> Vec<col.Scalar> { [col.Scalar.new(.Int32, .Int(v)) for v in values] }
+
+priv fn int_table(mut s: engine.Session, name: str, keys: [str], samples: [Vec<col.Scalar>], parts: [str])
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let queries: Vec<str> = [
+        "SELECT CAST(column1 AS INT) AS range_key, CAST(column2 AS INT) AS non_range_key, CAST(column3 AS INT) AS value FROM (VALUES $p)"
+        for p in parts
+    ]
+    let columns = "range_key INT NOT NULL, non_range_key INT NOT NULL, value INT NOT NULL"
+    add_ranges_of_files(mut s, name, columns, "", queries, keys, samples)?
+}
+
+/// The tables of `range_partitioning.slt` that are made of files.
+fn add_range_files(mut s: engine.Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let key: Vec<str> = ["range_key"]
+    let splits = [int_split([10]), int_split([20]), int_split([30])]
+    int_table(mut s, "range_partitioned", key, splits, [
+        "(1, 1, 10), (5, 2, 50)", "(10, 1, 100), (15, 2, 150)", "(20, 1, 200), (25, 2, 250)", "(30, 1, 300), (35, 2, 350)"
+    ])?
+    int_table(mut s, "range_partitioned_shifted", key, [int_split([15]), int_split([20]), int_split([30])], [
+        "(1, 1, 10), (5, 2, 50), (10, 1, 100)", "(15, 2, 150)", "(20, 1, 200), (25, 2, 250)", "(30, 1, 300), (35, 2, 350)"
+    ])?
+    int_table(mut s, "range_partitioned_narrow", key, [int_split([10]), int_split([20])], [
+        "(1, 1, 10), (5, 2, 50)", "(10, 1, 100), (15, 2, 150)", "(20, 1, 200), (25, 2, 250), (30, 1, 300), (35, 2, 350)"
+    ])?
+    int_table(mut s, "range_partitioned_sparse", key, splits, [
+        "(5, 2, 50), (8, 3, 80)", "(10, 1, 100)", "(20, 1, 200)", "(30, 1, 300), (40, 4, 400)"
+    ])?
+    let both: Vec<str> = ["range_key", "non_range_key"]
+    int_table(mut s, "range_partitioned_composite", both, [int_split([10, 1]), int_split([20, 1]), int_split([30, 1])], [
+        "(1, 1, 10), (10, 0, 90)", "(10, 1, 100), (10, 1, 101), (20, 0, 190)", "(20, 1, 200), (30, 0, 290)", "(30, 1, 300), (35, 2, 350)"
+    ])?
+}
+
+/// 2024-01-01 in nanoseconds, plus some minutes.
+priv fn nanos_after(minutes: i64) -> Vec<col.Scalar> {
+    [col.Scalar.new(.Timestamp { unit: .Nanosecond, tz: .None }, .Int(1_704_067_200_000_000_000 + minutes * 60_000_000_000))]
+}
+
+/// The tables of `range_sorted_time_bin_agg.slt`.
+fn add_time_bins(mut s: engine.Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let by_time: Vec<str> = ["timestamp"]
+    let rows: Vec<str> = [
+        "('k1', 'a', '00:00:10', 1), ('k1', 'a', '00:00:40', 2), ('k1', 'b', '00:01:10', 99), ('k2', 'a', '00:30:00', 3), ('k2', 'a', '00:30:30', 4)"
+        "('k1', 'a', '01:00:10', 10), ('k1', 'a', '01:00:40', 20), ('k2', 'a', '01:30:00', 30), ('k2', 'a', '01:45:00', 5)"
+    ]
+    let queries: Vec<str> = [
+        "SELECT column1 AS key, 'x' AS col1, 'y' AS col2, 'z' AS col3, column2 AS col4, CAST('2024-01-01T' || column3 AS TIMESTAMP) AS timestamp, column4 AS value FROM (VALUES $r)"
+        for r in rows
+    ]
+    let columns = "key VARCHAR NOT NULL, col1 VARCHAR NOT NULL, col2 VARCHAR NOT NULL, col3 VARCHAR NOT NULL, col4 VARCHAR NOT NULL, timestamp TIMESTAMP NOT NULL, value BIGINT NOT NULL"
+    let order = "WITH ORDER (key ASC NULLS FIRST, timestamp ASC NULLS FIRST)"
+    add_ranges_of_files(mut s, "range_sorted_time_bin", columns, order, queries, by_time, [nanos_after(60)])?
+
+    let days: Vec<str> = [
+        "SELECT CAST(column1 AS TIMESTAMP) AS timestamp, column2 AS value FROM (VALUES ('2024-01-01T23:00:00', 1), ('2024-01-01T23:30:00', 2))"
+        "SELECT CAST(column1 AS TIMESTAMP) AS timestamp, column2 AS value FROM (VALUES ('2024-01-02T00:00:00', 10), ('2024-01-02T00:30:00', 20))"
+    ]
+    add_ranges_of_files(
+        mut s, "range_sorted_day_bin", "timestamp TIMESTAMP NOT NULL, value BIGINT NOT NULL"
+        "WITH ORDER (timestamp ASC NULLS FIRST)", days, by_time, [nanos_after(24 * 60)]
+    )?
+}
+
+/// `test_partition_table` of `joins.slt`. The first row of its file is taken for a header, as in DataFusion.
+fn add_partition_table(mut s: engine.Session) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let dir = "test_files/scratch/partition_table"
+    run_setup(mut s, "COPY (SELECT 0, value, value % 2 = 0 FROM generate_series(0, 10) ORDER BY value) TO '$dir/partition-0.csv' STORED AS CSV OPTIONS ('format.has_header' 'false')")?
+    run_setup(mut s, "CREATE EXTERNAL TABLE test_partition_table (c1 INT UNSIGNED NOT NULL, c2 BIGINT UNSIGNED NOT NULL, c3 BOOLEAN NOT NULL) STORED AS CSV LOCATION '$dir/' OPTIONS ('format.has_header' 'true')")?
+}
+
+/// `alltypes_plain_multi_files` of `avro.slt`: the same file two times.
+fn add_avro_files(mut s: engine.Session, cwd: str)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let dir = "$cwd/test_files/scratch/avro_tables"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let data = std.sys.Fs.read("$cwd/../../testing/data/avro/alltypes_plain.avro")?
+        for i in 1..3 { std.sys.Fs.write("$dir/alltypes_plain$i.avro", data)? }
+    } catch { e => { fail expr.SqlError.External("$e") } }
+    run_setup(mut s, "CREATE EXTERNAL TABLE alltypes_plain_multi_files STORED AS AVRO LOCATION '$dir/'")?
+}
