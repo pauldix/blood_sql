@@ -95,7 +95,9 @@ def hash_column(a, scale):
         # The high words of a null are arbitrary; those of a value follow from its sign up to 128 bits.
     elif pt.is_temporal(t) and not pt.is_interval(t):
         x = a.cast(pa.int32()).cast(pa.int64()) if t.bit_width == 32 else a.cast(pa.int64())
-        h = np.asarray(x.fill_null(0)).astype(np.uint64)
+        # In nanoseconds, where overflow does no harm, so that dates equal timestamps at midnight.
+        unit = 86400 * 10**9 if pt.is_date32(t) else 10**6 if pt.is_date64(t) else {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}[t.unit]
+        h = np.asarray(x.fill_null(0)).astype(np.uint64) * np.uint64(unit)
     else:
         h = np.array([hash(repr(plain(x))) & 0xFFFFFFFFFFFFFFFF for x in a.to_pylist()], np.uint64)
     return np.where(valid, h, NULL)
