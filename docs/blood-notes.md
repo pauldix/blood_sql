@@ -78,6 +78,12 @@ Say so if you did not find the cause.
 - `x.to_u64()`, `x.to_u8()` and the like wrap and extend the sign. There is no `wrapping_to_u64`.
 - An enum variant with several values needs names for them: `.Uniform { n: 2, types: [..] }`.
 - `priv fn Type.name` cannot be called from other files of the package. Leave out `priv`, or use a free function.
+- An operation of a service can give a function value, but `.Some(f)` written in the layer is refused ("a closure is
+  second-class"). Get it from an ordinary function there. Its result counts as borrowed from the arguments; `from {}`
+  on the operation in the service says that it is not. In the layer `from` is not allowed.
+- `vec[i].fetch_add(..)` on a vector of `Atomic` is refused ("not_copyable"), and so is a view of the element
+  ("invalid_bir"). Put the `Atomic` into a struct of its own, bind a view of that, and call a function on it.
+- `if x is .Some(mut v)` does not exist: a pattern binds a copy. Keep the value in a `let` and change that.
 
 ## Library
 
