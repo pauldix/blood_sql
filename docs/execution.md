@@ -65,6 +65,8 @@ There are no locks per batch; only an ordered `LIMIT` takes one per morsel.
 - **Order.** Morsels are numbered in source order, and output is tagged with the number, so results come back in
   the order a single thread would give.
   With a limit, workers stop as soon as the finished morsels at the front have enough rows.
+  With `datafusion.execution.batch_size` below its default of 8192, a table in memory is then read in pieces of that size,
+  so that fewer rows are read in vain.
   The first error by morsel number is the one reported.
 - **Chunks** (`chunk.blood`) borrow the columns of the source and own the computed ones.
   Choosing columns copies references only.
