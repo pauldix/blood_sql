@@ -58,7 +58,13 @@ priv struct Scratch {
 
 /// Where one key column is in a packed key.
 @derive(Copy)
-priv struct PackedKey { shift: u64, bits: u64, nullable: bool }
+struct PackedKey {
+    shift: u64
+    bits: u64
+    nullable: bool
+    /// The column is wider than `bits`: not all of its values fit.
+    narrow: bool = false
+}
 
 const MIN_SLOTS: u64 = 64
 
@@ -89,9 +95,106 @@ priv fn plan_packing(types: [col.DataType], nullable: [bool]) -> Vec<PackedKey> 
     out
 }
 
+/// Bits that a narrowed column has at least; with fewer, some value is soon too large.
+const LEAST_BITS: u64 = 20
+
+/// How to pack keys with columns of 64 bits, if their values need only `bits_of` them, one number for each column.
+/// Nothing if that is more than 64 bits as well.
+priv fn pack_narrow(types: [col.DataType], nullable: [bool], bits_of: [u64]) -> Vec<PackedKey> {
+    let out: Vec<PackedKey> = []
+    let at: u64 = 0
+    for i in 0..types.len() {
+        let .Some(full) = int_bits(types[i].layout()) else { return [] }
+        let bits: u64 = if full == 64 { bits_of[i] } else { full }
+        let total: u64 = if nullable[i] { bits + 1 } else { bits }
+        if at + total > 64 { return [] }
+        out.push(PackedKey { shift: at, bits, nullable: nullable[i], narrow: bits < full })
+        at += total
+    }
+    out
+}
+
+/// Bits for each column of 64 bits if they share what the others leave. Whole numbers are rarely large, and a table
+/// that meets one that does not fit unpacks its keys.
+priv fn guess_bits(types: [col.DataType], nullable: [bool]) -> Vec<u64> {
+    let wide: u64 = 0
+    let used: u64 = 0
+    for i in 0..types.len() {
+        let .Some(full) = int_bits(types[i].layout()) else { return [] }
+        if full == 64 { wide += 1 } else { used += full }
+        if nullable[i] { used += 1 }
+    }
+    if wide == 0 || used >= 64 || (64 - used) / wide < LEAST_BITS { return [] }
+    Vec.filled(types.len(), (64 - used) / wide)
+}
+
+/// How to pack the keys of a join's build side, which all fit. Nothing if they need more than 64 bits.
+fn packing_for(types: [col.DataType], nullable: [bool], keys: [view col.Column]) -> Vec<PackedKey> {
+    let plain = plan_packing(types, nullable)
+    if plain.len() > 0 || types.len() < 2 { return plain }
+    let bits: Vec<u64> = []
+    for i in 0..keys.len() { bits.push(bits_needed(keys[i])) }
+    pack_narrow(types, nullable, bits)
+}
+
+/// The least number of bits that hold every value of a column, with its sign if it has one.
+priv fn bits_needed(c: col.Column) -> u64 {
+    // Has a one wherever some value has one, or the complement of a negative value.
+    let all: u64 = 0
+    match c.data {
+        .I64(v) => for i in 0..c.len {
+            if c.nulls is .Some(ok) && !ok.get(i) { continue }
+            all |= (v[i] ^ (v[i] >> 63)).to_u64()
+        }
+        .U64(v) => for i in 0..c.len {
+            if c.nulls is .Some(ok) && !ok.get(i) { continue }
+            all |= v[i]
+        }
+        _ => { return 64 }
+    }
+    let n: u64 = 1
+    while n < 64 && all >> (n - 1) != 0 { n += 1 }
+    n
+}
+
+@inline(always) @overflow(wrap)
+priv fn fits_signed(x: i64, bits: u64) -> bool { (x << (64 - bits)) >> (64 - bits) == x }
+
+/// Whether all values that are there fit into their fields.
+priv fn all_fit(packing: [PackedKey], keys: [view col.Column]) -> bool {
+    for k in 0..packing.len() { if packing[k].narrow && bits_needed(keys[k]) > packing[k].bits { return false } }
+    true
+}
+
+/// Say `NO_GROUP` for rows with a value that no key of the table can have, as it does not fit.
+priv fn drop_misfits(packing: [PackedKey], keys: [view col.Column], mut groups: [u32]) {
+    for k in 0..packing.len() {
+        if !packing[k].narrow { continue }
+        let bits: u64 = packing[k].bits
+        // The place of a null can hold anything.
+        match keys[k].data {
+            .I64(v) => for i in 0..groups.len() { if !fits_signed(v[i], bits) && keys[k].is_valid(i) { groups[i] = NO_GROUP } }
+            .U64(v) => for i in 0..groups.len() { if v[i] >> (bits - 1) != 0 && keys[k].is_valid(i) { groups[i] = NO_GROUP } }
+            _ => {}
+        }
+    }
+}
+
+/// The values of a column that has fewer bits than its type.
+@overflow(wrap)
+priv fn unpack_narrow(l: col.Layout, words: [u64], p: PackedKey) -> col.ColumnData {
+    let up: u64 = 64 - p.bits
+    if l is .I64 { return .I64(unpack_each(words, p.shift, 0i64) { x => (x << up).to_i64() >> up }) }
+    .U64(unpack_each(words, p.shift, 0u64) { x => (x << up) >> up })
+}
+
 /// An empty table for keys of these types. `nullable` may be wrong; it is only slower then.
 pub fn GroupTable.new(types: [col.DataType], nullable: [bool]) -> GroupTable {
-    let packing = plan_packing(types, nullable)
+    GroupTable.with_packing(types, plan_packing(types, nullable))
+}
+
+/// An empty table that packs its keys in this way, or not at all.
+fn GroupTable.with_packing(types: [col.DataType], move packing: Vec<PackedKey>) -> GroupTable {
     let packed = packing.len() > 0
     GroupTable {
         mask: MIN_SLOTS - 1
@@ -110,7 +213,12 @@ pub fn GroupTable.new(types: [col.DataType], nullable: [bool]) -> GroupTable {
 
 /// An empty table that is only asked for `assign`, `take_keys` and `clear`. Keys that lie close together are not hashed.
 pub fn GroupTable.for_groups(types: [col.DataType], nullable: [bool]) -> GroupTable {
-    let t = GroupTable.new(types, nullable)
+    let packing = plan_packing(types, nullable)
+    if packing.len() == 0 && types.len() > 1 {
+        let bits = guess_bits(types, nullable)
+        if bits.len() > 0 { packing = pack_narrow(types, nullable, bits) }
+    }
+    let t = GroupTable.with_packing(types, move packing)
     t.hashed = false
     t
 }
@@ -165,7 +273,7 @@ pub fn GroupTable.assign(mut t: GroupTable, keys: [view col.Column], mut groups:
             t.scratch.words = move words
             return
         }
-        // A null where the plan said there are none: go on with unpacked keys.
+        // A null where the plan said there are none, or a value that does not fit: go on with unpacked keys.
         t.unpack()?
     }
     t.assign_columns(keys, mut groups)?
@@ -192,6 +300,7 @@ pub fn GroupTable.lookup(t: GroupTable, keys: [view col.Column], mut buffers: Lo
                     for i in 0..n { if !b.get(i) { groups[i] = NO_GROUP } }
                 }
             }
+            drop_misfits(t.packing, keys, mut groups)
             return
         }
         lookup_ints(t.int_slots, t.mask, buffers.words, mut groups)
@@ -257,6 +366,7 @@ pub fn lookup_packed_parts(
         }
         part_of[i] = q.to_u32()
     }
+    drop_misfits(first.packing, keys, mut groups)
     // Rows with a null that the tables do not know match nothing.
     for k in 0..keys.len() {
         if (keys.len() == 1 || !first.packing[k].nullable) && keys[k].nulls is .Some(b) {
@@ -293,7 +403,7 @@ pub fn resize_u64(mut v: Vec<u64>, n: u64) {
     if v.len() < n { v = Vec.filled(n, 0u64) }
 }
 
-/// Pack each row's keys. False if there is a null in a column that should have none.
+/// Pack each row's keys. False if there is a null in a column that should have none, or a value that does not fit.
 priv fn pack_keys(packing: [PackedKey], keys: [view col.Column], mut out: [u64]) -> bool {
     if packing.len() == 1 {
         // The caller looks after nulls.
@@ -301,6 +411,7 @@ priv fn pack_keys(packing: [PackedKey], keys: [view col.Column], mut out: [u64])
         return true
     }
     for k in 0..keys.len() { if !packing[k].nullable && keys[k].nulls.is_some() { return false } }
+    if !all_fit(packing, keys) { return false }
     pack_valid(packing, keys, mut out)
 }
 
@@ -343,6 +454,8 @@ priv fn or_each<T: std.Copy + std.Storable>(v: [T], shift: u64, mut out: [u64], 
     for i in 0..n { out[i] |= f(xs[i]) << shift }
 }
 
+priv fn field_mask(bits: u64) -> u64 { if bits == 64 { 0xffff_ffff_ffff_ffff } else { (1u64 << bits) - 1 } }
+
 @overflow(wrap)
 priv fn pack_more(c: col.Column, p: PackedKey, mut out: [u64]) {
     let s: u64 = p.shift
@@ -351,16 +464,22 @@ priv fn pack_more(c: col.Column, p: PackedKey, mut out: [u64]) {
         .I8(v) => or_each(v, s, mut out) { x => x.to_u8().to_u64() }
         .I16(v) => or_each(v, s, mut out) { x => x.to_u16().to_u64() }
         .I32(v) => or_each(v, s, mut out) { x => x.to_u32().to_u64() }
-        .I64(v) => or_each(v, s, mut out) { x => x.to_u64() }
+        .I64(v) => {
+            let field: u64 = field_mask(p.bits)
+            or_each(v, s, mut out) { x => x.to_u64() & field }
+        }
         .U8(v) => or_each(v, s, mut out) { x => x.to_u64() }
         .U16(v) => or_each(v, s, mut out) { x => x.to_u64() }
         .U32(v) => or_each(v, s, mut out) { x => x.to_u64() }
-        .U64(v) => or_each(v, s, mut out) { x => x }
+        .U64(v) => {
+            let field: u64 = field_mask(p.bits)
+            or_each(v, s, mut out) { x => x & field }
+        }
         _ => {}
     }
     if p.nullable && c.nulls is .Some(valid) {
         // A null is the mark bit alone.
-        let field: u64 = (if p.bits == 64 { 0xffff_ffff_ffff_ffff } else { (1u64 << p.bits) - 1 }) << s
+        let field: u64 = field_mask(p.bits) << s
         for i in 0..out.len() {
             if !valid.get(i) { out[i] = (out[i] & ~field) | (1u64 << (s + p.bits)) }
         }
@@ -572,7 +691,7 @@ priv fn GroupTable.unpacked_columns(t: GroupTable) -> Vec<col.Column> {
             data_type: t.types[k].clone()
             len: n
             nulls: move nulls
-            data: unpack_data(t.types[k].layout(), t.int_keys, p.shift)
+            data: if p.narrow { unpack_narrow(t.types[k].layout(), t.int_keys, p) } else { unpack_data(t.types[k].layout(), t.int_keys, p.shift) }
         })
     }
     out
