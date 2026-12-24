@@ -1,11 +1,11 @@
 #!/bin/bash
 # Runs a heavy command (blood check, test, build, benchmarks) politely on a shared machine:
 #   scripts/heavy.sh blood test pkg/exec
-# At most BLOOD_SQL_SLOTS (default 5) of these run at once across all clones, at low priority, and a new one
+# At most BLOOD_SQL_SLOTS (default 7) of these run at once across all clones, at low priority, and a new one
 # waits until BLOOD_SQL_MIN_MB (default 5000) of memory is available. After 10 minutes of waiting for memory
 # it gives up with exit status 75, so that a caller never hangs without knowing why.
 set -u
-slots=${BLOOD_SQL_SLOTS:-5}
+slots=${BLOOD_SQL_SLOTS:-7}
 min_mb=${BLOOD_SQL_MIN_MB:-5000}
 dir=${XDG_RUNTIME_DIR:-/tmp}/blood_sql_slots_$(id -u)
 mkdir -p "$dir" || exit 1
