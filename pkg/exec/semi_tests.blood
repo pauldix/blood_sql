@@ -3,6 +3,8 @@ namespace exec
 
 test "aggregated right sides run first" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_right_first()? } }
 
+test "small right sides of semi and anti joins run first" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_small_right()? } }
+
 /// Each join with a small build side gives the same over a plan whose nodes have numbers, so that scans are found, and
 /// one whose nodes have none.
 test "keys filter scans below other nodes" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_aimed_joins()? } }
@@ -54,6 +56,25 @@ priv fn counted_keys(move p: phys.PhysicalPlan) -> phys.PhysicalPlan {
     )
 }
 
+/// The scan, with a claim about its number of rows.
+priv fn said_to_have(p: phys.PhysicalPlan, n: u64) -> phys.PhysicalPlan {
+    let q = p.clone()
+    match p.node {
+        .Scan(.Files(f)) => {
+            let g = f.clone()
+            g.statistics.num_rows = .Exact(n)
+            q.node = .Scan(.Files(g))
+        }
+        .Scan(.Memory(m)) => {
+            let g = m.clone()
+            g.statistics.num_rows = .Exact(n)
+            q.node = .Scan(.Memory(g))
+        }
+        _ => {}
+    }
+    q
+}
+
 /// `v` and `s` of the file, with its number of rows.
 priv fn counted_scan(path: str) -> phys.PhysicalPlan {
     let p = file_plan([path.clone()], [2, 0])
@@ -101,6 +122,43 @@ priv fn check_right_first() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.S
                 let want = run_test(plain, t)?
                 let got = run_test(first, t)?
                 assert got.len == want.len
+                assert values_of(got.columns[0]) == values_of(want.columns[0])
+            }
+        }
+    }
+}
+
+/// The rows are those of the same join without the statistics that make it exchange its sides.
+priv fn check_small_right() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/small") catch { e => fail expr.SqlError.Io("$e") }
+    let path: str = "/small/a.parquet"
+    write_file(path, 0, 90000)?
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let cx = ExecContext { registry, config, options, tables: [] }
+    let env = Env { cx, workers: 2, subqueries: [] }
+    // The second is a wrong estimate: there are more rows than half of the file has.
+    for (n, step) in [(50i64, 1999i64), (60000, 2)] {
+        // Every tenth key is null.
+        let nulls = col.Bits.from_bools([i % 10 != 3 for i in 0..n])
+        let keys: Vec<i64> = [i * step for i in 0..n]
+        let t = build_side(col.Column.new(.Int64, nulls.into_nulls(), .I64(keys)))
+        let schema = t.schema.clone()
+        for jt in [expr.JoinType.RightSemi, .RightAnti] {
+            for nulls_match in [false, true] {
+                let big = counted_scan(path)
+                let on: Vec<(phys.PhysExpr, phys.PhysExpr)> = [(phys.PhysExpr.col(big.schema, 0), phys.PhysExpr.col(schema, 0))]
+                let j = phys.HashJoin { on, join_type: jt, mode: .CollectLeft, null_equals_null: nulls_match }
+                let small = said_to_have(scan_of(t), 50)
+                let huge = said_to_have(big, 100001)
+                let first = phys.PhysicalPlan.new(.HashJoin(j.clone()), [huge, small], schema.clone())
+                let _ = first.number_nodes()
+                let plain = phys.PhysicalPlan.new(.HashJoin(j.clone()), [big, scan_of(t)], schema.clone())
+                assert right_first(first, j, env) && !right_first(plain, j, env)
+                let want = run_test(plain, t)?
+                let got = run_test(first, t)?
+                assert got.len == want.len && got.len > 0
                 assert values_of(got.columns[0]) == values_of(want.columns[0])
             }
         }

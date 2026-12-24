@@ -5,16 +5,30 @@
 /// gives its first row anyway. So it runs first, and its true size decides: if it is small, the join builds on it, and
 /// its keys tell the scans of the left side which rows to leave out.
 ///
-/// The rows come in the same order either way, the order of the left side.
+/// `RightSemi` and `RightAnti` give rows of the right side, and build on a left side that can be far larger. If the right
+/// side should be much smaller, it runs first as well.
+///
+/// The rows come in the same order either way, the order of the side that they are from.
 namespace exec
 
 /// Whether to run the right side first. Not if the left side has a filter: then it may be small, and the planner's
 /// dynamic filter can keep the aggregation small in turn.
 priv fn right_first(plan: phys.PhysicalPlan, j: phys.HashJoin, env: Env) -> bool {
-    if !(j.join_type is .LeftSemi | .LeftAnti) || j.null_aware || j.on.len() == 0 || env.meter.is_some() { return false }
+    if j.null_aware || j.on.len() == 0 || env.meter.is_some() { return false }
+    if j.join_type is .RightSemi | .RightAnti { return env.pool.is_none() && much_fewer(plan.inputs[1], plan.inputs[0]) }
+    if !(j.join_type is .LeftSemi | .LeftAnti) { return false }
     if !is_aggregated(plan.inputs[1]) || is_filtered(plan.inputs[0]) { return false }
     let left = most_scanned(plan.inputs[0])
     left > 0 && left >= most_scanned(plan.inputs[1]) / 4
+}
+
+/// Whether a plan should have less than a quarter of the rows of another, which has enough of them to matter.
+priv fn much_fewer(p: phys.PhysicalPlan, other: phys.PhysicalPlan) -> bool {
+    let (few, many): (u64, u64) = match (p.statistics().num_rows, other.statistics().num_rows) {
+        (.Exact(a) | .Inexact(a), .Exact(b) | .Inexact(b)) => (a, b)
+        _ => { return false }
+    }
+    many >= 100000 && few < many / 4
 }
 
 /// Whether a plan is an aggregation, but for steps that only pass its rows on.
@@ -86,20 +100,30 @@ priv fn join_right_first(plan: phys.PhysicalPlan, j: phys.HashJoin, env: Env, op
             null_equals_null: j.null_equals_null, null_aware: false, value_keys: 1, left_types: lt, right_types: rt
         }
         let b = JoinBuild.new(build_batch(plan.inputs[0], env)?, left, spec, env)?
-        if b.batch.len == 0 { return }
+        if b.batch.len == 0 && !(j.join_type is .RightAnti) { return }
         let slot = add_marks(spec, b.batch.len, mut run)
         send([rows], env, with_op(ops, .Probe { join: spec, build: b, slot }), sink, mut run)?
         finish_join(spec, b.batch, .Some(b), slot, env, ops, sink, mut run)?
         return
     }
-    let semi = j.join_type is .LeftSemi
+    // Only an anti join that gives rows of the left side needs all of them.
     let aims: Vec<Aim> = []
-    if semi && columns.len() == j.on.len() { find_scans(plan.inputs[0], columns, mut aims) }
+    if !(j.join_type is .LeftAnti) && columns.len() == j.on.len() { find_scans(plan.inputs[0], columns, mut aims) }
     let flipped = flip_filter(filter_of(j.filter))
     let spec = JoinSpec {
-        join_type: if semi { .RightSemi } else { .RightAnti }, right_keys: left, filter: filter_of(flipped), projection
+        join_type: flip_semi(j.join_type), right_keys: left, filter: filter_of(flipped), projection
         null_equals_null: j.null_equals_null, null_aware: false, value_keys: 1, left_types: rt, right_types: lt
         dynamic_filter: if aims.len() > 0 { .Some(OWN_FILTERS + plan.id) } else { .None }, aims
     }
     join_rows(move rows, plan.inputs[0], right, spec, env, ops, sink, mut run)?
+}
+
+/// The same semi or anti join with its sides exchanged.
+priv fn flip_semi(t: expr.JoinType) -> expr.JoinType {
+    match t {
+        .LeftSemi => .RightSemi
+        .LeftAnti => .RightAnti
+        .RightSemi => .LeftSemi
+        _ => .LeftAnti
+    }
 }
