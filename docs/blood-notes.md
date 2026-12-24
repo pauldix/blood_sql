@@ -39,6 +39,8 @@ Say so if you did not find the cause.
 - A layer with state needs a typed `let` and a plain call that is not generic, or `layer_step` is unsupported.
 - A closure cannot get a mutable slice of its caller's local (`cannot_mutate_immutable_borrow`). Let it return the value.
 
+- A closure inside a closure cannot use what the outer one captured (`xs.any { x => x.parts().any { y => f(y, reg) } }`
+  gives "unsupported closure"). Write a named function with loops.
 - A closure that calls the function it is written in (recursion through `visit { .. }`) passes `blood check` and is
   refused by the build with `unsupported link: bad_callback`. Recurse through a second named function instead.
 
@@ -91,6 +93,12 @@ Say so if you did not find the cause.
 - There is no bzip2 (`text_io` has a decoder), and `std.compress.zstd` has one compression level.
 - When two shortest float texts are equally near, Blood takes the even digit and Rust the larger one.
 - `std.sys.argv_command` sends the output of the child to nowhere unless told otherwise.
+- `std.text` parses `-NaN` without its sign.
+- `mul_wide` exists for `u64` only. For signed values multiply the sizes and put the sign back.
+- Shifts of an `i64` take an `i64` count, those of a `u64` a `u64` count.
+- A test must not have the name of a function of its package (`duplicate_definition`).
+- `blood bench` compiles everything the package needs with `-O3`: over 9 minutes for `func`. To tune one loop, copy it
+  with `col` and `cal` into a small workspace, which takes 10 seconds.
 
 ## Speed
 
@@ -99,6 +107,10 @@ Say so if you did not find the cause.
 - Do not `match` on an enum inside a loop over rows.
 - Calling `std.bytes.find` on all remaining rows after each match took at least 4 times as long as searching the next
   row by itself first.
+  Fastest is one search over the bytes of the whole column (`find_all` in `func`), with 64 bytes at a time against
+  the first and the last byte of the text.
+- Division is slow, and a multiplication for the upper 64 bits does not vectorize. `func.Divisor` divides a column by a
+  constant through `f64`, which is exact for sizes below 2^49, and several times as fast.
 - `col.load_short` is slow for the last 16 bytes of a buffer. Load a constant once, not per row.
 - Lengths of short text are unpredictable, so branches on them are slow. `col.load_short` and `col.same_bytes` have none.
 
