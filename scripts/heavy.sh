@@ -10,6 +10,9 @@ slots=${BLOOD_SQL_SLOTS:-9}
 min_mb=${BLOOD_SQL_MIN_MB:-5000}
 dir=${XDG_RUNTIME_DIR:-/tmp}/blood_sql_slots_$(id -u)
 queue=$dir/queue
+# Blood trims ~/.cache/blood to 10 GB by itself, and then throws away compiled code and even pinned packages that
+# many clones still need ("cannot read safe package tree"; `blood pkg fetch` brings them back).
+export BLOOD_CACHE_MAX_GB=${BLOOD_CACHE_MAX_GB:-40}
 mkdir -p "$queue" || exit 1
 
 # A ticket's name sorts by priority and time, and ends in the process id of its owner.
