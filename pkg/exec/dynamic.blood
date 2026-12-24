@@ -10,7 +10,7 @@ pub struct KeyFacts { min: col.Scalar, max: col.Scalar, values: Vec<col.Scalar> 
 
 /// What a join found out for the dynamic filter `id`, for each of its keys. `None` where nothing is known.
 @derive(Copy)
-pub struct Learned { id: u64, keys: [Option<KeyFacts>] }
+pub struct Learned { id: u64, keys: [Option<KeyFacts>], build: Option<view JoinBuild> = .None }
 
 /// Up to this many build rows, the condition lists the values.
 const FEW_VALUES: u64 = 20
@@ -104,6 +104,54 @@ priv fn fill_in(move conditions: Vec<phys.PhysExpr>, env: Env) -> Vec<phys.PhysE
                 out.push(phys.PhysExpr.predicate(a.to_owned(), .GtEq, phys.PhysExpr.lit(f.min.clone())))
                 out.push(phys.PhysExpr.predicate(a.to_owned(), .LtEq, phys.PhysExpr.lit(f.max.clone())))
             }
+        }
+    }
+    out
+}
+
+/// A join whose build side rules out rows of a scan: those whose key it does not have.
+@derive(Copy)
+struct Member { build: view JoinBuild, columns: [u64] }
+
+/// Rows of a piece after which a test that keeps more than three quarters of them is given up.
+const TRIAL_ROWS: u64 = 16384
+
+/// Whether each row's key is on the build side. `None` if finding out costs as much as the join itself.
+fn JoinBuild.has_keys(b: JoinBuild, keys: [view col.Column], n: u64, mut l: LookupBuffers) -> Option<col.Bits>
+    fails { expr.SqlError } {
+    let groups: Vec<u32> = Vec.filled(n, NO_GROUP)
+    if b.parts.len() == 1 {
+        if b.dense is .Some(d) { d.find(keys[0], mut groups) } else { b.parts[0].table.lookup(keys, mut l, mut groups)? }
+    } else {
+        let tables: Vec<view GroupTable> = []
+        for i in 0..b.parts.len() { let t: view GroupTable = b.parts[i].table; tables.push(t) }
+        let part_of: Vec<u32> = Vec.filled(n, 0u32)
+        if !lookup_packed_parts(tables, b.shift, keys, mut l, mut groups, mut part_of) { return .None }
+    }
+    let hit = col.pack(n) { i => groups[i] != NO_GROUP }
+    .Some(match valid_keys(keys) {
+        .Some(v) => hit.and(v)
+        .None => hit
+    })
+}
+
+/// The tests that the dynamic filters among conditions on the columns of a scan allow, and the columns they read.
+/// Like bounds, only for keys that are columns.
+priv fn member_columns(conditions: [phys.PhysExpr], env: Env) -> Vec<(u64, Vec<u64>)> {
+    let out: Vec<(u64, Vec<u64>)> = []
+    for e in conditions {
+        let .DynamicFilter { id } = e.kind else { continue }
+        for i in 0..env.learned.len() {
+            let l: Learned = env.learned[i]
+            if l.id != id { continue }
+            let .Some(b) = l.build else { continue }
+            // A list of all values says the same.
+            if l.keys.len() == 1 && l.keys[0] is .Some(f) && f.values.len() > 0 { continue }
+            let columns: Vec<u64> = []
+            for k in 0..e.args.len() {
+                if e.args[k].as_column() is .Some(c) && k < b.key_types.len() && b.key_types[k] == e.args[k].data_type { columns.push(c) }
+            }
+            if columns.len() == e.args.len() && columns.len() == b.key_types.len() { out.push((i, columns)) }
         }
     }
     out

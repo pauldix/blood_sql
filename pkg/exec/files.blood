@@ -22,6 +22,8 @@ pub struct FileSource {
     filters: [phys.PhysExpr]
     /// The input columns of each condition.
     filter_columns: Vec<Vec<u64>>
+    /// Joins that rows must have a partner in.
+    members: Vec<Member>
     /// The output, in terms of the table's schema.
     outputs: Vec<view phys.PhysExpr>
     output_columns: Vec<u64>
@@ -134,6 +136,12 @@ priv fn scan_mapped(
     // Last, what joins know: only these conditions may be applied although `filter_exact` is not set.
     let known = fill_in([h.clone() for h in hints if h.kind is .DynamicFilter { .. }], env)
     filters.retain { f => !(f.kind is .DynamicFilter { .. }) }
+    let member_keys = member_columns(hints, env)
+    let members: Vec<Member> = []
+    for i in 0..member_keys.len() {
+        let columns: [u64] = member_keys[i].1
+        if env.learned[member_keys[i].0].build is .Some(build) { members.push(Member { build, columns }) }
+    }
     for k in known {
         filters.push(k.clone())
         hints.push(k.clone())
@@ -231,7 +239,7 @@ priv fn scan_mapped(
     stored.sort()
     let source = FileSource {
         text: text_format(s), text_columns: stored
-        files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], filters, outputs, output_columns, table_schema: s.table_schema
+        files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
         reverse_rows: s.reverse_rows
     }
     run_source(.Files(source), ops, sink, env, mut run)?
@@ -308,6 +316,9 @@ struct PieceReader {
     readers: Vec<Option<parquet_io.ColumnReader>>
     /// Rows that each reader is behind.
     behind: Vec<u64>
+    /// By join of `members`: rows tested, and rows with a partner.
+    tested: Vec<u64>
+    kept: Vec<u64>
 }
 
 /// Read a piece and push its rows through the steps.
@@ -331,7 +342,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     let width: u64 = file.columns.len()
     let first: u64 = 0
     for g in 0..p.group { first += q.meta.row_groups[g].num_rows }
-    let r = PieceReader { readers: [.None for _ in 0..width], behind: Vec.filled(width, p.from) }
+    let r = PieceReader { readers: [.None for _ in 0..width], behind: Vec.filled(width, p.from), tested: Vec.filled(f.members.len(), 0u64), kept: Vec.filled(f.members.len(), 0u64) }
     // The columns and lengths of the batches, if the last one is wanted first.
     let turned: Vec<(Vec<col.Column>, u64)> = []
     let at: u64 = p.from
@@ -349,13 +360,18 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
             let ok = eval_filter(f.filters[k], c, cx, mut l.eval)?
             k += 1
             if ok.all() { continue }
-            let some = ok.indices()
-            for x in 0..width { if have[x] { c.own[x] = c.own[x].take(some) } }
-            c.len = some.len()
-            rows = .Some(match rows {
-                .Some(before) => [before[s.to_u64()] for s in some]
-                .None => some
-            })
+            narrow(ok, have, mut c, mut rows)
+        }
+        for m in 0..f.members.len() {
+            // Testing costs time, and the join tests the rows that are left again.
+            if c.len == 0 || (r.tested[m] >= TRIAL_ROWS && r.kept[m] > r.tested[m] / 4 * 3) { continue }
+            for x in f.members[m].columns { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, mut r, mut c, mut have)? }
+            let keys: Vec<view col.Column> = []
+            for x in f.members[m].columns { let k: view col.Column = c.own[x]; keys.push(k) }
+            let ok: col.Bits = f.members[m].build.has_keys(keys, c.len, mut l.lookup)? ?? col.Bits.filled(c.len, true)
+            r.tested[m] += c.len
+            r.kept[m] += ok.count()
+            if !ok.all() { narrow(ok, have, mut c, mut rows) }
         }
         if c.len > 0 {
             for x in f.output_columns { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, mut r, mut c, mut have)? }
@@ -377,6 +393,17 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         if n > 0 { push_outputs(f, Chunk.own(columns, n), ops, sink, cx, mut l)? }
         if sink is .Collect { need } && need is .Some(most) && l.morsel_rows >= most { return }
     }
+}
+
+/// Keep only some rows of the columns that are there.
+priv fn narrow(ok: col.Bits, have: [bool], mut c: Chunk, mut rows: Option<Vec<u32>>) {
+    let some = ok.indices()
+    for x in 0..have.len() { if have[x] { c.own[x] = c.own[x].take(some) } }
+    c.len = some.len()
+    rows = .Some(match rows {
+        .Some(before) => [before[s.to_u64()] for s in some]
+        .None => some
+    })
 }
 
 /// Read table column `x` for the wanted ones of the next `n` rows, unless that is done. They start at row `from`
