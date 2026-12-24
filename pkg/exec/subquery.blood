@@ -1,0 +1,106 @@
+/// Scalar subqueries that do not depend on the row: each runs once, before the rest of the plan.
+namespace exec
+
+/// Run the subqueries of a `ScalarSubquery` node, which are its inputs from 1 on, and then input 0, the plan that
+/// uses their values.
+///
+/// Subqueries can read materialized CTEs that are defined in input 0, and such a CTE can use the value of a subquery.
+/// The order that serves both: first the subqueries that read no CTE, then each CTE that is needed, in the order of
+/// their definitions, followed by the subqueries that have all they read. A CTE sees only what was defined before it.
+priv fn subquery_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let n: u64 = plan.inputs.len() - 1
+    let reads: Vec<Vec<u64>> = []
+    let needed: Vec<u64> = []
+    for i in 0..n {
+        let ids: Vec<u64> = []
+        push_ctes_read(plan.inputs[i + 1], mut ids)
+        needed.append_copy(ids)
+        reads.push(ids)
+    }
+    let all: Vec<view phys.PhysicalPlan> = if needed.len() > 0 { ctes_defined(plan.inputs[0]) } else { [] }
+    // What a needed CTE reads is needed too.
+    let wanted: Vec<bool> = Vec.filled(all.len(), false)
+    let k: u64 = all.len()
+    while k > 0 {
+        k -= 1
+        if !needed.contains(cte_id(all[k])) { continue }
+        wanted[k] = true
+        push_ctes_read(all[k].inputs[0], mut needed)
+    }
+    let order: Vec<view phys.PhysicalPlan> = []
+    for i in 0..all.len() {
+        let c: view phys.PhysicalPlan = all[i]
+        if wanted[i] { order.push(c) }
+    }
+    let values: Vec<col.Scalar> = [no_value(plan.inputs[i + 1]) for i in 0..n]
+    let done: Vec<bool> = Vec.filled(n, false)
+    subqueries_from(plan, order, reads, 0, values, done, env, ops, sink, mut run)?
+}
+
+/// Run a `ScalarSubquery` node from the CTE `order[at]` on; `env` has the rows of those before. `reads` are the CTEs
+/// that each subquery reads, and `done` says which subqueries have their value.
+priv fn subqueries_from(
+    plan: phys.PhysicalPlan, order: [view phys.PhysicalPlan], reads: [Vec<u64>], at: u64, values: [col.Scalar], done: [bool],
+    env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let known: Vec<col.Scalar> = [v.clone() for v in values]
+    let ran: Vec<bool> = done.to_vec()
+    for i in 0..reads.len() {
+        if ran[i] { continue }
+        let ready = true
+        for k in at..order.len() { if reads[i].contains(cte_id(order[k])) { ready = false } }
+        if !ready { continue }
+        let got = rows_of(plan.inputs[i + 1], env, .Some(2))?
+        known[i] = one_value(plan.inputs[i + 1], got)?
+        ran[i] = true
+    }
+    let inner = env.nested()
+    inner.subqueries = known
+    if at == order.len() {
+        drive(plan.inputs[0], inner, ops, sink, mut run)?
+        return
+    }
+    let rows = rows_of(order[at].inputs[0], inner, .None)?
+    let next = env.nested()
+    next.ctes.push(NumberedBatches { id: cte_id(order[at]), batches: rows })
+    subqueries_from(plan, order, reads, at + 1, known, ran, next, ops, sink, mut run)?
+}
+
+priv fn no_value(p: phys.PhysicalPlan) -> col.Scalar {
+    col.Scalar { data_type: p.schema.fields[0].data_type.clone(), value: .Null }
+}
+
+/// The value of a subquery with these rows.
+priv fn one_value(p: phys.PhysicalPlan, rows: [col.Batch]) -> col.Scalar fails { expr.SqlError } {
+    let n: u64 = 0
+    for b in rows { n += b.len }
+    if n > 1 { fail expr.SqlError.Execution("Scalar subquery returned more than one row") }
+    for b in rows { if b.len == 1 { return b.columns[0].scalar(0) } }
+    no_value(p)
+}
+
+priv fn cte_id(p: phys.PhysicalPlan) -> u64 { if p.node is .MaterializedCte { id, .. } { id } else { 0 } }
+
+/// The materialized CTEs that a plan reads.
+priv fn push_ctes_read(p: phys.PhysicalPlan, mut out: Vec<u64>) {
+    if p.node is .MaterializedCteScan { id, .. } && !out.contains(id) { out.push(id) }
+    for i in p.inputs { push_ctes_read(i, mut out) }
+}
+
+/// The nodes that define materialized CTEs, each after those it can read. What a CTE defines for itself is left out.
+priv fn ctes_defined(p: view phys.PhysicalPlan) -> Vec<view phys.PhysicalPlan> from { p } {
+    let out: Vec<view phys.PhysicalPlan> = []
+    let of_cte = p.node is .MaterializedCte { .. }
+    let me: view phys.PhysicalPlan = p
+    if of_cte { out.push(me) }
+    for i in 0..p.inputs.len() {
+        if of_cte && i == 0 { continue }
+        let below = ctes_defined(p.inputs[i])
+        for k in 0..below.len() {
+            let q: view phys.PhysicalPlan = below[k]
+            out.push(q)
+        }
+    }
+    out
+}

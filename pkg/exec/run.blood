@@ -185,6 +185,13 @@ pub fn drive(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: 
             fail expr.SqlError.Internal("Unexpected empty work table.")
         }
         .MaterializedCte { id, .. } => {
+            // A scalar subquery may have needed it before.
+            for i in 0..env.ctes.len() {
+                if env.ctes[i].id == id {
+                    drive(plan.inputs[1], env, ops, sink, mut run)?
+                    return
+                }
+            }
             let rows = rows_of(plan.inputs[0], env, .None)?
             let inner = env.nested()
             inner.ctes.push(NumberedBatches { id, batches: rows })
@@ -202,13 +209,7 @@ pub fn drive(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: 
             }
             fail expr.SqlError.Internal("materialized CTE $id was not run")
         }
-        .ScalarSubquery => {
-            let values: Vec<col.Scalar> = []
-            for i in 1..plan.inputs.len() { values.push(subquery_value(plan.inputs[i], env)?) }
-            let inner = env.nested()
-            inner.subqueries = values
-            drive(plan.inputs[0], inner, ops, sink, mut run)?
-        }
+        .ScalarSubquery => subquery_node(plan, env, ops, sink, mut run)?
         .AsyncFunc { exprs } => {
             let all: Vec<phys.NamedExpr> = []
             let s: view col.Schema = plan.inputs[0].schema
@@ -261,12 +262,14 @@ priv fn filter_of(o: view Option<phys.JoinFilter>) -> Option<view phys.JoinFilte
 }
 
 /// Another scope with the same contents.
-priv fn Env.nested(e: view Env) -> Env from { e } {
+fn Env.nested(e: view Env) -> Env from { e } {
     let work: Vec<NamedBatches> = []
     for i in 0..e.work_tables.len() { let t: NamedBatches = e.work_tables[i]; work.push(t) }
     let ctes: Vec<NumberedBatches> = []
     for i in 0..e.ctes.len() { let t: NumberedBatches = e.ctes[i]; ctes.push(t) }
-    Env { cx: e.cx, workers: e.workers, subqueries: e.subqueries, work_tables: work, ctes }
+    let learned: Vec<Learned> = []
+    for i in 0..e.learned.len() { let l: Learned = e.learned[i]; learned.push(l) }
+    Env { cx: e.cx, workers: e.workers, subqueries: e.subqueries, work_tables: work, ctes, learned }
 }
 
 /// Send finished rows on.
@@ -557,17 +560,6 @@ priv fn window_call(x: phys.WindowExpr, c: Chunk, layout: func.WindowLayout, env
     )?
 }
 
-/// The value of a scalar subquery.
-priv fn subquery_value(plan: phys.PhysicalPlan, env: Env) -> col.Scalar
-    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
-    let rows = rows_of(plan, env, .Some(2))?
-    let n: u64 = 0
-    for b in rows { n += b.len }
-    if n > 1 { fail expr.SqlError.Execution("Scalar subquery returned more than one row") }
-    for b in rows { if b.len == 1 { return b.columns[0].scalar(0) } }
-    col.Scalar { data_type: plan.schema.fields[0].data_type.clone(), value: .Null }
-}
-
 /// `WITH RECURSIVE`: run the recursive term on the last rows until there are no new ones. The rows of each step
 /// are sent on before the next one starts, so a limit above can end a recursion that never ends by itself.
 priv fn recursive_query(plan: phys.PhysicalPlan, name: str, distinct: bool, env: Env, ops: [Op], sink: Sink, mut run: Run)
@@ -638,6 +630,7 @@ priv fn hash_join(plan: phys.PhysicalPlan, j: phys.HashJoin, env: Env, ops: [Op]
         null_equals_null: j.null_equals_null
         null_aware: j.null_aware
         value_keys: if j.null_aware_value_keys == 0 { 1 } else { j.null_aware_value_keys }
+        dynamic_filter: j.dynamic_filter
         left_types: types_of(plan.inputs[0])
         right_types: types_of(plan.inputs[1])
     }
@@ -661,7 +654,13 @@ priv fn equi_join(
     // Without build rows most joins have no rows either.
     if b.batch.len == 0 && spec.join_type is .Inner | .Left | .LeftSemi | .LeftAnti | .LeftMark | .RightSemi { return }
     let slot = add_marks(spec, b.batch.len, mut run)
-    drive(probe, env, with_op(ops, .Probe { join: spec, build: b, slot }), sink, mut run)?
+    if spec.dynamic_filter is .Some(id) {
+        let inner = env.nested()
+        inner.learned.push(Learned { id, keys: b.facts })
+        drive(probe, inner, with_op(ops, .Probe { join: spec, build: b, slot }), sink, mut run)?
+    } else {
+        drive(probe, env, with_op(ops, .Probe { join: spec, build: b, slot }), sink, mut run)?
+    }
     finish_join(spec, b.batch, .Some(b), slot, env, ops, sink, mut run)?
 }
 

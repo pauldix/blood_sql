@@ -1,0 +1,118 @@
+/// Joins that pass what they know about their keys to the scan of a file. The file has `v = 0..90000` in row groups
+/// of 30,000, and `s = "s<v % 100>"`, which is null where `v % 7 = 3`.
+namespace exec
+
+test "dynamic filters change no result of a join" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_dynamic_joins()? } }
+
+test "dynamic filters drop rows in the scan" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_dynamic_scan()? } }
+
+/// The bounds of whole numbers, also unsigned ones, and of text; none for floats and nulls.
+test "bounds of join keys" {
+    let bits: Vec<bool> = [true, true, false, true]
+    let nulls = col.Bits.from_bools(bits)
+    let signed: Vec<i64> = [5, -7, -100, 3]
+    let unsigned: Vec<u64> = [5, 0xffff_ffff_ffff_fff0, 0, 3]
+    let floats: Vec<f64> = [1.0, 2.0, 3.0, 4.0]
+    let text = col.Builder.new(.Utf8, 4)
+    for x in ["b", "ba", "", "aa"] { let _ = try text.push_str(x) }
+    let keys: Vec<col.Column> = [
+        col.Column.new(.Int64, .Some(nulls.clone()), .I64(signed)), col.Column.new(.UInt64, .Some(nulls), .U64(unsigned))
+        text.finish(), col.Column.new(.Float64, .None, .F64(floats)), col.Column.new_null(.Int64, 4)
+    ]
+    assert extreme_rows(keys[0]) == .Some((1, 0))
+    assert extreme_rows(keys[1]) == .Some((3, 1))
+    assert extreme_rows(keys[2]) == .Some((2, 1))
+    assert extreme_rows(keys[3]).is_none() && extreme_rows(keys[4]).is_none()
+}
+
+/// A scan of the file with columns `k` and `v`, where `k` is the join key `v` or `s`, and dynamic filter 1 on it.
+priv fn dynamic_scan(path: str, key: u64, filter: bool) -> phys.PhysicalPlan {
+    let p = file_plan([path.clone()], [key, 2])
+    if filter && p.node is .Scan(s) && s is .Files(f) {
+        let g = f.clone()
+        let arg = phys.PhysExpr.col(file_table(), key)
+        g.predicate = .Some(phys.PhysExpr { kind: .DynamicFilter { id: 1 }, args: [arg], data_type: .Boolean, nullable: false })
+        p.node = .Scan(.Files(g))
+    }
+    p
+}
+
+priv fn dynamic_join(build: MemTable, path: str, key: u64, t: expr.JoinType, null_aware: bool, null_equals_null: bool, filter: bool)
+    -> col.Batch needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let right = dynamic_scan(path, key, filter)
+    let on: Vec<(phys.PhysExpr, phys.PhysExpr)> = [(phys.PhysExpr.col(build.schema, 0), phys.PhysExpr.col(right.schema, 0))]
+    let fields: Vec<col.Field> = [f.clone() for f in build.schema.fields]
+    if t is .Inner | .Left { for f in right.schema.fields { fields.push(f.clone()) } }
+    if t is .RightSemi { fields = [f.clone() for f in right.schema.fields] }
+    let j = phys.HashJoin {
+        on, join_type: t, mode: .CollectLeft, null_aware, null_equals_null, null_aware_value_keys: 1
+        dynamic_filter: if filter { .Some(1) } else { .None }
+    }
+    run_test(phys.PhysicalPlan.new(.HashJoin(j), [scan_of(build), right], col.Schema { fields }), build)?
+}
+
+/// Rows of a build side: the key and the row number.
+priv fn build_side(move key: col.Column) -> MemTable {
+    let n: u64 = key.len
+    let rows: Vec<i64> = [i.to_i64() for i in 0..n]
+    let schema = col.Schema { fields: [col.Field.new("k", key.data_type.clone(), true), col.Field.new("n", .Int64, false)] }
+    MemTable { schema, partitions: [[col.Batch { columns: [key, col.Column.new(.Int64, .None, .I64(rows))], len: n }]] }
+}
+
+priv fn check_dynamic_joins() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/dynamic") catch { e => fail expr.SqlError.Io("$e") }
+    let path: str = "/dynamic/a.parquet"
+    write_file(path, 0, 90000)?
+    // Few keys with a null and one that is not in the file; many keys over the end of a row group; text.
+    let few = col.Builder.new(.Int64, 4)
+    for x in [40000i64, 200000, 35000] { few.push_int(x) catch { e => fail col_error(e) } }
+    few.push_null()
+    let many: Vec<i64> = [29000 + i * 3 for i in 0..1000i64]
+    let text = col.Builder.new(.Utf8View, 3)
+    text.push_str("s7") catch { e => fail col_error(e) }
+    text.push_null()
+    text.push_str("s12") catch { e => fail col_error(e) }
+    let sides: Vec<(u64, MemTable)> = [
+        (2, build_side(few.finish())), (2, build_side(col.Column.new(.Int64, .None, .I64(many)))), (0, build_side(text.finish()))
+    ]
+    for (key, build) in sides {
+        for t in [expr.JoinType.Inner, .Left, .LeftSemi, .LeftAnti, .RightSemi] {
+            for null_equals_null in [false, true] {
+                let with = dynamic_join(build, path, key, t, false, null_equals_null, true)?
+                let without = dynamic_join(build, path, key, t, false, null_equals_null, false)?
+                assert with.len == without.len
+                for c in 1..with.columns.len() { assert values_of(with.columns[c]) == values_of(without.columns[c]) }
+            }
+        }
+    }
+    // `NOT IN` with nulls in the file: nothing is known to be missing. The scan must not hide them.
+    let one = col.Builder.new(.Utf8View, 1)
+    one.push_str("not there") catch { e => fail col_error(e) }
+    assert dynamic_join(build_side(one.finish()), path, 0, .LeftAnti, true, false, true)?.len == 0
+}
+
+priv fn check_dynamic_scan() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/dynamic") catch { e => fail expr.SqlError.Io("$e") }
+    let path: str = "/dynamic/b.parquet"
+    write_file(path, 0, 90000)?
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let cx = ExecContext { registry, config, options, tables: [] }
+    let p = dynamic_scan(path, 2, true)
+    // Nothing is known: all rows.
+    let env = Env { cx, workers: 2, subqueries: [] }
+    assert count_rows(rows_of(p, env, .None)?) == 90000
+    // Many keys: the rows between the least and the greatest. Few: only those.
+    let many: Vec<i64> = [29990 + i for i in 0..30i64]
+    let few: Vec<i64> = [70000, 10]
+    for (keys, n) in [(many, 30u64), (few, 2)] {
+        let made: Vec<col.Column> = [col.Column.new(.Int64, .None, .I64(keys.clone()))]
+        let facts = key_facts(made)
+        let inner = Env { cx, workers: 2, subqueries: [], learned: [Learned { id: 1, keys: facts }] }
+        assert count_rows(rows_of(p, inner, .None)?) == n
+        // A filter with another number is not touched by it.
+        let other = Env { cx, workers: 2, subqueries: [], learned: [Learned { id: 2, keys: facts }] }
+        assert count_rows(rows_of(p, other, .None)?) == 90000
+    }
+}

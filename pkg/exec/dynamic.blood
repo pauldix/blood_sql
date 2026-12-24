@@ -1,0 +1,110 @@
+/// Dynamic filters: what the build side of a join says about its keys lets the scan of the probe side leave out rows
+/// that match nothing, and whole row groups of files.
+///
+/// The build side is complete before the probe side opens its files, so by then the conditions are ordinary ones. They
+/// only save work: the join decides again about every row that the scan lets through.
+namespace exec
+
+/// The bounds of a join key on the build side, leaving out nulls, and all its values if there are few.
+pub struct KeyFacts { min: col.Scalar, max: col.Scalar, values: Vec<col.Scalar> }
+
+/// What a join found out for the dynamic filter `id`, for each of its keys. `None` where nothing is known.
+@derive(Copy)
+pub struct Learned { id: u64, keys: [Option<KeyFacts>] }
+
+/// Up to this many build rows, the condition lists the values.
+const FEW_VALUES: u64 = 20
+
+/// The rows of the least and the greatest value. `None` for types whose order is not that of their stored form,
+/// such as floats, and if all rows are null.
+priv fn extreme_rows(c: col.Column) -> Option<(u64, u64)> {
+    let lo: Option<u64> = .None
+    let hi: u64 = 0
+    if is_whole(c.data_type.layout()) {
+        let words = key_words(c)
+        // Unsigned numbers of 64 bits compare like signed ones with the first bit flipped.
+        let flip: u64 = if c.data is .U64(_) { 1u64 << 63 } else { 0 }
+        for i in 0..words.len() {
+            if c.nulls is .Some(v) && !v.get(i) { continue }
+            let .Some(l) = lo else {
+                lo = .Some(i)
+                hi = i
+                continue
+            }
+            let x: i64 = (words[i] ^ flip).to_i64()
+            if x < (words[l] ^ flip).to_i64() { lo = .Some(i) }
+            if x > (words[hi] ^ flip).to_i64() { hi = i }
+        }
+    } else if c.data is .Bytes(b) {
+        for i in 0..c.len {
+            if c.nulls is .Some(v) && !v.get(i) { continue }
+            let .Some(l) = lo else {
+                lo = .Some(i)
+                hi = i
+                continue
+            }
+            if before(b.row(i), b.row(l)) { lo = .Some(i) }
+            if before(b.row(hi), b.row(i)) { hi = i }
+        }
+    }
+    let .Some(l) = lo else { return .None }
+    .Some((l, hi))
+}
+
+priv fn before(a: [u8], b: [u8]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+/// What the build side's key columns say.
+priv fn key_facts(keys: [col.Column]) -> Vec<Option<KeyFacts>> {
+    let out: Vec<Option<KeyFacts>> = []
+    for c in keys {
+        let .Some((lo, hi)) = extreme_rows(c) else {
+            out.push(.None)
+            continue
+        }
+        let values: Vec<col.Scalar> = []
+        if c.len <= FEW_VALUES {
+            for i in 0..c.len {
+                if c.nulls is .Some(v) && !v.get(i) { continue }
+                let x = c.scalar(i)
+                if !values.contains(x) { values.push(x) }
+            }
+        }
+        out.push(.Some(KeyFacts { min: c.scalar(lo), max: c.scalar(hi), values }))
+    }
+    out
+}
+
+/// Replace the dynamic filters among conditions on the columns of a scan by what is known, or by nothing.
+///
+/// Only for keys that are columns as they are: another expression might fail for a row that the plan drops before
+/// the join.
+priv fn fill_in(move conditions: Vec<phys.PhysExpr>, env: Env) -> Vec<phys.PhysExpr> {
+    let out: Vec<phys.PhysExpr> = []
+    for e in move conditions {
+        let .DynamicFilter { id } = e.kind else {
+            out.push(e)
+            continue
+        }
+        for l in env.learned {
+            if l.id != id { continue }
+            for k in 0..std.num.min(l.keys.len(), e.args.len()) {
+                let .Some(f) = l.keys[k] else { continue }
+                let a: view phys.PhysExpr = e.args[k]
+                if a.as_column().is_none() || a.data_type != f.min.data_type { continue }
+                if f.values.len() > 0 {
+                    let args: Vec<phys.PhysExpr> = [a.to_owned()]
+                    for v in f.values { args.push(phys.PhysExpr.lit(v.clone())) }
+                    let nullable = a.nullable
+                    out.push(phys.PhysExpr { kind: .InList { negated: false }, args, data_type: .Boolean, nullable })
+                    continue
+                }
+                out.push(phys.PhysExpr.predicate(a.to_owned(), .GtEq, phys.PhysExpr.lit(f.min.clone())))
+                out.push(phys.PhysExpr.predicate(a.to_owned(), .LtEq, phys.PhysExpr.lit(f.max.clone())))
+            }
+        }
+    }
+    out
+}
