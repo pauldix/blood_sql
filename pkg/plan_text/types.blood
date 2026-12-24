@@ -1,0 +1,153 @@
+/// Arrow types as Arrow prints them, such as `List(Int64)`, and constants of these types.
+namespace plan_text
+
+priv struct Cursor { s: str, at: u64 = 0 }
+
+/// Go past `what` if it comes next.
+priv fn Cursor.eat(mut c: Cursor, what: str) -> bool {
+    if !c.s[c.at..].starts_with(what) { return false }
+    c.at += what.len()
+    true
+}
+
+priv fn Cursor.must(mut c: Cursor, what: str) fails { expr.SqlError } { if !c.eat(what) { fail bad("$what expected at ${c.at} in ${c.s}") } }
+
+/// Everything up to a bracket, a comma or a space.
+priv fn Cursor.word(mut c: Cursor) -> str {
+    let b: [u8] = c.s
+    let from = c.at
+    while c.at < b.len() && b[c.at] != '(' && b[c.at] != ')' && b[c.at] != ',' && b[c.at] != ' ' { c.at += 1 }
+    c.s[from..c.at].clone()
+}
+
+priv fn Cursor.number(mut c: Cursor) -> u64 fails { expr.SqlError } { read_number(c.word())? }
+
+priv fn Cursor.quoted(mut c: Cursor, close: str) -> str fails { expr.SqlError } {
+    let from = c.at
+    while c.at < c.s.len() && !c.s[c.at..].starts_with(close) { c.at += 1 }
+    let out: str = c.s[from..c.at].clone()
+    c.must(close)?
+    out
+}
+
+/// `"name": non-null Type`
+priv fn Cursor.field(mut c: Cursor) -> col.Field fails { expr.SqlError } {
+    c.must("\"")?
+    let name = c.quoted("\": ")?
+    let nullable = !c.eat("non-null ")
+    let data_type = c.data_type()?
+    col.Field { name, data_type, nullable }
+}
+
+/// `non-null Type, field: 'name'`
+priv fn Cursor.item(mut c: Cursor) -> Box<col.Field> fails { expr.SqlError } {
+    let nullable = !c.eat("non-null ")
+    let data_type = c.data_type()?
+    let name = if c.eat(", field: '") { c.quoted("'")? } else { "item" }
+    Box.new(col.Field { name, data_type, nullable })
+}
+
+priv fn Cursor.unit(mut c: Cursor) -> col.TimeUnit fails { expr.SqlError } {
+    match c.word() { "s" => .Second, "ms" => .Millisecond, "ns" => .Nanosecond, "µs" => .Microsecond, _ => fail bad("unit in ${c.s}") }
+}
+
+priv fn Cursor.scale(mut c: Cursor) -> i8 fails { expr.SqlError } {
+    c.must(", ")?
+    (std.text.parse_i64(c.word()) catch { _ => fail bad("scale in ${c.s}") }).to_i8()
+}
+
+priv fn simple(name: str) -> Option<col.DataType> {
+    match name {
+        "i8" | "Int8" => .Some(.Int8), "i16" | "Int16" => .Some(.Int16), "i32" | "Int32" => .Some(.Int32), "i64" | "Int64" => .Some(.Int64)
+        "u8" | "UInt8" => .Some(.UInt8), "u16" | "UInt16" => .Some(.UInt16), "u32" | "UInt32" => .Some(.UInt32), "u64" | "UInt64" => .Some(.UInt64)
+        "Float16" => .Some(.Float16), "f32" | "Float32" => .Some(.Float32), "f64" | "Float64" => .Some(.Float64), "bool" | "Boolean" => .Some(.Boolean)
+        "str" | "Utf8" => .Some(.Utf8), "Utf8View" => .Some(.Utf8View), "LargeUtf8" => .Some(.LargeUtf8)
+        "Binary" => .Some(.Binary), "BinaryView" => .Some(.BinaryView), "LargeBinary" => .Some(.LargeBinary)
+        "Null" => .Some(.Null), "Date32" => .Some(.Date32), "Date64" => .Some(.Date64)
+        _ => .None
+    }
+}
+
+priv fn Cursor.data_type(mut c: Cursor) -> col.DataType fails { expr.SqlError } {
+    let name = c.word()
+    if simple(name) is .Some(t) { return t.clone() }
+    c.must("(")?
+    let out: col.DataType = match name {
+        "List" => .List { item: c.item()? }
+        "LargeList" => .LargeList { item: c.item()? }
+        "ListView" => .ListView { item: c.item()? }
+        "LargeListView" => .LargeListView { item: c.item()? }
+        "FixedSizeList" => {
+            let size = c.number()?
+            c.must(" x ")?
+            .FixedSizeList { item: c.item()?, size }
+        }
+        "FixedSizeBinary" => .FixedSizeBinary { size: c.number()? }
+        "Decimal32" => { let precision = c.number()?.to_u8(); .Decimal32 { precision, scale: c.scale()? } }
+        "Decimal64" => { let precision = c.number()?.to_u8(); .Decimal64 { precision, scale: c.scale()? } }
+        "Decimal128" => { let precision = c.number()?.to_u8(); .Decimal128 { precision, scale: c.scale()? } }
+        "Decimal256" => { let precision = c.number()?.to_u8(); .Decimal256 { precision, scale: c.scale()? } }
+        "Time32" => .Time32 { unit: c.unit()? }
+        "Time64" => .Time64 { unit: c.unit()? }
+        "Duration" => .Duration { unit: c.unit()? }
+        "Interval" => .Interval { unit: match c.word() { "YearMonth" => .YearMonth, "DayTime" => .DayTime, _ => .MonthDayNano } }
+        "Timestamp" => {
+            let unit = c.unit()?
+            let tz: Option<str> = if c.eat(", \"") { .Some(c.quoted("\"")?) } else { .None }
+            .Timestamp { unit, tz }
+        }
+        "Dictionary" => {
+            let key = Box.new(c.data_type()?)
+            c.must(", ")?
+            .Dictionary { key, value: Box.new(c.data_type()?) }
+        }
+        "Struct" => {
+            let fields: Vec<col.Field> = []
+            while !c.s[c.at..].starts_with(")") {
+                if fields.len() > 0 { c.must(", ")? }
+                fields.push(c.field()?)
+            }
+            .Struct { fields }
+        }
+        "Map" => {
+            let entries = Box.new(c.field()?)
+            let sorted = c.eat(", sorted")
+            if !sorted { c.must(", unsorted")? }
+            .Map { entries, sorted }
+        }
+        _ => fail bad("type $name")
+    }
+    c.must(")")?
+    out
+}
+
+/// The type of this name.
+fn read_type(move raw: str) -> col.DataType fails { expr.SqlError } {
+    let c = Cursor { s: unquote(raw) }
+    c.data_type()?
+}
+
+/// A constant that is stored as one integer or a few, or as bytes in hexadecimal digits.
+fn read_value(t: col.DataType, parts: [Item]) -> col.Value fails { expr.SqlError } {
+    if parts.len() == 0 { fail bad("constant") }
+    let first = unquote(parts[0].raw)
+    if expr.is_string(t) { return .Str(first) }
+    if t is .Binary | .BinaryView | .LargeBinary | .FixedSizeBinary { .. } { return .Bytes(std.enc.hex_decode_vec(first) catch { _ => fail bad(first) }) }
+    if t is .Decimal128 { .. } { return .I128(read_i128(first)?) }
+    let n: Vec<i64> = []
+    for p in parts { n.push(std.text.parse_i64(p.raw) catch { _ => fail bad(p.raw) }) }
+    if n.len() == 3 { return .MonthDayNano(col.MonthDayNano { months: n[0].to_i32(), days: n[1].to_i32(), nanos: n[2] }) }
+    if n.len() == 2 { return .DayTime(col.DayTime { days: n[0].to_i32(), millis: n[1].to_i32() }) }
+    .Int(n[0])
+}
+
+priv fn read_i128(s: str) -> col.I128 fails { expr.SqlError } {
+    let out = col.I128.from_i64(0)
+    let b: [u8] = s
+    for d in b {
+        if d == '-' { continue }
+        if d < '0' || d > '9' { fail bad(s) }
+        out = out.wrapping_mul(col.I128.from_i64(10)).wrapping_add(col.I128.from_i64((d - '0').to_i64()))
+    }
+    if s.starts_with("-") { out.wrapping_neg() } else { out }
+}

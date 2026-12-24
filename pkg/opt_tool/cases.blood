@@ -1,0 +1,96 @@
+/// Checks one case of `cases.txt`: options, a plan, and what the rules make of it.
+namespace opt_tool
+
+/// What came of a case: `Different` has both plans, the others the reason.
+enum Outcome { Same, Different(str), Skipped(str), Failed(str) }
+
+/// Run the case. `head` is the name, the rules and the number of passes.
+fn check(head: str, body: str) -> Outcome {
+    let words: Vec<str> = head.split(" ")
+    if words.len() != 3 { return .Failed("bad case") }
+    let end = body.find("\n----\n") catch { _ => return .Failed("no result") }
+    let rules: Vec<opt.Rule> = []
+    for name in words[1].split(",") {
+        let .Some(r) = opt.Rule.from_name(name) else { return .Skipped("rule $name") }
+        rules.push(r)
+    }
+    let reg = func.registry()
+    let config = expr.PlanConfig {}
+    let source: str = ""
+    let ids: u64 = 0
+    let text: str = body[..end].clone()
+    for line in text.split("\n") {
+        if line.starts_with("%ids ") {
+            ids = std.text.parse_u64(line["%ids ".len()..]) catch { _ => return .Failed("bad case") }
+        } else if line.starts_with("%") { set_up(line, mut reg, mut config) } else { source.push(line); source.push("\n") }
+    }
+    let p = plan_text.read_plan(source, reg) catch { e => return .Skipped("$e") }
+    let want = body[end + "\n----\n".len()..].trim()
+    let passes = std.text.parse_u64(words[2]) catch { _ => 1 }
+    let got = apply(rules, p, passes, opt.Env { reg, config }, ids) catch { e => return .Failed("$e") }
+    if got.trim() == want { return .Same }
+    .Different("$source\n-- want\n$want\n-- got\n${got.trim()}\n\n")
+}
+
+fn apply(rules: [opt.Rule], move p: expr.LogicalPlan, passes: u64, env: opt.Env, first_id: u64) -> str fails { expr.SqlError } {
+    let q: expr.LogicalPlan = p
+    let ids = first_id
+    for _ in 0..passes {
+        let before = q.hash()
+        for r in rules { r.apply(mut q, env, mut ids)? }
+        if q.hash() == before { break }
+    }
+    q.display_indent(true)
+}
+
+/// A line before the plan: an option of the optimizer, or a function that only the tests have.
+fn set_up(line: str, mut reg: expr.Registry, mut config: expr.PlanConfig) {
+    let w = line.split(" ")
+    if w[0] == "%set" {
+        match w[1] {
+            "filter_null_join_keys" => config.filter_null_join_keys = true
+            "enable_unions_to_filter" => config.enable_unions_to_filter = true
+            "enable_row_number_to_aggregate" => config.enable_row_number_to_aggregate = true
+            "single_distinct_prefer_native" => config.single_distinct_prefer_native = true
+            "enable_physical_uncorrelated_scalar_subquery" => config.enable_physical_uncorrelated_scalar_subquery = false
+            "enable_leaf_expression_pushdown" => config.enable_leaf_expression_pushdown = false
+            "enable_ansi_mode" => config.enable_ansi_mode = true
+            "one_partition" => config.target_partitions = 1
+            _ => {}
+        }
+        return
+    }
+    let volatility: expr.Volatility = match w[2] { "Volatile" => .Volatile, "Stable" => .Stable, _ => .Immutable }
+    let signature = expr.Signature { types: .OneOf([.VariadicAny, .Nullary]), volatility }
+    let return_type: Option<fn([col.DataType]) -> Result<col.DataType, expr.SqlError>> = match w[3] {
+        "i32" => .Some(gives_i32), "i64" => .Some(gives_i64), "f64" => .Some(gives_f64), "bool" => .Some(gives_bool), "str" => .Some(gives_str)
+        _ => .Some(gives_u32)
+    }
+    if w[0] == "%scalar" {
+        let placement: Option<fn([expr.Placement]) -> expr.Placement> = match w[4] {
+            "MoveTowardsLeafNodes" => .Some(to_leaves), "KeepInPlace" => .Some(in_place), "Column" => .Some(like_column), "Literal" => .Some(like_literal)
+            _ => .Some(by_base)
+        }
+        reg.add_scalar(expr.ScalarDef { name: w[1].clone(), signature, family: 0, code: 0, return_type, strict: w[5] == "strict", placement })
+    } else {
+        let distinct_handling: expr.DistinctHandling = match w[4] { "Insensitive" => .Insensitive, "Unsupported" => .Unsupported, _ => .Sensitive }
+        reg.add_aggregate(expr.AggregateDef { name: w[1].clone(), signature, family: 0, code: 0, return_type, distinct_handling })
+    }
+}
+
+fn gives_u32(_ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.UInt32) }
+fn gives_i32(_ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.Int32) }
+fn gives_i64(_ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.Int64) }
+fn gives_f64(_ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.Float64) }
+fn gives_bool(_ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.Boolean) }
+fn gives_str(_ts: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.Utf8) }
+
+fn to_leaves(_ps: [expr.Placement]) -> expr.Placement { .MoveTowardsLeafNodes }
+fn in_place(_ps: [expr.Placement]) -> expr.Placement { .KeepInPlace }
+fn like_column(_ps: [expr.Placement]) -> expr.Placement { .Column }
+fn like_literal(_ps: [expr.Placement]) -> expr.Placement { .Literal }
+
+/// As `get_field`: early when its base is a column or such a call itself.
+fn by_base(ps: [expr.Placement]) -> expr.Placement {
+    if ps.len() > 0 && ps[0] is .Column | .MoveTowardsLeafNodes { .MoveTowardsLeafNodes } else { .KeepInPlace }
+}

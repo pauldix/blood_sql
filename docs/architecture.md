@@ -29,6 +29,8 @@ lowering where parallelism and ordering change; they need not become operators o
 | `exec` | `exec` | pipelines, operators, sorts, joins, aggregation, windows | `phys`, `func` |
 | `parquet_io`, `ipc_io`, `text_io` | same | Parquet, Arrow IPC, CSV/JSON readers and writers | `col` |
 | `avro_io` | same | Avro reader | `col`, `text_io` |
+| `plan_text` | same | Plans written as text, for tests | `expr`, `col` |
+| `opt_tool` | same | Runs optimizer rules on plans from DataFusion's tests and compares the results | `opt`, `plan_text` |
 | `text_tool` | `text_tool.main` | command line tool to check and measure `text_io`, `ipc_io` and `avro_io` | these |
 | `engine` | `engine` | session, catalog, config, DDL/DML, COPY, information_schema | all above |
 | `slt` | `slt` | sqllogictest runner | `engine` |
@@ -70,3 +72,14 @@ Decimals with precision up to 18 should compute in `i64` where the result fits; 
 `slt` runs DataFusion's `.slt` files from a checkout pinned in `scripts/fetch_reference.sh`.
 It reports pass counts for four kinds of record: statements, queries, expected errors, and `EXPLAIN`.
 Do not special-case a test: no test names, file names or expected output in engine code.
+
+The optimizer's rules are compared with DataFusion's one by one.
+`pkg/opt_tool/cases.txt` has the plans that DataFusion's unit tests give to each rule, and the results with their
+schemas; `blood test pkg/opt_tool` runs them all.
+To work on a rule, build the tool and let it show the differences:
+
+    scripts/heavy.sh blood build opt_tool.main --dev -o target/opt_tool
+    target/opt_tool pkg/opt_tool/cases.txt push_down_limit -v
+
+`tools/plan-dump/run.sh` makes the file from DataFusion's sources.
+The same patched sources write the plans around every rule while any SQL runs, when `RULE_DUMP` names a file.

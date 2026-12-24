@@ -1,0 +1,452 @@
+/// Plans written as text, for tests of rules that rewrite them.
+///
+///     (filter (> test.a 1:u32)
+///       (project [test.a (as (+ test.b 1:u32) x)]
+///         (scan test (a:u32 b:u32 c:u32?))))
+///
+/// A plan is its node's name, the node's parts, and the inputs. `?` marks nullable columns, `-` stands for a missing
+/// part, and `[..]` for a list of expressions. `tools/plan-dump` writes such text for the plans in DataFusion's
+/// unit tests.
+namespace plan_text
+
+/// A word, or a list in brackets. `raw` is the word as written, with its quotes.
+struct Item { open: u8 = 0, raw: str = "", items: Vec<Item> = [] }
+
+fn bad(why: str) -> expr.SqlError { expr.SqlError.Internal("plan text: $why") }
+
+priv fn read_item(s: [u8], mut at: u64) -> Item fails { expr.SqlError } {
+    while at < s.len() && s[at] <= ' ' { at += 1 }
+    if at >= s.len() { fail bad("ends early") }
+    let open = s[at]
+    if open == '(' || open == '[' {
+        let close: u8 = if open == '(' { ')' } else { ']' }
+        at += 1
+        let items: Vec<Item> = []
+        loop {
+            while at < s.len() && s[at] <= ' ' { at += 1 }
+            if at >= s.len() { fail bad("missing bracket") }
+            if s[at] == close { break }
+            items.push(read_item(s, mut at)?)
+        }
+        at += 1
+        return Item { open, items }
+    }
+    let from = at
+    let inside = false
+    while at < s.len() {
+        let b = s[at]
+        if inside && b == '\\' { at += 1 } else if b == '"' { inside = !inside } else if !inside && (b <= ' ' || b == '(' || b == ')' || b == '[' || b == ']') { break }
+        at += 1
+    }
+    let raw: str = std.text.from_utf8(s[from..at].to_vec()) catch { _ => fail bad("not UTF-8") }
+    Item { raw }
+}
+
+/// The text without its quotes.
+fn unquote(raw: str) -> str {
+    if !raw.starts_with("\"") { return raw.clone() }
+    let out: str = ""
+    let b: [u8] = raw
+    let i: u64 = 1
+    let from: u64 = 1
+    while i + 1 < b.len() {
+        if b[i] == '\\' {
+            out.push(raw[from..i])
+            if b[i + 1] == 'n' { out.push("\n") } else { out.push(raw[i + 1..i + 2]) }
+            i += 2
+            from = i
+        } else { i += 1 }
+    }
+    out.push(raw[from..b.len() - 1])
+    out
+}
+
+/// The position of the last colon outside quotes.
+priv fn colon(raw: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let inside = false
+    let b: [u8] = raw
+    for i in 0..b.len() {
+        if b[i] == '"' && !(i > 0 && b[i - 1] == '\\') { inside = !inside } else if b[i] == ':' && !inside { found = .Some(i) }
+    }
+    found
+}
+
+priv fn table_ref(name: str) -> expr.TableRef {
+    let parts: Vec<str> = name.split(".")
+    match parts.len() {
+        1 => expr.TableRef.bare(parts[0])
+        2 => expr.TableRef.partial(parts[0], parts[1])
+        _ => expr.TableRef.full(parts[0], parts[1], parts[2])
+    }
+}
+
+/// `name:type`, with a `?` for a nullable column.
+priv fn read_field(raw: str) -> col.Field fails { expr.SqlError } {
+    let .Some(k) = colon(raw) else { fail bad("no type in $raw") }
+    let nullable = raw.ends_with("?")
+    let end = if nullable { raw.len() - 1 } else { raw.len() }
+    let quoted: str = raw[..k].clone()
+    let name = unquote(quoted)
+    let data_type = read_type(raw[k + 1..end].clone())?
+    col.Field { name, data_type, nullable }
+}
+
+fn read_number(raw: str) -> u64 fails { expr.SqlError } {
+    std.text.parse_u64(raw) catch { _ => fail bad("number $raw") }
+}
+
+priv fn constant(move data_type: col.DataType, move value: col.Value) -> expr.Expr { .literal(col.Scalar { data_type, value }) }
+
+priv fn read_word(raw: str) -> expr.Expr fails { expr.SqlError } {
+    if raw == "true" || raw == "false" { return .bool(raw == "true") }
+    let b = raw.byte(0)
+    let k = colon(raw)
+    if raw.starts_with("null:") { return .null(read_type(raw[5..].clone())?) }
+    if b == '"' { return .text(unquote(raw)) }
+    if b == '-' || (b >= '0' && b <= '9') {
+        let digits = if k is .Some(i) { raw[..i] } else { raw }
+        let t: col.DataType = if k is .Some(i) { read_type(raw[i + 1..].clone())? } else { .Int64 }
+        if expr.is_float(t) { return constant(t, .Float(std.num.parse_f64(digits) catch { _ => fail bad(raw) })) }
+        if expr.is_unsigned(t) { return constant(t, .UInt(read_number(digits)?)) }
+        return constant(t, .Int(std.text.parse_i64(digits) catch { _ => fail bad(raw) }))
+    }
+    expr.Expr.column(read_column(raw))
+}
+
+/// `a` or `t.a`, in this case.
+priv fn read_column(raw: str) -> expr.Column {
+    let dot: Option<u64> = .None
+    let b: [u8] = raw
+    for i in 0..b.len() { if b[i] == '.' { dot = .Some(i) } }
+    let .Some(k) = dot else { return expr.Column.bare(raw) }
+    let table: str = raw[..k].clone()
+    expr.Column { relation: .Some(table_ref(table)), name: raw[k + 1..].clone() }
+}
+
+const OPERATORS: [expr.Operator; 29] = [
+    .Eq, .NotEq, .Lt, .LtEq, .Gt, .GtEq, .Plus, .Minus, .Multiply, .Divide, .Modulo, .And, .Or, .IsDistinctFrom, .IsNotDistinctFrom
+    .RegexMatch, .RegexIMatch, .RegexNotMatch, .RegexNotIMatch, .LikeMatch, .ILikeMatch, .NotLikeMatch, .NotILikeMatch
+    .BitwiseAnd, .BitwiseOr, .BitwiseXor, .BitwiseShiftRight, .BitwiseShiftLeft, .StringConcat
+]
+
+priv fn operator(raw: str) -> Option<expr.Operator> {
+    for op in OPERATORS { if "$op".replace(" ", "_") == raw { return .Some(op) } }
+    .None
+}
+
+priv fn read_exprs(x: Item, reg: expr.Registry) -> Vec<expr.Expr> fails { expr.SqlError } {
+    let out: Vec<expr.Expr> = []
+    for e in x.items { out.push(read_expr(e, reg)?) }
+    out
+}
+
+priv fn read_optional(x: Item, reg: expr.Registry) -> Option<expr.Expr> fails { expr.SqlError } {
+    if x.raw == "-" { .None } else { .Some(read_expr(x, reg)?) }
+}
+
+priv fn read_sorts(x: Item, reg: expr.Registry) -> Vec<expr.SortExpr> fails { expr.SqlError } {
+    let out: Vec<expr.SortExpr> = []
+    for e in x.items {
+        let asc = e.items[0].raw == "asc"
+        let nulls_first = if e.items.len() > 2 { e.items[2].raw == "first" } else { !asc }
+        out.push(expr.SortExpr.new(read_expr(e.items[1], reg)?, asc, nulls_first))
+    }
+    out
+}
+
+priv fn read_subquery(x: Item, reg: expr.Registry) -> Box<expr.Subquery> fails { expr.SqlError } {
+    let plan = read_node(x, reg)?
+    let outer_refs = plan.outer_refs()
+    Box.new(expr.Subquery { plan, outer_refs })
+}
+
+priv fn unary_kind(name: str) -> Option<expr.ExprKind> {
+    match name {
+        "not" => .Some(.Not), "neg" => .Some(.Negative), "isnull" => .Some(.IsNull), "isnotnull" => .Some(.IsNotNull)
+        "istrue" => .Some(.IsTrue), "isfalse" => .Some(.IsFalse), "isunknown" => .Some(.IsUnknown)
+        "isnottrue" => .Some(.IsNotTrue), "isnotfalse" => .Some(.IsNotFalse), "isnotunknown" => .Some(.IsNotUnknown)
+        "unnest" => .Some(.Unnest { outer: false })
+        _ => .None
+    }
+}
+
+priv fn read_expr(x: Item, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    if x.open == 0 { return read_word(x.raw)? }
+    let name = x.items[0].raw.clone()
+    let n = x.items.len()
+    if n == 3 && operator(name) is .Some(op) { return .binary(read_expr(x.items[1], reg)?, op, read_expr(x.items[2], reg)?) }
+    if unary_kind(name) is .Some(k) { return .unary(k.clone(), read_expr(x.items[1], reg)?) }
+    match name {
+        "as" => {
+            let e = read_expr(x.items[1], reg)?
+            if n == 3 { e.alias(unquote(x.items[2].raw)) } else { e.alias_qualified(.Some(table_ref(unquote(x.items[2].raw))), unquote(x.items[3].raw)) }
+        }
+        "col" => {
+            let column = expr.Column.bare(unquote(x.items[2].raw))
+            if x.items[1].raw != "-" { column.relation = .Some(table_ref(unquote(x.items[1].raw))) }
+            expr.Expr.column(column)
+        }
+        "outer" => {
+            let f = read_field("_:${x.items[1].raw}")?
+            let e = read_expr(x.items[2], reg)?
+            let .Column(column) = e.kind else { fail bad("outer reference") }
+            f.name = column.name.clone()
+            expr.Expr.leaf(.OuterRef { field: Box.new(f), column: column.clone() })
+        }
+        "cast" => read_expr(x.items[2], reg)?.cast(read_type(x.items[1].raw.clone())?)
+        "trycast" => read_expr(x.items[2], reg)?.try_cast(read_type(x.items[1].raw.clone())?)
+        "like" | "notlike" | "ilike" | "notilike" => expr.Expr {
+            kind: .Like { negated: name.starts_with("not"), case_insensitive: name.ends_with("ilike"), escape: "" }
+            args: [read_expr(x.items[1], reg)?, read_expr(x.items[2], reg)?]
+        }
+        "between" | "notbetween" => expr.Expr {
+            kind: .Between { negated: name == "notbetween" }
+            args: [read_expr(x.items[1], reg)?, read_expr(x.items[2], reg)?, read_expr(x.items[3], reg)?]
+        }
+        "in" | "notin" => {
+            let args: Vec<expr.Expr> = [read_expr(x.items[1], reg)?]
+            for e in x.items[2].items { args.push(read_expr(e, reg)?) }
+            expr.Expr { kind: .InList { negated: name == "notin" }, args }
+        }
+        "case" => {
+            let whens: Vec<(expr.Expr, expr.Expr)> = []
+            let w = read_exprs(x.items[2], reg)?
+            for i in 0..w.len() / 2 { whens.push((w[2 * i].clone(), w[2 * i + 1].clone())) }
+            expr.Expr.case(expr.CaseParts { base: read_optional(x.items[1], reg)?, whens, otherwise: read_optional(x.items[3], reg)? })
+        }
+        "fn" => {
+            let .Some(f) = reg.scalar(unquote(x.items[1].raw)) else { fail bad("function ${x.items[1].raw}") }
+            expr.Expr.call(f, read_exprs(x.items[2], reg)?)
+        }
+        "rollup" => expr.Expr { kind: .Rollup, args: read_exprs(x.items[1], reg)? }
+        "cube" => expr.Expr { kind: .Cube, args: read_exprs(x.items[1], reg)? }
+        "sets" => {
+            let sets: Vec<Vec<expr.Expr>> = []
+            for i in 1..n { sets.push(read_exprs(x.items[i], reg)?) }
+            expr.new_grouping_sets(sets)
+        }
+        "exists" | "notexists" => expr.Expr.leaf(.Exists { subquery: read_subquery(x.items[1], reg)?, negated: name == "notexists" })
+        "inquery" | "notinquery" => expr.Expr.unary(
+            .InSubquery { subquery: read_subquery(x.items[2], reg)?, negated: name == "notinquery" }, read_expr(x.items[1], reg)?
+        )
+        "any" | "all" => {
+            let .Some(op) = operator(x.items[1].raw) else { fail bad("operator") }
+            expr.Expr.unary(.SetComparison { subquery: read_subquery(x.items[3], reg)?, op, all: name == "all" }, read_expr(x.items[2], reg)?)
+        }
+        "scalar" => expr.Expr.leaf(.ScalarSubquery(read_subquery(x.items[1], reg)?))
+        "agg" => read_aggregate(x, reg)?
+        "win" | "winagg" => read_window(x, reg)?
+        "lit" => {
+            let t = read_type(x.items[1].raw.clone())?
+            let value = read_value(t, x.items[2..])?
+            constant(t, value)
+        }
+        _ => fail bad("expression $name")
+    }
+}
+
+/// `(agg name [args] distinct (filter e) (order [..]))`
+priv fn read_aggregate(x: Item, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    let .Some(f) = reg.aggregate(unquote(x.items[1].raw)) else { fail bad("aggregate ${x.items[1].raw}") }
+    let ordered_set = reg.aggregate_def(f).supports_within_group
+    let p = expr.AggregateParts { func: f, args: read_exprs(x.items[2], reg)? }
+    for i in 3..x.items.len() {
+        let y = x.items[i]
+        if y.raw == "distinct" { p.distinct = true }
+        else if y.raw == "ignorenulls" { p.null_treatment = .Some(.IgnoreNulls) }
+        else if y.raw == "respectnulls" { p.null_treatment = .Some(.RespectNulls) }
+        else if y.items[0].raw == "filter" { p.filter = .Some(read_expr(y.items[1], reg)?) }
+        else {
+            p.order_by = read_sorts(y.items[1], reg)?
+            p.within_group = ordered_set
+        }
+    }
+    expr.Expr.aggregate(p)
+}
+
+/// `ROWS BETWEEN start AND end`
+priv fn read_frame(s: str) -> expr.WindowFrame fails { expr.SqlError } {
+    let units: expr.FrameUnits = if s.starts_with("ROWS") { .Rows } else if s.starts_with("RANGE") { .Range } else { .Groups }
+    let ends = s.replace("BETWEEN ", "|").replace(" AND ", "|").split("|")
+    if ends.len() != 3 { fail bad("frame $s") }
+    expr.WindowFrame.new(units, read_bound(ends[1])?, read_bound(ends[2])?)
+}
+
+priv fn read_bound(s: str) -> expr.FrameBound fails { expr.SqlError } {
+    if s == "CURRENT ROW" { return .CurrentRow }
+    let words = s.split(" ")
+    let n = if words[0] == "UNBOUNDED" { expr.unbounded() } else { expr.Literal { value: col.Scalar { data_type: .UInt64, value: .UInt(read_number(words[0])?) } } }
+    if words[1] == "PRECEDING" { .Preceding(n) } else { .Following(n) }
+}
+
+/// `(win name [args] [partition by] [order by] distinct (filter e) (frame "ROWS .."))`; `winagg` for aggregate functions.
+priv fn read_window(x: Item, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    let name = unquote(x.items[1].raw)
+    let is_aggregate = x.items[0].raw == "winagg"
+    let window = reg.window(name)
+    let .Some(func) = (if is_aggregate { reg.aggregate(name) } else { window }) else { fail bad("window function $name") }
+    let order_by = read_sorts(x.items[4], reg)?
+    let frame = expr.WindowFrame.default_for(if order_by.len() > 0 { .Some(false) } else { .None })
+    let p = expr.WindowParts { func, is_aggregate, args: read_exprs(x.items[2], reg)?, partition_by: read_exprs(x.items[3], reg)?, order_by, frame }
+    for i in 5..x.items.len() {
+        let y = x.items[i]
+        if y.raw == "distinct" { p.distinct = true }
+        else if y.items.len() > 0 && y.items[0].raw == "filter" { p.filter = .Some(read_expr(y.items[1], reg)?) }
+        else if y.items.len() > 0 && y.items[0].raw == "frame" { p.frame = read_frame(unquote(y.items[1].raw))? }
+        else { fail bad("window option") }
+    }
+    expr.Expr.window(p)
+}
+
+priv fn read_join_type(raw: str) -> expr.JoinType fails { expr.SqlError } {
+    match raw {
+        "inner" => .Inner, "left" => .Left, "right" => .Right, "full" => .Full, "leftsemi" => .LeftSemi, "rightsemi" => .RightSemi
+        "leftanti" => .LeftAnti, "rightanti" => .RightAnti, "leftmark" => .LeftMark, "rightmark" => .RightMark
+        _ => fail bad("join $raw")
+    }
+}
+
+/// `(join type [left right ..] filter using nullsequal nullaware:n left right)`
+priv fn read_join(x: Item, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    let j = expr.Join { join_type: read_join_type(x.items[1].raw)?, filter: read_optional(x.items[3], reg)? }
+    let keys = read_exprs(x.items[2], reg)?
+    for i in 0..keys.len() / 2 { j.on.push((keys[2 * i].clone(), keys[2 * i + 1].clone())) }
+    let i: u64 = 4
+    while x.items[i].open == 0 {
+        let w = x.items[i].raw
+        if w == "using" { j.using = true }
+        else if w == "nullsequal" { j.null_equals_null = true }
+        else {
+            j.null_aware = true
+            j.null_aware_value_keys = read_number(w["nullaware:".len()..])?
+        }
+        i += 1
+    }
+    expr.new_join(j, read_node(x.items[i], reg)?, read_node(x.items[i + 1], reg)?)?
+}
+
+/// `(scan name (columns..) (columns positions..) (filters [..]) (fetch n) (skip n) (pushdown exact) (exact columns..) (primary positions..) (unique ..))`
+priv fn read_scan(x: Item, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    let name = unquote(x.items[1].raw)
+    let schema = col.Schema { fields: [] }
+    for f in x.items[2].items { schema.fields.push(read_field(f.raw)?) }
+    let t = expr.TableScan { name: table_ref(name), source: expr.TableSource { id: name.hash(), schema } }
+    for i in 3..x.items.len() {
+        let y = x.items[i]
+        if y.items[0].raw == "filters" {
+            t.filters = read_exprs(y.items[1], reg)?
+            continue
+        }
+        if y.items[0].raw == "exact" {
+            for k in 1..y.items.len() { t.source.exact_columns.push(unquote(y.items[k].raw)) }
+            continue
+        }
+        if y.items[0].raw == "pushdown" {
+            t.source.filter_pushdown = if y.items[1].raw == "exact" { .Exact } else { .Inexact }
+            continue
+        }
+        let numbers: Vec<u64> = []
+        for k in 1..y.items.len() { numbers.push(read_number(y.items[k].raw)?) }
+        match y.items[0].raw {
+            "columns" => t.projection = .Some(numbers)
+            "fetch" => t.fetch = .Some(numbers[0])
+            "skip" => t.skip = .Some(numbers[0])
+            "primary" => t.source.constraints.push(.PrimaryKey(numbers))
+            "unique" => t.source.constraints.push(.Unique(numbers))
+            _ => fail bad("scan option")
+        }
+    }
+    expr.new_table_scan(t)?
+}
+
+/// Columns with an optional table before the name.
+priv fn read_schema(x: Item) -> expr.DFSchema fails { expr.SqlError } {
+    let out: Vec<expr.QField> = []
+    for i in x.items {
+        let field = read_field(i.raw)?
+        let named = read_column(field.name)
+        field.name = named.name.clone()
+        out.push(expr.QField { qualifier: named.relation.clone(), field })
+    }
+    expr.DFSchema.new(out, [])?
+}
+
+priv fn read_node(x: Item, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    if x.open != '(' || x.items.len() == 0 { fail bad("a plan is missing") }
+    let n = x.items.len()
+    let name = x.items[0].raw.clone()
+    match name {
+        "scan" => return read_scan(x, reg)?
+        "join" => return read_join(x, reg)?
+        "empty" => return expr.LogicalPlan { node: .EmptyRelation { one_row: x.items[1].raw == "1" }, own_schema: read_schema(x.items[2])? }
+        "values" => {
+            let rows: Vec<Vec<expr.Expr>> = []
+            for i in 1..n { rows.push(read_exprs(x.items[i], reg)?) }
+            return expr.new_values(rows, reg)?
+        }
+        "union" => {
+            let inputs: Vec<expr.LogicalPlan> = []
+            for i in 1..n { inputs.push(read_node(x.items[i], reg)?) }
+            if inputs.len() == 1 {
+                let schema = inputs[0].schema().to_owned()
+                return expr.LogicalPlan { node: .Union, inputs, own_schema: schema }
+            }
+            return expr.new_union(inputs, .Strict, reg)?
+        }
+        "cte" => {
+            let id = read_number(x.items[1].raw)?
+            return expr.LogicalPlan {
+                node: .MaterializedCte { id, name: unquote(x.items[2].raw) }
+                inputs: [read_node(x.items[3], reg)?, read_node(x.items[4], reg)?]
+                own_schema: expr.DFSchema.empty()
+            }
+        }
+        "ctescan" => {
+            let projection: Option<Vec<u64>> = .None
+            if x.items[3].raw != "-" {
+                let at: Vec<u64> = []
+                for i in x.items[3].items { at.push(read_number(i.raw)?) }
+                projection = .Some(at)
+            }
+            let node: expr.PlanNode = .MaterializedCteScan { id: read_number(x.items[1].raw)?, name: unquote(x.items[2].raw), projection }
+            return expr.LogicalPlan { node, own_schema: read_schema(x.items[4])? }
+        }
+        "recursive" => return expr.new_recursive_query(unquote(x.items[1].raw), read_node(x.items[3], reg)?, read_node(x.items[4], reg)?, x.items[2].raw == "1")?
+        _ => {}
+    }
+    let input = read_node(x.items[n - 1], reg)?
+    match name {
+        "project" => expr.new_projection(read_exprs(x.items[1], reg)?, input, reg)?
+        "filter" => expr.new_filter(read_expr(x.items[1], reg)?, input, reg)?
+        "window" => expr.new_window(read_exprs(x.items[1], reg)?, input, reg)?
+        "aggregate" => expr.new_aggregate(read_exprs(x.items[1], reg)?, read_exprs(x.items[2], reg)?, input, reg)?
+        "sort" => {
+            let fetch: Option<u64> = if x.items[2].raw == "-" { .None } else { .Some(read_number(x.items[2].raw)?) }
+            expr.pass1(.Sort { exprs: read_sorts(x.items[1], reg)?, fetch }, input)
+        }
+        "limit" => input.limit(read_optional(x.items[1], reg)?, read_optional(x.items[2], reg)?)
+        "alias" => expr.new_subquery_alias(input, table_ref(unquote(x.items[1].raw)), reg)?
+        "distinct" => input.distinct()
+        "distincton" => {
+            let sort: Option<Vec<expr.SortExpr>> = if x.items[3].raw == "-" { .None } else { .Some(read_sorts(x.items[3], reg)?) }
+            expr.new_distinct_on(read_exprs(x.items[1], reg)?, read_exprs(x.items[2], reg)?, sort, input, reg)?
+        }
+        "subquery" => {
+            let outer_refs = input.outer_refs()
+            expr.pass1(.Subquery { outer_refs }, input)
+        }
+        "unnest" => {
+            let columns: Vec<expr.Column> = []
+            for e in read_exprs(x.items[1], reg)? { if e.kind is .Column(k) { columns.push(k.clone()) } }
+            expr.new_unnest(columns, expr.UnnestOptions {}, input)?
+        }
+        _ => fail bad("plan $name")
+    }
+}
+
+/// The plan that the text describes.
+pub fn read_plan(s: str, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    let at: u64 = 0
+    read_node(read_item(s, mut at)?, reg)?
+}
