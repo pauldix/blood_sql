@@ -135,6 +135,11 @@ tables. If the right side is an aggregation, the left side has no filter, and it
 right side runs first (`semi.blood`). If it has at most half as many rows as the largest table on the left, the
 join builds on it, and its keys filter the scans of the left side. The order of the rows stays that of the left side.
 
+`RightSemi` and `RightAnti` joins give rows of the right side but build on the left one.
+If the planner expects the right side to have less than a quarter of the rows of the left side, and the left side has
+at least 100,000, the right side runs first in the same way.
+Not with a memory limit, as the right side would be held in memory.
+
 ### Counting runs
 
 `collect_measured` runs a plan node by node as it is printed, and gives the rows and batches of each for
