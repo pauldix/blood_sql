@@ -12,6 +12,7 @@ A query is given by the start of its name. Suites: tpch clickbench h2o_groupby h
   --no-check         do not compare results
   --check-only       compare results, and measure nothing
   --limit MB         stop a process that uses more memory than this (default 4000)
+  --pool MB            the memory pool of DataFusion's operators, 0 for none (only the limit of the process counts)
   --set "KEY = VALUE"  a setting for DataFusion, such as "datafusion.optimizer.enable_window_topn = true"
   --save NAME        add the numbers to bench/results/NAME.json, with the commit that BLOOD_SQL_REV names, else HEAD.
                      What the file already has counts, so repeat the same command until it says "complete".
@@ -61,7 +62,7 @@ def check(pair, suite, name, opts):
     def result(engine, sql, tag):
         path = "%s/%d_%s_%s.%s" % (engines.TEMP, os.getpid(), engine, tag, "parquet" if engine == "duckdb" else "arrow")
         files[path] = 1
-        r = engines.run(engine, setup, sql, max(opts.threads), 1, path, opts.limit)
+        r = engines.run(engine, setup, sql, max(opts.threads), 1, path, opts.limit, pool_mb=opts.pool)
         return r, (results_cmp.Result(path) if not r.error else None)
 
     try:
@@ -93,6 +94,7 @@ def main():
     ap.add_argument("--no-check", action="store_true")
     ap.add_argument("--check-only", action="store_true")
     ap.add_argument("--limit", type=int, default=4000)
+    ap.add_argument("--pool", type=int, default=2000)
     ap.add_argument("--save")
     ap.add_argument("--set", action="append", default=[])
     opts = ap.parse_args()
@@ -109,7 +111,7 @@ def main():
             before = len(old.pairs.get((name, t), []))
             p = {"query": name, "threads": t, "load": round(os.getloadavg()[0], 1), "ms": [None, None], "cpu_ms": [None, None], "mb": [None, None]}
             for i in (0, 1) if before % 2 == 0 else (1, 0):
-                r = engines.run(both[i], setup, sql, t, opts.repeat, None, opts.limit)
+                r = engines.run(both[i], setup, sql, t, opts.repeat, None, opts.limit, pool_mb=opts.pool)
                 if r.error:
                     errors[name, both[i]] = r.error
                     continue
@@ -183,7 +185,7 @@ def main():
 def save(opts, both, new, checks, errors):
     """Adds a record to a JSON file of one record per line."""
     rev = os.environ.get("BLOOD_SQL_REV") or subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
-    rec = {"when": time.strftime("%Y-%m-%d %H:%M", time.gmtime()), "commit": rev, "engines": both, "settings": opts.set, "cores": os.cpu_count(), "pairs": new,
+    rec = {"when": time.strftime("%Y-%m-%d %H:%M", time.gmtime()), "commit": rev, "engines": both, "settings": opts.set, "pool_mb": opts.pool, "cores": os.cpu_count(), "pairs": new,
            "checks": {name: s for name, (s, _) in checks.items()},
            "errors": [{"query": n, "engine": e, "why": w[:300]} for (n, e), w in errors.items()]
            + [{"query": n, "engine": both[s != "no reference"], "why": w[:300]} for n, (s, w) in checks.items() if s != "ok"]}

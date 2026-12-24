@@ -1,6 +1,6 @@
 """Runs SQL in DataFusion: python3 -I df_worker.py SITE, with a JSON request on standard input.
 
-Request: {"setup": [SQL], "sql": SQL, "threads": N, "repeat": N, "out": path or null, "memory": bytes}
+Request: {"setup": [SQL], "sql": SQL, "threads": N, "repeat": N, "out": path or null, "memory": bytes, 0 for no limit}
 Answer: {"ms": [per run], "cpu_ms": [per run], "rows": N} or {"error": text}
 """
 import json
@@ -20,7 +20,8 @@ def cpu():
 
 def main():
     q = json.load(sys.stdin)
-    runtime = datafusion.RuntimeEnvBuilder().with_fair_spill_pool(q["memory"])
+    runtime = datafusion.RuntimeEnvBuilder()
+    runtime = runtime.with_fair_spill_pool(q["memory"]) if q["memory"] else runtime.with_unbounded_memory_pool()
     config = datafusion.SessionConfig().with_target_partitions(q["threads"])
     ctx = datafusion.SessionContext(config, runtime)
     try:
