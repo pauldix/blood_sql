@@ -134,35 +134,85 @@ priv fn compute_below(move p: expr.LogicalPlan, s: Common, reg: expr.Registry) -
     expr.new_projection(out, p, reg)?
 }
 
-/// The rule, for the whole plan.
+/// What to do with a node once its input is done: the expressions with the generated columns, and whether there are any.
+priv enum Pending {
+    /// Not a node whose expressions are looked at.
+    None
+    Unchanged
+    Projection(Vec<expr.Expr>)
+    Filter(expr.Expr)
+    Sort { exprs: Vec<expr.SortExpr>, fetch: Option<u64> }
+    /// Window nodes that follow each other, the outermost first.
+    Windows { found: bool, lists: Vec<Vec<expr.Expr>>, old: Vec<Vec<expr.Expr>>, schemas: Vec<expr.DFSchema> }
+    Aggregate { found: bool, keys: Vec<expr.Expr>, calls: Vec<expr.Expr>, old: Vec<expr.Expr>, schema: expr.DFSchema }
+}
+
+/// The rule, for the whole plan. Its frame is small, because plans are deep: the work is in functions that do not recurse.
 fn eliminate_common(mut p: expr.LogicalPlan, env: Env, mut ids: u64) fails { expr.SqlError } {
     let before = p.schema().to_owned()
+    let pending = common_above(mut p, env, mut ids)?
+    if pending is .None { common_in_subqueries(mut p, env, mut ids)? }
+    for i in 0..p.inputs.len() { eliminate_common(mut p.inputs[i], env, mut ids)? }
+    finish_common(mut p, pending, before, env, mut ids)?
+}
+
+priv fn common_in_subqueries(mut p: expr.LogicalPlan, env: Env, mut ids: u64) fails { expr.SqlError } {
+    let qs = p.take_subqueries()
+    for i in 0..qs.len() { if qs[i].outer_refs.len() == 0 { eliminate_common(mut qs[i].plan, env, mut ids)? } }
+    p.put_subqueries(qs)
+}
+
+/// Replace what the expressions of a node share, and compute it in the input.
+priv fn common_above(mut p: expr.LogicalPlan, env: Env, mut ids: u64) -> Pending fails { expr.SqlError } {
     match p.node {
         .Projection { exprs } => {
             let lists: Vec<Vec<expr.Expr>> = [[e.clone() for e in exprs]]
-            if share(mut p, mut lists, env, mut ids)? { p = expr.new_projection(std.mem.take(mut lists[0]), p.take_input(0), env.reg)? }
+            if share(mut p, mut lists, env, mut ids)? { .Projection(std.mem.take(mut lists[0])) } else { .Unchanged }
         }
         .Filter { predicate } => {
             let lists: Vec<Vec<expr.Expr>> = [[predicate.clone()]]
-            if share(mut p, mut lists, env, mut ids)? { p = expr.new_filter(lists[0][0].take(), p.take_input(0), env.reg)? }
+            if share(mut p, mut lists, env, mut ids)? { .Filter(lists[0][0].take()) } else { .Unchanged }
         }
         .Sort { exprs, fetch: n } => {
             let fetch = n
             let old: Vec<expr.SortExpr> = [e.clone() for e in exprs]
             let lists: Vec<Vec<expr.Expr>> = [[e.expr.clone() for e in old]]
-            if share(mut p, mut lists, env, mut ids)? {
-                let sorts: Vec<expr.SortExpr> = [expr.SortExpr.new(lists[0][i].clone(), old[i].asc, old[i].nulls_first) for i in 0..old.len()]
-                p.node = .Sort { exprs: sorts, fetch }
-            }
+            if !share(mut p, mut lists, env, mut ids)? { return .Unchanged }
+            .Sort { exprs: [expr.SortExpr.new(lists[0][i].clone(), old[i].asc, old[i].nulls_first) for i in 0..old.len()], fetch }
         }
         .Window { .. } => common_in_windows(mut p, env, mut ids)?
-        .Aggregate { .. } => common_in_aggregate(mut p, env, mut ids)?
-        _ => {
-            let qs = p.take_subqueries()
-            for i in 0..qs.len() { if qs[i].outer_refs.len() == 0 { eliminate_common(mut qs[i].plan, env, mut ids)? } }
-            p.put_subqueries(qs)
-            for i in 0..p.inputs.len() { eliminate_common(mut p.inputs[i], env, mut ids)? }
+        .Aggregate { group, aggr } => {
+            let old: Vec<expr.Expr> = [e.clone() for e in aggr]
+            let lists: Vec<Vec<expr.Expr>> = [[e.clone() for e in group], old.clone()]
+            let schema = p.schema().to_owned()
+            let found = share(mut p, mut lists, env, mut ids)?
+            .Aggregate { found, keys: std.mem.take(mut lists[0]), calls: std.mem.take(mut lists[1]), old, schema }
         }
+        _ => .None
+    }
+}
+
+/// Make the node with what `common_above` left, above its finished input.
+priv fn finish_common(mut p: expr.LogicalPlan, move todo: Pending, before: expr.DFSchema, env: Env, mut ids: u64) fails { expr.SqlError } {
+    match move todo {
+        .None | .Unchanged => {}
+        .Projection(exprs) => p = expr.new_projection(exprs, p.take_input(0), env.reg)?
+        .Filter(e) => p = expr.new_filter(e, p.take_input(0), env.reg)?
+        .Sort { exprs, fetch } => p.node = .Sort { exprs, fetch }
+        .Windows { found, lists, old, schemas } => {
+            let out = p.take_input(0)
+            for k in 0..lists.len() {
+                let i = lists.len() - 1 - k
+                if found {
+                    restore_names(mut lists[i], old[i])
+                    out = expr.new_window(std.mem.take(mut lists[i]), out.take(), env.reg)?
+                } else {
+                    out = expr.plan1(.Window { exprs: std.mem.take(mut lists[i]) }, out.take(), schemas[i].clone())
+                }
+            }
+            p = out
+        }
+        .Aggregate { found, keys, calls, old, schema } => finish_aggregate(mut p, found, keys, calls, old, schema, env, mut ids)?
     }
     if p.schema() != before {
         let exprs: Vec<expr.Expr> = [expr.Expr.column(c.clone()) for c in before.columns()]
@@ -170,12 +220,11 @@ fn eliminate_common(mut p: expr.LogicalPlan, env: Env, mut ids: u64) fails { exp
     }
 }
 
-/// Replace what the expressions of a node share, compute it in the input, then go on with the input.
+/// Replace what the expressions of a node share, and compute it in the input. False if there is nothing.
 priv fn share(mut p: expr.LogicalPlan, mut lists: Vec<Vec<expr.Expr>>, env: Env, mut ids: u64) -> bool fails { expr.SqlError } {
     let s = Common.new(env.reg, false)
     let found = s.run(mut lists, mut ids)
     if found { p.inputs[0] = compute_below(p.take_input(0), s, env.reg)? }
-    eliminate_common(mut p.inputs[0], env, mut ids)?
     found
 }
 
@@ -184,8 +233,8 @@ priv fn restore_names(mut es: Vec<expr.Expr>, old: [expr.Expr]) {
     for i in 0..es.len() { es[i] = es[i].take().with_name(old[i].saved_name()) }
 }
 
-/// Window nodes that follow each other share one projection.
-priv fn common_in_windows(mut p: expr.LogicalPlan, env: Env, mut ids: u64) fails { expr.SqlError } {
+/// Window nodes that follow each other share one projection. `p` becomes a node above the innermost one's input.
+priv fn common_in_windows(mut p: expr.LogicalPlan, env: Env, mut ids: u64) -> Pending fails { expr.SqlError } {
     let old: Vec<Vec<expr.Expr>> = []
     let schemas: Vec<expr.DFSchema> = []
     let q = p.take()
@@ -195,31 +244,17 @@ priv fn common_in_windows(mut p: expr.LogicalPlan, env: Env, mut ids: u64) fails
         q = q.take_input(0)
     }
     let lists: Vec<Vec<expr.Expr>> = old.clone()
-    let holder = expr.pass1(.Distinct, q)
-    let found = share(mut holder, mut lists, env, mut ids)?
-    let out = holder.take_input(0)
-    for k in 0..lists.len() {
-        let i = lists.len() - 1 - k
-        if found {
-            restore_names(mut lists[i], old[i])
-            out = expr.new_window(std.mem.take(mut lists[i]), out.take(), env.reg)?
-        } else {
-            out = expr.plan1(.Window { exprs: std.mem.take(mut lists[i]) }, out.take(), schemas[i].clone())
-        }
-    }
-    p = out
+    p = expr.pass1(.Distinct, q)
+    let found = share(mut p, mut lists, env, mut ids)?
+    .Windows { found, lists, old, schemas }
 }
 
 /// First what the arguments share, then the aggregate calls that occur more than once, as in
 /// `sum(a) + 1, sum(a) + 2`.
-priv fn common_in_aggregate(mut p: expr.LogicalPlan, env: Env, mut ids: u64) fails { expr.SqlError } {
-    let .Aggregate { group, aggr } = p.node else { return }
-    let old: Vec<expr.Expr> = [e.clone() for e in aggr]
-    let lists: Vec<Vec<expr.Expr>> = [[e.clone() for e in group], old.clone()]
-    let schema = p.schema().to_owned()
-    let found = share(mut p, mut lists, env, mut ids)?
-    let calls = std.mem.take(mut lists[1])
-    let keys = std.mem.take(mut lists[0])
+priv fn finish_aggregate(
+    mut p: expr.LogicalPlan, found: bool, move keys: Vec<expr.Expr>, move calls: Vec<expr.Expr>, old: [expr.Expr],
+    move schema: expr.DFSchema, env: Env, mut ids: u64
+) fails { expr.SqlError } {
     let s = Common.new(env.reg, true)
     let outer: Vec<Vec<expr.Expr>> = [calls.clone()]
     if !s.run(mut outer, mut ids) {

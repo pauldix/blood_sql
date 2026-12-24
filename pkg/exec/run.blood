@@ -90,9 +90,12 @@ fn with_op(ops: view [Op], move op: Op) -> Vec<Op> from { ops, op } {
 }
 
 /// Send the rows of a plan through the steps into the sink.
-pub fn drive(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
+pub fn drive(whole: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     if run.finished { return }
+    let plan: view phys.PhysicalPlan = whole
+    // Without recursion: there can be several of these between two joins.
+    while env.meter.is_none() && passes_on(plan) { plan = plan.inputs[0] }
     // `rows_of` counts the rows of these three.
     if env.meter is .Some(m) && plan.id > 0 && !(plan.node is .Sort(_) | .Aggregate(_) | .GlobalLimit { .. }) {
         let before: u64 = m.turn_to(plan.id)
@@ -103,134 +106,118 @@ pub fn drive(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: 
     } else { drive_node(plan, env, ops, sink, mut run)? }
 }
 
+/// Whether a filter is over a scan of files, which can filter while it reads.
+priv fn filters_files(p: phys.PhysicalPlan) -> bool {
+    p.inputs[0].node is .Scan(s) && s is .Files(f) && f.limit is .None && f.format is .Parquet(_)
+}
+
+/// Whether a node only gives the rows of its input: there is one stream of rows for all partitions.
+priv fn passes_on(p: phys.PhysicalPlan) -> bool {
+    match p.node {
+        .Repartition { .. } | .Buffer { .. } | .Cooperative => true
+        .CoalescePartitions { fetch } | .OutputRequirement { fetch, .. } => fetch is .None
+        .SortPreservingMerge { fetch, .. } => fetch is .None && p.inputs[0].node is .Sort(_)
+        // A limit of each partition of several cannot be applied here, and need not be: such a limit only saves work
+        // for one above, which counts.
+        .LocalLimit { .. } => p.partitions() > 1
+        _ => false
+    }
+}
+
+/// The nodes that plans can have hundreds of inside each other. The others are in `drive_other`, because all arms
+/// share one stack frame.
 priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     match plan.node {
-        .Scan(s) => scan(plan, s, env, ops, sink, mut run)?
+        .Projection { exprs } => {
+            let none: Vec<Tally> = []
+            let times: [Tally] = match env.meter_of(plan) {
+                .Some(at) => at.exprs
+                .None => none
+            }
+            drive(plan.inputs[0], env, with_projection(ops, exprs, times), sink, mut run)?
+        }
+        .Filter { predicate, projection, fetch, .. } if !(fetch is .Some(_) && plan.partitions() == 1) && !(env.meter.is_none() && filters_files(plan)) =>
+            drive(plan.inputs[0], env, with_filter(ops, predicate, projection), sink, mut run)?
+        .Unnest(u) => drive(plan.inputs[0], env, with_unnest(ops, u, plan.schema), sink, mut run)?
+        _ if passes_on(plan) => drive(plan.inputs[0], env, ops, sink, mut run)?
+        .HashJoin(j) if !(j.fetch is .Some(_) && plan.partitions() == 1) => hash_join(plan, j, env, ops, sink, mut run)?
+        .CrossJoin => nested_join(plan, .Inner, .None, .None, env, ops, sink, mut run)?
+        .NestedLoopJoin { .. } => loop_join(plan, env, ops, sink, mut run)?
+        .Aggregate(a) if env.pool.is_some() && !collects_all(ops, sink) => aggregate_onward(plan, a, env, ops, sink, mut run)?
+        .MaterializedCte { id, .. } => run_cte(plan, id, env, ops, sink, mut run)?
+        _ => drive_other(plan, env, ops, sink, mut run)?
+    }
+}
+
+priv fn with_projection(ops: view [Op], exprs: [phys.NamedExpr], times: [Tally]) -> Vec<Op> from { ops, exprs, times } {
+    with_op(ops, .Project { exprs, times })
+}
+
+priv fn with_filter(ops: view [Op], predicate: view phys.PhysExpr, projection: view Option<Vec<u64>>) -> Vec<Op> from { ops, predicate, projection } {
+    with_op(ops, .Filter { predicate, projection })
+}
+
+priv fn with_unnest(ops: view [Op], spec: view phys.Unnest, schema: view col.Schema) -> Vec<Op> from { ops, spec, schema } {
+    with_op(ops, .Unnest { spec, schema })
+}
+
+/// Read files and drop rows at the same time.
+priv fn filter_files(
+    plan: phys.PhysicalPlan, predicate: phys.PhysExpr, projection: Option<Vec<u64>>, env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let keep: Option<[u64]> = match projection {
+        .Some(p) => .Some(p)
+        .None => .None
+    }
+    if plan.inputs[0].node is .Scan(s) && s is .Files(f) {
+        file_scan(f, plan.inputs[0].id, .None, .Some(predicate), keep, env, ops, sink, mut run)?
+    }
+}
+
+/// The first `fetch` rows that a filter lets through.
+priv fn limited_filter(input: phys.PhysicalPlan, move filter: Op, fetch: Option<u64>, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let sink: Sink = .Collect { need: fetch }
+    let run = Run.new(env, sink)?
+    let ops: Vec<Op> = [filter]
+    drive(input, env, ops, sink, mut run)?
+    limit_batches(run.into_batches(), 0, fetch)
+}
+
+/// The rows of a hash join with a limit.
+priv fn limited_join(plan: phys.PhysicalPlan, j: phys.HashJoin, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let sink: Sink = .Collect { need: j.fetch }
+    let run = Run.new(env, sink)?
+    hash_join(plan, j, env, [], sink, mut run)?
+    limit_batches(run.into_batches(), 0, j.fetch)
+}
+
+priv fn drive_other(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    match plan.node {
         .Empty => {}
-        .PlaceholderRow { partitions } => {
-            let columns: Vec<col.Column> = [col.Column.new_null(f.data_type.clone(), partitions) for f in plan.schema.fields]
-            send([col.Batch { columns, len: partitions }], env, ops, sink, mut run)?
-        }
-        .Projection { exprs } => match env.meter_of(plan) {
-            .Some(at) => drive(plan.inputs[0], env, with_op(ops, .Project { exprs, times: at.exprs }), sink, mut run)?
-            .None => drive(plan.inputs[0], env, with_op(ops, .Project { exprs, times: [] }), sink, mut run)?
-        }
+        .Scan(s) => scan(plan, s, env, ops, sink, mut run)?
         .Filter { predicate, projection, fetch, .. } => {
             if fetch is .Some(_) && plan.partitions() == 1 {
-                let got: Vec<col.Batch> = {
-                    let inner: Sink = .Collect { need: fetch }
-                    let own = Run.new(env, inner)?
-                    let none: Vec<Op> = []
-                    drive(plan.inputs[0], env, with_op(none.view_of(), .Filter { predicate, projection }), inner, mut own)?
-                    own.into_batches()
-                }
-                send(limit_batches(move got, 0, fetch), env, ops, sink, mut run)?
+                send(limited_filter(plan.inputs[0], .Filter { predicate, projection }, fetch, env)?, env, ops, sink, mut run)?
                 return
             }
-            // A scan of files filters while it reads. Nobody could tell then how many rows the scan itself gives.
-            if env.meter.is_none() && plan.inputs[0].node is .Scan(s) && s is .Files(f) && f.limit is .None && f.format is .Parquet(_) {
-                let keep: Option<[u64]> = match projection {
-                    .Some(p) => .Some(p)
-                    .None => .None
-                }
-                file_scan(f, plan.inputs[0].id, .None, .Some(predicate), keep, env, ops, sink, mut run)?
-                return
-            }
-            drive(plan.inputs[0], env, with_op(ops, .Filter { predicate, projection }), sink, mut run)?
+            // Nobody could tell in a measured run how many rows the scan itself gives.
+            filter_files(plan, predicate, projection, env, ops, sink, mut run)?
         }
         .Sort(s) if s.fetch is .None && s.keys.len() > 0 && env.pool.is_some() && !collects_all(ops, sink) => {
             let .Some(m) = env.pool else { return }
             sort_onward(plan, s.keys, m, env, ops, sink, mut run)?
         }
-        .Aggregate(a) if env.pool.is_some() && !collects_all(ops, sink) => {
-            let before: u64 = if env.meter.is_some() { env.turn_to(plan.id) } else { 0 }
-            let made = aggregate_node(plan, a, env, passed_need(ops, sink, env), true, ops, sink, mut run)?
-            if env.meter.is_some() {
-                let _ = env.turn_to(before)
-                if a.mode is .Partial && a.group.exprs.len() == 0 { for b in made { env.learn(plan.id, b.clone()) } }
-            }
-            send(env.counted(plan, move made), env, ops, sink, mut run)?
-        }
         .Sort(_) | .Aggregate(_) | .GlobalLimit { .. } => send(rows_of(plan, env, passed_need(ops, sink, env))?, env, ops, sink, mut run)?
-        .PartialSort { keys, fetch, .. } => send(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
-        .SortPreservingMerge { keys, fetch } => {
-            if plan.inputs[0].node is .Sort(s) && fetch is .None {
-                drive(plan.inputs[0], env, ops, sink, mut run)?
-                return
-            }
-            send(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
-        }
-        .CoalescePartitions { fetch } | .OutputRequirement { fetch, .. } => {
-            if fetch is .Some(_) {
-                send(rows_of(plan.inputs[0], env, fetch)?, env, ops, sink, mut run)?
-            } else {
-                drive(plan.inputs[0], env, ops, sink, mut run)?
-            }
-        }
-        // There is one stream of rows for all partitions. So a limit of each partition of several cannot be applied
-        // here, and need not be: such a limit only saves work for one above, which counts.
-        .LocalLimit { fetch } => {
-            if plan.partitions() > 1 { drive(plan.inputs[0], env, ops, sink, mut run)? } else {
-                send(rows_of(plan.inputs[0], env, .Some(fetch))?, env, ops, sink, mut run)?
-            }
-        }
-        .Repartition { .. } | .Buffer { .. } | .Cooperative =>
-            drive(plan.inputs[0], env, ops, sink, mut run)?
-        .HashJoin(j) => {
-            if j.fetch is .Some(_) && plan.partitions() == 1 {
-                let got: Vec<col.Batch> = {
-                    let inner: Sink = .Collect { need: j.fetch }
-                    let own = Run.new(env, inner)?
-                    hash_join(plan, j, env, [], inner, mut own)?
-                    own.into_batches()
-                }
-                send(limit_batches(move got, 0, j.fetch), env, ops, sink, mut run)?
-                return
-            }
-            hash_join(plan, j, env, ops, sink, mut run)?
-        }
-        .CrossJoin => nested_join(plan, .Inner, .None, .None, env, ops, sink, mut run)?
-        .NestedLoopJoin { join_type, filter, projection } => {
-            let f = filter_of(filter)
-            let p: Option<[u64]> = match projection {
-                .Some(x) => .Some(x)
-                .None => .None
-            }
-            nested_join(plan, join_type, f, p, env, ops, sink, mut run)?
-        }
-        .SortMergeJoin(j) => sort_merge_join(plan, j, env, ops, sink, mut run)?
-        .SymmetricHashJoin { on, filter, join_type, null_equals_null, .. } => {
-            let f = filter_of(filter)
-            let left: Vec<view phys.PhysExpr> = []
-            let right: Vec<view phys.PhysExpr> = []
-            for i in 0..on.len() {
-                let l: view phys.PhysExpr = on[i].0
-                let r: view phys.PhysExpr = on[i].1
-                left.push(l)
-                right.push(r)
-            }
-            let spec = JoinSpec {
-                join_type, right_keys: right, filter: f, projection: .None, null_equals_null, null_aware: false
-                value_keys: 0, left_types: types_of(plan.inputs[0]), right_types: types_of(plan.inputs[1])
-            }
-            equi_join(plan.inputs[0], plan.inputs[1], left, spec, env, ops, sink, mut run)?
-        }
-        .PiecewiseMergeJoin { left, op, right, join_type, .. } => {
-            // Correct for any sizes; fast ones wait for the merge.
-            let all: Vec<(phys.JoinSide, u64)> = []
-            for i in 0..plan.inputs[0].schema.fields.len() { all.push((.Left, i)) }
-            for i in 0..plan.inputs[1].schema.fields.len() { all.push((.Right, i)) }
-            let shift: u64 = plan.inputs[0].schema.fields.len()
-            let r = right.clone()
-            r.rewrite_up { mut e => if e.kind is .Column { index, name } {
-                e.kind = .Column { index: index + shift, name: name.clone() }
-            } }
-            let f = phys.JoinFilter {
-                expr: phys.PhysExpr.predicate(left.clone(), op, move r), columns: all, schema: col.Schema { fields: [] }
-            }
-            nested_join(plan, join_type, .Some(f), .None, env, ops, sink, mut run)?
-        }
+        .SortPreservingMerge { keys, fetch } => send(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
+        .CoalescePartitions { fetch } | .OutputRequirement { fetch, .. } =>
+            send(rows_of(plan.inputs[0], env, fetch)?, env, ops, sink, mut run)?
+        .LocalLimit { fetch } => send(rows_of(plan.inputs[0], env, .Some(fetch))?, env, ops, sink, mut run)?
+        // With a limit.
+        .HashJoin(j) => send(limited_join(plan, j, env)?, env, ops, sink, mut run)?
         .Union | .Interleave => {
             for i in 0..plan.inputs.len() {
                 // The next input may need the memory more than the rows of the ones before.
@@ -238,47 +225,21 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
                 drive(plan.inputs[i], env, ops, sink, mut run)?
             }
         }
-        .Unnest(u) => drive(plan.inputs[0], env, with_op(ops, .Unnest { spec: u, schema: plan.schema }), sink, mut run)?
         .WindowAgg { exprs, .. } | .BoundedWindowAgg { exprs, .. } =>
             match env.pool {
                 .Some(m) => window_limited(plan, exprs, m, env, ops, sink, mut run)?
                 .None => send(window_node(plan, exprs, env)?, env, ops, sink, mut run)?
             }
+        .PlaceholderRow { partitions } => {
+            let columns: Vec<col.Column> = [col.Column.new_null(f.data_type.clone(), partitions) for f in plan.schema.fields]
+            send([col.Batch { columns, len: partitions }], env, ops, sink, mut run)?
+        }
+        .PartialSort { keys, fetch, .. } => send(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
+        .SortMergeJoin(j) => sort_merge_join(plan, j, env, ops, sink, mut run)?
+        .SymmetricHashJoin { .. } => symmetric_join(plan, env, ops, sink, mut run)?
+        .PiecewiseMergeJoin { .. } => piecewise_join(plan, env, ops, sink, mut run)?
         .RecursiveQuery { name, distinct } => recursive_query(plan, name, distinct, env, ops, sink, mut run)?
-        .WorkTable { name, projection } => {
-            let i: u64 = env.work_tables.len()
-            let columns: Option<[u64]> = match projection {
-                .Some(p) => .Some(p)
-                .None => .None
-            }
-            // The innermost of that name.
-            while i > 0 {
-                i -= 1
-                if env.work_tables[i].name == name {
-                    run_source(.Batches { batches: env.work_tables[i].batches, columns }, ops, sink, env, mut run)?
-                    return
-                }
-            }
-            fail expr.SqlError.Internal("Unexpected empty work table.")
-        }
-        .MaterializedCte { id, .. } => {
-            // A scalar subquery may have needed it before.
-            for i in 0..env.ctes.len() {
-                if env.ctes[i].id == id {
-                    drive(plan.inputs[1], env, ops, sink, mut run)?
-                    return
-                }
-            }
-            if env.pool is .Some(m) {
-                cte_limited(plan, id, m, env, ops, sink, mut run)?
-                return
-            }
-            let rows = rows_of(plan.inputs[0], env, .None)?
-            if env.meter_of(plan) is .Some(at) { at.buffered(rows_in(rows), 0) }
-            let inner = env.nested()
-            inner.ctes.push(NumberedBatches { id, batches: rows })
-            drive(plan.inputs[1], inner, ops, sink, mut run)?
-        }
+        .WorkTable { name, projection } => work_table(name, projection, env, ops, sink, mut run)?
         .MaterializedCteScan { id, projection, .. } => {
             for i in 0..env.ctes.len() {
                 if env.ctes[i].id != id { continue }
@@ -303,39 +264,12 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
             for e in exprs { all.push(e.clone()) }
             drive(plan.inputs[0], env, with_op(ops, .Project { exprs: all, times: [] }), sink, mut run)?
         }
-        .Explain { rows } => {
-            let kinds = col.Builder.new(.Utf8, rows.len())
-            let plans = col.Builder.new(.Utf8, rows.len())
-            for (k, p) in rows {
-                kinds.push_str(k) catch { e => fail col_error(e) }
-                plans.push_str(p) catch { e => fail col_error(e) }
-            }
-            send([col.Batch { columns: [kinds.finish(), plans.finish()], len: rows.len() }], env, ops, sink, mut run)?
-        }
+        .Explain { rows } => send([explain_rows(rows)?], env, ops, sink, mut run)?
         .PartitionedTopK(t) => send(partitioned_topk(plan, t, env)?, env, ops, sink, mut run)?
-        .AsOfJoin { on, match_left, match_op, match_right, projection } => {
-            let left: Vec<view phys.PhysExpr> = []
-            let right: Vec<view phys.PhysExpr> = []
-            for i in 0..on.len() {
-                let l: view phys.PhysExpr = on[i].0
-                let r: view phys.PhysExpr = on[i].1
-                left.push(l)
-                right.push(r)
-            }
-            let join = AsOfSpec {
-                left_keys: left, match_left, op: match_op
-                projection: match projection {
-                    .Some(p) => .Some(p)
-                    .None => .None
-                }
-            }
-            let (rows, held) = counted_rows(plan.inputs[1], .Must { who: "AsOfJoinInput" }, env)?
-            let build = AsOfBuild.new(one_batch(plan.inputs[1].schema, move rows)?, right, match_right, env)?
-            drive(plan.inputs[0], env, with_op(ops, .AsOf { join, build }), sink, mut run)?
-            if env.pool is .Some(m) { m.shrink(held) }
-        }
+        .AsOfJoin { .. } => as_of_join(plan, env, ops, sink, mut run)?
         .DataSink { .. } | .MemDelete { .. } | .MemUpdate { .. } | .Analyze { .. } =>
             { fail expr.SqlError.Internal("the engine runs this statement itself") }
+        _ => fail expr.SqlError.Internal("no step for this node")
     }
 }
 
@@ -343,6 +277,139 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
 priv fn collects_all(ops: [Op], sink: Sink) -> bool {
     for o in ops { if !(o is .Project { .. } | .Select { .. } | .Count { .. }) { return false } }
     sink is .Collect { .. }
+}
+
+/// An aggregation that can send its results on as it reads them back from files.
+priv fn aggregate_onward(plan: phys.PhysicalPlan, a: phys.Aggregate, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let before: u64 = if env.meter.is_some() { env.turn_to(plan.id) } else { 0 }
+    let made = aggregate_node(plan, a, env, passed_need(ops, sink, env), true, ops, sink, mut run)?
+    if env.meter.is_some() {
+        let _ = env.turn_to(before)
+        if a.mode is .Partial && a.group.exprs.len() == 0 { for b in made { env.learn(plan.id, b.clone()) } }
+    }
+    send(env.counted(plan, move made), env, ops, sink, mut run)?
+}
+
+priv fn loop_join(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let .NestedLoopJoin { join_type, filter, projection } = plan.node else { return }
+    let f = filter_of(filter)
+    let p: Option<[u64]> = match projection {
+        .Some(x) => .Some(x)
+        .None => .None
+    }
+    nested_join(plan, join_type, f, p, env, ops, sink, mut run)?
+}
+
+priv fn symmetric_join(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let .SymmetricHashJoin { on, filter, join_type, null_equals_null, .. } = plan.node else { return }
+    let f = filter_of(filter)
+    let left: Vec<view phys.PhysExpr> = []
+    let right: Vec<view phys.PhysExpr> = []
+    for i in 0..on.len() {
+        let l: view phys.PhysExpr = on[i].0
+        let r: view phys.PhysExpr = on[i].1
+        left.push(l)
+        right.push(r)
+    }
+    let spec = JoinSpec {
+        join_type, right_keys: right, filter: f, projection: .None, null_equals_null, null_aware: false
+        value_keys: 0, left_types: types_of(plan.inputs[0]), right_types: types_of(plan.inputs[1])
+    }
+    equi_join(plan.inputs[0], plan.inputs[1], left, spec, env, ops, sink, mut run)?
+}
+
+priv fn piecewise_join(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let .PiecewiseMergeJoin { left, op, right, join_type, .. } = plan.node else { return }
+    // Correct for any sizes; fast ones wait for the merge.
+    let all: Vec<(phys.JoinSide, u64)> = []
+    for i in 0..plan.inputs[0].schema.fields.len() { all.push((.Left, i)) }
+    for i in 0..plan.inputs[1].schema.fields.len() { all.push((.Right, i)) }
+    let shift: u64 = plan.inputs[0].schema.fields.len()
+    let r = right.clone()
+    r.rewrite_up { mut e => if e.kind is .Column { index, name } {
+        e.kind = .Column { index: index + shift, name: name.clone() }
+    } }
+    let f = phys.JoinFilter {
+        expr: phys.PhysExpr.predicate(left.clone(), op, move r), columns: all, schema: col.Schema { fields: [] }
+    }
+    nested_join(plan, join_type, .Some(f), .None, env, ops, sink, mut run)?
+}
+
+priv fn work_table(name: str, projection: Option<Vec<u64>>, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let i: u64 = env.work_tables.len()
+    let columns: Option<[u64]> = match projection {
+        .Some(p) => .Some(p)
+        .None => .None
+    }
+    // The innermost of that name.
+    while i > 0 {
+        i -= 1
+        if env.work_tables[i].name == name {
+            run_source(.Batches { batches: env.work_tables[i].batches, columns }, ops, sink, env, mut run)?
+            return
+        }
+    }
+    fail expr.SqlError.Internal("Unexpected empty work table.")
+}
+
+/// Run the body of a common table expression once, and then what reads it.
+priv fn run_cte(plan: phys.PhysicalPlan, id: u64, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    // A scalar subquery may have needed it before.
+    for i in 0..env.ctes.len() {
+        if env.ctes[i].id == id {
+            drive(plan.inputs[1], env, ops, sink, mut run)?
+            return
+        }
+    }
+    if env.pool is .Some(m) {
+        cte_limited(plan, id, m, env, ops, sink, mut run)?
+        return
+    }
+    let rows = rows_of(plan.inputs[0], env, .None)?
+    if env.meter_of(plan) is .Some(at) { at.buffered(rows_in(rows), 0) }
+    let inner = env.nested()
+    inner.ctes.push(NumberedBatches { id, batches: rows })
+    drive(plan.inputs[1], inner, ops, sink, mut run)?
+}
+
+priv fn as_of_join(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let .AsOfJoin { on, match_left, match_op, match_right, projection } = plan.node else { return }
+    let left: Vec<view phys.PhysExpr> = []
+    let right: Vec<view phys.PhysExpr> = []
+    for i in 0..on.len() {
+        let l: view phys.PhysExpr = on[i].0
+        let r: view phys.PhysExpr = on[i].1
+        left.push(l)
+        right.push(r)
+    }
+    let join = AsOfSpec {
+        left_keys: left, match_left, op: match_op
+        projection: match projection {
+            .Some(p) => .Some(p)
+            .None => .None
+        }
+    }
+    let (rows, held) = counted_rows(plan.inputs[1], .Must { who: "AsOfJoinInput" }, env)?
+    let build = AsOfBuild.new(one_batch(plan.inputs[1].schema, move rows)?, right, match_right, env)?
+    drive(plan.inputs[0], env, with_op(ops, .AsOf { join, build }), sink, mut run)?
+    if env.pool is .Some(m) { m.shrink(held) }
+}
+
+priv fn explain_rows(rows: [(str, str)]) -> col.Batch fails { expr.SqlError } {
+    let kinds = col.Builder.new(.Utf8, rows.len())
+    let plans = col.Builder.new(.Utf8, rows.len())
+    for (k, p) in rows {
+        kinds.push_str(k) catch { e => fail col_error(e) }
+        plans.push_str(p) catch { e => fail col_error(e) }
+    }
+    col.Batch { columns: [kinds.finish(), plans.finish()], len: rows.len() }
 }
 
 /// How many rows the sink wants, if each row that comes in reaches it. A measured run counts all rows.
@@ -594,13 +661,25 @@ priv fn run_aggregate(
     let inner: Sink = .Aggregate { spec: p }
     let own = Run.new(env, inner)?
     let ran = try drive(input, env, [], inner, mut own)
+    let error: Option<expr.SqlError> = match ran {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.clone())
+    }
+    finish_aggregate(p, move own, error, plan, env, onward, ops, sink, mut run)?
+}
+
+/// Apart from `run_aggregate`, whose stack frame a plan has once for each aggregation in another.
+priv fn finish_aggregate(
+    p: AggPlan, move own: Run, error: Option<expr.SqlError>, plan: phys.PhysicalPlan, env: Env, onward: bool, ops: [Op], sink: Sink,
+    mut run: Run,
+) -> Vec<col.Batch> needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let locals: Vec<AggLocal> = []
     for l in mut own.locals { if l.agg.try_pop() is .Some(x) { locals.push(x) } }
     // Files that are there must go, also after an error.
     let paths: Vec<str> = []
     let counts = SpillCounts {}
     for l in locals { note_files(l.spilled, mut paths, mut counts) }
-    if ran is .Err(e) {
+    if error is .Some(e) {
         remove_files(paths)
         fail e.clone()
     }

@@ -16,14 +16,21 @@ const USAGE: str = """
           --format NAME   table (default), csv, json (one object per line), arrow (a stream) or none
           --set NAME=VAL  set an option first, such as datafusion.execution.target_partitions=8
           --max-rows N    print at most N rows of each result (default: all)
+          --max-depth N   how many joins, subqueries, views and other steps of a plan may be inside each other
+                          (default: 300). Much deeper plans can overflow the stack and end the shell.
       -t, --timing        print the time of each statement to standard error
           --repeat N      run each query N times and print the result once; with --timing, print every time.
                           Statements that change something run once.
           --plan N        plan each query N times instead of running it, and print the best time of each step
+      -V, --version       print the version
       -h, --help          print this text
 
+    In csv, a null is empty and an empty text is "". In json, a null is null.
     Exit status: 0 if every statement succeeded, 1 at the first that failed, 2 for a wrong option.
     """
+
+/// The version of the packages.
+const VERSION: str = "0.1.0"
 
 /// What to do.
 struct Options {
@@ -32,6 +39,7 @@ struct Options {
     repeat: u64 = 1
     plan: u64 = 0
     max_rows: Option<u64> = .None
+    max_depth: Option<u64> = .None
     set: Vec<(str, str)> = []
     files: Vec<str> = []
     sql: Vec<str> = []
@@ -47,7 +55,7 @@ fn parse_options(args: [str]) -> Options fails { UsageError } {
         i += 1
         if !a.starts_with("-") || a == "-" { o.sql.push(a); continue }
         if a == "-t" || a == "--timing" { o.timing = true; continue }
-        let known: Vec<str> = ["-f", "--file", "--format", "--set", "--repeat", "--plan", "--max-rows"]
+        let known: Vec<str> = ["-f", "--file", "--format", "--set", "--repeat", "--plan", "--max-rows", "--max-depth"]
         // `--name=value` is `--name value`.
         let v: str = ""
         let cut = if a.starts_with("--") { a.find("=") ?? a.len() } else { a.len() }
@@ -76,6 +84,7 @@ fn parse_options(args: [str]) -> Options fails { UsageError } {
             "--repeat" => o.repeat = number(a, v)?
             "--plan" => o.plan = number(a, v)?
             "--max-rows" => o.max_rows = .Some(number(a, v)?)
+            "--max-depth" => o.max_depth = .Some(number(a, v)?)
             _ => {}
         }
     }
@@ -90,12 +99,15 @@ fn number(name: str, v: str) -> u64 fails { UsageError } {
 
 extern service Malloc { fn mallopt(what: i32, value: i32) -> i32 = "mallopt"; }
 
-/// Freed memory stays with the process up to a gigabyte. By default glibc gives every large buffer back at once, and
-/// the kernel clears its pages again for the next one: a third of the time of a query that builds large tables.
-fn keep_freed_memory() needs { Malloc } {
+/// How much freed memory stays with the process: up to a gigabyte. By default glibc gives every large buffer back at
+/// once, and the kernel clears its pages again for the next one: a third of the time of a query that builds large tables.
+/// With a limit on memory only a small part of the limit stays, because it does not count what is freed.
+fn keep_freed_memory(limit: Option<u64>) needs { Malloc } {
+    let most: u64 = 1 << 30
+    let bytes: u64 = if limit is .Some(n) { std.num.min(std.num.max(n / 16, 1 << 20), most) } else { most }
     // M_TRIM_THRESHOLD and M_MMAP_THRESHOLD of malloc.h. A C library that refuses them works as before.
-    let _ = Malloc.mallopt(-1, 1 << 30)
-    let _ = Malloc.mallopt(-3, 1 << 30)
+    let _ = Malloc.mallopt(-1, bytes.to_i32())
+    let _ = Malloc.mallopt(-3, bytes.to_i32())
 }
 
 /// Planning recurses once or more for each level of a statement, and a big statement needs more than the usual 8 MB.
@@ -103,15 +115,18 @@ const STACK_BYTES: u64 = 104857600
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     provide { std.os.Libc } { let _ = std.os.raise_stack_limit(STACK_BYTES) }
-    provide { Malloc } { keep_freed_memory() }
     let args = std.os.args()
     if args.contains("--help") || args.contains("-h") {
         std.sys.Stdio.write_out("$USAGE\n") ?? ()
         return 0
     }
+    if args.contains("--version") || args.contains("-V") {
+        std.sys.Stdio.write_out("bsql $VERSION\n") ?? ()
+        return 0
+    }
     try {
         let o = parse_options(args)?
-        provide { std.tasks.PoolTasks, std.sys.Random.Live } { run_all(o)? }
+        provide { std.tasks.PoolTasks, std.sys.Random.Live, Malloc } { run_all(o)? }
         0
     } catch {
         UsageError { why } => { std.sys.Stdio.eprintln("bsql: $why"); 2 }
@@ -124,33 +139,68 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
 /// A statement failed.
 struct Failed { why: str }
 
-fn run_all(o: Options) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random }
+fn run_all(o: Options) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, Malloc }
     fails { Failed, std.sys.IoError, std.Malformed } {
     let registry = func.registry()
     let s = engine.Session.new(std.num.max(std.tasks.Tasks.width(), 1), std.sys.Fs.resolve(".")?)
     s.paths_are_tables = true
+    if o.max_depth is .Some(n) { s.max_plan_depth = n }
     s.config.preset("catalog.information_schema", "true")
     for kv in o.set { try { s.config.set(kv.0, kv.1)? } catch { e => { fail Failed { why: "$e" } } } }
-    let texts: Vec<str> = []
-    for f in o.files { texts.push(std.sys.Fs.read_text(f)?) }
-    for t in o.sql { texts.push(t.clone()) }
-    if texts.len() == 0 {
+    keep_freed_memory(s.config.runtime.memory_limit)
+    if o.files.is_empty() && o.sql.is_empty() {
         if std.sys.Stdio.is_tty(0) { return interactive(mut s, mut registry, o)? }
-        texts.push(std.bytes.Bytes.into_str(std.sys.Stdio.read_all_bytes(1 << 32)?)?)
+        return run_text(mut s, mut registry, std.bytes.Bytes.into_str(std.sys.Stdio.read_all_bytes(1 << 32)?)?, "", o)?
     }
-    for t in texts { run_text(mut s, mut registry, t, o)? }
+    for f in o.files { run_text(mut s, mut registry, std.sys.Fs.read_text(f)?, f, o)? }
+    for t in o.sql { run_text(mut s, mut registry, t, "", o)? }
 }
 
-/// Run the statements of a text.
-fn run_text(mut s: engine.Session, mut registry: expr.Registry, text: str, o: Options)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random } fails { Failed, std.sys.IoError } {
-    let parts = try { engine.split_statements(text)? } catch { e => { fail Failed { why: "$e" } } }
-    for sql in parts { run_one(mut s, mut registry, sql, o)? }
+/// Run the statements of a text, which comes from this file if it has a name.
+fn run_text(mut s: engine.Session, mut registry: expr.Registry, text: str, file: str, o: Options)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, Malloc } fails { Failed, std.sys.IoError } {
+    let parts = try { engine.statement_ranges(text)? } catch { e => { fail Failed { why: if file.is_empty() { "$e" } else { "$e\nin $file" } } } }
+    for i in 0..parts.len() {
+        let sql: str = text[parts[i].0..parts[i].1].clone()
+        run_one(mut s, mut registry, sql, o) catch {
+            Failed { why } => {
+                let one = file.is_empty() && parts.len() == 1
+                fail Failed { why: if one { why } else { "$why\n${place(text, parts[i].0, parts[i].1, i + 1, file)}" } }
+            }
+            _ => ?
+        }
+    }
+}
+
+/// How many characters of a failed statement are shown.
+const SHOWN_START: u64 = 60
+
+/// Which statement failed: its number, its line, and how it begins.
+fn place(text: str, from: u64, to: u64, number: u64, file: str) -> str {
+    let before: [u8] = text[0..from]
+    let line: u64 = 1
+    for b in before { if b == '\n' { line += 1 } }
+    let start: str = ""
+    let n: u64 = 0
+    let words: str = text[from..to].clone()
+    for w in words.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        if w.is_empty() { continue }
+        if n > SHOWN_START { break }
+        if n > 0 { start.push(" ") }
+        start.push(w)
+        n = width(start)
+    }
+    let shown: str = if n <= SHOWN_START { start } else {
+        let cut: str = ""
+        for c in start.chars() { if width(cut) < SHOWN_START { cut.push(std.text.from_scalar(c)) } }
+        "$cut .."
+    }
+    "in statement $number, which begins in line $line${if file.is_empty() { "" } else { " of $file" }}: $shown"
 }
 
 /// Statements from a terminal: each runs once its semicolon is there. An error does not end the shell.
 fn interactive(mut s: engine.Session, mut registry: expr.Registry, o: Options)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, Malloc } fails { std.sys.IoError, std.Malformed } {
     std.sys.Stdio.eprintln("End each statement with a semicolon. Ctrl-D or quit ends the shell, and --help lists its options.")
     let text: str = ""
     while true {
@@ -165,7 +215,7 @@ fn interactive(mut s: engine.Session, mut registry: expr.Registry, o: Options)
         if said.is_empty() { text = ""; continue }
         if said == "quit" || said == "exit" || said == "quit;" || said == "exit;" { return }
         if !engine.is_complete(text) { continue }
-        try { run_text(mut s, mut registry, text, o)? } catch {
+        try { run_text(mut s, mut registry, text, "", o)? } catch {
             Failed { why } => std.sys.Stdio.eprintln(why)
             _ => ?
         }
@@ -174,13 +224,15 @@ fn interactive(mut s: engine.Session, mut registry: expr.Registry, o: Options)
 }
 
 fn run_one(mut s: engine.Session, mut registry: expr.Registry, sql: str, o: Options)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random } fails { Failed, std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, Malloc } fails { Failed, std.sys.IoError } {
     if o.plan > 0 && engine.is_query(sql) { return time_planning(mut s, mut registry, sql, o.plan)? }
     let times = if engine.is_query(sql) { o.repeat } else { 1 }
     for i in 0..times {
+        let limit = s.config.runtime.memory_limit
         let start = std.sys.Clock.now()
         let r = try { provide { exec.NoSources } { s.sql_encrypting(mut registry, sql)? } } catch { e => { fail Failed { why: "$e" } } }
         let spent = std.sys.Clock.now() - start
+        if s.config.runtime.memory_limit != limit { keep_freed_memory(s.config.runtime.memory_limit) }
         if i == 0 {
             let text = try { print(r, o.format, o.max_rows)? } catch { e => { fail Failed { why: "$e" } } }
             std.sys.Stdio.write_out(text)?

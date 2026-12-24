@@ -24,7 +24,10 @@ fn Context.query(mut cx: Context, outer: Env, q: sqlparse.Query) -> expr.Logical
         }
         p = cx.limit(env, p, q.limit_clause)?
     }
-    for i in 0..q.pipe_operators.len() { p = cx.pipe(env, p, q.pipe_operators[i])? }
+    for i in 0..q.pipe_operators.len() {
+        p = cx.pipe(env, p, q.pipe_operators[i])?
+        p.check_depth(env.config)?
+    }
     if materialized.len() > 0 && p.node is .Ddl(_) { fail expr.SqlError.NotImplemented("MATERIALIZED CTEs are not supported with SELECT INTO") }
     materialized.reverse()
     for m in move materialized {
@@ -33,6 +36,7 @@ fn Context.query(mut cx: Context, outer: Env, q: sqlparse.Query) -> expr.Logical
     }
     cx.ctes.truncate(n_ctes)
     cx.set_left = set_left
+    p.check_depth(env.config)?
     p
 }
 
@@ -70,6 +74,11 @@ fn Context.set_expr(mut cx: Context, env: Env, b: sqlparse.SetExpr) -> expr.Logi
         .Values(v) => cx.values(env, v)?
         .Query(q) => cx.query(env, q)?
         .SetOperation { left, op, quantifier, right } => {
+            if is_long_union(op, quantifier, right) {
+                let p = cx.long_union(env, b, quantifier)?
+                p.check_depth(env.config)?
+                return p
+            }
             let l = cx.set_expr(env, left)?
             let by_name = quantifier is .ByName | .AllByName
             if l.schema().len() > 1 && !by_name && !(quantifier is .DistinctByName) { cx.set_left = .Some(l.schema().to_owned()) }
@@ -78,7 +87,9 @@ fn Context.set_expr(mut cx: Context, env: Env, b: sqlparse.SetExpr) -> expr.Logi
             if !by_name && l.schema().len() != r.schema().len() {
                 fail expr.SqlError.Plan("${set_operator_text(op)} queries have different number of columns")
             }
-            set_operation(l, op, quantifier, r, env.reg)?
+            let p = set_operation(l, op, quantifier, r, env.reg)?
+            p.check_depth(env.config)?
+            p
         }
         .Table { schema, name } => {
             let full = if schema is .Some(s) { "$s.$name" } else { name.clone() }
@@ -86,6 +97,68 @@ fn Context.set_expr(mut cx: Context, env: Env, b: sqlparse.SetExpr) -> expr.Logi
         }
         .Statement { sql, .. } => fail expr.SqlError.NotImplemented("Query $sql not implemented yet")
     }
+}
+
+/// Whether the right side of a `UNION` is another one with the same quantifier, without parentheses. The parser makes such a
+/// tree only of a long run of them.
+fn is_long_union(op: sqlparse.SetOperator, q: sqlparse.SetQuantifier, right: sqlparse.SetExpr) -> bool {
+    op is .Union && right is .SetOperation { op: .Union, quantifier: o, .. } && o == q
+}
+
+/// A long run of `UNION`s, as computed from left to right. One node takes all inputs that do not change the types of the
+/// columns, so that the plan is not as deep as the run is long.
+priv struct UnionRun {
+    quantifier: sqlparse.SetQuantifier
+    inputs: Vec<expr.LogicalPlan> = []
+    /// The types of the columns so far.
+    types: Vec<col.DataType> = []
+    /// Of the first query, which names the columns.
+    names: Option<expr.DFSchema> = .None
+}
+
+fn Context.long_union(mut cx: Context, env: Env, b: sqlparse.SetExpr, quantifier: sqlparse.SetQuantifier) -> expr.LogicalPlan fails { expr.SqlError } {
+    let run = UnionRun { quantifier }
+    cx.push_union(env, b, mut run)?
+    run.union(env.reg)?
+}
+
+fn Context.push_union(mut cx: Context, env: Env, b: sqlparse.SetExpr, mut run: UnionRun) fails { expr.SqlError } {
+    if b is .SetOperation { left, op: .Union, quantifier, right } && quantifier == run.quantifier {
+        cx.push_union(env, left, mut run)?
+        return cx.push_union(env, right, mut run)?
+    }
+    cx.set_left = run.names.clone()
+    let p = cx.set_expr(env, b)?
+    cx.set_left = .None
+    run.add(p, env.reg)?
+}
+
+fn UnionRun.add(mut run: UnionRun, move p: expr.LogicalPlan, reg: expr.Registry) fails { expr.SqlError } {
+    let types: Vec<col.DataType> = [f.data_type.clone() for f in p.schema().fields()]
+    let by_name = run.quantifier is .ByName | .AllByName | .DistinctByName
+    if run.inputs.is_empty() {
+        if types.len() > 1 && !by_name { run.names = .Some(p.schema().to_owned()) }
+    } else {
+        let joined: Vec<col.DataType> = []
+        if !by_name {
+            if types.len() != run.types.len() { fail expr.SqlError.Plan("UNION queries have different number of columns") }
+            for k in 0..types.len() { joined.push(expr.union_type(run.types[k], types[k]) ?? .Null) }
+        }
+        if run.inputs.len() > 1 && (by_name || joined != run.types) {
+            let u = run.union(reg)?
+            run.inputs = [u]
+        }
+        types = joined
+    }
+    run.types = types
+    run.inputs.push(p)
+}
+
+/// The inputs so far as one plan.
+fn UnionRun.union(mut run: UnionRun, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    let by_name = run.quantifier is .ByName | .AllByName | .DistinctByName
+    let u = expr.new_union(std.mem.replace(mut run.inputs, []), if by_name { .ByName } else { .Loose }, reg)?
+    if run.quantifier is .All | .AllByName { u } else { u.distinct() }
 }
 
 fn set_operator_text(op: sqlparse.SetOperator) -> str {

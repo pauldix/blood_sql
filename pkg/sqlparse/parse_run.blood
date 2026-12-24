@@ -1,0 +1,118 @@
+// Long runs of one operator, `a OR b OR c ..`, that programs write. The parser takes them in a loop, but the tree that the
+// grammar asks for is as deep as the run is long, and everything that walks it afterwards recurses. So only the first
+// operators of a run make that tree, and the others a balanced one with the same operands in the same order.
+//
+// Such a tree has an operator of the run directly on the right of another one. The grammar never makes that, because
+// operands in parentheses are `Nested`, so that the planner can tell: it computes a run from left to right.
+
+namespace sqlparse
+
+/// A run of one operator is a tree that leans to the left up to this many operators, which is what sqlparser-rs makes.
+pub const MAX_NESTED_RUN: u64 = 100
+
+/// Operators that make a run together, because they bind equally.
+@derive(Copy, Eq)
+pub enum Run { None, And, Or, Sum, Product, Concat }
+
+/// The run that an operator can be in.
+pub fn BinaryOperator.run(op: BinaryOperator) -> Run {
+    match op {
+        .And => .And
+        .Or => .Or
+        .Plus | .Minus => .Sum
+        .Multiply | .Divide | .Modulo => .Product
+        .StringConcat => .Concat
+        _ => .None
+    }
+}
+
+@inline
+fn run_of(t: Token) -> Run {
+    match t.kind {
+        .Word => if t.keyword == K_AND { .And } else if t.keyword == K_OR { .Or } else { .None }
+        .Plus | .Minus => .Sum
+        .Mul | .Div | .Mod => .Product
+        .StringConcat => .Concat
+        _ => .None
+    }
+}
+
+// Whether the operator the parser stands on has a plain operand on its right, not `ANY (..)`.
+fn Parser.takes_operand(p: Parser) -> bool {
+    if p.peek_nth(1) != .Word { return true }
+    let k = p.kw_nth(1)
+    k != K_ANY && k != K_ALL && k != K_SOME
+}
+
+// An operand with the operator before it.
+priv struct RunPart { op: BinaryOperator, operand: Expr }
+
+// The rest of a run that began with `first`, whose height is `height`.
+fn Parser.long_run(mut p: Parser, move first: Expr, run: Run, precedence: u8, mut height: u64) -> Expr fails { Reject } {
+    let parts: Vec<RunPart> = [RunPart { op: .Or, operand: first }]
+    p.height = 0
+    while run_of(p.token()) == run && p.takes_operand() {
+        let op: BinaryOperator = match p.peek() {
+            .Plus => .Plus
+            .Minus => .Minus
+            .Mul => .Multiply
+            .Div => .Divide
+            .Mod => .Modulo
+            .StringConcat => .StringConcat
+            _ => if run == .And { .And } else { .Or }
+        }
+        p.advance()
+        parts.push(RunPart { op, operand: p.subexpr(precedence)? })
+    }
+    while parts.len() > 1 {
+        height = p.taller(height)?
+        let pairs: Vec<RunPart> = Vec.with_capacity(parts.len() / 2 + 1)
+        let before: Option<RunPart> = .None
+        for x in move parts {
+            before = match std.mem.replace(mut before, .None) {
+                .Some(l) => {
+                    let RunPart { op: o, operand: left } = move l
+                    let RunPart { op, operand: right } = move x
+                    pairs.push(RunPart { op: o, operand: .BinaryOp { left, op, right } })
+                    .None
+                }
+                .None => .Some(x)
+            }
+        }
+        if move before is .Some(l) { pairs.push(l) }
+        parts = pairs
+    }
+    let RunPart { op: _, operand } = parts.pop() catch { _ => fail p.expected("an operand") }
+    operand
+}
+
+// The rest of a run of `UNION`s that began with `first`. The parser stands after a `UNION` and its quantifier.
+fn Parser.long_union(mut p: Parser, move first: SetExpr, quantifier: SetQuantifier, mut height: u64) -> SetExpr fails { Reject } {
+    let parts: Vec<SetExpr> = [first, p.query_body(10)?]
+    while p.kw() == K_UNION {
+        let at = p.at
+        p.advance()
+        if p.set_quantifier() != quantifier {
+            p.at = at
+            break
+        }
+        parts.push(p.query_body(10)?)
+    }
+    while parts.len() > 1 {
+        height = p.taller(height)?
+        let pairs: Vec<SetExpr> = Vec.with_capacity(parts.len() / 2 + 1)
+        let before: Option<SetExpr> = .None
+        for x in move parts {
+            before = match std.mem.replace(mut before, .None) {
+                .Some(left) => {
+                    pairs.push(.SetOperation { left, op: .Union, quantifier, right: x })
+                    .None
+                }
+                .None => .Some(x)
+            }
+        }
+        if move before is .Some(l) { pairs.push(l) }
+        parts = pairs
+    }
+    parts.pop() catch { _ => fail p.expected("a query") }
+}

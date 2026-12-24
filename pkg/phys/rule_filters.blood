@@ -34,8 +34,8 @@ priv fn FilterPass.make(mut f: FilterPass, move args: Vec<PhysExpr>) -> PhysExpr
     PhysExpr { kind: .DynamicFilter { id: f.next_id }, args, data_type: .Boolean, nullable: false }
 }
 
-priv fn FilterPass.node(f: FilterPass, move conditions: Vec<PhysExpr>) -> PhysNode {
-    .Filter { predicate: PhysExpr.join_and(conditions), projection: .None, fetch: .None, selectivity: f.selectivity }
+priv fn new_filter(selectivity: u8, move conditions: Vec<PhysExpr>) -> PhysNode {
+    .Filter { predicate: PhysExpr.join_and(conditions), projection: .None, fetch: .None, selectivity }
 }
 
 /// Filters that a node offers to its input `i` itself.
@@ -90,36 +90,60 @@ priv fn push_filter(mut p: PhysicalPlan, filters: Vec<PhysExpr>, mut pass: Filte
     // Per input, per filter.
     let done: Vec<Vec<bool>> = []
     for i in 0..n {
-        let mine = p.own_filters(i, mut pass)
+        let part = p.filters_for(i, filters, mut own, mut own_done, mut pass)
+        let took = push_filter(mut p.inputs[i], part.down, mut pass)
         let here: Vec<bool> = Vec.filled(filters.len(), false)
-        let down: Vec<PhysExpr> = []
-        let from: Vec<u64> = []
-        let first: u64 = own.len()
-        for e in move mine {
-            if !e.is_volatile() {
-                down.push(e.clone())
-                from.push(own.len())
-            }
-            own.push(e)
-            own_done.push(false)
-        }
-        let n_own = down.len()
-        for k in 0..filters.len() {
-            if filters[k].is_volatile() { continue }
-            let .Some(e) = p.filter_below(i, filters[k], pass.post) else { continue }
-            down.push(e)
-            from.push(k)
-        }
-        let took = push_filter(mut p.inputs[i], down, mut pass)
-        for k in 0..took.len() { if k < n_own { own_done[from[k]] = took[k] } else { here[from[k]] = took[k] } }
+        for k in 0..took.len() { if k < part.n_own { own_done[part.from[k]] = took[k] } else { here[part.from[k]] = took[k] } }
         done.push(here)
     }
+    p.settle_filters(filters, own, own_done, done, pass.post, pass.selectivity)
+}
+
+/// The filters for one input, where each comes from, and how many of them are the node's own.
+priv struct FiltersBelow { down: Vec<PhysExpr>, from: Vec<u64>, n_own: u64 }
+
+/// This and `settle_filters` are apart from `push_filter`, whose stack frame a plan has once for each level.
+priv fn PhysicalPlan.filters_for(
+    mut p: PhysicalPlan, i: u64, filters: [PhysExpr], mut own: Vec<PhysExpr>, mut own_done: Vec<bool>, mut pass: FilterPass,
+) -> FiltersBelow {
+    let mine = p.own_filters(i, mut pass)
+    let down: Vec<PhysExpr> = []
+    let from: Vec<u64> = []
+    for e in move mine {
+        if !e.is_volatile() {
+            down.push(e.clone())
+            from.push(own.len())
+        }
+        own.push(e)
+        own_done.push(false)
+    }
+    let n_own = down.len()
+    for k in 0..filters.len() {
+        if filters[k].is_volatile() { continue }
+        let .Some(e) = p.filter_below(i, filters[k], pass.post) else { continue }
+        down.push(e)
+        from.push(k)
+    }
+    FiltersBelow { down, from, n_own }
+}
+
+priv fn filters_left(filters: [PhysExpr], done: [bool]) -> Vec<PhysExpr> {
+    let left: Vec<PhysExpr> = []
+    for k in 0..filters.len() { if !done[k] { left.push(filters[k].clone()) } }
+    left
+}
+
+/// What the node keeps of the filters after its inputs took theirs. `done`: per input, per filter.
+priv fn PhysicalPlan.settle_filters(
+    mut p: PhysicalPlan, filters: [PhysExpr], own: [PhysExpr], own_done: [bool], done: [Vec<bool>], post: bool, share: u8,
+) -> Vec<bool> {
+    let n: u64 = p.inputs.len()
     p.settle_inputs()
     let everywhere: Vec<bool> = [!done.any({ d => !d[k] }) for k in 0..filters.len()]
     let anywhere: Vec<bool> = [done.any({ d => d[k] }) for k in 0..filters.len()]
     match p.node {
         .Filter { .. } => {
-            if pass.post { return everywhere }
+            if post { return everywhere }
             let left: Vec<PhysExpr> = []
             for k in 0..filters.len() {
                 if everywhere[k] { continue }
@@ -130,10 +154,12 @@ priv fn push_filter(mut p: PhysicalPlan, filters: Vec<PhysExpr>, mut pass: Filte
             Vec.filled(filters.len(), true)
         }
         .Union => {
-            if pass.post { return everywhere }
+            if post { return everywhere }
             for i in 0..n {
-                let left: Vec<PhysExpr> = [filters[k].clone() for k in 0..filters.len() if !done[i][k]]
-                if left.len() > 0 { p.inputs[i].put_above(pass.node(left)) }
+                let left = filters_left(filters, done[i])
+                if left.len() == 0 { continue }
+                let node = new_filter(share, left)
+                p.inputs[i].put_above(node)
             }
             p.refresh()
             Vec.filled(filters.len(), true)
@@ -148,9 +174,10 @@ priv fn push_filter(mut p: PhysicalPlan, filters: Vec<PhysExpr>, mut pass: Filte
                 return everywhere
             }
             // Fewer rows to sort.
-            let left: Vec<PhysExpr> = [filters[k].clone() for k in 0..filters.len() if !everywhere[k]]
+            let left = filters_left(filters, everywhere)
             if left.len() > 0 {
-                p.inputs[0].put_above(pass.node(left))
+                let node = new_filter(share, left)
+                p.inputs[0].put_above(node)
                 p.refresh()
             }
             Vec.filled(filters.len(), true)

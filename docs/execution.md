@@ -246,7 +246,8 @@ what it has kept to a file (`Run.give_back`).
 
 What the process takes is more than the limit by what is not counted, about 4 MB for each worker that reads Parquet,
 and by freed memory that the C library keeps.
-The shell asks for the latter, as it makes large queries faster, and has it keep up to 1 GB.
+The shell asks for the latter, as it makes large queries faster, and has it keep up to 1 GB, or with a limit a sixteenth
+of that, at least 1 MB.
 The table shows the peak of `RssAnon`, which has no mapped files in it, on eight threads with 10 million rows
 (`bench/memory.py`; median time of three to five runs on a busy machine).
 Memory in use, without what the C library keeps, was 515 MB for the window by partition at 500 MB, and 124 MB at 100 MB.

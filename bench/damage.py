@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reads damaged files with the shell. Each has to give an SQL error or a result, within limits on time and memory.
 
-  bench/damage.py [parquet arrow csv json avro sql] [--seed N] [--cases N] [--jobs N] [--out DIR] [--check]
+  bench/damage.py [parquet encrypted arrow csv json avro sql] [--seed N] [--cases N] [--jobs N] [--out DIR] [--check]
   bench/damage.py --replay FILE.sql...
 
 A case is a small valid file with a few changes: cut off, bytes flipped, removed, added or copied, numbers replaced by
@@ -11,8 +11,9 @@ A seed always makes the same cases.
 
 What counts as a finding: a trap or a signal, more than 10 seconds, and more than 3 GB of memory. Findings with the same
 place in the code are one, and its smallest file stays in DIR (default: damage/ in the temporary directory).
-With --check, results of damaged Parquet, Arrow and Avro files that differ from those of the intact file are compared
-with pyarrow's; those that pyarrow refuses or reads differently are listed, for a person to look at.
+With --check, results of damaged files that differ from those of the intact file are compared with pyarrow's for Parquet and
+Arrow, and with DataFusion's for the others; those that it refuses or reads differently are listed, for a person to look at.
+An encrypted file tells of every change, so there a different result alone is listed.
 Exit status 1 if there was a finding. The shell is target/bench_cli, or the one that BLOOD_SQL_CLI names.
 """
 import argparse
@@ -39,7 +40,7 @@ import pyarrow.csv  # noqa: E402
 import pyarrow.ipc  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 
-FORMATS = ["parquet", "arrow", "csv", "json", "avro", "sql"]
+FORMATS = ["parquet", "encrypted", "arrow", "csv", "json", "avro", "sql"]
 SECONDS, MEMORY = 10, 3 << 30
 EXTREMES = [0, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x7FFFFFFFFFFFFFFF, 1 << 63, (1 << 64) - 1,
             1 << 40, (1 << 63) - 7, (1 << 31) - 7]
@@ -89,6 +90,15 @@ def intact(kind, temp):
                                max_rows_per_page=10, write_page_index=k % 3 != 2, write_page_checksum=k % 2 == 0,
                                bloom_filter_options={"a": {"ndv": 30, "fpp": 0.05}} if i == 0 else None, **encodings)
         out += checkout(["parquet-testing/data/*.parquet", "datafusion/core/tests/data/**/*.parquet"])
+    elif kind == "encrypted":
+        # Nobody here reads AES_GCM_CTR_V1, so its file would only show one error.
+        out += checkout(["parquet-testing/data/%s.parquet.encrypted" % x for x in ["uniform_encryption", "encrypt_columns_and_footer"]])
+        for i, t in enumerate(tables(rng)):
+            plain, made = "%s/plain_%d.parquet" % (temp, i), "%s/uniform_%d.encrypted" % (temp, i)
+            pq.write_table(t, plain)
+            sql = "copy (select * from '%s') to '%s' stored as parquet options ('format.crypto.file_encryption.%s' '%s')"
+            subprocess.run([CLI, sql % (plain, made, KEYS[0][0], KEYS[0][1].hex())], check=True, stdout=subprocess.DEVNULL)
+            out.append(made)
     elif kind == "arrow":
         for t in tables(rng):
             for codec in [None, "lz4", "zstd"]:
@@ -172,6 +182,20 @@ def damage_parquet(b, rng, others):
     return body + footer + len(footer).to_bytes(4, "little") + b"PAR1"
 
 
+def damage_encrypted(b, rng, others):
+    """Anywhere, or the last bytes: the length of the encrypted footer, and what says that it is one."""
+    way = rng.random()
+    if way < 0.2:
+        return damage_bytes(b, rng, len(b) - 60)
+    if way < 0.3:
+        with open(rng.choice(others), "rb") as f:
+            x = f.read()
+        # Both files begin alike: earlier it would be all of the other one.
+        at = rng.randrange(64, min(len(b), len(x)))
+        return b[:at] + x[at:]
+    return damage_bytes(b, rng)
+
+
 def damage_arrow(b, rng, others):
     """Half of the changes are in the messages' metadata: near the start, or near the end of a file."""
     way = rng.random()
@@ -220,7 +244,7 @@ def damage_text(b, rng, others):
     return b[:at] + new + b[at + rng.choice([0, 0, 1, 5]):]
 
 
-DAMAGE = {"parquet": damage_parquet, "arrow": damage_arrow, "avro": damage_avro, "csv": damage_text, "json": damage_text}
+DAMAGE = {"parquet": damage_parquet, "encrypted": damage_encrypted, "arrow": damage_arrow, "avro": damage_avro, "csv": damage_text, "json": damage_text}
 
 STATEMENTS = [
     "select a, sum(b) over (partition by a order by b rows between 1 preceding and current row) from (values (1, 2), (3, 4)) t(a, b)",
@@ -298,6 +322,8 @@ def columns(path, kind):
     """The names of the intact file's columns, as far as they are easy to know."""
     if kind == "parquet":
         return pq.read_schema(path).names
+    if kind == "encrypted":
+        return ["a", "b", "c", "d"] if "uniform_" in path and "encryption" not in path else ["double_field", "float_field", "int32_field", "ba_field"]
     if kind == "arrow":
         try:
             return pa.ipc.open_file(path).schema.names
@@ -312,12 +338,29 @@ def columns(path, kind):
     return re.findall(r'"name" ?: ?"(\w+)"', head)[1:]
 
 
+KEYS = [("footer_key_as_hex", b"0123456789012345"), ("column_key_as_hex::double_field", b"1234567890123450"),
+        ("column_key_as_hex::float_field", b"1234567890123451")]
+
+
+def table_of(kind, path):
+    if kind != "encrypted":
+        return "create external table t stored as %s location '%s';\n" % (kind, path)
+    keys = KEYS[:1] if "uniform" in path else KEYS
+    options = ", ".join("'format.crypto.file_decryption.%s' '%s'" % (k, v.hex()) for k, v in keys)
+    return "create external table t stored as parquet location '%s' options (%s);\n" % (path, options)
+
+
+def everything_in(kind, path):
+    """All that has to be right: a file with keys for columns does not encrypt the others."""
+    return "select %s from t;\n" % ("*" if kind != "encrypted" or "uniform" in path else "double_field, float_field")
+
+
 def script(rng, kind, path, names):
     """(SQL, whether it reads everything)"""
-    s = "create external table t stored as %s location '%s';\n" % (kind, path)
+    s = table_of(kind, path)
     way = rng.random()
     if way < 0.6:
-        return s + "select * from t;\n", True
+        return s + everything_in(kind, path), True
     c = '"%s"' % rng.choice(names)
     if way < 0.7:
         return s + "select count(*) from t;\n", False
@@ -371,16 +414,23 @@ def place(what, text):
 
 
 READER = r"""
-import sys; sys.path.insert(0, sys.argv[1])
+import os, sys; sys.path.insert(0, sys.argv[1])
 import pyarrow as pa, pyarrow.ipc, pyarrow.parquet as pq
 def text(c):
     try: return [repr(x) for x in c.to_pylist()]
     except (ValueError, OverflowError): return [repr(x) for x in c.cast(pa.int64()).to_pylist()]
+def shown(path):
+    # The shell writes nothing at all for a table without columns.
+    with open(path, "rb") as f: return pa.ipc.open_stream(f).read_all() if os.path.getsize(path) else pa.table({})
 kind, path, ours = sys.argv[2:]
-with open(ours, "rb") as f:
-    a = pa.ipc.open_stream(f).read_all()
-if kind == "same":
-    with open(path, "rb") as f: b = pa.ipc.open_stream(f).read_all()
+if kind == "sql":
+    import datafusion
+    c = datafusion.SessionContext()
+    for s in open(path, encoding="utf-8").read().split(";\n"):
+        if s.strip(): r = c.sql(s).to_arrow_table()
+a = shown(ours)
+if kind == "sql": b = r
+elif kind == "same": b = shown(path)
 elif kind == "parquet": b = pq.ParquetFile(path, page_checksum_verification=True).read()
 else:
     try: b = pa.ipc.open_file(path).read_all()
@@ -429,7 +479,7 @@ class Runner:
                 b = f.read()
             for _ in range(rng.choice([1, 1, 1, 2, 3])):
                 b = DAMAGE[kind](b, rng, self.sources[kind])
-            path = "%s.%s" % (base, kind)
+            path = "%s%s.%s" % (base, "_uniform" if "uniform" in source else "", "parquet" if kind == "encrypted" else kind)
             with open(path, "wb") as f:
                 f.write(b)
             sql, everything = script(rng, kind, path, self.names[source])
@@ -437,16 +487,20 @@ class Runner:
         with open(sql_path, "w", encoding="utf-8") as f:
             f.write(sql)
         what, text, peak = shell(sql_path, base + ".out")
-        if what == "ok" and everything and self.o.check and kind in ("parquet", "arrow"):
+        if what == "ok" and everything and self.o.check and kind != "sql":
             whole = "%s/whole_%s" % (self.temp, os.path.basename(source))
             if not os.path.exists(whole):
                 with open(base + ".whole", "w") as f:
-                    f.write("create external table t stored as %s location '%s';\nselect * from t;\n" % (kind, source))
+                    f.write(table_of(kind, source) + everything_in(kind, source))
                 shell(base + ".whole", base + ".whole.out")
                 os.replace(base + ".whole.out", whole)
                 os.unlink(base + ".whole")
             if compare("same", whole, base + ".out") != "equal":
-                note = compare(kind, path, base + ".out")
+                if kind == "encrypted":
+                    # A file without any bytes has no rows, for DataFusion too.
+                    note = "differs from the intact file" if os.path.getsize(path) else ""
+                else:
+                    note = compare(kind if kind in ("parquet", "arrow") else "sql", path if kind in ("parquet", "arrow") else sql_path, base + ".out")
                 note = "" if note == "equal" else note
         os.unlink(base + ".out")
         files = [f for f in (sql_path, path) if f]

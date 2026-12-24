@@ -101,12 +101,46 @@ priv fn drop_joins(mut p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env
 }
 
 priv fn drop_join(mut p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env: Env) -> bool fails { expr.SqlError } {
+    match join_to_drop(p, live, any_count, env) {
+        .Nothing => {
+            p = no_rows(p)
+            false
+        }
+        .Only { input, live: below, any_count: same } => {
+            p = p.take_input(input)
+            let _ = drop_joins(mut p, below, same, env)?
+            true
+        }
+        .Both { l, r, l_same, r_same, turned } => {
+            let l_changed = drop_joins(mut p.inputs[0], l, l_same, env)?
+            let r_changed = drop_joins(mut p.inputs[1], r, r_same, env)?
+            if turned is .Some(t) { return turn_join(mut p, t)? }
+            l_changed || r_changed
+        }
+    }
+}
+
+priv fn turn_join(mut p: expr.LogicalPlan, t: expr.JoinType) -> bool fails { expr.SqlError } {
     let .Join(k) = p.node else { return false }
     let j: expr.Join = k.clone()
-    if j.join_type is .Inner && j.on.len() == 0 && j.filter is .Some(f) && is_false(f) {
-        p = no_rows(p)
-        return false
-    }
+    j.join_type = t
+    p = expr.new_join(j, p.take_input(0), p.take_input(1))?
+    true
+}
+
+/// What becomes of a join. Decided apart from `drop_join`, whose stack frame a plan has once for each join.
+priv enum JoinFate {
+    /// It gives no rows.
+    Nothing
+    /// It is one of its inputs.
+    Only { input: u64, live: Set<u64>, any_count: bool }
+    /// It stays, perhaps with another type.
+    Both { l: Set<u64>, r: Set<u64>, l_same: bool, r_same: bool, turned: Option<expr.JoinType> }
+}
+
+priv fn join_to_drop(p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env: Env) -> JoinFate {
+    let .Join(j) = p.node else { return .Nothing }
+    if j.join_type is .Inner && j.on.len() == 0 && j.filter is .Some(f) && is_false(f) { return .Nothing }
     let n_left = p.inputs[0].schema().len()
     let l: Set<u64> = Set.new()
     let r: Set<u64> = Set.new()
@@ -122,16 +156,8 @@ priv fn drop_join(mut p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env:
     let r_keys: Vec<expr.Expr> = [b.clone() for (_, b) in j.on]
     let no_right = r.len() == 0 && (same || unique_on(p.inputs[1].schema(), r_keys, j.null_equals_null))
     let no_left = l.len() == 0 && (same || unique_on(p.inputs[0].schema(), l_keys, j.null_equals_null))
-    if t is .Left && no_right {
-        p = p.take_input(0)
-        let _ = drop_joins(mut p, l, same, env)?
-        return true
-    }
-    if t is .Right && no_left {
-        p = p.take_input(1)
-        let _ = drop_joins(mut p, r, same, env)?
-        return true
-    }
+    if t is .Left && no_right { return .Only { input: 0, live: l, any_count: same } }
+    if t is .Right && no_left { return .Only { input: 1, live: r, any_count: same } }
     if t is .Inner && j.on.len() > 0 { if no_right { t = .LeftSemi } else if no_left { t = .RightSemi } }
     let (l_same, r_same) = match t {
         .Inner => (same, same)
@@ -145,14 +171,7 @@ priv fn drop_join(mut p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env:
         add_live(mut l, [f.clone()], p.inputs[0].schema())
         add_live(mut r, [f.clone()], p.inputs[1].schema())
     }
-    let l_changed = drop_joins(mut p.inputs[0], l, l_same, env)?
-    let r_changed = drop_joins(mut p.inputs[1], r, r_same, env)?
-    if t != j.join_type {
-        j.join_type = t
-        p = expr.new_join(j, p.take_input(0), p.take_input(1))?
-        return true
-    }
-    l_changed || r_changed
+    .Both { l, r, l_same, r_same, turned: if t != j.join_type { .Some(t) } else { .None } }
 }
 
 /// Whether at most one row has given values of the keys.

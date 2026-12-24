@@ -91,6 +91,12 @@ Say so if you did not find the cause.
   missing. So a `Dep` on `engine`, `exec` or `parquet_io` here always has them.
 - The main thread has a stack of 8 MB, or whatever `ulimit -s` says. On Linux `std.os.raise_stack_limit` lets it grow
   further from then on: `provide { std.os.Libc } { let _ = std.os.raise_stack_limit(bytes) }` in `main`.
+- The threads of the task pool have 8 MB too, and nothing public chooses another size, nor starts a thread with one.
+  Recursion over data of any depth needs a limit; see [limits.md](limits.md).
+- All arms of a `match` share one stack frame, which has room for the variables of every arm. In a function that calls
+  itself, put rare or large arms, and everything after the call to itself, into other functions: 12 KB became 1 KB.
+- Another recursive variant in a type that is already part of a cycle, such as the syntax tree's `Expr`, can make
+  checking and lowering a package take 20 minutes instead of 4. Use the variants that are there. Cause not found.
 - An `extern service` can be provided only in `main` or a test ("which the enclosing definition does not hold"). Other
   functions that call it say `needs`.
 

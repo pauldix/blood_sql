@@ -52,37 +52,46 @@ fn optimize_projections(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError
 
 /// Keep the columns `need`. `small` is whether the parent gains from a projection below it.
 priv fn prune(mut p: expr.LogicalPlan, move need: Vec<u64>, small: bool, env: Env) fails { expr.SqlError } {
-    let used: Vec<u64> = need
+    // What is not this function's or `prune_inputs`'s own work is in others: a plan has these stack frames for each level.
     match p.node {
-        .Projection { .. } => prune_projection(mut p, used, env)?
-        .Aggregate { .. } => prune_aggregate(mut p, used, env)?
-        .Window { .. } => prune_window(mut p, used, small, env)?
-        .TableScan(t) => {
-            let s = t.clone()
-            s.projection = .Some(if t.projection is .Some(cols) { [cols[i] for i in used] } else { used })
-            p = expr.new_table_scan(s)?
-        }
-        .MaterializedCteScan { .. } => project_cte_scan(mut p, used)?
-        .MaterializedCte { .. } => {
-            prune(mut p.inputs[1], used, small, env)?
-            prune_cte_body(mut p, env)?
-            let all = all_of(p.inputs[0])
-            prune(mut p.inputs[0], all, false, env)?
-            return
-        }
+        .Projection { .. } => prune_projection(mut p, need, env)?
+        .Aggregate { .. } => prune_aggregate(mut p, need, env)?
+        .Window { .. } => prune_window(mut p, need, small, env)?
+        .TableScan(_) => prune_scan(mut p, need)?
+        .MaterializedCteScan { .. } => project_cte_scan(mut p, need)?
         .EmptyRelation { .. } | .Values { .. } | .Show(_) => return
-        .RecursiveQuery { .. } => {
-            for i in 0..p.inputs.len() {
-                let all = all_of(p.inputs[i])
-                prune(mut p.inputs[i], all, false, env)?
-            }
-            return
-        }
+        .MaterializedCte { .. } | .RecursiveQuery { .. } => return prune_shared(mut p, need, small, env)?
         _ => {
-            prune_inputs(mut p, used, small, env)?
+            prune_inputs(mut p, need, small, env)?
             p.recompute_schema(env.reg)?
         }
     }
+    prune_subqueries(mut p, env)?
+}
+
+priv fn prune_scan(mut p: expr.LogicalPlan, move need: Vec<u64>) fails { expr.SqlError } {
+    let .TableScan(t) = p.node else { return }
+    let s = t.clone()
+    s.projection = .Some(if t.projection is .Some(cols) { [cols[i] for i in need] } else { need })
+    p = expr.new_table_scan(s)?
+}
+
+/// Plans whose inputs are read more than once.
+priv fn prune_shared(mut p: expr.LogicalPlan, move need: Vec<u64>, small: bool, env: Env) fails { expr.SqlError } {
+    if p.node is .MaterializedCte { .. } {
+        prune(mut p.inputs[1], need, small, env)?
+        prune_cte_body(mut p, env)?
+        let all = all_of(p.inputs[0])
+        prune(mut p.inputs[0], all, false, env)?
+        return
+    }
+    for i in 0..p.inputs.len() {
+        let all = all_of(p.inputs[i])
+        prune(mut p.inputs[i], all, false, env)?
+    }
+}
+
+priv fn prune_subqueries(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
     let qs = p.take_subqueries()
     for i in 0..qs.len() {
         if qs[i].outer_refs.len() > 0 { continue }
@@ -93,7 +102,7 @@ priv fn prune(mut p: expr.LogicalPlan, move need: Vec<u64>, small: bool, env: En
 }
 
 /// What each input has to give, and whether a projection is worth it where the input gives more.
-priv fn prune_inputs(mut p: expr.LogicalPlan, move need: Vec<u64>, small: bool, env: Env) fails { expr.SqlError } {
+priv fn needs_of_inputs(p: expr.LogicalPlan, move need: Vec<u64>, small: bool) -> (Vec<Vec<u64>>, bool) {
     let es = p.exprs()
     let needs: Vec<Vec<u64>> = []
     let project = true
@@ -138,6 +147,11 @@ priv fn prune_inputs(mut p: expr.LogicalPlan, move need: Vec<u64>, small: bool, 
             for q in p.inputs { needs.push(all_of(q)) }
         }
     }
+    (needs, project)
+}
+
+priv fn prune_inputs(mut p: expr.LogicalPlan, move need: Vec<u64>, small: bool, env: Env) fails { expr.SqlError } {
+    let (needs, project) = needs_of_inputs(p, need, small)
     for i in 0..needs.len() {
         let columns = columns_at(p.inputs[i].schema(), needs[i])
         prune(mut p.inputs[i], std.mem.take(mut needs[i]), project, env)?
@@ -193,12 +207,18 @@ priv fn prune_window(mut p: expr.LogicalPlan, move need: Vec<u64>, small: bool, 
 
 priv fn prune_projection(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fails { expr.SqlError } {
     while merge_projections(mut p, env)? {}
-    let .Projection { exprs } = p.node else { return }
-    let used = pick(exprs, need)
-    let below = reads_of([], used, p.inputs[0].schema())
+    let (used, below) = kept_exprs(p, need)
     let q = p.take_input(0)
     prune(mut q, below, false, env)?
     p = if passes_all_on(used, q.schema()) { q } else { expr.new_projection(used, q, env.reg)? }
+}
+
+/// The expressions of a projection that are needed, and the columns that they read.
+priv fn kept_exprs(p: expr.LogicalPlan, need: [u64]) -> (Vec<expr.Expr>, Vec<u64>) {
+    let .Projection { exprs } = p.node else { return ([], []) }
+    let used = pick(exprs, need)
+    let below = reads_of([], used, p.inputs[0].schema())
+    (used, below)
 }
 
 /// Whether the expressions are just the columns of the schema in order.

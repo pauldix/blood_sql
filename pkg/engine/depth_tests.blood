@@ -1,0 +1,91 @@
+/// Statements that programs generate: very long, and deep.
+namespace engine
+
+priv fn repeated(first: str, next: str, n: u64) -> str {
+    let s: str = first.clone()
+    for _ in 0..n { s.push(next) }
+    s
+}
+
+priv fn only_value(mut db: Database, sql: str) -> col.Value
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let r = db.sql(sql)?
+    if r.rows() != 1 { fail .Internal("${r.rows()} rows") }
+    r.batches[0].columns[0].value(0)
+}
+
+priv fn int_value(mut db: Database, sql: str) -> i64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    if only_value(mut db, sql)? is .Int(n) { n } else { fail .Internal("no integer") }
+}
+
+const ROW: str = "from (values (1, 2.5, 'x', 0.1e0)) t(a, d, s, f)"
+
+priv fn long_runs() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let db = Database.new()?
+    let n: u64 = 10000
+    assert int_value(mut db, "select ${repeated("a", " + 1", n)} $ROW")? == 10001
+    assert int_value(mut db, "select ${repeated("a", " - 1 + a * 2", n)} $ROW")? == 10001
+    assert int_value(mut db, "select ${repeated("1", " + 1", n)}")? == 10001
+    assert int_value(mut db, "select length(${repeated("s", " || 'y' || a", n)}) $ROW")? == 20001
+    // From left to right: floats do not add up in another order.
+    let sum: f64 = 0.1
+    for _ in 0..n { sum += 0.1 }
+    assert only_value(mut db, "select ${repeated("f", " + 0.1e0", n)} $ROW")? is .Float(x) && x == sum
+    // The type changes on the way, and a null makes everything null.
+    assert only_value(mut db, "select ${repeated("a", " + 1", 200)}${repeated("", " + 0.5e0", 200)} $ROW")? is .Float(y) && y == 301.0
+    assert only_value(mut db, "select ${repeated("a", " + 1", 200)} + null + 1 $ROW")? is .Null
+    let words: str = ""
+    for i in 0..n { words.push(" or a = ${i + 5}") }
+    assert int_value(mut db, "select count(*) $ROW where s = 'y'$words")? == 0
+    assert int_value(mut db, "select count(*) $ROW where s = 'y'$words or a = 1")? == 1
+    assert int_value(mut db, "select count(*) $ROW where s = 'x'${words.replace(" or a =", " and a <>")}")? == 1
+    // The conditions before it guard a division.
+    assert int_value(mut db, "select count(*) $ROW where a = 1${words} or 1 / (a - 1) = 1")? == 1
+    let unions = db.sql(repeated("select 1 as x", " union all select 2", 1000))?
+    assert unions.rows() == 1001
+    assert db.sql(repeated("select 1 as x", " union select 2", 1000))?.rows() == 2
+    // Texts, numbers and lists: the rows before a change of type were converted once already.
+    let kinds = db.sql("${repeated("select 1 as x", " union all select 1", 150)}${repeated("", " union select 1.5", 150)} union select 'a'")?
+    assert kinds.rows() == 3
+    assert only_value(mut db, "select array_length(${repeated("[a]", " || [a]", 200)} || a) $ROW")? is .UInt(z) && z == 202
+}
+
+test "runs of ten thousand operators" { provide { std.tasks.PoolTasks, std.sys.Host } { long_runs()? } }
+
+priv fn why(mut db: Database, sql: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    match try db.sql(sql) {
+        .Ok(_) => "",
+        .Err(e) => "$e",
+    }
+}
+
+priv fn joined(n: u64) -> str {
+    let s: str = "select count(*) from t t0"
+    for i in 1..n + 1 { s.push(" join t t$i on t$i.column1 = t0.column1") }
+    s
+}
+
+priv fn deep_plans() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let db = Database.new()?
+    db.session.max_plan_depth = 40
+    let _ = db.sql("create table t as values (1)")?
+    assert why(mut db, joined(20)) == ""
+    assert why(mut db, joined(60)).contains("max_plan_depth")
+    // Each becomes a join.
+    let one: str = "select count(*) from t where column1 = 1"
+    assert why(mut db, repeated(one, " and column1 in (select column1 from t)", 20)) == ""
+    assert why(mut db, repeated(one, " and column1 in (select column1 from t)", 60)).contains("max_plan_depth")
+    assert why(mut db, repeated(one, " and column1 = (select 1)", 60)) == ""
+    let chain: str = "with c0 as (select 1 as x)"
+    for i in 1..6u64 { chain.push(", c$i as (select x + 1 as x from c${i - 1})") }
+    assert why(mut db, "$chain select * from c5") == ""
+    for i in 6..61u64 { chain.push(", c$i as (select x + 1 as x from c${i - 1})") }
+    assert why(mut db, "$chain select * from c60").contains("max_plan_depth")
+    let _ = db.sql("create view v0 as select 1 as x")?
+    let refused = false
+    for i in 1..61u64 { if why(mut db, "create view v$i as select x + 1 as x from v${i - 1}").contains("max_plan_depth") { refused = true; break } }
+    assert refused
+    assert why(mut db, repeated("select 1 as x", " except select 2", 60)).contains("max_plan_depth")
+}
+
+test "a plan that is too deep is an error" { provide { std.tasks.PoolTasks, std.sys.Host } { deep_plans()? } }

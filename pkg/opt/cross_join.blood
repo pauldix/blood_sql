@@ -18,28 +18,39 @@ priv struct FlatJoin {
     filters: Vec<expr.Expr> = []
     equal: JoinKeys = JoinKeys {}
     same: JoinKeys = JoinKeys {}
+    /// The condition of the filter above the joins.
+    predicate: Option<expr.Expr> = .None
+    schema: expr.DFSchema
 }
 
-/// The rule, for the whole plan.
+/// The rule, for the whole plan. Its frame is small, because plans are deep: the work is in functions that do not recurse.
 fn eliminate_cross_joins(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
     if !has_joins(p) { return }
-    let over_join = p.node is .Filter { .. } && is_inner_join(p.inputs[0])
-    if !over_join && !is_inner_join(p) {
+    if !(p.node is .Filter { .. } && is_inner_join(p.inputs[0])) && !is_inner_join(p) {
         reorder_in_subqueries(mut p, env)?
         for i in 0..p.inputs.len() { eliminate_cross_joins(mut p.inputs[i], env)? }
         return p.recompute_schema(env.reg)?
     }
-    let schema = p.schema().to_owned()
-    let flat = FlatJoin {}
-    let predicate: Option<expr.Expr> = .None
-    if over_join {
-        if p.node is .Filter { predicate: e } { predicate = .Some(e.clone()) }
+    let parts = take_apart(mut p)
+    for i in 0..parts.inputs.len() { eliminate_cross_joins(mut parts.inputs[i], env)? }
+    p = join_again(parts, env)?
+}
+
+/// The joins at `p`, and the filter above them.
+priv fn take_apart(mut p: expr.LogicalPlan) -> FlatJoin {
+    let flat = FlatJoin { schema: p.schema().to_owned() }
+    if p.node is .Filter { predicate: e } {
+        flat.predicate = .Some(e.clone())
         flatten_join(p.take_input(0), mut flat)
-        if predicate is .Some(e) { collect_keys(e, mut flat.equal) }
+        if flat.predicate is .Some(e) { collect_keys(e.clone(), mut flat.equal) }
     } else {
         flatten_join(p.take(), mut flat)
     }
-    for i in 0..flat.inputs.len() { eliminate_cross_joins(mut flat.inputs[i], env)? }
+    flat
+}
+
+/// Join the inputs in an order in which every join has a key, as far as there is one.
+priv fn join_again(move flat: FlatJoin, env: Env) -> expr.LogicalPlan fails { expr.SqlError } {
     let used = JoinKeys {}
     let used_same = JoinKeys {}
     let left = take_at(mut flat.inputs, 0)
@@ -48,15 +59,15 @@ fn eliminate_cross_joins(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlErro
         // The keys can have subqueries.
         reorder_in_subqueries(mut left, env)?
     }
-    if left.schema() != schema {
-        let exprs: Vec<expr.Expr> = [expr.Expr.column(c.clone()) for c in schema.columns()]
-        left = expr.plan1(.Projection { exprs }, left.take(), schema)
+    if left.schema() != flat.schema {
+        let exprs: Vec<expr.Expr> = [expr.Expr.column(c.clone()) for c in flat.schema.columns()]
+        left = expr.plan1(.Projection { exprs }, left.take(), flat.schema.clone())
     }
-    if predicate is .Some(e) { flat.filters.push(e.clone()) }
+    if flat.predicate is .Some(e) { flat.filters.push(e.clone()) }
     let rest: Vec<expr.Expr> = []
     for f in flat.filters { if without_keys(f, used, used_same) is .Some(e) { rest.push(e) } }
     if expr.join_and(rest) is .Some(e) { left = expr.new_filter(e, left.take(), env.reg)? }
-    p = left
+    left
 }
 
 /// Remove a plan from the list.
@@ -85,18 +96,22 @@ priv fn reorder_in_subqueries(mut p: expr.LogicalPlan, env: Env) fails { expr.Sq
 }
 
 priv fn flatten_join(move p: expr.LogicalPlan, mut flat: FlatJoin) {
-    let q: expr.LogicalPlan = p
-    if !is_inner_join(q) {
-        flat.inputs.push(q)
-        return
+    // A loop, because the joins of a query are often a deep tree.
+    let todo: Vec<expr.LogicalPlan> = [p]
+    while todo.len() > 0 {
+        let q: expr.LogicalPlan = (try todo.pop()).ok() ?? expr.LogicalPlan.empty(false)
+        if !is_inner_join(q) {
+            flat.inputs.push(q)
+            continue
+        }
+        if q.take_node() is .Join(j) {
+            if j.filter is .Some(f) { flat.filters.push(f.clone()) }
+            for (l, r) in j.on { flat.filters.push(expr.Expr.binary(l.clone(), if j.null_equals_null { .IsNotDistinctFrom } else { .Eq }, r.clone())) }
+            for (l, r) in j.on { if j.null_equals_null { flat.same.add(l, r) } else { flat.equal.add(l, r) } }
+        }
+        todo.push(q.take_input(1))
+        todo.push(q.take_input(0))
     }
-    if q.take_node() is .Join(j) {
-        if j.filter is .Some(f) { flat.filters.push(f.clone()) }
-        for (l, r) in j.on { flat.filters.push(expr.Expr.binary(l.clone(), if j.null_equals_null { .IsNotDistinctFrom } else { .Eq }, r.clone())) }
-        for (l, r) in j.on { if j.null_equals_null { flat.same.add(l, r) } else { flat.equal.add(l, r) } }
-    }
-    flatten_join(q.take_input(0), mut flat)
-    flatten_join(q.take_input(1), mut flat)
 }
 
 /// Equalities that hold for every row that passes the condition.

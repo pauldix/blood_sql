@@ -19,6 +19,7 @@ pub fn coerce_expr(mut e: expr.Expr, sc: expr.DFSchema, env: Env, typed: bool) -
             let r = coerce_expr(mut e.args[1], sc, env, true)?
             return coerce_operands(mut e, l, op, r, env)?
         }
+        .Chain => return coerce_chain(mut e, sc, env)?
         .Boolean => {
             let t = coerce_expr(mut e.args[0], sc, env, true)?
             let _ = expr.binary_types_in_zone(t, .IsDistinctFrom, .Boolean, .None)?
@@ -61,6 +62,7 @@ priv enum Shape {
     /// Only the children are coerced.
     Children
     Binary(expr.Operator)
+    Chain
     /// `NOT` and `IS TRUE` and so on: the operand becomes a boolean.
     Boolean
     Negative
@@ -81,6 +83,7 @@ priv fn shape_of(k: expr.ExprKind) -> Shape {
         .Column(_) | .Literal(_) | .ScalarVariable { .. } | .Placeholder { .. } | .OuterRef { .. } | .LambdaVar { .. } => .Leaf
         .Alias(_) => .Alias
         .Binary(op) => .Binary(op)
+        .Chain(_) => .Chain
         .Not | .IsTrue | .IsFalse | .IsUnknown | .IsNotTrue | .IsNotFalse | .IsNotUnknown => .Boolean
         .Negative => .Negative
         .Like { case_insensitive, .. } => .Like(if case_insensitive { "ILIKE" } else { "LIKE" })
@@ -113,6 +116,36 @@ priv fn coerce_operands(mut e: expr.Expr, l: col.DataType, op: expr.Operator, r:
     // computed as decimals, with the scale of a decimal division.
     if op.is_numerical() && (l != t.left || r != t.right) { return expr.binary_types_in_zone(t.left, op, t.right, env.config.time_zone)?.result }
     t.result
+}
+
+/// How often the value of a long run may need a cast between two of its operators. Each cast is another level.
+const MAX_CHAIN_CASTS: u64 = 100
+
+/// `coerce_operands` for each operator of a long run. Where the value so far needs a cast, the run is split.
+priv fn coerce_chain(mut e: expr.Expr, sc: expr.DFSchema, env: Env) -> col.DataType fails { expr.SqlError } {
+    let ops: Vec<expr.Operator> = if e.kind is .Chain(o) { [x for x in o] } else { [] }
+    let t = coerce_expr(mut e.args[0], sc, env, true)?
+    let done_ops: Vec<expr.Operator> = []
+    let done: Vec<expr.Expr> = [e.take_arg(0)]
+    let casts: u64 = 0
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let r = coerce_expr(mut e.args[i + 1], sc, env, true)?
+        let want = expr.binary_types_in_zone(t, op, r, env.config.time_zone)?
+        if t != want.left {
+            casts += 1
+            if casts > MAX_CHAIN_CASTS { fail expr.SqlError.Plan("The operators of an expression change its type more than $MAX_CHAIN_CASTS times") }
+            let so_far = expr.Expr.chain(std.mem.replace(mut done_ops, []), std.mem.replace(mut done, []))
+            done.push(coerce_operand(so_far, op, t, want.left, want.right, env)?)
+        }
+        done.push(coerce_operand(e.take_arg(i + 1), op, r, want.right, want.left, env)?)
+        done_ops.push(op)
+        // See `coerce_operands`.
+        let again = op.is_numerical() && (t != want.left || r != want.right)
+        t = if again { expr.binary_types_in_zone(want.left, op, want.right, env.config.time_zone)?.result } else { want.result }
+    }
+    e = expr.Expr.chain(done_ops, done)
+    t
 }
 
 /// Coerce the two sides of a join condition, which have different schemas.

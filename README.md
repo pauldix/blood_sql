@@ -32,12 +32,12 @@ What to know before you use it:
 - **Local files only**, no object stores.
 - **Running out of memory ends the process.** `SET datafusion.runtime.memory_limit = '2G'` makes sorts, aggregations and
   joins write to disk or fail with an error instead, but does not count every allocation.
-- **Very deep statements are errors or worse.** More than 400 operators in a row, as in `1 + 1 + ..`, are refused.
-  A statement with 400 joins (200 work) can overflow the 8 MB stack of a program that uses the
-  library. The shell raises that limit with `std.os.raise_stack_limit`, and your program can do the same.
+- **Statements can be very long, but not very deep.** 10,000 conditions joined by `OR` work. Parentheses, `CASE` and
+  subqueries inside each other have the limits of DataFusion, and a plan may have 300 steps on top of each other, such as
+  joins; more is an error unless you raise the limit. See [docs/limits.md](docs/limits.md).
 - **Damaged files** give an error where the file shows the damage; Parquet page checksums are checked if there are any.
   A changed value in a file without checksums cannot be noticed.
-- **Speed is not published yet.** [docs/benchmarks.md](docs/benchmarks.md) says how to compare it with DataFusion's.
+- **Speed** compared with DataFusion's is the subject of [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Build
 
@@ -125,6 +125,7 @@ bench/setup.sh && bench/damage.py                 # damaged files and hostile SQ
 - [docs/architecture.md](docs/architecture.md): the packages and the way from SQL text to rows
 - [docs/execution.md](docs/execution.md), [docs/col.md](docs/col.md), [docs/functions.md](docs/functions.md),
   [docs/aggregates.md](docs/aggregates.md), [docs/parquet.md](docs/parquet.md): the parts
+- [docs/limits.md](docs/limits.md): how long and how deep statements can be
 - [docs/table-sources.md](docs/table-sources.md): tables whose rows come from your program
 - [docs/slt.md](docs/slt.md): the test runner
 - [AGENTS.md](AGENTS.md) and [docs/blood-notes.md](docs/blood-notes.md): for working on blood_sql itself

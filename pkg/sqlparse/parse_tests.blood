@@ -76,19 +76,65 @@ priv fn chain(first: str, next: str, n: u64) -> str {
     s
 }
 
-test "long chains of operators are refused before they are too deep" {
-    let why = "sql parser error: more than 400 operators in a row, or inside each other; IN lists and VALUES have no limit"
-    for (first, next) in [("select 1", " + 1"), ("select a", " or a = 2"), ("select 1", "::bigint"), ("select 1", " union all select 1")] {
+// How deep the operators of an expression nest.
+priv fn depth_of(e: Expr) -> u64 {
+    match e {
+        .BinaryOp { left, right, .. } => std.num.max(depth_of(left), depth_of(right)) + 1
+        .Nested(x) => depth_of(x)
+        _ => 0
+    }
+}
+
+test "long runs of one operator make shallow trees with the same text" {
+    let d = Dialect.generic()
+    for (first, next) in [("a = 1", " OR a = 2"), ("a", " AND b"), ("1", " + 1 - 2"), ("a", " * 2 / 3 % b"), ("'x'", " || a")] {
+        for n in [1u64, 40, 99, 100, 101, 150, 10000] {
+            let sql = chain(first, next, n)
+            let x = parse_expr(sql, d, DEFAULT_RECURSION_LIMIT)?
+            assert "${x.expr}" == sql
+            assert depth_of(x.expr) <= MAX_NESTED_RUN + 20
+        }
+    }
+    for next in [" UNION ALL SELECT 2", " UNION SELECT 2"] {
+        let sql = chain("SELECT 1", next, 5000)
+        assert "${parse_sql(sql, d, DEFAULT_RECURSION_LIMIT)?[0]}" == sql
+    }
+}
+
+test "a long run ends where another operator begins" {
+    let d = Dialect.generic()
+    // The product binds tighter, `ANY` takes no plain operand, and `AND` binds tighter than `OR`.
+    for tail in [" * 2 + 3", " = 5", " + 1 = ANY(b)", " > 1 AND c OR d AND e"] {
+        let sql = "${chain("1", " + 1", 200)}$tail"
+        assert "${parse_expr(sql, d, DEFAULT_RECURSION_LIMIT)?.expr}" == sql
+    }
+    let mixed = "${chain("SELECT 1", " UNION ALL SELECT 1", 200)}${chain("", " UNION SELECT 1", 200)} INTERSECT SELECT 1 EXCEPT SELECT 2"
+    assert "${parse_sql(mixed, d, DEFAULT_RECURSION_LIMIT)?[0]}" == mixed
+}
+
+test "operators inside each other are refused before they are too deep" {
+    let why = "sql parser error: more than 400 operators inside each other; chains of AND, of OR, of + and -, of * and / and of ||, IN lists and VALUES have no limit"
+    for (first, next) in [("select 1", "::bigint"), ("select a", " = a"), ("select 1", " & 1"), ("select 1", " except select 1")] {
         assert outcome(chain(first, next, 390)) == ""
         assert outcome(chain(first, next, 401)) == why
         assert outcome(chain(first, next, 20000)) == why
     }
     // Heights of operands add up, and those beside each other do not.
-    let half = chain("1", " + 1", 250)
+    let half = chain("1", "::bigint", 250)
     assert outcome("select ($half) * 2, $half, f($half, $half)") == ""
-    let sum = chain("abs($half)", " + 1", 250)
-    assert outcome("select $sum") == why
+    let deep = chain("abs($half)", "::bigint", 250)
+    assert outcome("select $deep") == why
     let list = chain("select 1 in (0", ", 1", 20000)
     list.push(")")
     assert outcome(list) == ""
+}
+
+test "nesting beyond the grammar's limit is said to be that" {
+    let cases = "CASE WHEN a THEN "
+    for (open, close) in [("(", ")"), ("not ", ""), (cases, " END"), ("abs(", ")"), ("- ", ""), ("(select ", ")")] {
+        assert outcome("select ${open.repeat(10)}1${close.repeat(10)}") == ""
+        assert outcome("select ${open.repeat(100)}1${close.repeat(100)}") == "sql parser error: recursion limit exceeded"
+    }
+    // A mistake elsewhere is still a mistake.
+    assert outcome("select ${"(".repeat(40)}1${")".repeat(40)}, 1 = = 2").contains("Expected: an expression")
 }
