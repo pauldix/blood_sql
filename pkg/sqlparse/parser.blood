@@ -62,7 +62,7 @@ priv fn debug_text(s: str) -> str {
 }
 
 @derive(Copy, Eq)
-priv enum RejectKind { Expected, Message, MessageAt, Recursion, Configuration, Plan, NotImplemented }
+priv enum RejectKind { Expected, Message, MessageAt, Recursion, TooTall, Configuration, Plan, NotImplemented }
 
 // A refusal inside the parser, cheap to raise and to drop when an alternative is tried next. The text of a
 // public error is only written by `Parser.explain`.
@@ -89,6 +89,8 @@ pub struct Parser {
     // How much deeper the grammar may recurse.
     priv depth: u64
     priv state: ParserState = .Normal
+    // The height of the tallest expression or query body that was finished since the one around it began.
+    priv height: u64 = 0
     // `>>` closes two type brackets: the token index plus one when its first half is used.
     priv split: u64 = 0
     // Per token, the constructs known to fail there (`BAD_*`); empty until something fails.
@@ -98,9 +100,13 @@ pub struct Parser {
 /// How deep statements may nest by default; DataFusion's default.
 pub const DEFAULT_RECURSION_LIMIT: u64 = 50
 
+/// The most operators that may hang below each other. `1 + 1 + ..` needs no recursion here, but makes a tree as deep as
+/// it is long, and everything that walks the tree afterwards does recurse, on a stack of 8 MB.
+pub const MAX_HEIGHT: u64 = 400
+
 // Where to go back to when an alternative fails.
 @derive(Copy)
-priv struct Mark { at: u64, depth: u64, state: ParserState }
+priv struct Mark { at: u64, depth: u64, height: u64, state: ParserState }
 
 /// A parser for `sql`, or the lexer's error.
 pub fn Parser.new(sql: str, d: Dialect, recursion_limit: u64) -> Parser fails { ParseError } {
@@ -122,7 +128,7 @@ fn Parser.explain(p: Parser, r: Reject) -> ParseError {
     let t = p.token_at(r.at)
     match r.kind {
         .Expected => .ParserError("Expected: ${r.text}, found: ${p.shown(t)}${location(t.pos)}")
-        .Message => .ParserError(r.text.clone())
+        .Message | .TooTall => .ParserError(r.text.clone())
         .MessageAt => .ParserError("${r.text}${location(t.pos)}")
         .Recursion => .RecursionLimitExceeded
         .Configuration => .Configuration(r.text.clone())
@@ -280,6 +286,16 @@ fn Parser.expect_one_of(mut p: Parser, ks: [u16]) -> u16 fails { Reject } {
 
 // ---- Recursion and alternatives
 
+// The height of an expression whose operator joins one of height `left` and what was parsed since `height` was set to 0.
+@inline
+fn Parser.taller(p: Parser, left: u64) -> u64 fails { Reject } {
+    let h = std.num.max(left, p.height) + 1
+    if h > MAX_HEIGHT {
+        fail Reject { kind: .TooTall, text: "more than $MAX_HEIGHT operators in a row, or inside each other; IN lists and VALUES have no limit" }
+    }
+    h
+}
+
 // Go one level deeper; pair with `leave` on success. `rewind` restores the depth after a failure.
 @inline
 fn Parser.enter(mut p: Parser) fails { Reject } {
@@ -290,16 +306,17 @@ fn Parser.enter(mut p: Parser) fails { Reject } {
 @inline
 fn Parser.leave(mut p: Parser) { p.depth += 1 }
 
-fn Parser.mark(p: Parser) -> Mark { Mark { at: p.at, depth: p.depth, state: p.state } }
+fn Parser.mark(p: Parser) -> Mark { Mark { at: p.at, depth: p.depth, height: p.height, state: p.state } }
 
-// Go back to `m` after the alternative tried there failed with `r`. The recursion limit is not an
+// Go back to `m` after the alternative tried there failed with `r`. Reaching a limit is not an
 // alternative that failed: it goes on.
 fn Parser.rewind(mut p: Parser, m: Mark, move r: Reject) fails { Reject } {
     p.at = m.at
     p.depth = m.depth
+    p.height = m.height
     p.state = m.state
     p.split = 0
-    if r.kind == .Recursion { fail r }
+    if r.kind == .Recursion || r.kind == .TooTall { fail r }
 }
 
 fn Parser.is_bad(p: Parser, at: u64, bit: u8) -> bool { at < p.bad.len() && p.bad[at] & bit != 0 }
