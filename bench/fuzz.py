@@ -11,9 +11,10 @@ DataFusion runs with one partition, a batch size of 8192 and without any pruning
 blood_sql runs with 1 or 4 threads. Both matter: with one, and with several if small files are split among them, conditions
 run inside the scan, which then reads other columns only for the rows that are left.
 
-A difference is a wrong result, a trap, or an error where the other engine has none. It is made smaller, by query and by
-rows, printed as SQL that stands alone, and kept in DIR (default bench_data/fuzz). Differences with the same smallest
-form of the query, apart from names and literals, count as one. Exit status 1 if there were any.
+A difference is a wrong result, a trap, an error where the other engine has none, or more than 2000 MB where DataFusion has
+less than a quarter of that. It is made smaller, by query and by rows, printed as SQL that stands alone, and kept in DIR
+(default bench_data/fuzz). Differences with the same smallest form of the query, apart from names and literals, count as
+one. Exit status 1 if there were any.
 
   --mutate A=B     test the fuzzer itself: run DataFusion in place of blood_sql, with A replaced by B in the SQL
   --types          also report columns of another type
@@ -47,6 +48,8 @@ import pyarrow.parquet as pq  # noqa: E402
 import results_cmp  # noqa: E402
 
 BATCH = 25
+# A query that takes blood_sql more MB than this, and DataFusion less than a quarter of it, is reported.
+MEMORY = 2000
 
 
 class Reference:
@@ -73,6 +76,17 @@ class Reference:
             return ["the reference crashed, or took more than 60 s"]
         return [self.run(setup, [s], [o])[0] for s, o in zip(sqls, outs)]
 
+    def peak(self, setup, sql, out):
+        """The most MB that a process of its own has for the query, tables and Python included, and the error if there is one."""
+        alone = Reference(self.threads, self.batch_size)
+        why, mb = alone.run(setup, [sql], [out])[0], 0
+        if alone.p:
+            with open("/proc/%d/status" % alone.p.pid) as f:
+                mb = int(re.search(r"VmHWM:\s+(\d+)", f.read()).group(1)) >> 10
+            alone.p.kill()
+            alone.p.wait()
+        return mb, why
+
 
 class Blood:
     """The command line shell. It stops at the first error, so what follows runs in another process."""
@@ -89,7 +103,7 @@ class Blood:
             with open(path, "w") as f:
                 f.write(text)
             code, out, err, _, _, why = engines.spawn([engines.CLI, "--timing", "--format", "arrow", "-f", path], b"",
-                                                      {"BLOOD_THREADS": str(self.threads)}, 2000, 60)
+                                                      {"BLOOD_THREADS": str(self.threads)}, MEMORY, 60)
             err = err.decode(errors="replace")
             done = len(re.findall(r"^[\d.]+ ms, \d+ rows$", err, re.M)) - len(setup)
             if done < 0:
@@ -191,7 +205,12 @@ class Case:
                     found.append(d)
                     continue
             self.fuzz.errors += a is not None and b is not None
-            if b is not None and b.startswith("trap: "):
+            if b == "trap: more than %d MB" % MEMORY:
+                mb, why = self.fuzz.ref.peak(self.ref_setup, sql, o + ".ref")
+                much = why is None and mb * 4 >= MEMORY
+                self.fuzz.unchecked += much
+                found.append(None if much else ("memory", b[6:] + ("; the reference says: " + why if why else ", the reference %d MB" % mb)))
+            elif b is not None and b.startswith("trap: "):
                 found.append(("trap", b))
             elif a is not None and b is not None:
                 found.append(None)
