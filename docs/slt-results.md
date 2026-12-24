@@ -3,16 +3,15 @@
 Pass counts of DataFusion's test files, without the sqlite corpus: `scripts/slt.sh --save NAME`.
 Newest first.
 
-## 2026-12-24: tables from programs, metrics of Parquet scans, struct fields in bounds (2cd02da)
+## 2026-12-24: tables from programs, metrics of Parquet scans, struct fields in bounds, encrypted files (7d23d68)
 
 A build without optimizations, while other work kept the machine busy.
-`tpch.slt` reached its limit of 120 seconds in the full run; its counts are from a run of its own, which passed in 27 seconds.
 
 | Kind | Passed | Total | Loose |
 |---|---|---|---|
 | statement | 14522 | 14539 | 0 |
-| query | 16032 | 16040 | 0 |
-| error | 1747 | 1748 | 165 |
+| query | 16034 | 16040 | 0 |
+| error | 1748 | 1748 | 165 |
 | explain | 2701 | 2749 | 0 |
 
 17 statements and 1 query are skipped: they are for Postgres only.
@@ -27,7 +26,6 @@ What still fails:
 | 3 explain | `statistics_registry` | an estimate that DataFusion's runner supplies with code of its own | none |
 | 4 explain | `join_limit_pushdown`, `sort_merge_join_batches`, `window` | batches and rows that are read before a limit stops the join, and batches that a window gives | `exec` |
 | 5 query | `limit`, `window`, `clickbench_extended` | rows with equal sort keys below a `LIMIT` come in another order | `exec` |
-| 2 query, 1 error | `encrypted_parquet` | the options for encryption are refused | `engine` |
 
 ## 2026-12-24: Avro files, asynchronous functions, metrics of every node (78eeaea)
 
