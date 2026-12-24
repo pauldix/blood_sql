@@ -2,12 +2,12 @@
 # Runs a heavy command (blood check, test, build, benchmarks) politely on a shared machine:
 #   scripts/heavy.sh blood test pkg/exec
 # At most BLOOD_SQL_SLOTS (default 9) of these run at once across all clones, at low priority, in the order in
-# which they came. A new one waits until BLOOD_SQL_MIN_MB (default 5000) of memory is available. After 10 minutes
+# which they came. A new one waits until BLOOD_SQL_MIN_MB (default 8000) of memory is available. After 10 minutes
 # of waiting for memory it gives up with exit status 75, so that a caller never hangs without knowing why.
 # With BLOOD_SQL_URGENT=1 a command goes to the head of the queue.
 set -u
 slots=${BLOOD_SQL_SLOTS:-9}
-min_mb=${BLOOD_SQL_MIN_MB:-5000}
+min_mb=${BLOOD_SQL_MIN_MB:-8000}
 dir=${XDG_RUNTIME_DIR:-/tmp}/blood_sql_slots_$(id -u)
 queue=$dir/queue
 # Blood trims ~/.cache/blood to 10 GB by itself, and then throws away compiled code and even pinned packages that
