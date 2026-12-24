@@ -118,7 +118,8 @@ def main():
                 continue
             if round_ == 0 and not opts.no_check:
                 checks[q] = check(pair, *q, opts)
-            if not opts.check_only:
+            # A query that does not run has nothing to compare.
+            if not opts.check_only and checks.get(q, ("ok",))[0] in ("ok", "WRONG"):
                 measure(q)
         if opts.check_only or time.time() - start > opts.seconds:
             break
