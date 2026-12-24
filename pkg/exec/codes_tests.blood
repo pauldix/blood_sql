@@ -1,0 +1,173 @@
+/// Grouping and filtering in dictionary codes gives what values give, in the same order.
+namespace exec
+
+test "groups of codes are numbered like groups of values" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_assign_codes()? }
+}
+
+/// A text column in codes. The dictionary has "x" twice.
+priv fn coded_text(picks: [u32], every_null: u64) -> col.Column {
+    let words = col.Builder.new(.Utf8View, 5)
+    for w in ["x", "", "x", "a longer text than fits in a view", "y"] { let _ = try words.push_str(w) }
+    let ok: Vec<bool> = [i % every_null != 1 for i in 0..picks.len()]
+    col.Column {
+        data_type: col.DataType.dict_of(.UInt32, .Utf8View), len: picks.len(), nulls: col.Bits.from_bools(ok).into_nulls()
+        data: .Dict(col.DictData { keys: picks.to_vec(), values: Box.new(words.finish()) })
+    }
+}
+
+priv fn check_assign_codes() fails { expr.SqlError } {
+    let types: Vec<col.DataType> = [.Utf8View, .Utf8View]
+    let with = GroupTable.new(types, [true, true])
+    let without = GroupTable.new(types, [true, true])
+    let buffers = CodeBuffers {}
+    for round in 0..4u64 {
+        let n: u64 = 200 + round * 50
+        let xs: Vec<u32> = [((i * 7 + round) % (round + 2)).to_u32() for i in 0..n]
+        let ys: Vec<u32> = [((i * i + round) % 5).to_u32() for i in 0..n]
+        let a = coded_text(xs, 5 + round)
+        let b = coded_text(ys, 11)
+        let both: Vec<col.Column> = [a, b]
+        let flat: Vec<col.Column> = [x.flatten() for x in both]
+        let got: Vec<u32> = Vec.filled(n, 0u32)
+        let want: Vec<u32> = Vec.filled(n, 0u32)
+        assert assign_codes(mut with, types, column_refs(both), mut buffers, mut got)?
+        without.assign(column_refs(flat), mut want)?
+        assert got == want
+    }
+    assert with.len == without.len
+}
+
+test "scans that keep dictionary codes" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_code_scans()? } }
+
+/// `a` has 3 values and nulls, `b` 40, `c` one for each row, `v` is the row number.
+priv fn text_rows(from: u64, to: u64) -> col.Batch {
+    let a = col.Builder.new(.Utf8View, to - from)
+    let b = col.Builder.new(.Utf8View, to - from)
+    let c = col.Builder.new(.Utf8View, to - from)
+    for i in from..to {
+        if i % 11 == 5 { a.push_null() } else { let _ = try a.push_str("a${(i / 3 + from) % 3}") }
+        let _ = try b.push_str("group ${(i * i) % 40}")
+        let _ = try c.push_str("${i}")
+    }
+    let v: Vec<i64> = [i.to_i64() for i in from..to]
+    col.Batch { columns: [a.finish(), b.finish(), c.finish(), col.Column.new(.Int64, .None, .I64(v))], len: to - from }
+}
+
+priv fn text_table() -> col.Schema {
+    col.Schema { fields: [
+        col.Field.new("a", .Utf8View, true), col.Field.new("b", .Utf8View, false), col.Field.new("c", .Utf8View, false)
+        col.Field.new("v", .Int64, false)
+    ] }
+}
+
+priv fn write_text(path: str, from: u64, to: u64) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let w = parquet_io.ParquetWriter.new(text_table(), parquet_io.WriteOptions { row_group_rows: 20000 }) catch { e => fail parquet_error(e) }
+    w.write(text_rows(from, to)) catch { e => fail parquet_error(e) }
+    w.finish() catch { e => fail parquet_error(e) }
+    std.sys.Fs.write_os(std.path.OsPath.from_str(path), w.take_bytes()) catch { e => fail expr.SqlError.Io("$e") }
+}
+
+/// `sum(v), count(v)` by some columns, for each of `sets`.
+priv fn grouped_by(move input: phys.PhysicalPlan, r: expr.Registry, keys: [u64], sets: [Vec<bool>]) -> phys.PhysicalPlan {
+    let s = input.schema.clone()
+    let aggs: Vec<phys.AggExpr> = []
+    for name in ["sum", "count"] {
+        let v = phys.PhysExpr.col(s, 3)
+        aggs.push(phys.AggExpr {
+            func: r.aggregate(name) ?? expr.FuncRef { id: 0, name: "" }
+            arg_fields: [phys.arg_field(v)], args: [v], return_field: col.Field.new(name, .Int64, true), name: name.clone()
+        })
+    }
+    let several = sets.len() > 1
+    let fields: Vec<col.Field> = [col.Field.new(s.fields[k].name, .Utf8View, true) for k in keys]
+    if several { fields.push(col.Field.new("__grouping_id", .UInt8, false)) }
+    fields.push(col.Field.new("sum", .Int64, true))
+    fields.push(col.Field.new("count", .Int64, true))
+    phys.PhysicalPlan.new(.Aggregate(phys.Aggregate {
+        mode: .Single
+        group: phys.GroupBy {
+            exprs: [phys.NamedExpr { expr: phys.PhysExpr.col(s, k), name: s.fields[k].name.clone() } for k in keys]
+            sets: sets.to_vec(), has_grouping_set: several
+        }
+        aggs, input_schema: s
+    }), [input], col.Schema { fields })
+}
+
+priv fn rows_text(b: col.Batch) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..b.len {
+        let line: str = ""
+        for c in b.columns {
+            let one: str = match c.value(i) {
+                .Int(x) => "$x"
+                .UInt(x) => "$x"
+                .Str(x) => "'$x'"
+                .Null => "null"
+                _ => "?"
+            }
+            line = "$line|$one"
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn text(x: str) -> phys.PhysExpr { phys.PhysExpr.lit(col.Scalar.new(.Utf8View, .Str(x.clone()))) }
+
+priv fn check_code_scans() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let dir: str = "/codes"
+    std.sys.Fs.make_dir_all(dir) catch { e => fail expr.SqlError.Io("$e") }
+    write_text("$dir/1.parquet", 0, 50000)?
+    write_text("$dir/2.parquet", 50000, 70000)?
+    let t = text_table()
+    let memory = MemTable { schema: t.clone(), partitions: [[text_rows(0, 50000), text_rows(50000, 70000)]] }
+    let columns: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in 0..4u64]
+    let files: Vec<phys.FilePart> = [phys.FilePart { location: "$dir/$i.parquet", path: "$dir/$i.parquet", size: 0, partition_values: [] } for i in 1..3u64]
+    let from_files = phys.PhysicalPlan.new(.Scan(.Files(phys.FileScan {
+        table: 2, format: .Parquet(phys.ParquetScan {}), groups: [files], table_schema: t.clone(), n_partition_cols: 0, projection: columns
+        statistics: phys.Statistics.unknown(4)
+    })), [], t.clone())
+    let refs: Vec<phys.BatchRef> = [phys.BatchRef { partition: 0, batch: i, size: phys.BatchSize { rows: 0, bytes: 0 } } for i in 0..2u64]
+    let from_memory = phys.PhysicalPlan.new(.Scan(.Memory(phys.MemoryScan { table: 1, partitions: [refs], projection: [0, 1, 2, 3] })), [], t.clone())
+
+    let a = phys.PhysExpr.col(t, 0)
+    let b = phys.PhysExpr.col(t, 1)
+    let c = phys.PhysExpr.col(t, 2)
+    let v = phys.PhysExpr.col(t, 3)
+    let null_a = phys.PhysExpr { kind: .IsNull, args: [a.clone()], data_type: .Boolean, nullable: false }
+    let filters: Vec<Option<phys.PhysExpr>> = [
+        .None
+        .Some(phys.PhysExpr.predicate(b.clone(), .Eq, text("group 9")))
+        .Some(phys.PhysExpr.predicate(b.clone(), .Eq, text("nothing")))
+        .Some(phys.PhysExpr.join_and([
+            phys.PhysExpr.predicate(b.clone(), .Gt, text("group 2")), phys.PhysExpr.predicate(b.clone(), .Lt, text("group 5"))
+        ]))
+        .Some(phys.PhysExpr.join_and([
+            phys.PhysExpr.predicate(v.clone(), .GtEq, int(19000)), phys.PhysExpr.predicate(a.clone(), .NotEq, text("a1"))
+            phys.PhysExpr.predicate(c.clone(), .Gt, text("3"))
+        ]))
+        .Some(null_a)
+        .Some(phys.PhysExpr.predicate(a.clone(), .Lt, b.clone()))
+    ]
+    let registry = func.registry()
+    let keys: Vec<Vec<u64>> = [[0], [1], [0, 1], [1, 0], [2], [2, 0]]
+    for f in filters {
+        for ks in keys {
+            for limit in [262144u64, 500] {
+                let sets: Vec<Vec<bool>> = [Vec.filled(ks.len(), false)]
+                if ks.len() == 2 && limit == 500 { sets.push([false, true]) }
+                let both: Vec<Vec<str>> = []
+                for from in 0..2u64 {
+                    let scan = if from == 0 { from_files.clone() } else { from_memory.clone() }
+                    let input = if f is .Some(e) { filtered(move scan, e.clone()) } else { move scan }
+                    let rows = rows_text(concat_all(run_limited(grouped_by(move input, registry, ks, sets), memory, limit)?)?)
+                    // The order is that of the first rows only as long as nobody has to divide his groups.
+                    if limit == 500 { rows.sort() }
+                    both.push(rows)
+                }
+                assert both[0] == both[1]
+            }
+        }
+    }
+}

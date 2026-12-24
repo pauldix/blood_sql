@@ -1,0 +1,181 @@
+/// Work on dictionary codes instead of values.
+///
+/// Text in Parquet files is mostly dictionary encoded. A scan leaves a column in codes, as a `Dict` column,
+/// where the aggregation above uses it only as a key: grouping then numbers the codes of a batch, and looks at
+/// each value once. A condition on one text column is decided once for each value of the dictionary, and only
+/// the values of the rows that pass are looked up.
+namespace exec
+
+/// Which columns of a scan's output its consumer can take in codes.
+fn takes_codes(outputs: [view phys.PhysExpr], ops: [Op], sink: Sink) -> Vec<bool> {
+    let no: Vec<bool> = Vec.filled(outputs.len(), false)
+    if ops.len() > 0 { return no }
+    let .Aggregate { spec } = sink else { return no }
+    if spec.from_state || spec.group.has_grouping_set { return no }
+    // Columns that are not only bare keys.
+    let used: Vec<u64> = []
+    let keys: Vec<u64> = []
+    for g in spec.group.exprs { if g.expr.as_column() is .Some(c) { keys.push(c) } else { g.expr.push_columns(mut used) } }
+    for a in spec.aggs {
+        for x in a.args { x.push_columns(mut used) }
+        for k in a.order_by { k.expr.push_columns(mut used) }
+        if a.filter is .Some(f) { f.push_columns(mut used) }
+    }
+    [outputs[i].as_column().is_some() && outputs[i].data_type.layout() is .Bytes && keys.contains(i) && !used.contains(i)
+        for i in 0..outputs.len()]
+}
+
+/// Buffers for `assign_codes`.
+pub struct CodeBuffers { codes: Vec<u32> = [], seen: Vec<u32> = [] }
+
+/// Combinations of codes that are numbered through an array.
+const MOST_CODES: u64 = 32768
+
+/// Whether `assign_codes` can take these keys.
+fn codes_fit(keys: [view col.Column]) -> bool {
+    let most: u64 = 1
+    for k in keys {
+        let .Dict(d) = k.data else { return false }
+        // One more code for null.
+        most *= d.values.view().len + 1
+        if most > MOST_CODES { return false }
+    }
+    keys.len() > 0
+}
+
+/// `GroupTable.assign` for keys that are all in codes. False, with nothing done, if there may be too many
+/// combinations. New groups are numbered in the order of their first rows, as `assign` does.
+fn assign_codes(mut t: GroupTable, types: [col.DataType], keys: [view col.Column], mut b: CodeBuffers, mut groups: [u32]) -> bool
+    fails { expr.SqlError } {
+    let n: u64 = groups.len()
+    if n == 0 || !codes_fit(keys) { return false }
+    let most: u64 = 1
+    if b.codes.len() < n { b.codes = Vec.filled(n, 0u32) }
+    let codes: [u32] = b.codes.slice_mut(0, n)
+    std.slice.fill(mut codes, 0)
+    for k in keys {
+        let .Dict(d) = k.data else { return false }
+        let size: u64 = d.values.view().len
+        add_codes(mut codes, d.keys, size.to_u32(), k.nulls)
+        most *= size + 1
+    }
+    if b.seen.len() < most { b.seen = Vec.filled(most, NO_GROUP) }
+    let seen: [u32] = b.seen.slice_mut(0, most)
+    std.slice.fill(mut seen, NO_GROUP)
+    // The first row of each combination.
+    let rows: Vec<u32> = []
+    for i in 0..n {
+        let c: u64 = codes[i].to_u64()
+        let g: u32 = seen[c]
+        if g == NO_GROUP {
+            g = rows.len().to_u32()
+            seen[c] = g
+            rows.push(i.to_u32())
+        }
+        groups[i] = g
+    }
+    let firsts: Vec<col.Column> = []
+    for i in 0..keys.len() { firsts.push(plain_key(keys[i].take(rows), types[i])) }
+    let found: Vec<u32> = Vec.filled(rows.len(), 0u32)
+    t.assign(column_refs(firsts), mut found)?
+    let of: [u32] = found
+    for g in mut groups { g = of[g.to_u64()] }
+    true
+}
+
+/// Append a digit to each row's code.
+@overflow(wrap)
+fn add_codes(mut codes: [u32], keys: [u32], size: u32, nulls: Option<col.Bits>) {
+    let n: u64 = codes.len()
+    let ks: [u32] = keys[0..n]
+    match nulls {
+        .None => for i in 0..n { codes[i] = codes[i] * (size + 1) + ks[i] }
+        .Some(b) => for i in 0..n { codes[i] = codes[i] * (size + 1) + (if b.get(i) { ks[i] } else { size }) }
+    }
+}
+
+/// A key without its codes, unless the table's type has them.
+fn plain_key(move c: col.Column, t: col.DataType) -> col.Column {
+    if c.data is .Dict(_) && !(t.layout() is .Dict) { c.flatten() } else { c }
+}
+
+/// Whether some key is in codes although the table's type is not.
+fn has_codes(keys: [view col.Column], types: [col.DataType]) -> bool {
+    for i in 0..keys.len() { if keys[i].data is .Dict(_) && !(types[i].layout() is .Dict) { return true } }
+    false
+}
+
+/// The dictionary of a column being read, and what the conditions say about its values.
+struct Dictionary {
+    id: u64
+    values: col.Column
+    /// The condition that `pass` is about, by number.
+    of: u64
+    /// Whether each value passes. One more item than there are values, so that code 0 of a null exists.
+    pass: Vec<u8>
+    null_passes: bool
+}
+
+/// Before any dictionary has been read.
+fn Dictionary.none() -> Dictionary {
+    Dictionary { id: std.u64.MAX, values: col.Column.new_null(.Null, 0), of: std.u64.MAX, pass: [], null_passes: false }
+}
+
+/// Rows of a column in codes.
+struct Coded { keys: Vec<u32>, nulls: Option<col.Bits> }
+
+/// Decide condition `k` for each value of the dictionary. False if that fails for some value: maybe no row
+/// that is left has it, so the rows must decide.
+fn decide(mut d: Dictionary, k: u64, f: FileSource, x: u64, cx: EvalCx, mut st: EvalState) -> bool {
+    let n: u64 = d.values.len
+    let width: u64 = f.table_schema.fields.len()
+    let c = Chunk.own([col.Column.new_null(.Null, 0) for _ in 0..width], n)
+    c.own[x] = std.mem.replace(mut d.values, col.Column.new_null(.Null, 0))
+    let yes = try eval_filter(f.filters[k], c, cx, mut st)
+    d.values = std.mem.replace(mut c.own[x], col.Column.new_null(.Null, 0))
+    let .Ok(bits) = yes else { return false }
+    let one = Chunk.own([col.Column.new_null(.Null, 0) for _ in 0..width], 1)
+    one.own[x] = col.Column.new_null(f.table_schema.fields[x].data_type.clone(), 1)
+    let .Ok(null) = try eval_filter(f.filters[k], one, cx, mut st) else { return false }
+    d.pass = [if i < n && bits.get(i) { 1 } else { 0 } for i in 0..n + 1]
+    d.null_passes = null.get(0)
+    d.of = k
+    true
+}
+
+/// Which rows pass.
+fn Dictionary.passes(d: Dictionary, c: Coded) -> col.Bits {
+    let pass: [u8] = d.pass
+    let flags: Vec<u8> = [pass[k.to_u64()] for k in c.keys]
+    let ok = col.Bits.from_bytes(flags)
+    match c.nulls {
+        .None => ok
+        .Some(b) => if d.null_passes { ok.or(b.not()) } else { ok.and(b) }
+    }
+}
+
+/// The given rows.
+fn Coded.take(c: Coded, rows: [u32]) -> Coded {
+    let nulls: Option<col.Bits> = match c.nulls {
+        .Some(b) => b.take(rows).into_nulls()
+        .None => .None
+    }
+    let keys: [u32] = c.keys
+    Coded { keys: [keys[r.to_u64()] for r in rows], nulls }
+}
+
+/// The column that codes stand for. It stays in codes if that is wanted and the dictionary is not larger.
+fn Dictionary.column(d: Dictionary, move c: Coded, keep_codes: bool) -> col.Column {
+    let n: u64 = c.keys.len()
+    let Coded { keys, nulls } = move c
+    if d.values.len == 0 { return col.Column.new_null(d.values.data_type.clone(), n) }
+    if keep_codes && d.values.len <= n {
+        return col.Column {
+            data_type: col.DataType.dict_of(.UInt32, d.values.data_type.clone())
+            len: n, nulls, data: .Dict(col.DictData { keys, values: Box.new(d.values.clone()) })
+        }
+    }
+    let out = d.values.take(keys)
+    out.nulls = move nulls
+    out
+}

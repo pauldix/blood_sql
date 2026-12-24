@@ -27,6 +27,8 @@ pub struct FileSource {
     /// The output, in terms of the table's schema.
     outputs: Vec<view phys.PhysExpr>
     output_columns: Vec<u64>
+    /// For each column of the table: whether the consumer takes it in codes.
+    codes: Vec<bool>
     table_schema: view col.Schema
     /// Give the rows of each piece from last to first. The pieces are in the wanted order.
     reverse_rows: bool
@@ -256,7 +258,14 @@ priv fn scan_mapped(
     for c in output_columns { if !stored.contains(c) { stored.push(c) } }
     stored.retain { c => c < s.table_schema.fields.len() - s.n_partition_cols }
     stored.sort()
+    // Two more for the file's name and the row's number.
+    let codes: Vec<bool> = Vec.filled(s.table_schema.fields.len() + 2, false)
+    let takes = takes_codes(outputs, ops, sink)
+    for i in 0..outputs.len() { if outputs[i].as_column() is .Some(c) { codes[c] = takes[i] } }
+    // A column may be put out twice.
+    for i in 0..outputs.len() { if !takes[i] { for c in outputs[i].columns() { codes[c] = false } } }
     let source = FileSource {
+        codes
         text: text_format(s), text_columns: stored
         files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
         reverse_rows: s.reverse_rows
@@ -343,6 +352,7 @@ priv fn convert(move c: col.Column, f: col.Field) -> col.Column fails { expr.Sql
 /// One worker's readers for a piece.
 struct PieceReader {
     readers: Vec<Option<parquet_io.ColumnReader>>
+    dictionaries: Vec<Dictionary>
     /// Rows that each reader is behind.
     behind: Vec<u64>
     /// By join of `members`: rows tested, and rows with a partner.
@@ -379,7 +389,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     let width: u64 = file.columns.len()
     let first: u64 = 0
     for g in 0..p.group { first += q.meta.row_groups[g].num_rows }
-    let r = PieceReader { readers: [.None for _ in 0..width], behind: Vec.filled(width, p.from), tested: Vec.filled(f.members.len(), 0u64), kept: Vec.filled(f.members.len(), 0u64) }
+    let r = PieceReader { readers: [.None for _ in 0..width], dictionaries: [Dictionary.none() for _ in 0..width], behind: Vec.filled(width, p.from), tested: Vec.filled(f.members.len(), 0u64), kept: Vec.filled(f.members.len(), 0u64) }
     // The columns and lengths of the batches, if the last one is wanted first.
     let turned: Vec<(Vec<col.Column>, u64)> = []
     let at: u64 = p.from
@@ -393,16 +403,35 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         let rows: Option<Vec<u32>> = .None
         let k: u64 = 0
         while k < f.filters.len() && c.len > 0 {
-            for x in f.filter_columns[k] { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, mut r, mut c, mut have)? }
-            let ok = eval_filter(f.filters[k], c, cx, mut l.eval)?
+            // A condition on one text column is decided for the values of the dictionary.
+            let one: [u64] = f.filter_columns[k]
+            let coded: Option<Coded> = if one.len() == 1 && !have[one[0]] {
+                filter_codes(f, file, src, p.group, one[0], k, n, rows, cx, mut r, mut l.eval)?
+            } else { .None }
+            let ok = if coded is .Some(codes) {
+                r.dictionaries[one[0]].passes(codes)
+            } else {
+                for x in one { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, false, mut r, mut c, mut have)? }
+                eval_filter(f.filters[k], c, cx, mut l.eval)?
+            }
             k += 1
-            if ok.all() { continue }
-            narrow(ok, have, mut c, mut rows)
+            let all = ok.all()
+            if !all { narrow(ok, have, mut c, mut rows) }
+            if move coded is .Some(codes) {
+                let x: u64 = one[0]
+                have[x] = true
+                // Later conditions want values. If nothing wants the column any more, it stays empty.
+                let later = f.wanted_later(x, k)
+                if later || f.output_columns.contains(x) {
+                    let keep = f.codes[x] && !later
+                    c.own[x] = r.dictionaries[x].column(if all { codes } else { codes.take(ok.indices()) }, keep)
+                }
+            }
         }
         for m in 0..f.members.len() {
             // Testing costs time, and the join tests the rows that are left again.
             if c.len == 0 || (r.tested[m] >= TRIAL_ROWS && r.kept[m] > r.tested[m] / 4 * 3) { continue }
-            for x in f.members[m].columns { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, mut r, mut c, mut have)? }
+            for x in f.members[m].columns { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, false, mut r, mut c, mut have)? }
             let keys: Vec<view col.Column> = []
             for x in f.members[m].columns { let k: view col.Column = c.own[x]; keys.push(k) }
             let ok: col.Bits = f.members[m].build.has_keys(keys, c.len, mut l.lookup)? ?? col.Bits.filled(c.len, true)
@@ -411,13 +440,13 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
             if !ok.all() { narrow(ok, have, mut c, mut rows) }
         }
         if c.len > 0 {
-            for x in f.output_columns { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, mut r, mut c, mut have)? }
+            for x in f.output_columns { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, f.codes[x], mut r, mut c, mut have)? }
         }
         for x in 0..width { if !have[x] { r.behind[x] += n } }
         if f.reverse_rows {
             let back: Vec<u32> = [(c.len - 1 - i).to_u32() for i in 0..c.len]
             let columns: Vec<col.Column> = []
-            for x in 0..width { columns.push(if have[x] { c.own[x].take(back) } else { col.Column.new_null(.Null, 0) }) }
+            for x in 0..width { columns.push(if have[x] && c.own[x].len > 0 { c.own[x].take(back) } else { col.Column.new_null(.Null, 0) }) }
             turned.push((columns, c.len))
             continue
         }
@@ -435,7 +464,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
 /// Keep only some rows of the columns that are there.
 priv fn narrow(ok: col.Bits, have: [bool], mut c: Chunk, mut rows: Option<Vec<u32>>) {
     let some = ok.indices()
-    for x in 0..have.len() { if have[x] { c.own[x] = c.own[x].take(some) } }
+    for x in 0..have.len() { if have[x] && c.own[x].len > 0 { c.own[x] = c.own[x].take(some) } }
     c.len = some.len()
     rows = .Some(match rows {
         .Some(before) => [before[s.to_u64()] for s in some]
@@ -443,12 +472,69 @@ priv fn narrow(ok: col.Bits, have: [bool], mut c: Chunk, mut rows: Option<Vec<u3
     })
 }
 
+/// Whether condition `k`, a later one or a join's test reads table column `x`.
+fn FileSource.wanted_later(f: FileSource, x: u64, k: u64) -> bool {
+    for j in k..f.filters.len() { if f.filter_columns[j].contains(x) { return true } }
+    for m in 0..f.members.len() { for c in f.members[m].columns { if c == x { return true } } }
+    false
+}
+
+/// The reader of a column of the file, at the current batch.
+priv fn PieceReader.reader(mut r: PieceReader, src: parquet_io.Source, group: u64, x: u64, at: u64, codes: bool) -> parquet_io.ColumnReader
+    fails { expr.SqlError } {
+    let reader = match std.mem.replace(mut r.readers[x], .None) {
+        .Some(old) => old
+        .None => parquet_io.ColumnReader.new(src, group, at, parquet_io.ReadOptions { keep_dictionaries: codes }) catch { e => fail parquet_error(e) }
+    }
+    if r.behind[x] > 0 {
+        reader.skip(src, r.behind[x]) catch { e => fail parquet_error(e) }
+        r.behind[x] = 0
+    }
+    reader
+}
+
+/// Read column `x`, the only one of condition `k`, for the wanted ones of the next `n` rows in codes, and
+/// decide the condition for its dictionary. `.None`, with nothing read, if the values are needed.
+priv fn filter_codes(
+    f: FileSource, file: OpenFile, src: parquet_io.Source, group: u64, x: u64, k: u64, n: u64, rows: Option<Vec<u32>>, cx: EvalCx,
+    mut r: PieceReader, mut st: EvalState,
+) -> Option<Coded> fails { expr.SqlError } {
+    let .Stored { at, cast } = file.columns[x] else { return .None }
+    if cast || !(f.table_schema.fields[x].data_type.layout() is .Bytes) || f.filters[k].is_volatile() { return .None }
+    let reader = r.reader(src, group, x, at, f.codes[x])?
+    let out = codes_of(f, src, x, k, n, rows, cx, mut reader, mut r.dictionaries[x], mut st)
+    r.readers[x] = .Some(reader)
+    out?
+}
+
+priv fn codes_of(
+    f: FileSource, src: parquet_io.Source, x: u64, k: u64, n: u64, rows: Option<Vec<u32>>, cx: EvalCx,
+    mut reader: parquet_io.ColumnReader, mut d: Dictionary, mut st: EvalState,
+) -> Result<Option<Coded>, expr.SqlError> {
+    let id = reader.dictionary_ahead(src, n) catch { e => return .Err(parquet_error(e)) }
+    let .Some(dict) = id else { return .Ok(.None) }
+    // Not worth it if the values are hardly fewer than the rows of a piece.
+    if dict.len * 4 > PIECE_ROWS { return .Ok(.None) }
+    if d.id != dict.id {
+        d = Dictionary.none()
+        d.id = dict.id
+        d.values = reader.dictionary(src)
+    }
+    if d.of != k && !decide(mut d, k, f, x, cx, mut st) { return .Ok(.None) }
+    let read = reader.read_codes(src, n) catch { e => return .Err(parquet_error(e)) }
+    let .Some(all) = read else { return .Ok(.None) }
+    let c = Coded { keys: all.keys, nulls: all.nulls }
+    .Ok(.Some(match rows {
+        .Some(some) => c.take(some)
+        .None => c
+    }))
+}
+
 /// Read table column `x` for the wanted ones of the next `n` rows, unless that is done. They start at row `from`
-/// of the file.
+/// of the file. `codes` says whether the column may stay in codes.
 priv fn read_column(
-    f: FileSource, file: OpenFile, src: parquet_io.Source, at_file: u64, group: u64, x: u64, from: u64, n: u64,
-    rows: Option<Vec<u32>>,
-    mut r: PieceReader, mut c: Chunk, mut have: Vec<bool>,
+    f: FileSource, file: OpenFile, src: parquet_io.Source, at_file: u64, group: u64, x: u64, from: u64, n: u64, rows: Option<Vec<u32>>,
+    codes: bool, mut r: PieceReader, mut c: Chunk, mut have: Vec<bool>,
 ) fails { expr.SqlError } {
     if have[x] { return }
     have[x] = true
@@ -464,20 +550,15 @@ priv fn read_column(
             c.own[x] = col.Column.new(.Int64, .None, .I64(v))
         }
         .Stored { at, cast } => {
-            let reader = match std.mem.replace(mut r.readers[x], .None) {
-                .Some(old) => old
-                .None => parquet_io.ColumnReader.new(src, group, at, parquet_io.ReadOptions {}) catch { e => fail parquet_error(e) }
-            }
-            if r.behind[x] > 0 {
-                reader.skip(src, r.behind[x]) catch { e => fail parquet_error(e) }
-                r.behind[x] = 0
-            }
+            let reader = r.reader(src, group, x, at, f.codes[x])?
             let v: col.Column = match rows {
                 .Some(some) => reader.read_selected(src, n, some) catch { e => fail parquet_error(e) }
                 .None => reader.read(src, n) catch { e => fail parquet_error(e) }
             }
             r.readers[x] = .Some(reader)
-            c.own[x] = if cast { convert(move v, f.table_schema.fields[x])? } else { v }
+            c.own[x] = if cast {
+                convert(plain_key(move v, .Null), f.table_schema.fields[x])?
+            } else if f.codes[x] && !codes { plain_key(move v, .Null) } else { v }
         }
     }
 }
