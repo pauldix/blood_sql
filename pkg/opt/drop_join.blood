@@ -43,62 +43,69 @@ fn ignores_duplicates(e: expr.Expr, reg: expr.Registry) -> bool {
 }
 
 fn eliminate_joins(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
-    drop_joins(mut p, all_live(p.schema()), false, env)?
+    let _ = drop_joins(mut p, all_live(p.schema()), false, env)?
 }
 
-/// `any_count`: the plan above gives the same result if rows are repeated.
-priv fn drop_joins(mut p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env: Env) fails { expr.SqlError } {
+/// `any_count`: the plan above gives the same result if rows are repeated. Returns whether a join changed: the plans
+/// above it, up to the next projection or aggregate, then have fewer columns.
+priv fn drop_joins(mut p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env: Env) -> bool fails { expr.SqlError } {
     let used: Set<u64> = live.clone()
     let es = p.exprs()
     let again = any_count && all_repeatable(es, env.reg)
+    let changed = false
     match p.node {
-        .Join(_) => drop_join(mut p, live, any_count, env)?
+        .Join(_) => { changed = drop_join(mut p, live, any_count, env)? }
         .Projection { .. } => {
             used = Set.new()
             add_live(mut used, es, p.inputs[0].schema())
-            drop_joins(mut p.inputs[0], used, again, env)?
+            changed = drop_joins(mut p.inputs[0], used, again, env)?
         }
         .Aggregate { group, aggr } => {
             let same = all_repeatable(group, env.reg)
             for a in aggr { if !ignores_duplicates(a, env.reg) { same = false } }
             used = Set.new()
             add_live(mut used, es, p.inputs[0].schema())
-            drop_joins(mut p.inputs[0], used, same, env)?
+            changed = drop_joins(mut p.inputs[0], used, same, env)?
         }
         .DistinctOn { .. } => {
             used = Set.new()
             add_live(mut used, es, p.inputs[0].schema())
-            drop_joins(mut p.inputs[0], used, all_repeatable(es, env.reg), env)?
+            changed = drop_joins(mut p.inputs[0], used, all_repeatable(es, env.reg), env)?
         }
-        .Distinct => drop_joins(mut p.inputs[0], all_live(p.inputs[0].schema()), true, env)?
+        .Distinct => { changed = drop_joins(mut p.inputs[0], all_live(p.inputs[0].schema()), true, env)? }
         .Filter { .. } => {
             add_live(mut used, es, p.inputs[0].schema())
-            drop_joins(mut p.inputs[0], used, again, env)?
+            changed = drop_joins(mut p.inputs[0], used, again, env)?
         }
         .Sort { fetch, .. } => {
             let limited = fetch.is_some()
             add_live(mut used, es, p.inputs[0].schema())
-            drop_joins(mut p.inputs[0], used, again && !limited, env)?
+            changed = drop_joins(mut p.inputs[0], used, again && !limited, env)?
         }
-        .Limit { .. } => drop_joins(mut p.inputs[0], used, false, env)?
-        .SubqueryAlias { .. } => drop_joins(mut p.inputs[0], used, any_count, env)?
+        .Limit { .. } => { changed = drop_joins(mut p.inputs[0], used, false, env)? }
+        .SubqueryAlias { .. } => { changed = drop_joins(mut p.inputs[0], used, any_count, env)? }
         .Repartition(_) => {
             add_live(mut used, es, p.inputs[0].schema())
-            drop_joins(mut p.inputs[0], used, any_count, env)?
+            changed = drop_joins(mut p.inputs[0], used, any_count, env)?
         }
-        _ => for i in 0..p.inputs.len() { drop_joins(mut p.inputs[i], all_live(p.inputs[i].schema()), false, env)? }
+        _ => for i in 0..p.inputs.len() {
+            if drop_joins(mut p.inputs[i], all_live(p.inputs[i].schema()), false, env)? { changed = true }
+        }
     }
     let qs = p.take_subqueries()
     for i in 0..qs.len() { eliminate_joins(mut qs[i].plan, env)? }
     p.put_subqueries(qs)
+    if !changed || p.node is .Projection { .. } | .Aggregate { .. } | .DistinctOn { .. } { return false }
+    p.recompute_schema(env.reg)?
+    true
 }
 
-priv fn drop_join(mut p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env: Env) fails { expr.SqlError } {
-    let .Join(k) = p.node else { return }
+priv fn drop_join(mut p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env: Env) -> bool fails { expr.SqlError } {
+    let .Join(k) = p.node else { return false }
     let j: expr.Join = k.clone()
     if j.join_type is .Inner && j.on.len() == 0 && j.filter is .Some(f) && is_false(f) {
         p = no_rows(p)
-        return
+        return false
     }
     let n_left = p.inputs[0].schema().len()
     let l: Set<u64> = Set.new()
@@ -117,11 +124,13 @@ priv fn drop_join(mut p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env:
     let no_left = l.len() == 0 && (same || unique_on(p.inputs[0].schema(), l_keys, j.null_equals_null))
     if t is .Left && no_right {
         p = p.take_input(0)
-        return drop_joins(mut p, l, same, env)?
+        let _ = drop_joins(mut p, l, same, env)?
+        return true
     }
     if t is .Right && no_left {
         p = p.take_input(1)
-        return drop_joins(mut p, r, same, env)?
+        let _ = drop_joins(mut p, r, same, env)?
+        return true
     }
     if t is .Inner && j.on.len() > 0 { if no_right { t = .LeftSemi } else if no_left { t = .RightSemi } }
     let (l_same, r_same) = match t {
@@ -136,12 +145,14 @@ priv fn drop_join(mut p: expr.LogicalPlan, live: Set<u64>, any_count: bool, env:
         add_live(mut l, [f.clone()], p.inputs[0].schema())
         add_live(mut r, [f.clone()], p.inputs[1].schema())
     }
-    drop_joins(mut p.inputs[0], l, l_same, env)?
-    drop_joins(mut p.inputs[1], r, r_same, env)?
+    let l_changed = drop_joins(mut p.inputs[0], l, l_same, env)?
+    let r_changed = drop_joins(mut p.inputs[1], r, r_same, env)?
     if t != j.join_type {
         j.join_type = t
         p = expr.new_join(j, p.take_input(0), p.take_input(1))?
+        return true
     }
+    l_changed || r_changed
 }
 
 /// Whether at most one row has given values of the keys.
