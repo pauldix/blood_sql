@@ -57,6 +57,8 @@ Say so if you did not find the cause.
 - A comprehension gives a `Vec`. For a `[T]` parameter bind it to a `Vec` first.
 - Generic code that writes into a `[T]` needs `T: std.Copy + std.Storable`, and `Vec.filled(n, zero.clone())`.
 - There is no `char` type. Use `std.text.Char`, `std.text.chars(s)` and `std.text.push_char(mut s, c)`.
+- "UseUninit" at a later line of a function that has a trailing closure in the middle of an `&&` chain: move the
+  closure's work into a function.
 - A closure cannot be stored in a local. In a condition, a trailing closure needs parentheses: `if xs.any({ x => .. })`.
 - `?` works on an `Option` in a function that returns an `Option`. `x ?? default` also handles failures.
 - `Vec.swap_remove`, `remove`, `insert`, `replace` and `pop` can fail with `NotFound`. Add `??` where they cannot.

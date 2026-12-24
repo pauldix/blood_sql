@@ -204,6 +204,10 @@ node shown as `Custom` and the wrapped node's text.
 partitions; partition i holds (0, i), (0, i+4), (1, i+8), (1, i+12). They are shown as
 `ExactSortSource` and, for the second, `ExactSortSource: fetch=N`.
 
+`blood_sql` has no plan nodes from outside the engine. `pkg/slt/sort_tables.blood` registers views and
+tables in memory with the same rows, so the queries are tested and the `EXPLAIN` records of these
+tables fail.
+
 ### `range_partitioning.slt`
 
 Columns `range_key`, `non_range_key`, `value`, all Int32 NOT NULL. Tables are directories of Parquet
