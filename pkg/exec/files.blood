@@ -39,6 +39,13 @@ pub struct FileSource {
     text: TextFormat
     /// The columns to read from text and Arrow files: positions in the table.
     text_columns: Vec<u64>
+    /// The rows that came out of each file, or empty if nobody counts them.
+    given: Vec<std.sync.Atomic<u64>>
+}
+
+/// Count rows of a file.
+fn FileSource.gave(f: FileSource, file: u64, rows: u64) {
+    if f.given.len() > 0 { let _ = f.given[file].fetch_add(rows, .Relaxed) }
 }
 
 /// How to read text files, if the files are text.
@@ -288,7 +295,10 @@ priv fn scan_mapped(
     // A column may be put out twice.
     for i in 0..outputs.len() { if !takes[i] { for c in outputs[i].columns() { codes[c] = false } } }
     let by_page = s.format is .Parquet(o) && o.pruning && o.enable_page_index
-    if env.meter is .Some(m) && node > 0 && s.format is .Parquet(o) {
+    let counted: Option<ScanCounts> = .None
+    let given: Vec<std.sync.Atomic<u64>> = []
+    if env.meter.is_some() && node > 0 && s.format is .Parquet(o) {
+        for _ in 0..parts.len() { given.push(std.sync.Atomic.new(0)) }
         let own: Vec<phys.PhysExpr> = [h.clone() for h in hints if !(h.kind is .DynamicFilter { .. })]
         let c = ScanCounts { by_row: filters.len() > 0 }
         let used: Vec<u64> = []
@@ -300,16 +310,32 @@ priv fn scan_mapped(
                 c.add_file(ScannedFile { src: q.source(contents[i]), part: parts[i], columns: files[i].columns, options: o, hints: own, limit, read: stored })?
             }
         }
-        m.scans.with { mut all => all.push((node, c)) }
+        counted = .Some(c)
     }
     let source = FileSource {
-        codes
+        codes, given
         page_hints: if by_page { hints.view_of() } else { [] }, top: top_scan(outputs, ops, sink, width)
         text: text_format(s), text_columns: stored
         files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
         reverse_rows: s.reverse_rows
     }
     run_source(.Files(source), ops, sink, env, mut run)?
+    if counted is .Some(c) && env.meter is .Some(m) { m.keep_scan(node, c, partition_rows(s, source.given)) }
+}
+
+/// The rows that came out of each group of files.
+priv fn partition_rows(s: phys.FileScan, given: [std.sync.Atomic<u64>]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    for g in s.groups {
+        let sum: u64 = 0
+        for _ in 0..g.len() {
+            sum += count_of(given[i])
+            i += 1
+        }
+        out.push(sum)
+    }
+    out
 }
 
 /// How many morsels the scan has.
@@ -437,6 +463,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     let src = q.source(f.contents[p.file])
     if f.filters.len() == 0 && f.output_columns.len() == 0 {
         // Only the number of rows counts.
+        f.gave(p.file, p.to - p.from)
         push_outputs(f, Chunk { base: .None, own: [], cols: [], len: p.to - p.from }, ops, sink, cx, mut l)?
         return
     }
@@ -522,6 +549,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
             for x in f.output_columns { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, f.codes[x], mut r, mut c, mut have)? }
         }
         for x in 0..width { if !have[x] { r.behind[x] += n } }
+        f.gave(p.file, c.len)
         if f.reverse_rows {
             let back: Vec<u32> = [(c.len - 1 - i).to_u32() for i in 0..c.len]
             let columns: Vec<col.Column> = []
