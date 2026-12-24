@@ -2,34 +2,53 @@
 namespace engine
 
 /// Describe a table. Files are listed, and the footers of Parquet files read, each time.
-fn Session.table_info(s: Session, t: Table) -> phys.TableInfo needs { std.sys.Fs } fails { expr.SqlError } {
-    if t.storage is .Stream { return stream_info(t, 1, true)? }
-    if t.storage is .Batches { infinite } { return stream_info(t, t.rows.partitions.len(), infinite)? }
-    if t.listing is .Some(l) { return file_info(s.config, t, l)? }
+fn Session.table_info(s: Session, registry: expr.Registry, t: Table) -> phys.TableInfo needs { std.sys.Fs } fails { expr.SqlError } {
+    if t.storage is .Stream { return stream_info(registry, t, 1, true)? }
+    if t.storage is .Batches { infinite } { return stream_info(registry, t, t.rows.partitions.len(), infinite)? }
+    if t.listing is .Some(l) { return file_info(s.config, registry, t, l)? }
     if t.storage is .Memory { return memory_info(t) }
     fail expr.SqlError.Internal("table ${t.name} has no rows of its own")
 }
 
-/// A table in memory.
-priv fn memory_info(t: Table) -> phys.TableInfo { memory_table_info(t.source.id, t.rows, t.source.constraints) }
+/// The size of each column of a batch, by DataFusion's measure.
+pub struct ColumnSizes { pub rows: u64, pub bytes: Vec<u64> }
 
-fn memory_table_info(id: u64, t: exec.MemTable, constraints: [expr.Constraint]) -> phys.TableInfo {
+/// Batches as a table keeps them: by partition.
+struct SizedBatches { partitions: Vec<Vec<col.Batch>> = [], sizes: Vec<Vec<ColumnSizes>> = [] }
+
+/// The sizes of the columns of `b`, a part of a batch of `whole` rows.
+fn column_sizes(b: col.Batch, whole: u64, growth: [phys.ArrayGrowth]) -> ColumnSizes {
+    let out = ColumnSizes { rows: b.len, bytes: [] }
+    for i in 0..b.columns.len() {
+        let c: view col.Column = b.columns[i]
+        let how = if i < growth.len() { growth[i] } else { phys.ArrayGrowth.Doubled }
+        let text: u64 = if c.data is .Bytes(x) { x.bytes.len() } else { 0 }
+        out.bytes.push(phys.array_bytes(c.data_type, if how is .Cut { whole } else { b.len }, c.null_count() > 0, text, how))
+    }
+    out
+}
+
+/// A table in memory.
+priv fn memory_info(t: Table) -> phys.TableInfo { memory_table_info(t.source.id, t.rows, t.source.constraints, t.sizes) }
+
+/// `known`: the sizes of the first batches of each partition.
+fn memory_table_info(id: u64, t: exec.MemTable, constraints: [expr.Constraint], known: [Vec<ColumnSizes>]) -> phys.TableInfo {
     let partitions: Vec<Vec<phys.BatchSize>> = []
     let total: u64 = 0
     let nulls: Vec<u64> = Vec.filled(t.schema.fields.len(), 0)
     let widths: Vec<u64> = Vec.filled(t.schema.fields.len(), 0)
-    for p in t.partitions {
+    for k in 0..t.partitions.len() {
+        let p: view Vec<col.Batch> = t.partitions[k]
         let sizes: Vec<phys.BatchSize> = []
-        for b in p {
+        for j in 0..p.len() {
+            let b: view col.Batch = p[j]
             let bytes: u64 = 0
+            let same = k < known.len() && j < known[k].len() && known[k][j].rows == b.len
+            let own = if same { known[k][j].bytes.clone() } else { column_sizes(b, b.len, []).bytes }
             for i in 0..b.columns.len() {
-                let c: view col.Column = b.columns[i]
-                let n = c.null_count()
-                let text: u64 = if c.data is .Bytes(x) { x.bytes.len() } else { 0 }
-                let size = phys.array_bytes(c.data_type, b.len, n > 0, text)
-                bytes += size
-                nulls[i] += n
-                widths[i] += size
+                bytes += own[i]
+                nulls[i] += b.columns[i].null_count()
+                widths[i] += own[i]
             }
             sizes.push(phys.BatchSize { rows: b.len, bytes })
             total += b.len
@@ -49,7 +68,7 @@ fn memory_table_info(id: u64, t: exec.MemTable, constraints: [expr.Constraint]) 
 }
 
 /// A table over files.
-priv fn file_info(c: Config, t: Table, l: Listing) -> phys.TableInfo needs { std.sys.Fs } fails { expr.SqlError } {
+priv fn file_info(c: Config, registry: expr.Registry, t: Table, l: Listing) -> phys.TableInfo needs { std.sys.Fs } fails { expr.SqlError } {
     let schema: col.Schema = t.source.schema.clone()
     let files = list_parts(c, l, schema)?
     let statistics = phys.Statistics.unknown(schema.fields.len())
@@ -66,7 +85,7 @@ priv fn file_info(c: Config, t: Table, l: Listing) -> phys.TableInfo needs { std
     phys.TableInfo {
         id: t.source.id
         schema
-        orderings: file_orders(t)
+        orderings: file_orders(t, registry)
         kind: .Files(phys.FileTable { format: l.options.scan_format(c), groups, n_partition_cols: l.partitions.len(), partitioning: range_info(t)? })
         statistics
         constraints: t.source.constraints.clone()
@@ -134,18 +153,14 @@ fn split_files(move files: Vec<phys.FilePart>, n: u64) -> Vec<Vec<phys.FilePart>
 
 /// The orders of `WITH ORDER`, which hold for every file. The planner finds out whether they hold for groups of
 /// several files.
-fn file_orders(t: Table) -> Vec<Vec<phys.SortKey>> {
+fn file_orders(t: Table, registry: expr.Registry) -> Vec<Vec<phys.SortKey>> {
     let out: Vec<Vec<phys.SortKey>> = []
     for keys in t.orders {
         let order: Vec<phys.SortKey> = []
         for k in keys {
-            // Only a prefix of plain columns is used.
-            let .Column(c) = k.expr.kind else { break }
-            let .Some(i) = t.source.schema.index_of(c.name) else { break }
-            order.push(phys.SortKey {
-                expr: phys.PhysExpr.col(t.source.schema, i)
-                options: phys.SortOptions { descending: !k.asc, nulls_first: k.nulls_first }
-            })
+            // The keys before one that cannot be computed are an order, too.
+            let Ok(e) = try phys.lower_over(k.expr, t.source.schema, registry) else { break }
+            order.push(phys.SortKey { expr: e, options: phys.SortOptions { descending: !k.asc, nulls_first: k.nulls_first } })
         }
         if order.len() > 0 { out.push(order) }
     }
