@@ -40,6 +40,9 @@ pub struct AggPlan {
 const PARTITION_BITS: u64 = 6
 const PARTITIONS: u64 = 64
 
+/// Bytes of state above which workers share the last step even if there are few groups.
+const HEAVY_STATE: u64 = 4194304
+
 /// One worker's groups.
 pub struct AggLocal {
     table: GroupTable
@@ -63,6 +66,8 @@ pub struct AggLocal {
     numbers: KeyNumbers = KeyNumbers {}
     last_seq: u64 = 0xffff_ffff_ffff_ffff
     row_base: u64 = 0
+    /// What went wrong in `divide_all`.
+    failed: Option<expr.SqlError> = .None
 }
 
 /// Partial results of some groups of one partition.
@@ -317,6 +322,18 @@ fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
     l.rows = 0
 }
 
+/// `AggLocal.divide` for all workers' groups.
+priv fn divide_all(p: AggPlan, mut locals: [AggLocal], env: Env) needs { std.tasks.Tasks } fails { expr.SqlError } {
+    if env.workers == 1 {
+        for l in mut locals { l.divide(p)? }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut locals, 1) { _, mut part =>
+        for l in mut part { if try l.divide(p) is .Err(e) { l.failed = .Some(e) } }
+    }
+    for l in locals { if l.failed is .Some(e) { fail e.clone() } }
+}
+
 /// Groups that are complete.
 struct AggDone {
     keys: Vec<col.Column>
@@ -348,11 +365,15 @@ pub fn finish_agg(p: AggPlan, move locals: Vec<AggLocal>, env: Env, mut paths: V
         if l.divided.len() > 0 { divided = true }
         total += l.groups()
     }
-    if !divided && (total <= p.local_groups || locals.len() == 1) {
+    // Few groups can have much state, such as all values for a median.
+    let state: u64 = 0
+    for l in locals { for a in l.accs { state += a.size() } }
+    let heavy = env.workers > 1 && p.key_types.len() > 0 && total >= PARTITIONS && state >= HEAVY_STATE + total * 64
+    if !divided && !heavy && (total <= p.local_groups || locals.len() == 1) {
         let done = merge_small(p, move locals)?
         return [agg_output(p, move done, false)?]
     }
-    for l in mut locals { l.divide(p)? }
+    divide_all(p, mut locals, env)?
     let parts: Vec<Vec<AggPart>> = []
     for _ in 0..PARTITIONS { parts.push([]) }
     for l in mut locals {
