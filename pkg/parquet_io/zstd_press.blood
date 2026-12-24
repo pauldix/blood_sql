@@ -1,0 +1,629 @@
+/// A zstd encoder that writes the same bytes as libzstd 1.5.7 at level 3, the level of most Parquet writers.
+/// Files get as small as theirs, and sizes can be compared.
+namespace parquet_io
+
+priv const ZSTD_BLOCK: u64 = 131072
+
+/// Working memory of the encoder, kept from page to page.
+struct ZstdScratch {
+    /// Positions by the hash of 8 bytes, and by that of 4 or 5. An entry is the position plus `origin`, so that
+    /// entries of earlier frames are recognized as too low.
+    long: buf<u32>
+    short: buf<u32>
+    origin: u64 = 2
+    lits: buf<u8>
+    seqs: buf<ZstdSeq>
+    count: buf<u32>
+    /// The sections of the block.
+    block: buf<u8>
+    /// The Huffman code of the last block that had one, and the one of this block.
+    old: HuffTable
+    fresh: HuffTable
+    has_old: bool = false
+    nodes: HuffNodes
+    lit_len: FseTable
+    offset: FseTable
+    match_len: FseTable
+}
+
+fn ZstdScratch.new() -> ZstdScratch {
+    ZstdScratch {
+        long: std.buf.new<u32>(),
+        short: std.buf.new<u32>(),
+        lits: std.buf.new<u8>(),
+        seqs: std.buf.new<ZstdSeq>(),
+        count: std.buf.filled<u32>(256, 0),
+        block: std.buf.new<u8>(),
+        old: HuffTable.new(),
+        fresh: HuffTable.new(),
+        nodes: HuffNodes.new(),
+        lit_len: FseTable.new(),
+        offset: FseTable.new(),
+        match_len: FseTable.new(),
+    }
+}
+
+/// Literals to copy, then a match: its length less 3, and its distance plus 3, or 1 for the last distance.
+@derive(Copy)
+priv struct ZstdSeq { lits: u32, len: u32, dist: u32 }
+
+/// Sizes of the search, which depend on the size of the page.
+@derive(Copy)
+priv struct ZstdParams {
+    window: u64
+    long: u64
+    short: u64
+    /// How far to shift a word left, so that only the bytes of a short match stay, and the factor to hash them.
+    cut: u64
+    prime: u64
+}
+
+@overflow(wrap)
+priv fn zstd_params(size: u64) -> ZstdParams {
+    let (w, s, l, least): (u64, u64, u64, u64) =
+        if size <= 16384 { (14, 14, 15, 4) }
+        else if size <= 131072 { (17, 15, 16, 5) }
+        else if size <= 262144 { (18, 16, 16, 4) }
+        else { (21, 16, 17, 5) }
+    let fits: u64 = if size < 64 { 6 } else { high_bit(size - 1) + 1 }
+    w = std.num.min(w, fits)
+    ZstdParams {
+        window: std.num.max(w, 10),
+        long: std.num.min(l, w + 1),
+        short: std.num.min(s, w),
+        cut: if least == 4 { 32 } else { 24 },
+        prime: if least == 4 { 2654435761 } else { 889523592379 },
+    }
+}
+
+/// Appends `src` as one frame, without a checksum.
+@overflow(wrap)
+fn zstd_encode(src: [u8], mut z: ZstdScratch, mut out: Vec<u8>) {
+    let n: u64 = src.len()
+    let p: ZstdParams = zstd_params(n)
+    push_little(mut out, 0xfd2f_b528, 4)
+    let single: bool = (1u64 << p.window) >= n
+    let width: u64 = if n < 256 { 0 } else if n < 65792 { 1 } else if n < 0xffff_ffff { 2 } else { 3 }
+    out.push(((width << 6) | (if single { 32 } else { 0 })).to_u8())
+    if !single { out.push(((p.window - 10) << 3).to_u8()) }
+    if width > 0 { push_little(mut out, if width == 1 { n - 256 } else { n }, 1 << width) }
+    else if single { out.push(n.to_u8()) }
+    if n == 0 {
+        push_little(mut out, 1, 3)
+        return
+    }
+    z.prepare(n, p)
+    let reps: [u64; 2] = [1, 4]
+    let saved: i64 = 0
+    let at: u64 = 0
+    while at < n {
+        let size: u64 = if n - at < ZSTD_BLOCK { n - at } else if saved < 3 { ZSTD_BLOCK } else { split_block(src[at..at + ZSTD_BLOCK]) }
+        let last: u64 = if at + size == n { 1 } else { 0 }
+        let next: [u64; 2] = reps
+        let packed: u64 = if size < 7 { 0 } else { z.pack_block(src, at, at + size, p, mut next) }
+        if size >= 7 && at > 0 && packed < 25 && all_same(src[at..at + size]) { packed = 1 }
+        let kept: u64 = 0
+        if packed == 0 {
+            push_little(mut out, last | (size << 3), 3)
+            out.push_bytes(src[at..at + size])
+            kept = size + 3
+        } else if packed == 1 {
+            push_little(mut out, last | 2 | (size << 3), 3)
+            out.push(src[at])
+            kept = 1 + 3
+        } else {
+            push_little(mut out, last | 4 | (packed << 3), 3)
+            out.push_bytes(z.block.slice_u8(0, packed))
+            kept = packed + 3
+            reps = next
+            z.keep_code()
+        }
+        saved += size.to_i64() - kept.to_i64()
+        at += size
+    }
+    z.origin += n
+}
+
+@overflow(wrap)
+priv fn push_little(mut out: Vec<u8>, x: u64, bytes: u64) {
+    for i in 0..bytes { out.push(((x >> (i * 8)) & 255).to_u8()) }
+}
+
+fn all_same(x: [u8]) -> bool {
+    for b in x {
+        if b != x[0] { return false }
+    }
+    true
+}
+
+/// Makes room for a frame of `n` bytes.
+priv fn ZstdScratch.prepare(mut z: ZstdScratch, n: u64, p: ZstdParams) {
+    let full: u64 = std.num.min(n, ZSTD_BLOCK)
+    if z.long.len() < 1 << p.long || z.short.len() < 1 << p.short || z.origin + n > 0xffff_0000 {
+        z.long = std.buf.filled<u32>(std.num.max(z.long.len(), 1 << p.long), 0)
+        z.short = std.buf.filled<u32>(std.num.max(z.short.len(), 1 << p.short), 0)
+        z.origin = 2
+    }
+    if z.lits.len() < full + 32 {
+        z.lits = std.buf.filled<u8>(full + 32, 0)
+        z.seqs = std.buf.filled<ZstdSeq>(full / 4 + 2, ZstdSeq { lits: 0, len: 0, dist: 0 })
+        // The literals, the sequences at most 10 bytes each, and the tables.
+        z.block = std.buf.filled<u8>(full * 4 + 2048, 0)
+    }
+    z.has_old = false
+}
+
+/// Finds a place to split a full block where its bytes change, and returns the size of the first part.
+@overflow(wrap)
+priv fn split_block(x: [u8]) -> u64 {
+    let past: [i64; 256] = [0; 256]
+    let part: u64 = 8192
+    let rate: u64 = 43
+    let events: i64 = ((part - 1) / rate).to_i64()
+    let seen: i64 = events
+    let i: u64 = 0
+    while i < part - 1 {
+        past[x[i].to_u64()] += 1
+        i += rate
+    }
+    let penalty: i64 = 3
+    let at: u64 = part
+    while at < x.len() {
+        let now: [i64; 256] = [0; 256]
+        i = 0
+        while i < part - 1 {
+            now[x[at + i].to_u64()] += 1
+            i += rate
+        }
+        let far: i64 = 0
+        for k in 0..256 {
+            let d: i64 = past[k] * events - now[k] * seen
+            far += if d < 0 { -d } else { d }
+        }
+        if far >= seen * events * (14 + penalty) / 16 { return at }
+        for k in 0..256 { past[k] += now[k] }
+        seen += events
+        if penalty > 0 { penalty -= 1 }
+        at += part
+    }
+    x.len()
+}
+
+/// How many bytes from `at` equal those from `prev`, up to `end`.
+@inline
+@overflow(wrap)
+priv fn equal_run(src: [u8], prev: u64, at: u64, end: u64) -> u64 {
+    let (p, q): (u64, u64) = (at, prev)
+    while p + 8 <= end {
+        let diff: u64 = std.bytes.load_u64_le(src, p) ^ std.bytes.load_u64_le(src, q)
+        if diff != 0 { return p - at + (diff.trailing_zeros() >> 3) }
+        p += 8
+        q += 8
+    }
+    while p < end && src[p] == src[q] {
+        p += 1
+        q += 1
+    }
+    p - at
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_long(w: u64, shift: u64) -> u64 { (w * 0xcf1b_bcdc_b7a5_6463) >> (shift & 63) }
+
+/// The sequences found in a block.
+@derive(Copy)
+priv struct Found { seqs: u64, lits: u64 }
+
+/// Copies the literals of a sequence and records it.
+@inline(always)
+@overflow(wrap)
+priv fn Found.add(
+    mut f: Found, src: [u8], from: u64, to: u64, len: u64, dist: u64, mut lits: [u8], mut seqs: [ZstdSeq],
+) {
+    let n: u64 = to - from
+    if n <= 16 && from + 16 <= src.len() {
+        std.bytes.store_u64_le_slice(mut lits, f.lits, std.bytes.load_u64_le(src, from))
+        std.bytes.store_u64_le_slice(mut lits, f.lits + 8, std.bytes.load_u64_le(src, from + 8))
+    } else {
+        let _ = std.slice.copy_from(mut lits[f.lits..f.lits + n], src[from..to])
+    }
+    f.lits += n
+    seqs[f.seqs] = ZstdSeq { lits: n.to_u32(), len: (len - 3).to_u32(), dist: dist.to_u32() }
+    f.seqs += 1
+}
+
+/// Looks for matches in `src[from..end]`, with one table for long and one for short matches, and with the
+/// steps of libzstd's double fast search.
+@overflow(wrap)
+priv fn ZstdScratch.search(mut z: ZstdScratch, src: [u8], from: u64, end: u64, p: ZstdParams, mut reps: [u64; 2]) -> Found {
+    let long: [u32] = z.long.slice_mut(0, 1 << p.long)
+    let short: [u32] = z.short.slice_mut(0, 1 << p.short)
+    let lits: [u8] = z.lits.slice_u8_mut(0, z.lits.len())
+    let seqs: [ZstdSeq] = z.seqs.slice_mut(0, z.seqs.len())
+    let f: Found = Found { seqs: 0, lits: 0 }
+    let origin: u64 = z.origin
+    let window: u64 = 1u64 << p.window
+    let (hl, hs): (u64, u64) = (64 - p.long, 64 - p.short)
+    let (cut, prime): (u64, u64) = (p.cut & 63, p.prime)
+    // The lowest position a match may start after, and the same as an entry.
+    let low: u64 = if end > window { end - window } else { 0 }
+    let low_entry: u64 = low + origin
+    let limit: u64 = if end < 8 { 0 } else { end - 8 }
+    let anchor: u64 = from
+    let at: u64 = if from == low { from + 1 } else { from }
+    let (rep1, rep2): (u64, u64) = (reps[0], reps[1])
+    let (saved1, saved2): (u64, u64) = (0, 0)
+    let reach: u64 = at - (if at > window { at - window } else { 0 })
+    if rep2 > reach {
+        saved2 = rep2
+        rep2 = 0
+    }
+    if rep1 > reach {
+        saved1 = rep1
+        rep1 = 0
+    }
+    loop {
+        let step: u64 = 1
+        let next_step: u64 = at + 256
+        let ahead: u64 = at + 1
+        if ahead > limit { break }
+        let w0: u64 = std.bytes.load_u64_le(src, at)
+        let h0: u64 = hash_long(w0, hl)
+        let e0: u64 = long[h0].to_u64()
+        let now: u64 = at
+        // How the inner loop ends: 0 at the end of the block, 1 with a repeated distance, 2 with a match.
+        let how: u64 = 0
+        let len: u64 = 0
+        let dist: u64 = 0
+        let h1: u64 = 0
+        loop {
+            let s0: u64 = ((w0 << cut) * prime) >> (hs & 63)
+            let es: u64 = short[s0].to_u64()
+            now = at
+            let entry: u32 = (at + origin).to_u32()
+            long[h0] = entry
+            short[s0] = entry
+            if rep1 > 0 && std.bytes.load_u32_le(src, at + 1 - rep1) == std.bytes.load_u32_le(src, at + 1) {
+                len = equal_run(src, at + 5 - rep1, at + 5, end) + 4
+                at += 1
+                how = 1
+                break
+            }
+            let w1: u64 = std.bytes.load_u64_le(src, ahead)
+            h1 = hash_long(w1, hl)
+            if e0 >= low_entry {
+                let m: u64 = e0 - origin
+                if std.bytes.load_u64_le(src, m) == w0 {
+                    len = equal_run(src, m + 8, at + 8, end) + 8
+                    dist = at - m
+                    how = 2
+                    while at > anchor && m > low && src[at - 1] == src[m - 1] {
+                        at -= 1
+                        m -= 1
+                        len += 1
+                    }
+                    break
+                }
+            }
+            let e1: u64 = long[h1].to_u64()
+            if es >= low_entry {
+                let m: u64 = es - origin
+                if std.bytes.load_u32_le(src, m) == w0.to_u32() {
+                    len = equal_run(src, m + 4, at + 4, end) + 4
+                    dist = at - m
+                    how = 2
+                    if e1 > low_entry && std.bytes.load_u64_le(src, e1 - origin) == w1 {
+                        let longer: u64 = equal_run(src, e1 - origin + 8, ahead + 8, end) + 8
+                        if longer > len {
+                            at = ahead
+                            len = longer
+                            m = e1 - origin
+                            dist = at - m
+                        }
+                    }
+                    while at > anchor && m > low && src[at - 1] == src[m - 1] {
+                        at -= 1
+                        m -= 1
+                        len += 1
+                    }
+                    break
+                }
+            }
+            if ahead >= next_step {
+                step += 1
+                next_step += 256
+            }
+            at = ahead
+            ahead += step
+            h0 = h1
+            w0 = w1
+            e0 = e1
+            if ahead > limit { break }
+        }
+        if how == 0 { break }
+        if how == 1 {
+            f.add(src, anchor, at, len, 1, mut lits, mut seqs)
+        } else {
+            rep2 = rep1
+            rep1 = dist
+            if step < 4 { long[h1] = (ahead + origin).to_u32() }
+            f.add(src, anchor, at, len, dist + 3, mut lits, mut seqs)
+        }
+        at += len
+        anchor = at
+        if at <= limit {
+            let i: u64 = now + 2
+            let a: u64 = std.bytes.load_u64_le(src, i)
+            long[hash_long(a, hl)] = (i + origin).to_u32()
+            long[hash_long(std.bytes.load_u64_le(src, at - 2), hl)] = (at - 2 + origin).to_u32()
+            short[((a << cut) * prime) >> (hs & 63)] = (i + origin).to_u32()
+            short[((std.bytes.load_u64_le(src, at - 1) << cut) * prime) >> (hs & 63)] = (at - 1 + origin).to_u32()
+            while at <= limit && rep2 > 0 && std.bytes.load_u32_le(src, at) == std.bytes.load_u32_le(src, at - rep2) {
+                let run: u64 = equal_run(src, at + 4 - rep2, at + 4, end) + 4
+                let other: u64 = rep2
+                rep2 = rep1
+                rep1 = other
+                let w: u64 = std.bytes.load_u64_le(src, at)
+                short[((w << cut) * prime) >> (hs & 63)] = (at + origin).to_u32()
+                long[hash_long(w, hl)] = (at + origin).to_u32()
+                f.add(src, at, at, run, 1, mut lits, mut seqs)
+                at += run
+                anchor = at
+            }
+        }
+    }
+    if saved1 != 0 && rep1 != 0 { saved2 = saved1 }
+    reps[0] = if rep1 != 0 { rep1 } else { saved1 }
+    reps[1] = if rep2 != 0 { rep2 } else { saved2 }
+    let rest: u64 = end - anchor
+    let _ = std.slice.copy_from(mut lits[f.lits..f.lits + rest], src[anchor..end])
+    f.lits += rest
+    f
+}
+
+/// Compresses `src[from..end]` into `block`. Returns the size, or 0 if that saves too little.
+@overflow(wrap)
+priv fn ZstdScratch.pack_block(mut z: ZstdScratch, src: [u8], from: u64, end: u64, p: ZstdParams, mut reps: [u64; 2]) -> u64 {
+    let f: Found = z.search(src, from, end, p, mut reps)
+    let at: u64 = z.literals(f)
+    let block: [u8] = z.block.slice_u8_mut(0, z.block.len())
+    if f.seqs < 128 {
+        block[at] = f.seqs.to_u8()
+        at += 1
+    } else if f.seqs < 0x7f00 {
+        block[at] = ((f.seqs >> 8) + 128).to_u8()
+        block[at + 1] = (f.seqs & 255).to_u8()
+        at += 2
+    } else {
+        block[at] = 255
+        block[at + 1] = ((f.seqs - 0x7f00) & 255).to_u8()
+        block[at + 2] = ((f.seqs - 0x7f00) >> 8).to_u8()
+        at += 3
+    }
+    if f.seqs > 0 {
+        let seqs: [ZstdSeq] = z.seqs.slice(0, f.seqs)
+        let head: u64 = at
+        at += 1
+        let count_len: [u32; 53] = [0; 53]
+        let count_lit: [u32; 53] = [0; 53]
+        let count_off: [u32; 53] = [0; 53]
+        for s in seqs {
+            count_lit[lit_code(s.lits.to_u64())] += 1
+            count_off[high_bit(s.dist.to_u64())] += 1
+            count_len[len_code(s.len.to_u64())] += 1
+        }
+        let e: ZstdSeq = seqs[f.seqs - 1]
+        let a: Section = z.lit_len.section(mut count_lit, f.seqs, 9, lit_code(e.lits.to_u64()), LIT_NORM[..], 6, mut block, at)
+        let b: Section = z.offset.section(mut count_off, f.seqs, 8, high_bit(e.dist.to_u64()), OFF_NORM[..], 5, mut block, a.end)
+        let c: Section = z.match_len.section(mut count_len, f.seqs, 9, len_code(e.len.to_u64()), LEN_NORM[..], 6, mut block, b.end)
+        block[head] = ((a.kind << 6) | (b.kind << 4) | (c.kind << 2)).to_u8()
+        at = write_seqs(seqs, z.lit_len, z.offset, z.match_len, mut block, c.end)
+        // Old decoders refuse a table of 2 bytes with one byte of bits behind it.
+        let table: u64 = if c.kind == 2 { c.end - b.end } else if b.kind == 2 { b.end - a.end } else if a.kind == 2 { a.end - head - 1 } else { 4 }
+        if table + (at - c.end) < 4 { return 0 }
+    }
+    let all: u64 = end - from
+    if at >= all - ((all >> 6) + 2) { 0 } else { at }
+}
+
+/// After a compressed block, its Huffman code is the one that the next block may repeat.
+priv fn ZstdScratch.keep_code(mut z: ZstdScratch) {
+    if z.fresh.log > 0 {
+        z.old.copy_from(z.fresh)
+        z.has_old = true
+    }
+}
+
+/// Writes the literals section to the start of `block` and returns its size. Leaves a new code in `fresh`.
+@overflow(wrap)
+priv fn ZstdScratch.literals(mut z: ZstdScratch, f: Found) -> u64 {
+    let n: u64 = f.lits
+    z.fresh.log = 0
+    let short_head: u64 = if n > 4095 { 3 } else if n > 31 { 2 } else { 1 }
+    let short_bits: u64 = if n > 31 { ((short_head * 2 - 3) << 2) | (n << 4) } else { n << 3 }
+    if n >= 64 {
+        let head: u64 = 3 + (if n >= 1024 { 1 } else { 0 }) + (if n >= 16384 { 1 } else { 0 })
+        let one: bool = n < 256
+        let suspect: bool = f.seqs == 0 || n / f.seqs >= 20
+        let (packed, repeated): (u64, bool) = z.huffman(n, one, suspect, head)
+        let block: [u8] = z.block.slice_u8_mut(0, z.block.len())
+        if packed != 0 && packed < n - ((n >> 6) + 2) {
+            if packed == 1 {
+                store_little(mut block, 0, short_bits | 1, short_head)
+                block[short_head] = z.lits[0]
+                z.fresh.log = 0
+                return short_head + 1
+            }
+            let kind: u64 = if repeated { 3 } else { 2 }
+            let streams: u64 = if head > 3 { head - 2 } else if one { 0 } else { 1 }
+            let shift: u64 = if head == 3 { 14 } else if head == 4 { 18 } else { 22 }
+            store_little(mut block, 0, kind | (streams << 2) | (n << 4) | (packed << shift), head)
+            return head + packed
+        }
+        z.fresh.log = 0
+    }
+    let block: [u8] = z.block.slice_u8_mut(0, z.block.len())
+    store_little(mut block, 0, short_bits, short_head)
+    let _ = std.slice.copy_from(mut block[short_head..short_head + n], z.lits.slice_u8(0, n))
+    short_head + n
+}
+
+@overflow(wrap)
+priv fn store_little(mut out: [u8], at: u64, x: u64, bytes: u64) {
+    for i in 0..bytes { out[at + i] = ((x >> (i * 8)) & 255).to_u8() }
+}
+
+/// Writes the `n` literals with a Huffman code at `at`. Returns the size, 0 if that saves nothing and 1 if all bytes are
+/// the same, and if the code is that of an earlier block.
+@overflow(wrap)
+priv fn ZstdScratch.huffman(mut z: ZstdScratch, n: u64, one: bool, suspect: bool, at: u64) -> (u64, bool) {
+    let lits: [u8] = z.lits.slice_u8(0, n)
+    let block: [u8] = z.block.slice_u8_mut(0, z.block.len())
+    let count: [u32] = z.count.slice_mut(0, 256)
+    if suspect && n >= 40960 {
+        let (_, a): (u64, u64) = histogram(lits[0..4096], mut count)
+        let (_, b): (u64, u64) = histogram(lits[n - 4096..n], mut count)
+        if a + b <= 68 { return (0, false) }
+    }
+    let (last, most): (u64, u64) = histogram(lits, mut count)
+    if most == n { return (1, false) }
+    if most <= (n >> 7) + 4 { return (0, false) }
+    let old: bool = z.has_old && z.old.covers(count, last)
+    let from: u64 = at
+    if !(old && n <= 1024) {
+        z.fresh.build(mut z.nodes, count, last, fse_log(HUFF_LOG, n, last, 1))
+        let .Some(next) = z.fresh.write(mut z.match_len, mut block, at) else { return (0, false) }
+        let head: u64 = next - at
+        if old && (z.old.cost(count, last) <= head + z.fresh.cost(count, last) || head + 12 >= n) {
+            z.fresh.log = 0
+        } else {
+            if head + 12 >= n { return (0, false) }
+            old = false
+            from = next
+        }
+    }
+    let end: u64 = if old { z.old.streams(lits, one, mut block, from) } else { z.fresh.streams(lits, one, mut block, from) }
+    if end - at >= n - 1 { return (0, old) }
+    (end - at, old)
+}
+
+/// How one of the three codes of the sequences is stored: 0 by the default table, 1 as the single code, 2 with
+/// its own table.
+@derive(Copy)
+priv struct Section { kind: u64, end: u64 }
+
+/// Chooses and builds the table for `n` codes, of which `last_code` is the last one, and writes it.
+@overflow(wrap)
+priv fn FseTable.section(
+    mut t: FseTable, mut count: [u32], n: u64, most_log: u64, last_code: u64, standard: [i32], standard_log: u64,
+    mut out: [u8], at: u64,
+) -> Section {
+    let last: u64 = 0
+    let most: u64 = 0
+    for i in 0..count.len() {
+        if count[i] > 0 { last = i }
+        most = std.num.max(most, count[i].to_u64())
+    }
+    let may: bool = last < standard.len()
+    if most == n && !(may && n <= 2) {
+        t.single(last)
+        out[at] = last.to_u8()
+        return Section { kind: 1, end: at + 1 }
+    }
+    if most == n || (may && (n < (1u64 << standard_log) || most < (n >> (standard_log - 1)))) {
+        t.build(standard, standard.len(), standard_log)
+        return Section { kind: 0, end: at }
+    }
+    let log: u64 = fse_log(most_log, n, last, 2)
+    let total: u64 = n
+    if count[last_code] > 1 {
+        count[last_code] -= 1
+        total -= 1
+    }
+    let norm: [i32; 53] = [0; 53]
+    normalize(mut norm, log, count, total, last, if total >= 2048 { -1 } else { 1 })
+    let end: u64 = write_norm(mut out, at, norm, last, log)
+    t.build(norm, last + 1, log)
+    Section { kind: 2, end }
+}
+
+/// Writes the bits of the sequences, from the last to the first, and returns the position after them.
+@overflow(wrap)
+priv fn write_seqs(seqs: [ZstdSeq], lit: FseTable, off: FseTable, len: FseTable, mut out: [u8], at: u64) -> u64 {
+    let b: BitOut = BitOut.new(at)
+    let n: u64 = seqs.len()
+    let e: ZstdSeq = seqs[n - 1]
+    let (cl, co, cm): (u64, u64, u64) = (lit_code(e.lits.to_u64()), high_bit(e.dist.to_u64()), len_code(e.len.to_u64()))
+    let sm: u64 = len.first(cm)
+    let so: u64 = off.first(co)
+    let sl: u64 = lit.first(cl)
+    b.add(e.lits.to_u64(), LIT_BITS[cl].to_u64())
+    b.add(e.len.to_u64(), LEN_BITS[cm].to_u64())
+    b.flush(mut out)
+    b.add(e.dist.to_u64(), co)
+    b.flush(mut out)
+    for k in 1..n {
+        let s: ZstdSeq = seqs[n - 1 - k]
+        cl = lit_code(s.lits.to_u64())
+        co = high_bit(s.dist.to_u64())
+        cm = len_code(s.len.to_u64())
+        off.step(mut b, mut so, co)
+        len.step(mut b, mut sm, cm)
+        lit.step(mut b, mut sl, cl)
+        b.add(s.lits.to_u64(), LIT_BITS[cl].to_u64())
+        b.flush(mut out)
+        b.add(s.len.to_u64(), LEN_BITS[cm].to_u64())
+        b.add(s.dist.to_u64(), co)
+        b.flush(mut out)
+    }
+    b.add(sm, len.log)
+    b.add(so, off.log)
+    b.add(sl, lit.log)
+    b.flush(mut out)
+    b.close(mut out)
+}
+
+@inline
+@overflow(wrap)
+priv fn lit_code(n: u64) -> u64 { if n < 64 { LIT_CODE[n].to_u64() } else { high_bit(n) + 19 } }
+
+@inline
+@overflow(wrap)
+priv fn len_code(n: u64) -> u64 { if n < 128 { LEN_CODE[n].to_u64() } else { high_bit(n) + 36 } }
+
+priv const LIT_CODE: [u8; 64] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21,
+    22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+]
+priv const LEN_CODE: [u8; 128] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 32, 33, 33, 34, 34, 35, 35, 36, 36, 36, 36, 37, 37, 37, 37,
+    38, 38, 38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39, 39,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42,
+    42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42,
+]
+/// Extra bits per code.
+priv const LIT_BITS: [u8; 36] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+]
+priv const LEN_BITS: [u8; 53] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+]
+/// The distributions of the default tables.
+priv const LIT_NORM: [i32; 36] = [
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1,
+]
+priv const LEN_NORM: [i32; 53] = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+]
+priv const OFF_NORM: [i32; 29] = [
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+]

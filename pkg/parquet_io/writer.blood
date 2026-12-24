@@ -99,6 +99,7 @@ priv fn WritePlan.encode_leaf(p: WritePlan, leaf: u64, batches: [col.Batch], fro
         }
         let n: u64 = std.num.min(left, b.len - skip)
         shred(l, b.columns[l.column], skip, n, mut sh)?
+        sh.ends.push(sh.entries)
         skip = 0
         left -= n
     }
@@ -249,7 +250,7 @@ pub fn ParquetWriter.finish(mut w: ParquetWriter) needs { std.tasks.Tasks } fail
         for j in 0..groups[i].chunks.len() {
             let c: view PlacedChunk = groups[i].chunks[j]
             if c.chunk.indexable && c.chunk.pages.len() > 0 {
-                let t: ThriftWriter = column_index(c.chunk)
+                let t: ThriftWriter = column_index(c.chunk, w.plan.leaves[j].order is .Float | .HalfFloat)
                 groups[i].chunks[j].column_index = w.put_module(Slot { module: .ColumnIndex, group: i, column: j }, t.out)?
             }
         }
@@ -313,11 +314,18 @@ priv fn ParquetWriter.closing(mut w: ParquetWriter, groups: [PlacedGroup]) -> Ve
     out
 }
 
-priv fn column_index(c: EncodedChunk) -> ThriftWriter {
+/// Writes a list of numbers, if there are any.
+priv fn write_counts(mut w: ThriftWriter, field: i32, counts: [u64]) {
+    if counts.len() == 0 { return }
+    w.list(field, T_I64, counts.len())
+    for x in counts { w.elem_int(x.to_i64()) }
+}
+
+priv fn column_index(c: EncodedChunk, floats: bool) -> ThriftWriter {
     let w: ThriftWriter = ThriftWriter.new()
     let n: u64 = c.pages.len()
     w.begin()
-    w.list(1, T_TRUE, n)
+    w.list(1, T_FALSE, n)
     for p in c.pages { w.elem_bool(p.empty) }
     w.list(2, T_BINARY, n)
     for p in c.pages { w.elem_bytes(p.min) }
@@ -326,6 +334,12 @@ priv fn column_index(c: EncodedChunk) -> ThriftWriter {
     w.i32(4, if c.rising { 1 } else if c.falling { 2 } else { 0 })
     w.list(5, T_I64, n)
     for p in c.pages { w.elem_int(p.nulls.to_i64()) }
+    write_counts(mut w, 6, c.reps)
+    write_counts(mut w, 7, c.defs)
+    if floats {
+        w.list(8, T_I64, n)
+        for p in c.pages { w.elem_int(p.nans.to_i64()) }
+    }
     w.end()
     w
 }
@@ -340,6 +354,10 @@ priv fn offset_index(c: EncodedChunk, start: u64) -> ThriftWriter {
         w.i32(2, p.size.to_i32())
         w.i64(3, p.first_row.to_i64())
         w.end()
+    }
+    if c.text_bytes.is_some() {
+        w.list(2, T_I64, c.pages.len())
+        for p in c.pages { w.elem_int(p.text_bytes.to_i64()) }
     }
     w.end()
     w
@@ -370,11 +388,11 @@ priv fn footer(p: WritePlan, groups: [PlacedGroup], rows: u64, sealers: [Sealer]
         }
     }
     w.bytes(6, p.options.created_by)
-    // Every column has the order that its type defines.
+    // Bounds of floats have the total order of IEEE 754, those of others the order that the type defines.
     w.list(7, T_STRUCT, p.leaves.len())
-    for _ in p.leaves {
+    for l in p.leaves {
         w.begin()
-        w.empty_struct(1)
+        w.empty_struct(if l.order is .Float | .HalfFloat { 2 } else { 1 })
         w.end()
     }
     if p.options.encryption is .Some(k) && k.plaintext_footer {
@@ -456,14 +474,20 @@ priv fn write_column_meta(mut w: ThriftWriter, l: LeafPlan, c: PlacedChunk, bare
     }
     if k.has_stats {
         w.struct_field(12)
+        // The first two fields are deprecated: they hold bounds for readers that take them for signed numbers.
+        if k.has_bounds && l.order is .Signed | .BigEndian {
+            w.bytes(1, k.max)
+            w.bytes(2, k.min)
+        }
         w.i64(3, k.nulls.to_i64())
         if k.distinct is .Some(n) { w.i64(4, n.to_i64()) }
         if k.has_bounds {
             w.bytes(5, k.max)
             w.bytes(6, k.min)
-            w.bool(7, k.max_exact)
-            w.bool(8, k.min_exact)
         }
+        w.bool(7, k.has_bounds && k.max_exact)
+        w.bool(8, k.has_bounds && k.min_exact)
+        if k.nans is .Some(n) { w.i64(9, n.to_i64()) }
         w.end()
     }
     let kinds: Vec<(i32, Encoding, u64)> = []
@@ -485,7 +509,22 @@ priv fn write_column_meta(mut w: ThriftWriter, l: LeafPlan, c: PlacedChunk, bare
         w.i64(14, c.bloom_at.to_i64())
         w.i32(15, c.bloom_size.to_i32())
     }
+    if k.has_stats && (k.text_bytes.is_some() || k.reps.len() > 0 || k.defs.len() > 0) {
+        w.struct_field(16)
+        if k.text_bytes is .Some(n) { w.i64(1, n.to_i64()) }
+        write_counts(mut w, 2, sum_levels(k.reps, l.max_rep + 1))
+        write_counts(mut w, 3, sum_levels(k.defs, l.max_def + 1))
+        w.end()
+    }
     w.end()
+}
+
+/// Adds up the counts of all pages, which have `n` levels each.
+priv fn sum_levels(counts: [u64], n: u64) -> Vec<u64> {
+    if counts.len() == 0 { return [] }
+    let out: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..counts.len() { out[i % n] += counts[i] }
+    out
 }
 
 /// Bytes a column takes in memory, without bitmaps.

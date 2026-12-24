@@ -213,22 +213,28 @@ priv fn read_type(f: Fb, field: u64, move children: Vec<col.Field>) -> col.DataT
     }
 }
 
-/// The footer value for `schema`.
+/// The footer value for `schema`. The message has the layout that arrow-rs gives it.
 pub fn encode_arrow_schema(schema: col.Schema) -> str {
-    let w: FbWriter = FbWriter { out: [] }
-    w.word(0)
-    // Message: version 5, header type Schema, header, body length.
-    let at: Vec<u64> = w.table([num(2, 4), num(1, 1), OFFSET, num(8, 0)])
-    w.patch(0, at[4])
-    let s: Vec<u64> = w.table([ABSENT, OFFSET, if schema.metadata.len() > 0 { OFFSET } else { ABSENT }])
-    w.patch(at[2], s[3])
-    w.fields(s[1], schema.fields)
-    if schema.metadata.len() > 0 { w.metadata(s[2], schema.metadata) }
-    w.align(8)
+    let w: FbWriter = FbWriter {}
+    let fields: u64 = w.fields(schema.fields)
+    let meta: u64 = if schema.metadata.len() > 0 { w.metadata(schema.metadata) } else { 0 }
+    w.start()
+    w.offset(1, fields)
+    if meta > 0 { w.offset(2, meta) }
+    let header: u64 = w.finish_table()
+    // Message: version 5, header type Schema, no body.
+    w.start()
+    w.num(0, 2, 4)
+    w.num(1, 1, 1)
+    w.offset(2, header)
+    let root: u64 = w.finish_table()
+    w.align(4, w.widest)
+    w.push_offset(root)
+    w.back.reverse()
     let msg: Vec<u8> = Vec.new()
     push_u32(mut msg, 0xffff_ffff)
-    push_u32(mut msg, w.out.len().to_u32())
-    msg.push_bytes(w.out)
+    push_u32(mut msg, w.back.len().to_u32())
+    msg.push_bytes(w.back)
     std.enc.base64_str(msg, .Standard)
 }
 
@@ -237,136 +243,263 @@ fn push_u32(mut out: Vec<u8>, x: u32) {
     for i: u32 in 0..4 { out.push(((x >> (i * 8)) & 255).to_u8()) }
 }
 
-/// Writes a flatbuffer front to back: a table comes before what it points to, and offsets are filled in
-/// when their target is written.
+/// Writes a flatbuffer from its end to its start, so that a table comes after what it points to is written.
+/// A position is the number of bytes from there to the end of the buffer.
 priv struct FbWriter {
-    out: Vec<u8>
+    /// The bytes, the last one first.
+    back: Vec<u8> = []
+    widest: u64 = 1
+    /// The table being written: where it ends, and the position of each field, 0 if absent.
+    end: u64 = 0
+    slots: Vec<u64> = []
+    /// The field lists of the tables so far, which tables with the same layout share: bytes and position.
+    layouts: Vec<(Vec<u8>, u64)> = []
     /// Dictionary ids given out.
     dictionaries: i64 = 0
 }
 
-/// A table field: `width` bytes with a value, or absent when 0.
-@derive(Copy)
-priv struct FbSlot { width: u64, value: i64 }
+/// Pads so that `len` more bytes end at a multiple of `to`.
+priv fn FbWriter.align(mut w: FbWriter, len: u64, to: u64) {
+    w.widest = std.num.max(w.widest, to)
+    while (w.back.len() + len) % to != 0 { w.back.push(0) }
+}
 
-priv const ABSENT: FbSlot = FbSlot { width: 0, value: 0 }
-/// An offset to be patched.
-priv const OFFSET: FbSlot = FbSlot { width: 4, value: 0 }
+/// Writes a number of `width` bytes and returns its position.
+@overflow(wrap)
+priv fn FbWriter.push(mut w: FbWriter, x: i64, width: u64) -> u64 {
+    w.align(width, width)
+    for i in 0..width { w.back.push(((x >> ((width - 1 - i) * 8).to_i64()) & 255).to_u8()) }
+    w.back.len()
+}
 
-priv fn num(width: u64, value: i64) -> FbSlot { FbSlot { width, value } }
+priv fn FbWriter.push_offset(mut w: FbWriter, target: u64) -> u64 {
+    w.align(4, 4)
+    w.push((w.back.len() + 4 - target).to_i64(), 4)
+}
 
-priv fn FbWriter.align(mut w: FbWriter, to: u64) { while w.out.len() % to != 0 { w.out.push(0) } }
+priv fn FbWriter.text(mut w: FbWriter, s: str) -> u64 {
+    w.align(s.len() + 1, 4)
+    w.back.push(0)
+    let b: [u8] = s
+    for i in 0..b.len() { w.back.push(b[b.len() - 1 - i]) }
+    w.push(s.len().to_i64(), 4)
+}
+
+/// Writes a vector of offsets.
+priv fn FbWriter.vector(mut w: FbWriter, targets: [u64]) -> u64 {
+    w.align(targets.len() * 4, 4)
+    for i in 0..targets.len() { w.push_offset(targets[targets.len() - 1 - i]) }
+    w.push(targets.len().to_i64(), 4)
+}
+
+priv fn FbWriter.start(mut w: FbWriter) {
+    w.end = w.back.len()
+    w.slots = []
+}
+
+priv fn FbWriter.keep(mut w: FbWriter, slot: u64, at: u64) {
+    while w.slots.len() <= slot { w.slots.push(0) }
+    w.slots[slot] = at
+}
+
+/// Writes a number as field `slot` of the table. The caller leaves out default values.
+priv fn FbWriter.num(mut w: FbWriter, slot: u64, width: u64, x: i64) {
+    let at: u64 = w.push(x, width)
+    w.keep(slot, at)
+}
+
+priv fn FbWriter.offset(mut w: FbWriter, slot: u64, target: u64) {
+    let at: u64 = w.push_offset(target)
+    w.keep(slot, at)
+}
 
 @overflow(wrap)
-priv fn FbWriter.little(mut w: FbWriter, x: i64, width: u64) {
-    for i in 0..width { w.out.push(((x >> (i * 8).to_i64()) & 255).to_u8()) }
-}
-
-priv fn FbWriter.word(mut w: FbWriter, x: u64) { w.little(x.to_i64(), 4) }
-
-/// Makes the offset stored at `at` point to `target`.
-@overflow(wrap)
-priv fn FbWriter.patch(mut w: FbWriter, at: u64, target: u64) {
-    let d: u64 = target - at
-    for i in 0..4 { w.out[at + i] = ((d >> (i * 8)) & 255).to_u8() }
-}
-
-/// Writes a table and returns the position of each field, then that of the table.
-priv fn FbWriter.table(mut w: FbWriter, slots: [FbSlot]) -> Vec<u64> {
-    let n: u64 = slots.len()
-    w.align(2)
-    let vt: u64 = w.out.len()
-    let table: u64 = (vt + 4 + 2 * n + 7) / 8 * 8
-    let pos: Vec<u64> = Vec.new()
-    let at: u64 = table + 4
-    for s in slots {
-        if s.width > 1 { at = (at + s.width - 1) / s.width * s.width }
-        pos.push(at)
-        at += s.width
+priv fn FbWriter.finish_table(mut w: FbWriter) -> u64 {
+    let table: u64 = w.push(0, 4)
+    let layout: Vec<u8> = []
+    push_u16(mut layout, 4 + 2 * w.slots.len())
+    push_u16(mut layout, table - w.end)
+    for s in w.slots { push_u16(mut layout, if s == 0 { 0 } else { table - s }) }
+    let at: u64 = 0
+    for (x, pos) in w.layouts {
+        if x.view_of() == layout.view_of() { at = pos }
     }
-    w.little((4 + 2 * n).to_i64(), 2)
-    w.little((at - table).to_i64(), 2)
-    for i in 0..n { w.little(if slots[i].width == 0 { 0 } else { (pos[i] - table).to_i64() }, 2) }
-    while w.out.len() < table { w.out.push(0) }
-    w.little((table - vt).to_i64(), 4)
-    for i in 0..n {
-        while w.out.len() < pos[i] { w.out.push(0) }
-        w.little(slots[i].value, slots[i].width)
+    if at == 0 {
+        for i in 0..layout.len() { w.back.push(layout[layout.len() - 1 - i]) }
+        at = w.back.len()
+        w.layouts.push((move layout, at))
     }
-    pos.push(table)
-    pos
+    // The distance from the field list to the table, which is negative for one that comes later.
+    let d: i64 = at.to_i64() - table.to_i64()
+    for i: u64 in 0..4 { w.back[table - 1 - i] = ((d >> (i * 8).to_i64()) & 255).to_u8() }
+    table
 }
 
-priv fn FbWriter.text(mut w: FbWriter, at: u64, s: str) {
-    w.align(4)
-    w.patch(at, w.out.len())
-    w.word(s.len())
-    w.out.push_bytes(s)
-    w.out.push(0)
+priv fn push_u16(mut out: Vec<u8>, x: u64) {
+    out.push((x & 255).to_u8())
+    out.push((x >> 8).to_u8())
 }
 
-/// Writes a vector of `n` offsets and returns the position of the first.
-priv fn FbWriter.offsets(mut w: FbWriter, at: u64, n: u64) -> u64 {
-    w.align(4)
-    w.patch(at, w.out.len())
-    w.word(n)
-    let first: u64 = w.out.len()
-    for _ in 0..n { w.word(0) }
-    first
-}
-
-priv fn FbWriter.metadata(mut w: FbWriter, at: u64, m: [col.Meta]) {
-    let first: u64 = w.offsets(at, m.len())
-    for i in 0..m.len() {
-        let kv: Vec<u64> = w.table([OFFSET, OFFSET])
-        w.patch(first + i * 4, kv[2])
-        w.text(kv[0], m[i].key)
-        w.text(kv[1], m[i].value)
+priv fn FbWriter.metadata(mut w: FbWriter, m: [col.Meta]) -> u64 {
+    let all: Vec<u64> = []
+    for x in m {
+        let key: u64 = w.text(x.key)
+        let value: u64 = w.text(x.value)
+        w.start()
+        w.offset(0, key)
+        w.offset(1, value)
+        all.push(w.finish_table())
     }
+    w.vector(all)
 }
 
-priv fn FbWriter.fields(mut w: FbWriter, at: u64, fields: [col.Field]) {
-    let first: u64 = w.offsets(at, fields.len())
-    for i in 0..fields.len() {
-        let t: u64 = w.field(fields[i])
-        w.patch(first + i * 4, t)
-    }
+priv fn FbWriter.fields(mut w: FbWriter, fields: [col.Field]) -> u64 {
+    let all: Vec<u64> = []
+    for f in fields { all.push(w.field(f)) }
+    w.vector(all)
 }
 
 priv fn FbWriter.field(mut w: FbWriter, f: col.Field) -> u64 {
-    let nullable: FbSlot = num(1, if f.nullable { 1 } else { 0 })
-    let meta: FbSlot = if f.metadata.len() > 0 { OFFSET } else { ABSENT }
-    let is_dict: bool = f.data_type is .Dictionary { .. }
-    let stored: col.DataType = value_type(f.data_type)
-    let (tag, slots): (i64, Vec<FbSlot>) = type_slots(stored)
-    let t: Vec<u64> = w.table([OFFSET, nullable, num(1, tag), OFFSET, if is_dict { OFFSET } else { ABSENT }, OFFSET, meta])
-    w.text(t[0], f.name)
-    let ty: Vec<u64> = w.table(slots)
-    w.patch(t[3], ty[ty.len() - 1])
-    if stored is .Timestamp { tz: .Some(zone), .. } { w.text(ty[1], zone) }
+    let meta: u64 = if f.metadata.len() > 0 { w.metadata(f.metadata) } else { 0 }
+    let name: u64 = w.text(f.name)
+    let (tag, ty, children): (i64, u64, u64) = w.data_type(value_type(f.data_type))
+    let dict: u64 = 0
     if f.data_type is .Dictionary { key, .. } {
-        let d: Vec<u64> = w.table([num(8, w.dictionaries), OFFSET])
+        w.start()
+        let (bits, signed): (i64, bool) = int_width(key.view())
+        if signed { w.num(1, 1, 1) }
+        w.num(0, 4, bits)
+        let index: u64 = w.finish_table()
+        w.start()
+        if w.dictionaries > 0 { w.num(0, 8, w.dictionaries) }
+        w.offset(1, index)
+        dict = w.finish_table()
         w.dictionaries += 1
-        w.patch(t[4], d[2])
-        let (_, int): (i64, Vec<FbSlot>) = type_slots(key.view())
-        let k: Vec<u64> = w.table(int)
-        w.patch(d[1], k[k.len() - 1])
     }
-    match stored {
-        .List(x) | .LargeList(x) | .ListView(x) | .LargeListView(x) => w.one_child(t[5], x.view())
-        .FixedSizeList { item, .. } => w.one_child(t[5], item.view())
-        .Map { entries, .. } => w.one_child(t[5], entries.view())
-        .Struct(fs) => w.fields(t[5], fs)
-        _ => { let _ = w.offsets(t[5], 0) }
-    }
-    if f.metadata.len() > 0 { w.metadata(t[6], f.metadata) }
-    t[7]
+    w.start()
+    w.offset(0, name)
+    if dict > 0 { w.offset(4, dict) }
+    w.num(2, 1, tag)
+    if f.nullable { w.num(1, 1, 1) }
+    w.offset(5, children)
+    w.offset(3, ty)
+    if meta > 0 { w.offset(6, meta) }
+    w.finish_table()
 }
 
-priv fn FbWriter.one_child(mut w: FbWriter, at: u64, f: col.Field) {
-    let first: u64 = w.offsets(at, 1)
-    let t: u64 = w.field(f)
-    w.patch(first, t)
+/// Writes the table of a type without parameters, or with one that is not the default.
+priv fn FbWriter.type_table(mut w: FbWriter, width: u64, x: i64, default: i64) -> u64 {
+    w.start()
+    if x != default { w.num(0, width, x) }
+    w.finish_table()
+}
+
+/// Writes a type. Returns its tag in the `Type` union, its table and the vector of its children.
+priv fn FbWriter.data_type(mut w: FbWriter, t: col.DataType) -> (i64, u64, u64) {
+    let none: Vec<u64> = []
+    match t {
+        .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => {
+            let children: u64 = w.vector(none)
+            let (bits, signed): (i64, bool) = int_width(t)
+            w.start()
+            if signed { w.num(1, 1, 1) }
+            w.num(0, 4, bits)
+            (2, w.finish_table(), children)
+        }
+        .Float16 | .Float32 | .Float64 => {
+            let children: u64 = w.vector(none)
+            (3, w.type_table(2, if t is .Float16 { 0 } else if t is .Float32 { 1 } else { 2 }, 0), children)
+        }
+        .List(x) | .LargeList(x) | .ListView(x) | .LargeListView(x) => {
+            let child: u64 = w.field(x.view())
+            let table: u64 = w.type_table(0, 0, 0)
+            let tag: i64 = if t is .List(_) { 12 } else if t is .LargeList(_) { 21 } else if t is .ListView(_) { 25 } else { 26 }
+            (tag, table, w.vector([child]))
+        }
+        .FixedSizeList { item, size } => {
+            let child: u64 = w.field(item.view())
+            let table: u64 = w.type_table(4, size.to_i64(), 0)
+            (16, table, w.vector([child]))
+        }
+        .Map { entries, sorted } => {
+            let child: u64 = w.field(entries.view())
+            let table: u64 = w.type_table(1, if sorted { 1 } else { 0 }, 0)
+            (17, table, w.vector([child]))
+        }
+        .Struct(fs) => {
+            let children: Vec<u64> = []
+            for f in fs { children.push(w.field(f)) }
+            let table: u64 = w.type_table(0, 0, 0)
+            (13, table, w.vector(children))
+        }
+        .Timestamp { unit, tz } => {
+            let zone: str = tz ?? ""
+            let text: u64 = w.text(zone)
+            w.start()
+            if unit_code(unit) != 0 { w.num(0, 2, unit_code(unit)) }
+            if zone.len() > 0 { w.offset(1, text) }
+            let table: u64 = w.finish_table()
+            (10, table, w.vector(none))
+        }
+        .Time32(u) | .Time64(u) => {
+            w.start()
+            if t is .Time64(_) { w.num(1, 4, 64) }
+            if unit_code(u) != 1 { w.num(0, 2, unit_code(u)) }
+            let table: u64 = w.finish_table()
+            (9, table, w.vector(none))
+        }
+        .Decimal32 { precision, scale } => w.decimal(precision, scale, 32)
+        .Decimal64 { precision, scale } => w.decimal(precision, scale, 64)
+        .Decimal128 { precision, scale } => w.decimal(precision, scale, 128)
+        .Decimal256 { precision, scale } => w.decimal(precision, scale, 256)
+        _ => {
+            let (tag, table): (i64, u64) = match t {
+                .Binary => (4, w.type_table(0, 0, 0))
+                .Utf8 => (5, w.type_table(0, 0, 0))
+                .Boolean => (6, w.type_table(0, 0, 0))
+                .Date32 => (8, w.type_table(2, 0, 1))
+                .Date64 => (8, w.type_table(2, 1, 1))
+                .Interval(u) => (11, w.type_table(2, match u {
+                    .YearMonth => 0
+                    .DayTime => 1
+                    .MonthDayNano => 2
+                }, 0))
+                .FixedSizeBinary(n) => (15, w.type_table(4, n.to_i64(), 0))
+                .Duration(u) => (18, w.type_table(2, unit_code(u), 1))
+                .LargeBinary => (19, w.type_table(0, 0, 0))
+                .LargeUtf8 => (20, w.type_table(0, 0, 0))
+                .BinaryView => (23, w.type_table(0, 0, 0))
+                .Utf8View => (24, w.type_table(0, 0, 0))
+                // Null. The writer refuses the types that have no case here before it gets here.
+                _ => (1, w.type_table(0, 0, 0))
+            }
+            (tag, table, w.vector(none))
+        }
+    }
+}
+
+priv fn FbWriter.decimal(mut w: FbWriter, precision: u8, scale: i8, bits: i64) -> (i64, u64, u64) {
+    w.start()
+    w.num(0, 4, precision.to_i64())
+    if scale != 0 { w.num(1, 4, scale.to_i64()) }
+    if bits != 128 { w.num(2, 4, bits) }
+    let table: u64 = w.finish_table()
+    let none: Vec<u64> = []
+    (7, table, w.vector(none))
+}
+
+/// The width of an integer type in bits, and if it is signed.
+priv fn int_width(t: col.DataType) -> (i64, bool) {
+    match t {
+        .Int8 => (8, true)
+        .Int16 => (16, true)
+        .Int32 => (32, true)
+        .UInt8 => (8, false)
+        .UInt16 => (16, false)
+        .UInt32 => (32, false)
+        .UInt64 => (64, false)
+        _ => (64, true)
+    }
 }
 
 priv fn unit_code(u: col.TimeUnit) -> i64 {
@@ -375,61 +508,5 @@ priv fn unit_code(u: col.TimeUnit) -> i64 {
         .Millisecond => 1
         .Microsecond => 2
         .Nanosecond => 3
-    }
-}
-
-priv fn int_slots(bits: i64, signed: i64) -> (i64, Vec<FbSlot>) { (2, [num(4, bits), num(1, signed)]) }
-
-priv fn decimal_slots(p: u8, s: i8, bits: i64) -> (i64, Vec<FbSlot>) {
-    (7, [num(4, p.to_i64()), num(4, s.to_i64()), num(4, bits)])
-}
-
-/// The type's tag in the `Type` union and the fields of its table.
-priv fn type_slots(t: col.DataType) -> (i64, Vec<FbSlot>) {
-    match t {
-        .Null => (1, [])
-        .Int8 => int_slots(8, 1)
-        .Int16 => int_slots(16, 1)
-        .Int32 => int_slots(32, 1)
-        .Int64 => int_slots(64, 1)
-        .UInt8 => int_slots(8, 0)
-        .UInt16 => int_slots(16, 0)
-        .UInt32 => int_slots(32, 0)
-        .UInt64 => int_slots(64, 0)
-        .Float16 => (3, [num(2, 0)])
-        .Float32 => (3, [num(2, 1)])
-        .Float64 => (3, [num(2, 2)])
-        .Binary => (4, [])
-        .Utf8 => (5, [])
-        .Boolean => (6, [])
-        .Decimal32 { precision, scale } => decimal_slots(precision, scale, 32)
-        .Decimal64 { precision, scale } => decimal_slots(precision, scale, 64)
-        .Decimal128 { precision, scale } => decimal_slots(precision, scale, 128)
-        .Decimal256 { precision, scale } => decimal_slots(precision, scale, 256)
-        .Date32 => (8, [num(2, 0)])
-        .Date64 => (8, [num(2, 1)])
-        .Time32(u) => (9, [num(2, unit_code(u)), num(4, 32)])
-        .Time64(u) => (9, [num(2, unit_code(u)), num(4, 64)])
-        .Timestamp { unit, tz } => (10, [num(2, unit_code(unit)), if tz.is_some() { OFFSET } else { ABSENT }])
-        .Interval(u) => (11, [num(2, match u {
-            .YearMonth => 0
-            .DayTime => 1
-            .MonthDayNano => 2
-        })])
-        .List(_) => (12, [])
-        .Struct(_) => (13, [])
-        .FixedSizeBinary(n) => (15, [num(4, n.to_i64())])
-        .FixedSizeList { size, .. } => (16, [num(4, size.to_i64())])
-        .Map { sorted, .. } => (17, [num(1, if sorted { 1 } else { 0 })])
-        .Duration(u) => (18, [num(2, unit_code(u))])
-        .LargeBinary => (19, [])
-        .LargeUtf8 => (20, [])
-        .LargeList(_) => (21, [])
-        .BinaryView => (23, [])
-        .Utf8View => (24, [])
-        .ListView(_) => (25, [])
-        .LargeListView(_) => (26, [])
-        // The writer refuses these before it gets here.
-        .Dictionary { .. } | .RunEndEncoded { .. } | .Union { .. } => (1, [])
     }
 }

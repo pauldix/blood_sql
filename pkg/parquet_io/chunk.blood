@@ -14,6 +14,9 @@ priv struct PageInfo {
     empty: bool
     min: Vec<u8> = []
     max: Vec<u8> = []
+    nans: u64 = 0
+    /// Bytes of the texts, without their lengths.
+    text_bytes: u64 = 0
 }
 
 /// An encoded column chunk, not yet placed in a file.
@@ -27,6 +30,13 @@ struct EncodedChunk {
     /// Level entries.
     entries: u64 = 0
     nulls: u64 = 0
+    /// For floats with values, how many are NaN.
+    nans: Option<u64> = .None
+    /// For texts, their bytes without lengths.
+    text_bytes: Option<u64> = .None
+    /// How many entries have each repetition and definition level, page after page. Empty where the level is always 0.
+    reps: Vec<u64> = []
+    defs: Vec<u64> = []
     /// Size of all pages before compression, headers included.
     plain_size: u64 = 0
     /// Bit `1 << code` for each encoding.
@@ -62,7 +72,9 @@ fn encode_chunk(l: LeafPlan, o: WriteOptions, sh: Shredded) -> EncodedChunk fail
     let scratch: PressScratch = PressScratch.new()
     let dict: Dictionary = Dictionary {}
     let coded: u64 = 0
-    if l.dictionary && l.physical != .Boolean && s.len > 0 {
+    // Without any value there is an empty dictionary, as other writers have it.
+    let use_dict: bool = l.dictionary && l.physical != .Boolean && sh.entries > 0
+    if use_dict && s.len > 0 {
         dict = find_distinct(s, o.dictionary_page_size)
         coded = dict.codes.len()
         let bw: u64 = code_width(dict.firsts.len())
@@ -70,8 +82,9 @@ fn encode_chunk(l: LeafPlan, o: WriteOptions, sh: Shredded) -> EncodedChunk fail
         // chunks it costs nothing, and arrow-rs has one there.
         let plain: u64 = s.plain_size(0, coded)
         if coded * 2 < s.len || (dict.size + coded * bw / 8 >= plain && plain > SMALL_CHUNK) { coded = 0 }
+        use_dict = coded > 0
     }
-    if coded > 0 { write_dictionary(l, o, s, dict, mut scratch, mut out)? }
+    if use_dict { write_dictionary(l, o, s, dict, mut scratch, mut out)? }
     if o.distinct_counts && coded == s.len && coded > 0 { out.distinct = .Some(dict.firsts.len()) }
     // Bounds of pages with codes come from the ranks of the codes. Floats may hold NaN, which has none.
     let by_rank: Vec<u32> = []
@@ -93,8 +106,10 @@ fn encode_chunk(l: LeafPlan, o: WriteOptions, sh: Shredded) -> EncodedChunk fail
     let alp: AlpScratch = AlpScratch {}
     let best: Option<(u64, u64)> = .None
     let before: Option<(u64, u64)> = .None
+    let floats: bool = l.order is .Float | .HalfFloat
     // Entry, value and row at which the current page starts.
     let e0: u64 = 0
+    let pieces: Pieces = Pieces {}
     let v0: u64 = 0
     let r0: u64 = 0
     while e0 < sh.entries {
@@ -102,10 +117,10 @@ fn encode_chunk(l: LeafPlan, o: WriteOptions, sh: Shredded) -> EncodedChunk fail
         let e1: u64 = e0
         let v1: u64 = v0
         let r1: u64 = r0
-        let with_codes: bool = v0 < coded || (coded == s.len && coded > 0)
+        let with_codes: bool = use_dict && (v0 < coded || coded == s.len)
         while e1 < sh.entries {
-            let rows: u64 = std.num.min(o.write_batch_size, o.data_page_rows - (r1 - r0))
-            let (e2, taken): (u64, u64) = after_rows(l, sh, e1, rows)
+            let e2: u64 = pieces.next(l, o, sh, e1)
+            let taken: u64 = if l.max_rep == 0 { e2 - e1 } else { rows_in(sh.reps.view_of()[e1..e2]) }
             let v2: u64 = v1 + present(l, sh, e1, e2)
             // Values past the dictionary's reach start another page.
             if with_codes && v2 > coded {
@@ -155,20 +170,33 @@ fn encode_chunk(l: LeafPlan, o: WriteOptions, sh: Shredded) -> EncodedChunk fail
         let info: PageInfo = PageInfo {
             offset: at, size: out.bytes.len() - at, header, first_row: r0, nulls: h.num_nulls, empty: true,
         }
+        if l.physical == .ByteArray {
+            info.text_bytes = s.plain_size(v0, v1) - 4 * (v1 - v0)
+            out.text_bytes = .Some((out.text_bytes ?? 0) + info.text_bytes)
+        }
+        if l.max_rep > 0 { count_levels(sh.reps.view_of()[e0..e1], l.max_rep, mut out.reps) }
+        if l.max_def > 0 { count_levels(sh.defs.view_of()[e0..e1], l.max_def, mut out.defs) }
         if l.statistics != .Page || (l.order == .None && v1 > v0) { out.indexable = false }
         if l.statistics != .None {
             let found: Option<(u64, u64)> = if with_codes && ranks.len() > 0 && v1 > v0 {
                 .Some(coded_bounds(dict.codes.view_of()[v0..v1], ranks, by_rank, dict.firsts))
             } else { s.bounds(l.order, v0, v1) }
+            if floats && v1 > v0 {
+                info.nans = s.count_nan(v0, v1)
+                out.nans = .Some((out.nans ?? 0) + info.nans)
+            }
             if found is .Some(b) {
                 if l.statistics == .Page {
                     info.empty = false
                     let whole: bool = bound_bytes(l, s, b.0, false, o.column_index_truncate, mut info.min)
                     whole = bound_bytes(l, s, b.1, true, o.column_index_truncate, mut info.max) && whole
-                    // Shortened bounds need not keep the order.
-                    if !whole {
-                        out.rising = false
-                        out.falling = false
+                    // Shortened bounds need not keep the order. They exist only where bytes are compared.
+                    if !whole && out.pages.len() > 0 {
+                        let p: view PageInfo = out.pages[out.pages.len() - 1]
+                        let low: std.Ordering = std.bytes.cmp(info.min, p.min)
+                        let high: std.Ordering = std.bytes.cmp(info.max, p.max)
+                        if low == .Less || high == .Less { out.rising = false }
+                        if low == .Greater || high == .Greater { out.falling = false }
                     }
                     if before is .Some(x) {
                         if s.less(l.order, b.0, x.0) || s.less(l.order, b.1, x.1) { out.rising = false }
@@ -176,8 +204,11 @@ fn encode_chunk(l: LeafPlan, o: WriteOptions, sh: Shredded) -> EncodedChunk fail
                     }
                     before = .Some(b)
                 }
+                // Bounds are NaN only where there is nothing else.
                 best = match best {
                     .None => .Some(b)
+                    .Some(x) if floats && s.is_nan(b.0) => .Some(x)
+                    .Some(x) if floats && s.is_nan(x.0) => .Some(b)
                     .Some(x) => .Some((if s.less(l.order, b.0, x.0) { b.0 } else { x.0 }, if s.less(l.order, x.1, b.1) { b.1 } else { x.1 }))
                 }
             } else if v1 > v0 { out.indexable = false }
@@ -199,6 +230,20 @@ fn encode_chunk(l: LeafPlan, o: WriteOptions, sh: Shredded) -> EncodedChunk fail
         out.bloom = .Some(make_bloom(l, s, dict, coded))
     }
     out
+}
+
+/// Appends how many entries have each level from 0 to `most`.
+priv fn count_levels(levels: [u8], most: u64, mut out: Vec<u64>) {
+    let at: u64 = out.len()
+    for _ in 0..most + 1 { out.push(0) }
+    if most == 1 {
+        let ones: u64 = 0
+        for x in levels { ones += x.to_u64() }
+        out[at] = levels.len() - ones
+        out[at + 1] = ones
+        return
+    }
+    for x in levels { out[at + x.to_u64()] += 1 }
 }
 
 priv fn make_bloom(l: LeafPlan, s: Stored, dict: Dictionary, coded: u64) -> Bloom {
@@ -228,23 +273,36 @@ priv fn other_encoding(l: LeafPlan, o: WriteOptions) -> Encoding {
     }
 }
 
-/// The entry at which the page ends when it takes up to `rows` more rows from entry `e`, and the rows taken.
-priv fn after_rows(l: LeafPlan, sh: Shredded, e: u64, rows: u64) -> (u64, u64) {
-    let n: u64 = sh.entries
-    if l.max_rep == 0 {
-        let k: u64 = std.num.min(rows, n - e)
-        return (e + k, k)
+/// Cuts the entries of a chunk into the pieces after which a page can end. They are those of arrow-rs, so that pages
+/// hold the same rows.
+priv struct Pieces {
+    /// The batch that pieces come from, and where it ends.
+    batch: u64 = 0
+    end: u64 = 0
+    /// Entries in a piece of this batch.
+    size: u64 = 0
+}
+
+/// Where the piece ends that starts at entry `e`.
+priv fn Pieces.next(mut p: Pieces, l: LeafPlan, o: WriteOptions, sh: Shredded, e: u64) -> u64 {
+    if e >= p.end {
+        while p.batch < sh.ends.len() && sh.ends[p.batch] <= e { p.batch += 1 }
+        p.end = if p.batch < sh.ends.len() { sh.ends[p.batch] } else { sh.entries }
+        let same: bool = (l.max_def > 0 || l.max_rep > 0) && (l.max_def == 0 || all_same(sh.defs.view_of()[e..p.end]))
+            && (l.max_rep == 0 || all_same(sh.reps.view_of()[e..p.end]))
+        p.size = if same { o.data_page_rows } else { o.write_batch_size }
     }
-    let seen: u64 = 0
-    let i: u64 = e
-    while i < n {
-        if sh.reps[i] == 0 {
-            if seen == rows { break }
-            seen += 1
-        }
-        i += 1
-    }
-    (i, seen)
+    let at: u64 = std.num.min(e + p.size, p.end)
+    // A row stays in one page.
+    if l.max_rep > 0 { while at < p.end && sh.reps[at] != 0 { at += 1 } }
+    at
+}
+
+/// How many rows start among these repetition levels.
+priv fn rows_in(reps: [u8]) -> u64 {
+    let n: u64 = 0
+    for x in reps { if x == 0 { n += 1 } }
+    n
 }
 
 /// Entries of `a..b` that have a value.
@@ -325,6 +383,7 @@ fn write_page_header(h: PageHeader, mut out: Vec<u8>) {
             w.struct_field(7)
             w.i32(1, h.num_values.to_i32())
             w.i32(2, encoding_code(h.encoding))
+            w.bool(3, false)
             w.end()
         }
         .DataV2 => {
@@ -349,16 +408,8 @@ fn write_page_header(h: PageHeader, mut out: Vec<u8>) {
 fn bound_bytes(l: LeafPlan, s: Stored, i: u64, upper: bool, limit: Option<u64>, mut out: Vec<u8>) -> bool {
     out.clear()
     s.push_plain(i, mut out)
-    // Zeros compare equal whatever their sign, so bounds use the sign that covers both.
-    if l.order is .Float | .HalfFloat {
-        let n: u64 = out.len()
-        let zero: bool = out[n - 1] & 0x7f == 0
-        for k in 0..n - 1 { zero = zero && out[k] == 0 }
-        if zero { out[n - 1] = if upper { 0 } else { 0x80 } }
-        return true
-    }
     let .Some(most) = limit else { return true }
-    if l.order != .Bytes || l.physical != .ByteArray || out.len() <= most || most == 0 { return true }
+    if l.order != .Bytes || out.len() <= most || most == 0 { return true }
     let whole: Vec<u8> = out.clone()
     let k: u64 = most
     // Text is cut between characters.
@@ -366,22 +417,54 @@ fn bound_bytes(l: LeafPlan, s: Stored, i: u64, upper: bool, limit: Option<u64>, 
     if k == 0 { return true }
     out.truncate(k)
     if !upper { return false }
-    // Raise the last character that can be raised, and drop what follows it.
-    while out.len() > 0 {
-        let e: u64 = out.len() - 1
-        if l.text {
-            // Only ASCII is raised, which keeps the text valid.
-            if out[e] < 0x7f {
+    if l.text {
+        if raise_text(mut out) { return false }
+    } else {
+        // Raise the last byte, and carry over to the one before it if it was the highest.
+        let e: u64 = out.len()
+        while e > 0 {
+            e -= 1
+            if out[e] < 0xff {
                 out[e] += 1
                 return false
             }
-        } else if out[e] < 0xff {
-            out[e] += 1
-            return false
+            out[e] = 0
         }
-        out.truncate(e)
-        if l.text { while out.len() > 0 && whole[out.len()] & 0xc0 == 0x80 { out.truncate(out.len() - 1) } }
     }
     out = move whole
     true
+}
+
+/// Raises the last character that has a next one of the same size, and drops what follows it.
+priv fn raise_text(mut x: Vec<u8>) -> bool {
+    while x.len() > 0 {
+        let at: u64 = x.len() - 1
+        while at > 0 && x[at] & 0xc0 == 0x80 { at -= 1 }
+        let n: u64 = x.len() - at
+        let c: u32 = if n == 1 { x[at].to_u32() } else { (x[at] & (0x7fu8 >> n.to_u8())).to_u32() }
+        for k in 1..n { c = (c << 6) | (x[at + k] & 0x3f).to_u32() }
+        c += 1
+        let most: u32 = match n {
+            1 => 0x7f
+            2 => 0x7ff
+            3 => 0xffff
+            _ => 0x10_ffff
+        }
+        // The numbers from 0xd800 on are no characters.
+        if c <= most && c != 0xd800 {
+            for k in 1..n {
+                x[at + n - k] = 0x80 | (c & 0x3f).to_u8()
+                c >>= 6
+            }
+            x[at] = match n {
+                1 => c.to_u8()
+                2 => 0xc0 | c.to_u8()
+                3 => 0xe0 | c.to_u8()
+                _ => 0xf0 | c.to_u8()
+            }
+            return true
+        }
+        x.truncate(at)
+    }
+    false
 }
