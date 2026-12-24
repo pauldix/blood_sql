@@ -260,34 +260,30 @@ priv fn costs_nothing(e: expr.Expr, reg: expr.Registry) -> bool {
 }
 
 priv fn merged_exprs(exprs: [expr.Expr], below: [expr.Expr], s: expr.DFSchema) -> Vec<expr.Expr> {
-    let map: Map<expr.Column, expr.Expr> = Map.new()
-    for i in 0..below.len() {
-        let x = below[i].clone()
-        x.unalias_nested()
-        let _ = map.insert(s.column(i), x)
-    }
-    [merged(e, map) for e in exprs]
+    let values: Vec<expr.Expr> = [e.clone() for e in below]
+    for i in 0..values.len() { values[i].unalias_nested() }
+    [merged(e, values, s) for e in exprs]
 }
 
-priv fn merged(e: expr.Expr, map: Map<expr.Column, expr.Expr>) -> expr.Expr {
+priv fn merged(e: expr.Expr, values: [expr.Expr], s: expr.DFSchema) -> expr.Expr {
     if e.kind is .Alias(a) {
         let inner = e.args[0].clone()
-        substitute(mut inner, map)
+        substitute(mut inner, values, s)
         if a.metadata.len() > 0 || inner.schema_name() != a.name { inner = expr.Expr { kind: .Alias(a.clone()), args: [inner.take()] } }
         return inner.with_name(e.saved_name())
     }
     let x = e.clone()
-    substitute(mut x, map)
+    substitute(mut x, values, s)
     x.with_name(e.saved_name())
 }
 
-/// Replace columns, and drop aliases inside the expression.
-priv fn substitute(mut e: expr.Expr, map: Map<expr.Column, expr.Expr>) {
+/// Replace columns of `s` by their values, and drop aliases inside the expression.
+priv fn substitute(mut e: expr.Expr, values: [expr.Expr], s: expr.DFSchema) {
     e.rewrite_up<expr.SqlError>({ mut x =>
         if x.kind is .Alias(a) {
             if a.metadata.len() == 0 { let _ = keep_arg(mut x, 0) }
         } else if x.as_column() is .Some(c) {
-            if map.get_view(c) is .Some(v) { x = v.to_owned() }
+            if (try s.index_of(c)) is .Ok(i) { x = values[i].clone() }
         }
     })
 }
@@ -309,12 +305,7 @@ priv fn prune_cte_body(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError 
     let n = p.inputs[0].schema().len()
     let read: Vec<bool> = [false for _ in 0..n]
     let scans = false
-    p.inputs[1].rewrite_up_all<expr.SqlError>({ mut q =>
-        if q.node is .MaterializedCteScan { id: i, projection, .. } && i == id {
-            scans = true
-            if projection is .Some(cols) { for c in cols { read[c] = true } } else { for c in 0..n { read[c] = true } }
-        }
-    })
+    note_cte_reads(p.inputs[1], id, mut read, mut scans)
     if n > 0 && !read.contains(true) { read[0] = true }
     let kept: Vec<u64> = []
     let place: Vec<u64> = []
@@ -326,12 +317,39 @@ priv fn prune_cte_body(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError 
     let columns = columns_at(p.inputs[0].schema(), kept)
     p.inputs[0] = expr.new_projection(columns, p.take_input(0), env.reg)?
     let left = kept.len()
-    p.inputs[1].rewrite_up_all<expr.SqlError>({ mut q =>
-        if q.node is .MaterializedCteScan { id: i, name, projection: .Some(cols) } && i == id {
-            let to: Vec<u64> = [place[c] for c in cols]
-            let whole = to.len() == left
-            for c in 0..to.len() { if to[c] != c { whole = false } }
-            q.node = .MaterializedCteScan { id: i, name: name.clone(), projection: if whole { .None } else { .Some(to) } }
-        }
-    })
+    move_cte_reads(mut p.inputs[1], id, place, left)
+}
+
+/// Mark the columns that the scans of the CTE `id` read. A plan can have several copies of a CTE inside each
+/// other: the scans that belong to an inner copy do not count.
+priv fn note_cte_reads(p: expr.LogicalPlan, id: u64, mut read: Vec<bool>, mut scans: bool) {
+    if p.node is .MaterializedCteScan { id: i, projection, .. } && i == id {
+        scans = true
+        if projection is .Some(cols) { for c in cols { read[c] = true } } else { for c in 0..read.len() { read[c] = true } }
+    }
+    if p.has_subquery() { for e in p.exprs() { note_reads_in(e, id, mut read, mut scans) } }
+    let again = p.node is .MaterializedCte { id: i, .. } && i == id
+    for i in 0..p.inputs.len() { if !again || i == 0 { note_cte_reads(p.inputs[i], id, mut read, mut scans) } }
+}
+
+priv fn note_reads_in(e: expr.Expr, id: u64, mut read: Vec<bool>, mut scans: bool) {
+    if e.subquery() is .Some(q) { note_cte_reads(q.plan, id, mut read, mut scans) }
+    for a in e.args { note_reads_in(a, id, mut read, mut scans) }
+}
+
+/// Column `c` of the CTE `id` is now at `place[c]`; `left` columns are left.
+priv fn move_cte_reads(mut p: expr.LogicalPlan, id: u64, place: [u64], left: u64) {
+    if p.node is .MaterializedCteScan { id: i, name, projection: .Some(cols) } && i == id {
+        let to: Vec<u64> = [place[c] for c in cols]
+        let whole = to.len() == left
+        for c in 0..to.len() { if to[c] != c { whole = false } }
+        p.node = .MaterializedCteScan { id: i, name: name.clone(), projection: if whole { .None } else { .Some(to) } }
+    }
+    if p.has_subquery() {
+        let qs = p.take_subqueries()
+        for i in 0..qs.len() { move_cte_reads(mut qs[i].plan, id, place, left) }
+        p.put_subqueries(qs)
+    }
+    let again = p.node is .MaterializedCte { id: i, .. } && i == id
+    for i in 0..p.inputs.len() { if !again || i == 0 { move_cte_reads(mut p.inputs[i], id, place, left) } }
 }
