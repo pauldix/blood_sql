@@ -17,8 +17,14 @@ Blood repo, plus `blood guide <topic>`. Blood is new: do not guess syntax, check
   (`-k NAME`), then the suite. If a test run takes minutes without output, stop it and look for this.
 - The machine is shared. Keep `BLOOD_JOBS=3`, prefix long builds with `nice -n 10`, and check `free -g` before
   anything that needs several GB. Never kill processes you did not start.
-- Work in your own clone. Commit small and often, `git pull --rebase` then push to `main`.
-  Never force-push. `main` must always pass `blood check`.
+- Work in your own clone. Commit small, `git pull --rebase`, and push to `main` at least every 30 to 45 minutes.
+  Never force-push.
+- Before a push, `blood check` the packages you changed, and no more: do not check `pkg/engine` or build the CLI or
+  the runner only to push. A loop builds every new state of `main` and runs all test files. Its results are in
+  `~/blood_sql_bin`: `bsql` and `slt` are the newest builds that worked, `run.tsv` the full results, `ci.log` one
+  line per build and run. Look there after your push. If the build fails in your code, fixing it comes first.
+- To run your own unpushed changes you need one build, `blood build slt.main --dev`. It checks everything that it
+  reaches, so do not run `blood check` on `pkg/engine` or `pkg/slt` as well.
 - Several agents share one scratchpad directory. Keep scratch files in a subdirectory named after your clone
   (`scratchpad/<clone>/`), never source a script from outside it, and use `git -C ~/blood_sql_wt/<clone>` with
   explicit paths in `git add`, so that a wrong working directory cannot commit someone else's work.
