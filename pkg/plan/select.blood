@@ -1,0 +1,389 @@
+/// `SELECT`: from the tables up through grouping, windows, projection and order.
+namespace plan
+
+
+/// The expressions of a `SELECT` as they move up the plan.
+struct Outputs {
+    select: Vec<expr.Expr>
+    having: Option<expr.Expr> = .None
+    qualify: Option<expr.Expr> = .None
+    order_by: Vec<expr.SortExpr>
+    on: Vec<expr.Expr>
+}
+
+/// A condition, split into the part that runs before the projection and the part that needs its output because
+/// it reads the alias of a volatile expression.
+struct SplitCondition { before: Option<expr.Expr>, after: Option<expr.Expr> }
+
+fn refuse_clauses(s: sqlparse.Select) fails { expr.SqlError } {
+    if s.cluster_by.len() > 0 { fail expr.SqlError.NotImplemented("CLUSTER BY") }
+    if s.lateral_views.len() > 0 { fail expr.SqlError.NotImplemented("LATERAL VIEWS") }
+    if s.top.is_some() { fail expr.SqlError.NotImplemented("TOP") }
+    if s.sort_by.len() > 0 { fail expr.SqlError.NotImplemented("SORT BY") }
+}
+
+/// The plan of a `SELECT` with the `ORDER BY` of its query.
+fn Context.select(mut cx: Context, env: Env, q: sqlparse.Select, order: Option<sqlparse.OrderBy>) -> expr.LogicalPlan fails { expr.SqlError } {
+    refuse_clauses(q)?
+    let set_left = std.mem.replace(mut cx.set_left, .None)
+    let tables = cx.from_tables(env, q.from)?
+    let empty_from = tables.node is .EmptyRelation { .. }
+    let base = if q.selection is .Some(w) { cx.where_clause(env, w, tables)? } else { tables }
+    check_window_names(q.named_window)?
+    let wenv = with_windows(env, q.named_window)
+    let items = cx.select_items(wenv, q.projection, base, empty_from)?
+    let projected = base.clone().project_as(items, set_left, env.reg)?
+    let .Projection { exprs: select } = projected.node else { fail expr.SqlError.Internal("not a projection") }
+    let aliases = aliases_of(select)
+    let all = base.schema().to_owned()
+    all.merge(projected.schema())
+    let order_by = cx.select_order(wenv, order, projected, base.schema())?
+    let on: Vec<expr.Expr> = if q.distinct is .Some(.On(es)) { cx.distinct_on(env, es, projected, base.schema(), aliases)? } else { [] }
+    let having = if q.having is .Some(e) { cx.condition(wenv, e, all, projected, aliases, true)? } else { SplitCondition { before: .None, after: .None } }
+    let group = cx.group_keys(env, q.group_by, all, select, projected, base.schema(), aliases)?
+    let qualify = if q.qualify is .Some(e) { cx.condition(wenv, e, all, projected, aliases, false)? } else { SplitCondition { before: .None, after: .None } }
+
+    let out = Outputs { select: [e.clone() for e in select], having: having.before.clone(), qualify: qualify.before.clone(), order_by, on }
+    let calls = aggregates_of(out)
+    let grouped = group.len() > 0 || calls.len() > 0
+    let p: expr.LogicalPlan = if grouped { group_by(base.clone(), mut out, group, calls, env.reg)? } else {
+        if having_text(having) is .Some(e) { fail expr.SqlError.Plan("HAVING clause references: $e must appear in the GROUP BY clause or be used in an aggregate function") }
+        base.clone()
+    }
+    if std.mem.replace(mut out.having, .None) is .Some(e) { p = p.filter(e.clone(), env.reg)? }
+
+    let windows = expr.find_windows(outputs_with_windows(out))
+    if windows.len() > 0 {
+        p = p.windows(windows, env.reg)?
+        for e in mut out.select { rebase(mut e, windows, p.schema())? }
+        for o in mut out.order_by { rebase(mut o.expr, windows, p.schema())? }
+        for e in mut out.on { rebase(mut e, windows, p.schema())? }
+    }
+    if std.mem.replace(mut out.qualify, .None) is .Some(e) { p = qualify_filter(p, e.clone(), windows, out.select, env.reg)? }
+    if qualify.after is .Some(e) && windows.is_empty() && expr.find_windows([e.clone()]).is_empty() { fail no_window_for_qualify() }
+
+    let after = having.after.is_some() || qualify.after.is_some()
+    if q.distinct is .Some(.On(_)) {
+        if after { fail expr.SqlError.Plan("HAVING and QUALIFY expressions that reference aliases of volatile expressions are not supported with DISTINCT ON. Use a subquery instead") }
+        let plain = !grouped && windows.is_empty()
+        p = distinct_on_plan(p, mut out, select, aliases, plain, env.reg)?
+    } else {
+        p = project_unnested(p, std.mem.take(mut out.select), env.reg)?
+        if q.distinct is .Some(.Distinct) { sort_by_outputs(p, mut out.order_by) }
+        if having.after is .Some(e) { p = filter_outputs(p, e, "HAVING", env.reg)? }
+        if qualify.after is .Some(e) { p = filter_outputs(p, e, "QUALIFY", env.reg)? }
+        if q.distinct is .Some(.Distinct) { p = p.distinct() }
+    }
+    if q.distribute_by.len() > 0 { p = expr.pass1(.Repartition(.DistributeBy(cx.exprs(env, q.distribute_by, all)?)), p) }
+    order_plan(p, out.order_by, env.reg)?
+}
+
+fn having_text(c: SplitCondition) -> Option<str> {
+    if c.before is .Some(e) { return .Some("$e") }
+    if c.after is .Some(e) { return .Some("$e") }
+    .None
+}
+
+/// Sort the plan, or give `DISTINCT ON` its order.
+fn order_plan(move p: expr.LogicalPlan, move sorts: Vec<expr.SortExpr>, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    let q: expr.LogicalPlan = p
+    if sorts.is_empty() { return q }
+    if q.node is .DistinctOn { on, select, .. } {
+        let (keys, es) = (on.clone(), select.clone())
+        let order: Vec<expr.SortExpr> = sorts
+        let input = q.take_input(0)
+        expr.normalize_sorts(mut order, input)?
+        return expr.new_distinct_on(keys, es, .Some(order), input, reg)?
+    }
+    q.sort(sorts, .None, reg)?
+}
+
+fn Context.where_clause(mut cx: Context, env: Env, w: sqlparse.Expr, move p: expr.LogicalPlan) -> expr.LogicalPlan fails { expr.SqlError } {
+    let e = cx.checked_expr(env, w, p.schema())?
+    if expr.find_aggregates([e.clone()]).len() > 0 {
+        fail expr.SqlError.Plan("Aggregate functions are not allowed in the WHERE clause. Consider using HAVING instead")
+    }
+    expr.check_no_windows(e, "WHERE")?
+    expr.normalize_expr(mut e, p)?
+    expr.new_filter(e, p, env.reg)?
+}
+
+fn Context.from_tables(mut cx: Context, env: Env, from: [sqlparse.TableWithJoins]) -> expr.LogicalPlan fails { expr.SqlError } {
+    if from.is_empty() { return expr.LogicalPlan.empty(true) }
+    let left = cx.table_with_joins(env, from[0])?
+    if from.len() == 1 { return left }
+    let saved = std.mem.replace(mut cx.outer_from, .Some(left.schema().to_owned()))
+    for i in 1..from.len() {
+        let right = cx.table_with_joins(env, from[i])?
+        left = expr.cross_join(left, right)?
+        cx.outer_from = .Some(left.schema().to_owned())
+    }
+    cx.outer_from = saved
+    left
+}
+
+/// The select list with wildcards expanded.
+fn Context.select_items(
+    mut cx: Context, env: Env, items: [sqlparse.SelectItem], p: expr.LogicalPlan, empty_from: bool
+) -> Vec<expr.Expr> fails { expr.SqlError } {
+    let out: Vec<expr.Expr> = []
+    let wild = false
+    for i in 0..items.len() {
+        if items[i] is .UnnamedExpr(e) { out.push(cx.item(env, e, p)?) }
+        if items[i] is .ExprWithAlias { expr: e, alias } {
+            let x = cx.item(env, e, p)?
+            let name = ident_text(alias, env.config)
+            let same: bool = if x.as_column() is .Some(c) { c.name == name } else { false }
+            out.push(if same { x } else { x.alias(name) })
+        }
+        if items[i] is .ExprWithAliases { .. } { fail expr.SqlError.NotImplemented("SELECT item with multiple aliases is not supported") }
+        if items[i] is .ExprWildcard { .. } { fail expr.SqlError.Plan("Qualified wildcard with expression not supported") }
+        if items[i] is .Wildcard(o) {
+            refuse_options(o)?
+            if empty_from { fail expr.SqlError.Plan("SELECT * with no tables specified is not valid") }
+            let columns = expr.expand_wildcard(p, excluded(o))?
+            out.append_move(cx.replaced(env, columns, o, p)?)
+            wild = true
+        }
+        if items[i] is .QualifiedWildcard { name, options } {
+            refuse_options(options)?
+            let columns = expr.expand_qualified_wildcard(table_ref(name, env)?, p.schema(), excluded(options))?
+            out.append_move(cx.replaced(env, columns, options, p)?)
+            wild = true
+        }
+    }
+    if wild && out.is_empty() && p.schema().len() > 0 {
+        fail expr.SqlError.Plan("SELECT list is empty after resolving * expressions, the wildcard expanded to zero columns")
+    }
+    out
+}
+
+fn Context.item(mut cx: Context, env: Env, e: sqlparse.Expr, p: expr.LogicalPlan) -> expr.Expr fails { expr.SqlError } {
+    let x = cx.checked_expr(env, e, p.schema())?
+    expr.normalize_expr(mut x, p)?
+    x
+}
+
+fn refuse_options(o: sqlparse.WildcardOptions) fails { expr.SqlError } {
+    if o.rename.is_some() { fail expr.SqlError.NotImplemented("wildcard * with RENAME not supported ") }
+    if o.alias.is_some() { fail expr.SqlError.NotImplemented("wildcard * with AS alias not supported") }
+}
+
+/// The names after `EXCLUDE` and `EXCEPT`.
+fn excluded(o: sqlparse.WildcardOptions) -> Vec<str> {
+    let out: Vec<str> = []
+    if o.exclude is .Some(x) { for n in x.columns { out.push(n.parts[n.parts.len() - 1].value.clone()) } }
+    if o.except is .Some(x) { for n in x { out.push(n.value.clone()) } }
+    out
+}
+
+/// Apply `REPLACE (e AS name, ..)`.
+fn Context.replaced(
+    mut cx: Context, env: Env, move columns: Vec<expr.Expr>, o: sqlparse.WildcardOptions, p: expr.LogicalPlan
+) -> Vec<expr.Expr> fails { expr.SqlError } {
+    let out: Vec<expr.Expr> = columns
+    let .Some(rs) = o.replace else { return out }
+    let done: Vec<bool> = [false for _ in out]
+    for i in 0..rs.len() {
+        let e = cx.item(env, rs[i].expr, p)?
+        for k in 0..out.len() {
+            let hit: bool = if out[k].as_column() is .Some(c) { c.name == rs[i].column_name.value && !done[k] } else { false }
+            if hit {
+                out[k] = e.clone().alias(rs[i].column_name.value)
+                done[k] = true
+            }
+        }
+    }
+    out
+}
+
+/// The `ORDER BY` of the query over the columns of the projection, then those of its input.
+fn Context.select_order(
+    mut cx: Context, env: Env, o: Option<sqlparse.OrderBy>, projected: expr.LogicalPlan, input: expr.DFSchema
+) -> Vec<expr.SortExpr> fails { expr.SqlError } {
+    let .Some(order) = o else { return [] }
+    let out = cx.order_items(env, order, projected.schema(), .Some(input.clone()))?
+    expr.normalize_sorts(mut out, projected)?
+    out
+}
+
+fn Context.order_items(
+    mut cx: Context, env: Env, o: sqlparse.OrderBy, s: expr.DFSchema, extra: Option<expr.DFSchema>
+) -> Vec<expr.SortExpr> fails { expr.SqlError } {
+    if o.interpolate.is_some() { fail expr.SqlError.NotImplemented("ORDER BY INTERPOLATE is not supported") }
+    if o.kind is .All(options) { return sort_all(options, s, env.config) }
+    let .Expressions(es) = o.kind else { return [] }
+    cx.sorts(env, es, s, extra, true)?
+}
+
+fn Context.distinct_on(
+    mut cx: Context, env: Env, es: [sqlparse.Expr], projected: expr.LogicalPlan, input: expr.DFSchema, aliases: [NamedExpr]
+) -> Vec<expr.Expr> fails { expr.SqlError } {
+    let s = projected.schema().to_owned()
+    s.merge(input)
+    let out = cx.exprs(env, es, s)?
+    for e in mut out {
+        replace_alias(mut e, aliases)
+        expr.normalize_expr(mut e, projected)?
+        infer_placeholders(mut e, s, env.reg)?
+    }
+    out
+}
+
+/// Translate `HAVING` or `QUALIFY`.
+fn Context.condition(
+    mut cx: Context, env: Env, c: sqlparse.Expr, s: expr.DFSchema, projected: expr.LogicalPlan, aliases: [NamedExpr], is_having: bool
+) -> SplitCondition fails { expr.SqlError } {
+    let e = cx.sql_expr(env, c, s)?
+    if is_having {
+        let resolved = e.clone()
+        resolve_aliases(mut resolved, aliases)
+        expr.check_no_windows(resolved, "HAVING")?
+    }
+    let before: Vec<expr.Expr> = []
+    let after: Vec<expr.Expr> = []
+    for x in expr.split_and(e) { if reads_volatile_alias(x, aliases, env.reg) { after.push(x.clone()) } else { before.push(x.clone()) } }
+    for x in mut before { resolve_aliases(mut x, aliases) }
+    let b = expr.join_and(before)
+    let a = expr.join_and(after)
+    SplitCondition { before: finish_condition(b, s, projected, env.reg)?, after: finish_condition(a, s, projected, env.reg)? }
+}
+
+fn finish_condition(move e: Option<expr.Expr>, s: expr.DFSchema, projected: expr.LogicalPlan, reg: expr.Registry) -> Option<expr.Expr> fails { expr.SqlError } {
+    let .Some(x) = move e else { return .None }
+    let out: expr.Expr = x
+    expr.normalize_expr(mut out, projected)?
+    infer_placeholders(mut out, s, reg)?
+    .Some(out)
+}
+
+fn Context.group_keys(
+    mut cx: Context, env: Env, g: sqlparse.GroupByExpr, all: expr.DFSchema, select: [expr.Expr], projected: expr.LogicalPlan
+    input: expr.DFSchema, aliases: [NamedExpr]
+) -> Vec<expr.Expr> fails { expr.SqlError } {
+    if g.all { return [e.clone() for e in select if expr.find_aggregates([e.clone()]).is_empty()] }
+    // A column of the input wins over an alias of the same name.
+    let visible: Vec<NamedExpr> = []
+    for a in aliases { if input.indices_named(a.name).is_empty() { visible.push(NamedExpr { name: a.name.clone(), value: a.value.clone() }) } }
+    let out: Vec<expr.Expr> = []
+    for i in 0..g.exprs.len() {
+        let e = cx.sql_expr(env, g.exprs[i], all)?
+        resolve_aliases(mut e, visible)
+        e = resolve_position(e, select)?
+        expr.check_no_windows(e, "GROUP BY")?
+        expr.normalize_expr(mut e, projected)?
+        check_columns(e, input)?
+        infer_placeholders(mut e, all, env.reg)?
+        out.push(e)
+    }
+    out
+}
+
+/// All aggregate calls: those of the select list, `HAVING` and `QUALIFY`, then of the order and `DISTINCT ON`.
+fn aggregates_of(o: Outputs) -> Vec<expr.Expr> {
+    let es: Vec<expr.Expr> = [e.clone() for e in o.select]
+    if o.having is .Some(e) { es.push(e.clone()) }
+    if o.qualify is .Some(e) { es.push(e.clone()) }
+    for s in o.order_by { es.push(s.expr.clone()) }
+    for e in o.on { es.push(e.clone()) }
+    expr.find_aggregates(es)
+}
+
+fn outputs_with_windows(o: Outputs) -> Vec<expr.Expr> {
+    let es: Vec<expr.Expr> = [e.clone() for e in o.select]
+    if o.qualify is .Some(e) { es.push(e.clone()) }
+    for s in o.order_by { es.push(s.expr.clone()) }
+    for e in o.on { es.push(e.clone()) }
+    es
+}
+
+fn no_window_for_qualify() -> expr.SqlError { .Plan("QUALIFY clause requires window functions in the SELECT list or QUALIFY clause") }
+
+fn qualify_filter(
+    move p: expr.LogicalPlan, move e: expr.Expr, windows: [expr.Expr], select: [expr.Expr], reg: expr.Registry
+) -> expr.LogicalPlan fails { expr.SqlError } {
+    let es: Vec<expr.Expr> = [x.clone() for x in select]
+    es.push(e.clone())
+    if windows.is_empty() && expr.find_windows(es).is_empty() { fail no_window_for_qualify() }
+    let known: Vec<expr.Expr> = [x.clone() for x in windows]
+    for k in mut known { resolve_columns(mut k, p.schema())? }
+    let out: expr.Expr = e
+    rebase(mut out, known, p.schema())?
+    check_columns(out, p.schema())?
+    p.filter(out, reg)?
+}
+
+/// A condition over the select list, for aliases of volatile expressions.
+fn filter_outputs(move p: expr.LogicalPlan, e: expr.Expr, clause: str, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    if expr.find_aggregates([e.clone()]).len() > 0 || expr.find_windows([e.clone()]).len() > 0 {
+        fail expr.SqlError.Plan("$clause clauses that reference an alias of a volatile expression cannot also contain aggregate or window functions. Add the function to the SELECT list and reference it by alias, or use a subquery")
+    }
+    for c in e.column_refs() {
+        if !p.schema().has_column(c) {
+            fail expr.SqlError.Plan("$clause clauses that reference an alias of a volatile expression can only reference columns from the SELECT list, but $c is not in the SELECT list. Use a subquery instead")
+        }
+    }
+    p.filter(e.clone(), reg)?
+}
+
+/// With `DISTINCT`, sort by output columns where the sort key is one of the outputs.
+fn sort_by_outputs(p: expr.LogicalPlan, mut sorts: Vec<expr.SortExpr>) {
+    let .Projection { exprs } = p.node else { return }
+    let s = p.schema()
+    let renamed: Vec<expr.Column> = []
+    for i in 0..exprs.len() {
+        let c = s.column(i)
+        let same: bool = if exprs[i].as_column() is .Some(x) { x == c } else { false }
+        if !same { renamed.push(c) }
+    }
+    for o in mut sorts {
+        if o.expr.column_refs().any({ c => renamed.contains(c) }) { continue }
+        let at: Option<u64> = .None
+        for i in 0..exprs.len() {
+            if below_alias(exprs[i]) == o.expr {
+                at = .Some(i)
+                break
+            }
+        }
+        if at is .Some(i) { o.expr = expr.Expr.column(s.column(i)) }
+    }
+}
+
+fn distinct_on_plan(
+    move p: expr.LogicalPlan, mut out: Outputs, select: [expr.Expr], aliases: [NamedExpr], plain: bool, reg: expr.Registry
+) -> expr.LogicalPlan fails { expr.SqlError } {
+    if plain {
+        for o in mut out.order_by { replace_alias(mut o.expr, aliases) }
+        return new_distinct_on(p, std.mem.take(mut out.on), [e.clone() for e in select], reg)?
+    }
+    let known = aliases_of(out.select)
+    for o in mut out.order_by { replace_alias(mut o.expr, known) }
+    let groups: Vec<Vec<expr.Expr>> = [[e.clone()] for e in out.select]
+    for e in out.on { groups.push([e.clone()]) }
+    for o in out.order_by { groups.push([o.expr.clone()]) }
+    let n = out.select.len()
+    let m = n + out.on.len()
+    let Unnested { plan, groups: rewritten } = move move_unnests(p, groups, reg)?
+    let es: Vec<expr.Expr> = []
+    let on: Vec<expr.Expr> = []
+    for i in 0..rewritten.len() {
+        if i < n {
+            for e in rewritten[i] { es.push(e.clone()) }
+            continue
+        }
+        if rewritten[i].len() != 1 {
+            let clause = if i < m { "DISTINCT ON" } else { "ORDER BY" }
+            fail expr.SqlError.NotImplemented("$clause expressions that expand to multiple columns are not supported with DISTINCT ON")
+        }
+        if i < m { on.push(rewritten[i][0].clone()) } else { out.order_by[i - m].expr = rewritten[i][0].clone() }
+    }
+    new_distinct_on(plan, on, es, reg)?
+}
+
+fn new_distinct_on(move p: expr.LogicalPlan, move on: Vec<expr.Expr>, move select: Vec<expr.Expr>, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    let keys: Vec<expr.Expr> = on
+    let es: Vec<expr.Expr> = select
+    expr.normalize_exprs(mut keys, p)?
+    expr.normalize_exprs(mut es, p)?
+    expr.new_distinct_on(keys, es, .None, p, reg)?
+}

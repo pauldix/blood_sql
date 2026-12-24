@@ -1,0 +1,92 @@
+/// Access to parts of values: `a.b['c'][1:2]` and `a:b.c`.
+namespace plan
+
+fn quoted_name(e: sqlparse.Expr) -> Option<str> {
+    if e is .Value(v) {
+        if v.value is .SingleQuotedString(s) { return .Some(s.clone()) }
+        if v.value is .DoubleQuotedString(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+fn Context.field_access(mut cx: Context, env: Env, root: sqlparse.Expr, chain: [sqlparse.AccessExpr], s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    // Names directly after a name are one compound identifier.
+    let from: u64 = 0
+    let e: expr.Expr = expr.Expr.null(.Null)
+    if root is .Identifier(first) {
+        let ids: Vec<sqlparse.Ident> = [first.clone()]
+        while from < chain.len() {
+            let .Dot(.Identifier(i)) = chain[from] else { break }
+            ids.push(i.clone())
+            from += 1
+        }
+        e = if ids.len() == 1 { cx.identifier(env, first, s)? } else { cx.compound_identifier(env, ids, s)? }
+    } else { e = cx.sql_expr(env, root, s)? }
+    for i in from..chain.len() { e = cx.access(env, move e, chain[i], s)? }
+    e
+}
+
+fn Context.access(mut cx: Context, env: Env, move e: expr.Expr, a: sqlparse.AccessExpr, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    if a is .Dot(x) {
+        let .Some(n) = quoted_name(x) else { fail expr.SqlError.NotImplemented("Dot access not supported for non-string expr: ${sql_text(x)}") }
+        return call(env, "get_field", [e, expr.Expr.text(n)])?
+    }
+    if a is .Subscript(.Index(x)) {
+        if quoted_name(x) is .Some(n) { return call(env, "get_field", [e, expr.Expr.text(n)])? }
+        if x is .JsonAccess { .. } { fail expr.SqlError.NotImplemented("JsonAccess") }
+        return element(env, e, cx.sql_expr(env, x, s)?, s)?
+    }
+    if a is .Subscript(.Slice { lower_bound, upper_bound, stride }) {
+        let .Some(l) = lower_bound else { fail expr.SqlError.NotImplemented("Slice subscript requires a lower bound") }
+        let low = cx.sql_expr(env, l, s)?
+        let .Some(u) = upper_bound else { fail expr.SqlError.NotImplemented("Slice subscript requires an upper bound") }
+        let high = cx.sql_expr(env, u, s)?
+        let step = if stride is .Some(x) { cx.sql_expr(env, x, s)? } else { expr.Expr.int(1) }
+        return call(env, "array_slice", [e, low, high, step])?
+    }
+    e
+}
+
+/// `e[index]`
+fn element(env: Env, move e: expr.Expr, move index: expr.Expr, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    if e.kind is .AggregateFn(i) && i.func.name == "array_agg" && env.reg.aggregate("nth_value") is .Some(nth) {
+        let .Some(p) = (move e).into_aggregate() else { return index }
+        p.func = nth
+        p.args.push(move index)
+        return expr.Expr.aggregate(p)
+    }
+    if e.data_type(s, env.reg)? is .Map { .. } { return call(env, "get_field", [e, index])? }
+    call(env, "array_element", [e, index])?
+}
+
+/// `value:path`. For structs each step is a field; other types need a function that knows them.
+fn Context.json_access(mut cx: Context, env: Env, value: sqlparse.Expr, path: [sqlparse.JsonPathElem], s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    let e = cx.checked_expr(env, value, s)?
+    let names: Vec<str> = []
+    let text = ""
+    for i in 0..path.len() {
+        if path[i] is .Dot { key, quoted } {
+            names.push(key.clone())
+            if i > 0 { text.push(".") }
+            text.push(if quoted { expr.quoted(key) } else { key.clone() })
+        }
+        if path[i] is .Bracket(x) && quoted_name(x) is .Some(n) {
+            text.push("['$n']")
+            names.push(n)
+        }
+        if path[i] is .ColonBracket(x) && quoted_name(x) is .Some(n) {
+            text.push(":['$n']")
+            names.push(n)
+        }
+    }
+    if names.len() == path.len() && names.len() > 0 {
+        let t = e.data_type(s, env.reg)?
+        let inner: col.DataType = t.clone()
+        if t is .Dictionary { value: v, .. } { inner = v.view().to_owned() }
+        if inner is .Struct { .. } {
+            for n in names { e = call(env, "get_field", [e, expr.Expr.text(n)])? }
+            return e
+        }
+    }
+    expr.Expr.binary(e, .Colon, expr.Expr.text(text))
+}

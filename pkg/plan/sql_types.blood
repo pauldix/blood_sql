@@ -1,0 +1,157 @@
+/// Column types as written in SQL.
+namespace plan
+
+/// The type as a field without a name, nullable, with the metadata of extension types.
+pub fn type_field(t: sqlparse.DataType, config: expr.PlanConfig) -> col.Field fails { expr.SqlError } {
+    match t {
+        .Uuid => extension(.FixedSizeBinary { size: 16 }, "arrow.uuid", .None)
+        .Json => extension(.Utf8, "arrow.json", .Some(""))
+        .Array(a) => array_field(a, config)?
+        _ => col.Field.new("", simple_type(t, config)?, true)
+    }
+}
+
+fn extension(move t: col.DataType, name: str, metadata: Option<str>) -> col.Field {
+    let f = col.Field.new("", move t, true)
+    if metadata is .Some(m) { f.metadata.push(col.Meta { key: "ARROW:extension:metadata", value: m.clone() }) }
+    f.metadata.push(col.Meta { key: "ARROW:extension:name", value: name.clone() })
+    f
+}
+
+fn array_field(a: sqlparse.ArrayElemTypeDef, config: expr.PlanConfig) -> col.Field fails { expr.SqlError } {
+    match a {
+        .AngleBracket(t) => list_field(type_field(t, config)?, .None)?
+        .SquareBracket { elem, size } => list_field(type_field(elem, config)?, size)?
+        .None => fail expr.SqlError.NotImplemented("Arrays with unspecified type is not supported")
+        .Parenthesis(_) | .Qualified { .. } => fail expr.SqlError.NotImplemented("Unsupported SQL type ${sqlparse.DataType.Array(a.clone())}")
+    }
+}
+
+fn list_field(move item: col.Field, size: Option<u64>) -> col.Field fails { expr.SqlError } {
+    item.name = "item"
+    match size {
+        .None => col.Field.new("", .List { item: Box.new(move item) }, true)
+        .Some(n) => {
+            if n > 2_147_483_647 { fail expr.SqlError.Plan("Array size must be a positive 32 bit integer, got $n") }
+            col.Field.new("", .FixedSizeList { item: Box.new(move item), size: n }, true)
+        }
+    }
+}
+
+fn text_type(config: expr.PlanConfig) -> col.DataType { if config.map_string_types_to_utf8view { .Utf8View } else { .Utf8 } }
+
+/// Zero for seconds, 3 for milliseconds and so on. Without a precision it is nanoseconds.
+fn unit_for(precision: Option<u64>) -> Option<col.TimeUnit> {
+    match precision {
+        .Some(0) => .Some(.Second)
+        .Some(3) => .Some(.Millisecond)
+        .Some(6) => .Some(.Microsecond)
+        .None | .Some(9) => .Some(.Nanosecond)
+        _ => .None
+    }
+}
+
+fn simple_type(t: sqlparse.DataType, config: expr.PlanConfig) -> col.DataType fails { expr.SqlError } {
+    match t {
+        .Boolean | .Bool => .Boolean
+        .TinyInt(_) => .Int8
+        .SmallInt(_) | .Int2(_) => .Int16
+        .Int(_) | .Integer(_) | .Int4(_) => .Int32
+        .BigInt(_) | .Int8(_) => .Int64
+        .TinyIntUnsigned(_) | .UTinyInt => .UInt8
+        .SmallIntUnsigned(_) | .Int2Unsigned(_) | .USmallInt => .UInt16
+        .IntUnsigned(_) | .IntegerUnsigned(_) | .Int4Unsigned(_) => .UInt32
+        .BigIntUnsigned(_) | .Int8Unsigned(_) | .UBigInt => .UInt64
+        .Varchar(n) => varchar(n.is_some(), config)?
+        .Nvarchar(n) => varchar(n.is_some(), config)?
+        .CharacterVarying(n) => varchar(n.is_some(), config)?
+        .CharVarying(n) => varchar(n.is_some(), config)?
+        .Float(_) | .Real | .Float4 => .Float32
+        .DoublePrecision | .Float8 => .Float64
+        .Double(info) => {
+            if !(info is .None) { fail expr.SqlError.NotImplemented("Unsupported SQL type (precision/scale not supported) $t") }
+            .Float64
+        }
+        .Char(_) | .Text | .String(_) => text_type(config)
+        .Timestamp { precision, zone } => {
+            let .Some(unit) = unit_for(precision) else { fail unsupported(t) }
+            .Timestamp { unit, tz: if zone is .Tz | .WithTimeZone { config.time_zone.clone() } else { .None } }
+        }
+        .Datetime(precision) => {
+            let .Some(unit) = unit_for(precision) else { fail unsupported(t) }
+            .Timestamp { unit, tz: .None }
+        }
+        .Date => .Date32
+        .Time { precision, zone } => {
+            let .Some(unit) = unit_for(precision) else { fail unsupported(t) }
+            if zone is .Tz | .WithTimeZone { fail unsupported(t) }
+            if unit is .Second | .Millisecond { .Time32 { unit } } else { .Time64 { unit } }
+        }
+        .Numeric(info) => decimal(info)?
+        .Decimal(info) => decimal(info)?
+        .Bytea => .Binary
+        .Blob(n) => plain_binary(n.is_none(), t)?
+        .Binary(n) => plain_binary(n.is_none(), t)?
+        .Varbinary(n) => plain_binary(n.is_none(), t)?
+        .Bytes(n) => plain_binary(n.is_none(), t)?
+        .Interval { fields, precision } => {
+            if fields.is_some() || precision.is_some() { fail unsupported(t) }
+            .Interval { unit: .MonthDayNano }
+        }
+        .Struct { fields, .. } => {
+            let out: Vec<col.Field> = []
+            for i in 0..fields.len() {
+                let f = type_field(fields[i].data_type, config)?
+                f.name = match fields[i].name {
+                    .Some(n) => ident_text(n, config)
+                    .None => "c$i"
+                }
+                out.push(move f)
+            }
+            .Struct { fields: out }
+        }
+        .Map { key, value, .. } => {
+            let k = type_field(key, config)?
+            let v = type_field(value, config)?
+            let entries: Vec<col.Field> = [
+                col.Field.new("key", k.data_type.clone(), false)
+                col.Field.new("value", v.data_type.clone(), true)
+            ]
+            .Map { entries: Box.new(col.Field.new("entries", .Struct { fields: entries }, false)), sorted: false }
+        }
+        _ => fail unsupported(t)
+    }
+}
+
+fn unsupported(t: sqlparse.DataType) -> expr.SqlError { expr.SqlError.NotImplemented("Unsupported SQL type $t") }
+
+fn varchar(has_length: bool, config: expr.PlanConfig) -> col.DataType fails { expr.SqlError } {
+    if has_length && !config.support_varchar_with_length {
+        fail expr.SqlError.Plan("does not support Varchar with length, please set `support_varchar_with_length` to be true")
+    }
+    text_type(config)
+}
+
+fn plain_binary(no_length: bool, t: sqlparse.DataType) -> col.DataType fails { expr.SqlError } {
+    if !no_length { fail unsupported(t) }
+    .Binary
+}
+
+fn decimal(info: sqlparse.ExactNumberInfo) -> col.DataType fails { expr.SqlError } {
+    let (p, s): (u64, i64) = match info {
+        .None => (38, 10)
+        .Precision(p) => (p, 0)
+        .PrecisionAndScale(p, s) => (p, s)
+    }
+    // DataFusion narrows both to 8 bits before it checks them.
+    let precision: u8 = (p % 256).to_u8()
+    let scale: i8 = {
+        let low = s & 255
+        (if low > 127 { low - 256 } else { low }).to_i8()
+    }
+    let magnitude: i64 = if scale < 0 { 0 - scale.to_i64() } else { scale.to_i64() }
+    if precision == 0 || precision > 76 || magnitude > precision.to_i64() {
+        fail expr.SqlError.Plan("Decimal(precision = $precision, scale = $scale) should satisfy `0 < precision <= 76`, and `scale <= precision`.")
+    }
+    if precision > 38 { .Decimal256 { precision, scale } } else { .Decimal128 { precision, scale } }
+}

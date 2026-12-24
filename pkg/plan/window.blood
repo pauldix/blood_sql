@@ -1,0 +1,261 @@
+/// Window functions, `ORDER BY` lists, and functions that take lambdas.
+namespace plan
+
+/// Translate `ORDER BY`. With `positions`, a number is the position of a column in `s`. The columns of `extra`
+/// can be used too.
+fn Context.sorts(
+    mut cx: Context, env: Env, es: [sqlparse.OrderByExpr], s: expr.DFSchema, extra: Option<expr.DFSchema>, positions: bool
+) -> Vec<expr.SortExpr> fails { expr.SqlError } {
+    let out: Vec<expr.SortExpr> = []
+    if es.is_empty() { return out }
+    let all = s.clone()
+    if extra is .Some(x) { all.merge(x) }
+    for i in 0..es.len() {
+        if es[i].with_fill is .Some(f) { fail expr.SqlError.NotImplemented("ORDER BY WITH FILL is not supported: $f") }
+        let asc = true
+        if es[i].options.sort is .Some(.Desc) { asc = false }
+        if es[i].options.sort is .Some(.Using(op)) { fail expr.SqlError.NotImplemented("ORDER BY USING is not supported: $op") }
+        let nulls_first: bool = es[i].options.nulls_first ?? nulls_first_by_default(env.config, asc)
+        if positions && es[i].expr is .Value(v) && v.value is .Number { text, .. } {
+            out.push(expr.SortExpr.new(output_column(text, s)?, asc, nulls_first))
+            continue
+        }
+        let e = cx.sql_expr(env, es[i].expr, all)?
+        infer_placeholders(mut e, all, env.reg)?
+        out.push(expr.SortExpr.new(e, asc, nulls_first))
+    }
+    out
+}
+
+fn nulls_first_by_default(config: expr.PlanConfig, asc: bool) -> bool {
+    match config.default_null_ordering {
+        "nulls_min" => asc
+        "nulls_first" => true
+        "nulls_last" => false
+        _ => !asc
+    }
+}
+
+/// The column at a position that starts at 1.
+fn output_column(text: str, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    let n = std.num.parse_u64(text) catch { _ => fail expr.SqlError.Plan("invalid digit found in string") }
+    if n == 0 { fail expr.SqlError.Plan("Order by index starts at 1 for column indexes") }
+    if n > s.len() { fail expr.SqlError.Plan("Order by column out of bounds, specified: $n, max: ${s.len()}") }
+    expr.Expr.column(s.column(n - 1))
+}
+
+/// `ORDER BY ALL`: every column of `s`, in order.
+fn sort_all(o: sqlparse.OrderByOptions, s: expr.DFSchema, config: expr.PlanConfig) -> Vec<expr.SortExpr> {
+    let asc = !(o.sort is .Some(.Desc))
+    let nulls_first: bool = o.nulls_first ?? nulls_first_by_default(config, asc)
+    [expr.SortExpr.new(expr.Expr.column(s.column(i)), asc, nulls_first) for i in 0..s.len()]
+}
+
+/// A window specification with the named windows it builds on applied.
+struct WindowView {
+    partition_by: [sqlparse.Expr]
+    order_by: [sqlparse.OrderByExpr]
+    /// Its frame counts; its other parts may come from a window it builds on.
+    spec: view sqlparse.WindowSpec
+}
+
+/// Fail if two windows of a `WINDOW` clause have the same name.
+fn check_window_names(ws: [sqlparse.NamedWindowDefinition]) fails { expr.SqlError } {
+    for i in 0..ws.len() {
+        for k in i + 1..ws.len() {
+            if ws[i].name.value == ws[k].name.value && ws[i].name.is_quoted() == ws[k].name.is_quoted() {
+                fail expr.SqlError.Plan("The window ${ws[i].name} is defined multiple times!")
+            }
+        }
+    }
+}
+
+/// The window that `OVER` describes. A window can refer to those before it.
+fn window_view(w: view sqlparse.WindowType, named: [sqlparse.NamedWindowDefinition], config: expr.PlanConfig) -> WindowView from { w, named } fails { expr.SqlError } {
+    if w is .NamedWindow(n) { return named_window(n, named, config)? }
+    let .WindowSpec(s) = w else { fail expr.SqlError.Internal("neither a window nor its name") }
+    let .Some(n) = s.window_name else { return WindowView { partition_by: s.partition_by, order_by: s.order_by, spec: s } }
+    let base = named_window(n, named, config)?
+    if s.partition_by.len() > 0 { fail expr.SqlError.Plan("Cannot override PARTITION BY clause of window $n") }
+    if s.order_by.len() > 0 && base.order_by.len() > 0 { fail expr.SqlError.Plan("Cannot override ORDER BY clause of window $n") }
+    if base.spec.window_frame.is_some() { fail expr.SqlError.Plan("Cannot copy window $n because it has a frame clause") }
+    WindowView { partition_by: base.partition_by, order_by: if s.order_by.is_empty() { base.order_by } else { s.order_by }, spec: s }
+}
+
+fn named_window(n: sqlparse.Ident, named: [sqlparse.NamedWindowDefinition], config: expr.PlanConfig) -> WindowView from { named } fails { expr.SqlError } {
+    let name = ident_text(n, config)
+    for i in 0..named.len() { if ident_text(named[i].name, config) == name { return window_view(named[i].window, named[0..i], config)? } }
+    fail expr.SqlError.Plan("The window $n is not defined!")
+}
+
+fn Context.window_call(
+    mut cx: Context, env: Env, f: sqlparse.Function, parts: CallParts, fun: WindowFunction, name: str
+    over: sqlparse.WindowType, s: expr.DFSchema
+) -> expr.Expr fails { expr.SqlError } {
+    let w = window_view(over, env.windows, env.config)?
+    let partition_by: Vec<expr.Expr> = []
+    for i in 0..w.partition_by.len() { if !(w.partition_by[i] is .Value(_)) { partition_by.push(cx.sql_expr(env, w.partition_by[i], s)?) } }
+    let order_by = cx.sorts(env, w.order_by, s, .None, false)?
+    let frame: expr.WindowFrame = if w.spec.window_frame is .Some(x) {
+        let given = window_frame(x)?
+        given.regularize_order_by(mut order_by)?
+        given
+    } else { expr.WindowFrame.default_for(is_strict(order_by, s)) }
+    let star = star_of(f, env, s)?
+    let given = if star.is_some() { NamedArgs {} } else { cx.function_args(env, f, s)? }
+    let params: [str] = if fun.is_aggregate { env.reg.aggregate_def(fun.func).signature.parameter_names } else { env.reg.window_def(fun.func).signature.parameter_names }
+    let args = given.resolve(params, "Window function '$name'")?
+    let filter: Option<expr.Expr> = .None
+    if f.filter is .Some(x) { filter = .Some(cx.sql_expr(env, x, s)?) }
+    let real = fun.func.name.clone()
+    let shown: Vec<expr.Expr> = if real == name { [] } else { args.clone() }
+    let counts_rows = fun.is_aggregate && real == "count" && args.is_empty()
+    if star is .Some(t) && !counts_rows { fail expr.SqlError.Plan("Wildcard argument is not supported in $name($t)") }
+    let e = expr.Expr.window(expr.WindowParts {
+        func: fun.func.clone(), is_aggregate: fun.is_aggregate, args, partition_by, order_by, frame, filter
+        null_treatment: parts.nulls, distinct: parts.distinct
+    })
+    if counts_rows {
+        let written = e.schema_name()
+        let .Some(p) = (move e).into_window() else { fail expr.SqlError.Internal("not a window function") }
+        p.args.push(expr.Expr.int(1))
+        return expr.Expr.window(p).alias(starred(written, star))
+    }
+    alias_if_renamed(e, shown, name, real)
+}
+
+/// Whether the first sort key is unique, so that no two rows tie. `.None` without an order.
+fn is_strict(order_by: [expr.SortExpr], s: expr.DFSchema) -> Option<bool> {
+    for o in order_by {
+        let .Some(c) = o.expr.as_column() else { return .Some(false) }
+        let .Some(i) = s.maybe_index_of(c) else { continue }
+        for d in s.fdeps { if d.source.len() == 1 && d.source[0] == i && d.single && d.valid_across_nulls(s) { return .Some(true) } }
+        return .Some(false)
+    }
+    if order_by.is_empty() { .None } else { .Some(false) }
+}
+
+fn window_frame(f: sqlparse.WindowFrame) -> expr.WindowFrame fails { expr.SqlError } {
+    let units: expr.FrameUnits = match f.units {
+        .Rows => .Rows
+        .Range => .Range
+        .Groups => .Groups
+    }
+    let start = frame_bound(f.start_bound, units)?
+    let end: expr.FrameBound = if f.end_bound is .Some(b) { frame_bound(b, units)? } else { .CurrentRow }
+    if start is .Following(_) && start.is_unbounded() { fail expr.SqlError.Plan("Invalid window frame: start bound cannot be UNBOUNDED FOLLOWING") }
+    if end is .Preceding(_) && end.is_unbounded() { fail expr.SqlError.Plan("Invalid window frame: end bound cannot be UNBOUNDED PRECEDING") }
+    expr.WindowFrame.new(units, start, end)
+}
+
+fn frame_bound(b: sqlparse.WindowFrameBound, units: expr.FrameUnits) -> expr.FrameBound fails { expr.SqlError } {
+    if b is .Preceding(.Some(e)) { return .Preceding(frame_offset(e, units)?) }
+    if b is .Following(.Some(e)) { return .Following(frame_offset(e, units)?) }
+    if b is .Preceding(.None) { return .Preceding(expr.unbounded()) }
+    if b is .Following(.None) { return .Following(expr.unbounded()) }
+    .CurrentRow
+}
+
+/// The offset: a row count, or for `RANGE` a text that coercion gives the type of the sort key.
+fn frame_offset(e: sqlparse.Expr, units: expr.FrameUnits) -> expr.Literal fails { expr.SqlError } {
+    let text = ""
+    if e is .Value(v) && v.value is .Number { text: t, long: false } { text = t.clone() }
+    else if e is .Interval(i) && (units is .Range || i.leading_field.is_none()) {
+        let .Some(t) = quoted_name(i.value) else { fail expr.SqlError.Execution("INTERVAL expression cannot be ${sql_text(i.value)}") }
+        text = if i.leading_field is .Some(f) { "$t ${field_text(f)}" } else { t }
+    }
+    else if units is .Range { fail expr.SqlError.Plan("Invalid window frame: frame offsets for RANGE must be either a numeric value, a string value or an interval") }
+    else { fail expr.SqlError.Plan("Invalid window frame: frame offsets for ROWS / GROUPS must be non negative integers") }
+    if units is .Range { return expr.Literal { value: col.Scalar.new(.Utf8, .Str(text)) } }
+    let n = std.num.parse_u64(text) catch { _ => fail expr.SqlError.Arrow("Cast error: Cannot cast string '$text' to value of UInt64 type") }
+    expr.Literal { value: col.Scalar.new(.UInt64, .UInt(n)) }
+}
+
+/// The lambda, if the argument is one.
+fn lambda_of(a: view sqlparse.FunctionArg) -> Option<view sqlparse.LambdaFunction> from { a } {
+    if a is .Unnamed(.Expr(.Lambda(l))) { return .Some(l) }
+    .None
+}
+
+/// A function with lambdas. Its other arguments give the types of the lambdas' parameters.
+fn Context.higher_order(
+    mut cx: Context, env: Env, r: expr.FuncRef, f: sqlparse.Function, name: str, s: expr.DFSchema
+) -> expr.Expr fails { expr.SqlError } {
+    let .List(l) = f.args else { fail expr.SqlError.Plan("'$name' needs arguments") }
+    let args = l.args[0..]
+    let d = env.reg.higher_order_def(r)
+    let values: Vec<Option<expr.Expr>> = []
+    let items: Vec<expr.ValueOrLambda> = []
+    let lambdas: u64 = 0
+    for i in 0..args.len() {
+        if lambda_of(args[i]) is .Some(x) {
+            check_lambda_names(x)?
+            lambdas += 1
+            values.push(.None)
+            items.push(.Lambda(.None))
+        } else {
+            let e = cx.arg(env, args[i], s)?
+            items.push(.Value(e.to_field(s, env.reg)?))
+            values.push(.Some(e))
+        }
+    }
+    let typed = expr.resolve_lambda_call(d, items)?
+    for i in 0..typed.len() { if typed[i] is .Lambda(_) { typed[i] = .Lambda(.None) } }
+    let ask = d.lambda_parameters
+    for step in 0..256u64 {
+        let params = ask(step, typed).clone()?
+        if params.len() != lambdas { fail expr.SqlError.Plan("${d.name} lambda_parameters returned ${params.len()} lambdas but $lambdas expected") }
+        let complete = params.all({ p => p.is_some() })
+        let out: Vec<expr.Expr> = []
+        let k: u64 = 0
+        for i in 0..args.len() {
+            if lambda_of(args[i]) is .Some(x) {
+                if params[k] is .Some(fields) {
+                    let e = cx.lambda(env, x, fields, s)?
+                    typed[i] = .Lambda(.Some(e.args[0].to_field(s, env.reg)?))
+                    out.push(e)
+                }
+                k += 1
+            } else if complete && values[i] is .Some(e) { out.push(e.clone()) }
+        }
+        if complete {
+            let shown: Vec<expr.Expr> = if r.name == name { [] } else { out.clone() }
+            return alias_if_renamed(expr.Expr { kind: .HigherOrderFn(r.clone()), args: out }, shown, name, r.name)
+        }
+    }
+    fail expr.SqlError.Plan("${d.name} lambda_parameters called 256 times without completion")
+}
+
+fn check_lambda_names(l: sqlparse.LambdaFunction) fails { expr.SqlError } {
+    for i in 0..l.params.len() {
+        for k in i + 1..l.params.len() {
+            if lambda_name(l.params[i].name) == lambda_name(l.params[k].name) {
+                fail expr.SqlError.Plan("lambda parameters names must be unique, got ${lambda_params(l)}")
+            }
+        }
+    }
+}
+
+fn lambda_params(l: sqlparse.LambdaFunction) -> str {
+    let names = std.text.join(["${p.name}" for p in l.params], ", ")
+    if l.parens { "($names)" } else { names }
+}
+
+/// Lambda parameters are lowered whatever the configuration says.
+fn lambda_name(i: sqlparse.Ident) -> str { if i.is_quoted() { i.value.clone() } else { std.text.ascii_lower_str(i.value) } }
+
+fn Context.lambda(mut cx: Context, env: Env, l: sqlparse.LambdaFunction, fields: [col.Field], s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    if l.params.len() > fields.len() { fail expr.SqlError.Plan("lambda defined ${l.params.len()} params but UDF support only ${fields.len()}") }
+    let names: Vec<str> = []
+    let before = cx.lambda_params.len()
+    for i in 0..l.params.len() {
+        if l.params[i].data_type.is_some() { fail expr.SqlError.NotImplemented("Lambda parameters with explicit data types are not supported") }
+        let f = fields[i].clone()
+        f.name = lambda_name(l.params[i].name)
+        names.push(f.name.clone())
+        cx.lambda_params.push(f)
+    }
+    let body = cx.sql_expr(env, l.body, s)?
+    cx.lambda_params.truncate(before)
+    expr.Expr.unary(.Lambda { params: names }, body)
+}

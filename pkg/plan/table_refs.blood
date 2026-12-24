@@ -1,0 +1,263 @@
+/// Collecting the names of the tables that a statement may read.
+///
+/// The code uses chains of `is` and loops over indices, here and in the rest of the package. `match` and `for`
+/// over values of the syntax tree take the compiler seconds per function; see docs/blood-notes.md.
+namespace plan
+
+/// Every name used as a table anywhere in the query, with the default catalog and schema filled in, each
+/// once.
+pub fn query_tables(q: sqlparse.Query, config: expr.PlanConfig) -> Vec<expr.TableRef> {
+    let names: Vec<sqlparse.ObjectName> = []
+    in_query(q, mut names)
+    complete(names, config)
+}
+
+/// The tables that `CREATE TABLE` may read: those of its query, and of `LIKE`.
+pub fn create_table_tables(c: sqlparse.CreateTable, config: expr.PlanConfig) -> Vec<expr.TableRef> {
+    let names: Vec<sqlparse.ObjectName> = []
+    if c.query is .Some(q) { in_query(q, mut names) }
+    if c.like is .Some(l) { names.push(l.name.clone()) }
+    complete(names, config)
+}
+
+fn complete(names: [sqlparse.ObjectName], config: expr.PlanConfig) -> Vec<expr.TableRef> {
+    let out: Vec<expr.TableRef> = []
+    for n in names {
+        let parts: Vec<str> = [ident_text(p, config) for p in n.parts]
+        let .Some(r) = expr.TableRef.from_parts(parts) else { continue }
+        let full = r.resolve(config.default_catalog, config.default_schema)
+        if !out.contains(full) { out.push(full) }
+    }
+    out
+}
+
+/// The name an identifier stands for: unquoted ones are in lower case.
+pub fn ident_text(i: sqlparse.Ident, config: expr.PlanConfig) -> str {
+    if i.is_quoted() || !config.enable_ident_normalization { i.value.clone() } else { std.text.ascii_lower_str(i.value) }
+}
+
+fn in_query(q: sqlparse.Query, mut out: Vec<sqlparse.ObjectName>) {
+    if q.with is .Some(w) { for i in 0..w.cte_tables.len() { in_query(w.cte_tables[i].query, mut out) } }
+    in_set_expr(q.body, mut out)
+    if q.order_by is .Some(o) && o.kind is .Expressions(es) { in_sorts(es, mut out) }
+    if q.limit_clause is .Some(l) {
+        if l is .LimitOffset { limit, offset, .. } {
+            in_option(limit, mut out)
+            if offset is .Some(o) { in_expr(o.value, mut out) }
+        }
+        if l is .OffsetCommaLimit { offset, limit } {
+            in_expr(offset, mut out)
+            in_expr(limit, mut out)
+        }
+    }
+    for i in 0..q.pipe_operators.len() { in_pipe(q.pipe_operators[i], mut out) }
+}
+
+fn in_sorts(es: [sqlparse.OrderByExpr], mut out: Vec<sqlparse.ObjectName>) {
+    for i in 0..es.len() { in_expr(es[i].expr, mut out) }
+}
+
+fn in_pipe(p: sqlparse.PipeOperator, mut out: Vec<sqlparse.ObjectName>) {
+    if p is .Where(e) { in_expr(e, mut out) }
+    if p is .Select(items) { in_items(items, mut out) }
+    if p is .Extend(items) { in_items(items, mut out) }
+    if p is .OrderBy(es) { in_sorts(es, mut out) }
+    if p is .Union { queries, .. } { in_list(queries, mut out) }
+    if p is .Intersect { queries, .. } { in_list(queries, mut out) }
+    if p is .Except { queries, .. } { in_list(queries, mut out) }
+    if p is .Join(j) { in_join(j, mut out) }
+    if p is .Aggregate { full_table_exprs, group_by_expr } {
+        for i in 0..full_table_exprs.len() { in_expr(full_table_exprs[i].expr.expr, mut out) }
+        for i in 0..group_by_expr.len() { in_expr(group_by_expr[i].expr.expr, mut out) }
+    }
+}
+
+fn in_set_expr(s: sqlparse.SetExpr, mut out: Vec<sqlparse.ObjectName>) {
+    if s is .Select(x) { in_select(x, mut out) }
+    if s is .Query(q) { in_query(q, mut out) }
+    if s is .SetOperation { left, right, .. } {
+        in_set_expr(left, mut out)
+        in_set_expr(right, mut out)
+    }
+    if s is .Values(v) { for i in 0..v.rows.len() { in_list(v.rows[i], mut out) } }
+}
+
+fn in_select(s: sqlparse.Select, mut out: Vec<sqlparse.ObjectName>) {
+    in_items(s.projection, mut out)
+    for i in 0..s.from.len() { in_joins(s.from[i], mut out) }
+    in_option(s.selection, mut out)
+    in_list(s.group_by.exprs, mut out)
+    in_option(s.having, mut out)
+    in_option(s.qualify, mut out)
+    if s.distinct is .Some(.On(es)) { in_list(es, mut out) }
+    in_list(s.distribute_by, mut out)
+}
+
+fn in_items(items: [sqlparse.SelectItem], mut out: Vec<sqlparse.ObjectName>) {
+    for n in 0..items.len() {
+        if items[n] is .UnnamedExpr(e) { in_expr(e, mut out) }
+        if items[n] is .ExprWithAlias { expr, .. } { in_expr(expr, mut out) }
+        if items[n] is .Wildcard(o) { in_wildcard(o, mut out) }
+        if items[n] is .QualifiedWildcard { options, .. } { in_wildcard(options, mut out) }
+    }
+}
+
+fn in_wildcard(o: sqlparse.WildcardOptions, mut out: Vec<sqlparse.ObjectName>) {
+    if o.replace is .Some(rs) { for i in 0..rs.len() { in_expr(rs[i].expr, mut out) } }
+}
+
+fn in_joins(t: sqlparse.TableWithJoins, mut out: Vec<sqlparse.ObjectName>) {
+    in_factor(t.relation, mut out)
+    for i in 0..t.joins.len() { in_join(t.joins[i], mut out) }
+}
+
+fn in_join(j: sqlparse.Join, mut out: Vec<sqlparse.ObjectName>) {
+    in_factor(j.relation, mut out)
+    if join_constraint(j.join_operator) is .Some(.On(e)) { in_expr(e, mut out) }
+}
+
+/// The `ON`, `USING` or `NATURAL` of a join.
+fn join_constraint(j: view sqlparse.JoinOperator) -> Option<view sqlparse.JoinConstraint> from { j } {
+    if j is .Join(c) { return .Some(c) }
+    if j is .Inner(c) { return .Some(c) }
+    if j is .Left(c) { return .Some(c) }
+    if j is .LeftOuter(c) { return .Some(c) }
+    if j is .Right(c) { return .Some(c) }
+    if j is .RightOuter(c) { return .Some(c) }
+    if j is .FullOuter(c) { return .Some(c) }
+    if j is .CrossJoin(c) { return .Some(c) }
+    if j is .StraightJoin(c) { return .Some(c) }
+    if j is .Semi(c) { return .Some(c) }
+    if j is .Anti(c) { return .Some(c) }
+    if j is .LeftSemi(c) { return .Some(c) }
+    if j is .RightSemi(c) { return .Some(c) }
+    if j is .LeftAnti(c) { return .Some(c) }
+    if j is .RightAnti(c) { return .Some(c) }
+    if j is .AsOf { constraint, .. } { return .Some(constraint) }
+    .None
+}
+
+fn in_factor(t: sqlparse.TableFactor, mut out: Vec<sqlparse.ObjectName>) {
+    if t is .Table(r) {
+        out.push(r.name.clone())
+        if r.args is .Some(args) { in_args(args, mut out) }
+    }
+    if t is .Derived { subquery, .. } { in_query(subquery, mut out) }
+    if t is .TableFunction { expr, .. } { in_expr(expr, mut out) }
+    if t is .Function { args, .. } { in_args(args, mut out) }
+    if t is .Unnest { array_exprs, .. } { in_list(array_exprs, mut out) }
+    if t is .NestedJoin { table_with_joins, .. } { in_joins(table_with_joins, mut out) }
+}
+
+fn in_args(args: [sqlparse.FunctionArg], mut out: Vec<sqlparse.ObjectName>) {
+    for i in 0..args.len() { if arg_expr(args[i]) is .Some(e) { in_expr(e, mut out) } }
+}
+
+/// The expression of an argument with or without a name.
+fn arg_expr(a: view sqlparse.FunctionArg) -> Option<view sqlparse.Expr> from { a } {
+    if a is .Unnamed(.Expr(e)) { return .Some(e) }
+    if a is .Named { arg: .Expr(e), .. } { return .Some(e) }
+    if a is .ExprNamed { arg: .Expr(e), .. } { return .Some(e) }
+    .None
+}
+
+fn in_option(e: Option<sqlparse.Expr>, mut out: Vec<sqlparse.ObjectName>) {
+    if e is .Some(x) { in_expr(x, mut out) }
+}
+
+fn in_list(es: [sqlparse.Expr], mut out: Vec<sqlparse.ObjectName>) { for i in 0..es.len() { in_expr(es[i], mut out) } }
+
+fn in_lists(es: [Vec<sqlparse.Expr>], mut out: Vec<sqlparse.ObjectName>) { for i in 0..es.len() { in_list(es[i], mut out) } }
+
+fn in_two(a: sqlparse.Expr, b: sqlparse.Expr, mut out: Vec<sqlparse.ObjectName>) {
+    in_expr(a, mut out)
+    in_expr(b, mut out)
+}
+
+fn in_expr(e: sqlparse.Expr, mut out: Vec<sqlparse.ObjectName>) {
+    if e is .Identifier(_) { return }
+    if e is .CompoundIdentifier(_) { return }
+    if e is .Value(_) { return }
+    if e is .BinaryOp { left, right, .. } { return in_two(left, right, mut out) }
+    if e is .Function(f) { return in_function(f, mut out) }
+    if e is .Subquery(q) { return in_query(q, mut out) }
+    if e is .Exists { subquery, .. } { return in_query(subquery, mut out) }
+    if e is .InSubquery { expr, subquery, .. } {
+        in_expr(expr, mut out)
+        return in_query(subquery, mut out)
+    }
+    if e is .IsFalse(x) { return in_expr(x, mut out) }
+    if e is .IsNotFalse(x) { return in_expr(x, mut out) }
+    if e is .IsTrue(x) { return in_expr(x, mut out) }
+    if e is .IsNotTrue(x) { return in_expr(x, mut out) }
+    if e is .IsNull(x) { return in_expr(x, mut out) }
+    if e is .IsNotNull(x) { return in_expr(x, mut out) }
+    if e is .IsUnknown(x) { return in_expr(x, mut out) }
+    if e is .IsNotUnknown(x) { return in_expr(x, mut out) }
+    if e is .Nested(x) { return in_expr(x, mut out) }
+    if e is .Named { expr, .. } { return in_expr(expr, mut out) }
+    if e is .UnaryOp { expr, .. } { return in_expr(expr, mut out) }
+    if e is .Cast { expr, .. } { return in_expr(expr, mut out) }
+    if e is .Extract { expr, .. } { return in_expr(expr, mut out) }
+    if e is .Ceil { expr, .. } { return in_expr(expr, mut out) }
+    if e is .Floor { expr, .. } { return in_expr(expr, mut out) }
+    if e is .Collate { expr, .. } { return in_expr(expr, mut out) }
+    if e is .AtTimeZone { timestamp, .. } { return in_expr(timestamp, mut out) }
+    if e is .IsDistinctFrom { left, right } { return in_two(left, right, mut out) }
+    if e is .IsNotDistinctFrom { left, right } { return in_two(left, right, mut out) }
+    if e is .AnyOp { left, right, .. } { return in_two(left, right, mut out) }
+    if e is .AllOp { left, right, .. } { return in_two(left, right, mut out) }
+    if e is .Like { expr, pattern, .. } { return in_two(expr, pattern, mut out) }
+    if e is .ILike { expr, pattern, .. } { return in_two(expr, pattern, mut out) }
+    if e is .SimilarTo { expr, pattern, .. } { return in_two(expr, pattern, mut out) }
+    if e is .RLike { expr, pattern, .. } { return in_two(expr, pattern, mut out) }
+    if e is .Position { expr, within } { return in_two(expr, within, mut out) }
+    if e is .InList { expr, list, .. } {
+        in_expr(expr, mut out)
+        return in_list(list, mut out)
+    }
+    if e is .Between { expr, low, high, .. } {
+        in_expr(expr, mut out)
+        return in_two(low, high, mut out)
+    }
+    if e is .Substring { expr, from, length, .. } {
+        in_expr(expr, mut out)
+        in_option(from, mut out)
+        return in_option(length, mut out)
+    }
+    if e is .Trim { expr, trim_what, .. } {
+        in_expr(expr, mut out)
+        return in_option(trim_what, mut out)
+    }
+    if e is .Overlay { expr, what, from, length } {
+        in_two(expr, what, mut out)
+        in_expr(from, mut out)
+        return in_option(length, mut out)
+    }
+    if e is .Case { operand, conditions, else_result, .. } {
+        in_option(operand, mut out)
+        for i in 0..conditions.len() { in_two(conditions[i].condition, conditions[i].result, mut out) }
+        return in_option(else_result, mut out)
+    }
+    if e is .GroupingSets(sets) { return in_lists(sets, mut out) }
+    if e is .Cube(sets) { return in_lists(sets, mut out) }
+    if e is .Rollup(sets) { return in_lists(sets, mut out) }
+    if e is .Tuple(es) { return in_list(es, mut out) }
+    if e is .Struct { values, .. } { return in_list(values, mut out) }
+    if e is .Array { elem, .. } { return in_list(elem, mut out) }
+    if e is .Dictionary(fs) { for i in 0..fs.len() { in_expr(fs[i].value, mut out) } }
+    if e is .Map(ms) { for i in 0..ms.len() { in_two(ms[i].key, ms[i].value, mut out) } }
+    if e is .Lambda(l) { in_expr(l.body, mut out) }
+    if e is .CompoundFieldAccess { root, .. } { in_expr(root, mut out) }
+}
+
+fn in_function(f: sqlparse.Function, mut out: Vec<sqlparse.ObjectName>) {
+    if f.args is .Subquery(e) { in_expr(e, mut out) }
+    if f.args is .List(l) { in_args(l.args, mut out) }
+    in_option(f.filter, mut out)
+    in_sorts(f.within_group, mut out)
+    if f.over is .Some(.WindowSpec(s)) {
+        in_list(s.partition_by, mut out)
+        in_sorts(s.order_by, mut out)
+    }
+}

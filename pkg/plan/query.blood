@@ -1,0 +1,244 @@
+/// Whole queries: `WITH`, set operations, `VALUES`, `ORDER BY`, `LIMIT` and pipe operators.
+namespace plan
+
+/// A CTE to be computed once: `MaterializedCte` goes above the query that reads it.
+struct Materialized { id: u64, name: str, plan: expr.LogicalPlan }
+
+/// Plan a query. The names in its `WITH` are gone afterwards.
+fn Context.query(mut cx: Context, outer: Env, q: sqlparse.Query) -> expr.LogicalPlan fails { expr.SqlError } {
+    let env = with_windows(outer, [])
+    if q.fetch.is_some() { fail expr.SqlError.NotImplemented("FETCH clause is not supported yet") }
+    let n_ctes = cx.ctes.len()
+    let set_left = cx.set_left.clone()
+    let materialized: Vec<Materialized> = if q.with is .Some(w) { cx.with_clause(env, w)? } else { [] }
+    let p: expr.LogicalPlan = expr.LogicalPlan.empty(false)
+    if q.body is .Select(s) {
+        p = cx.select(env, s, q.order_by)?
+        p = cx.limit(env, p, q.limit_clause)?
+        if s.into is .Some(into) { p = select_into(p, into, env)? }
+    } else {
+        p = cx.set_expr(env, q.body)?
+        if q.order_by is .Some(o) {
+            let sorts = cx.order_items(env, o, p.schema(), .None)?
+            p = order_plan(p, sorts, env.reg)?
+        }
+        p = cx.limit(env, p, q.limit_clause)?
+    }
+    for i in 0..q.pipe_operators.len() { p = cx.pipe(env, p, q.pipe_operators[i])? }
+    if materialized.len() > 0 && p.node is .Ddl(_) { fail expr.SqlError.NotImplemented("MATERIALIZED CTEs are not supported with SELECT INTO") }
+    materialized.reverse()
+    for m in move materialized {
+        let Materialized { id, name, plan } = move m
+        p = expr.LogicalPlan { node: .MaterializedCte { id, name }, inputs: [plan, p], own_schema: expr.DFSchema.empty() }
+    }
+    cx.ctes.truncate(n_ctes)
+    cx.set_left = set_left
+    p
+}
+
+/// `SELECT .. INTO name` creates the table.
+fn select_into(move p: expr.LogicalPlan, into: sqlparse.SelectInto, env: Env) -> expr.LogicalPlan fails { expr.SqlError } {
+    if into.targets.len() != 1 { fail expr.SqlError.NotImplemented("SELECT INTO only supports a single table name target") }
+    let name = table_ref(into.targets[0], env)?
+    let d = expr.DdlStatement.CreateMemoryTable { name, constraints: [], if_not_exists: false, or_replace: false, defaults: [], temporary: false }
+    expr.LogicalPlan { node: .Ddl(d), inputs: [p], own_schema: expr.DFSchema.empty() }
+}
+
+/// `LIMIT` and `OFFSET`.
+fn Context.limit(mut cx: Context, env: Env, move p: expr.LogicalPlan, l: Option<sqlparse.LimitClause>) -> expr.LogicalPlan fails { expr.SqlError } {
+    let .Some(c) = l else { return p }
+    let none = expr.DFSchema.empty()
+    let skip: Option<expr.Expr> = .None
+    let fetch: Option<expr.Expr> = .None
+    if c is .LimitOffset { limit, offset, limit_by } {
+        if offset is .Some(o) { skip = .Some(cx.checked_expr(env, o.value, none)?) }
+        fetch = cx.optional_expr(env, limit, none)?
+        if limit_by.len() > 0 { fail expr.SqlError.NotImplemented("LIMIT BY clause is not supported yet") }
+    }
+    if c is .OffsetCommaLimit { offset, limit } {
+        skip = .Some(cx.checked_expr(env, offset, none)?)
+        fetch = .Some(cx.checked_expr(env, limit, none)?)
+    }
+    if skip.is_none() && fetch.is_none() { return p }
+    p.limit(skip, fetch)
+}
+
+/// Plan the body of a query.
+fn Context.set_expr(mut cx: Context, env: Env, b: sqlparse.SetExpr) -> expr.LogicalPlan fails { expr.SqlError } {
+    if b is .Select(s) { return cx.select(env, s, .None)? }
+    if b is .Values(v) { return cx.values(env, v)? }
+    if b is .Query(q) { return cx.query(env, q)? }
+    if b is .SetOperation { left, op, quantifier, right } {
+        let l = cx.set_expr(env, left)?
+        let by_name = quantifier is .ByName | .AllByName
+        if l.schema().len() > 1 && !by_name && !(quantifier is .DistinctByName) { cx.set_left = .Some(l.schema().to_owned()) }
+        let r = cx.set_expr(env, right)?
+        cx.set_left = .None
+        if !by_name && l.schema().len() != r.schema().len() {
+            fail expr.SqlError.Plan("${set_operator_text(op)} queries have different number of columns")
+        }
+        return set_operation(l, op, quantifier, r, env.reg)?
+    }
+    if b is .Table { schema, name } {
+        let full = if schema is .Some(s) { "$s.$name" } else { name.clone() }
+        fail expr.SqlError.NotImplemented("Query TABLE $full not implemented yet")
+    }
+    if b is .Statement { sql, .. } { fail expr.SqlError.NotImplemented("Query $sql not implemented yet") }
+    fail expr.SqlError.NotImplemented("Query not implemented yet")
+}
+
+fn set_operator_text(op: sqlparse.SetOperator) -> str {
+    match op {
+        .Union => "UNION"
+        .Except => "EXCEPT"
+        .Intersect => "INTERSECT"
+        .Minus => "MINUS"
+    }
+}
+
+fn quantifier_text(q: sqlparse.SetQuantifier) -> str {
+    match q {
+        .None => ""
+        .All => "ALL"
+        .Distinct => "DISTINCT"
+        .ByName => "BY NAME"
+        .AllByName => "ALL BY NAME"
+        .DistinctByName => "DISTINCT BY NAME"
+    }
+}
+
+/// `l UNION r`, `l INTERSECT r` or `l EXCEPT r`.
+fn set_operation(
+    move l: expr.LogicalPlan, op: sqlparse.SetOperator, q: sqlparse.SetQuantifier, move r: expr.LogicalPlan, reg: expr.Registry
+) -> expr.LogicalPlan fails { expr.SqlError } {
+    let all = q is .All
+    let plain = q is .All | .Distinct | .None
+    if op is .Intersect && plain { return expr.intersect_or_except(l, r, false, all, reg)? }
+    if op is .Except && plain { return expr.intersect_or_except(l, r, true, all, reg)? }
+    if !(op is .Union) { fail expr.SqlError.NotImplemented("${set_operator_text(op)} ${quantifier_text(q)} not implemented") }
+    let inputs: Vec<expr.LogicalPlan> = [l, r]
+    let u = expr.new_union(inputs, if plain { .Loose } else { .ByName }, reg)?
+    if q is .All | .AllByName { u } else { u.distinct() }
+}
+
+fn Context.values(mut cx: Context, env: Env, v: sqlparse.Values) -> expr.LogicalPlan fails { expr.SqlError } {
+    if v.value_keyword { fail expr.SqlError.NotImplemented("`VALUE` keyword not supported. Did you mean `VALUES`?") }
+    let none = expr.DFSchema.empty()
+    let rows: Vec<Vec<expr.Expr>> = Vec.with_capacity(v.rows.len())
+    for i in 0..v.rows.len() {
+        let row: Vec<expr.Expr> = Vec.with_capacity(v.rows[i].len())
+        for k in 0..v.rows[i].len() {
+            let e = cx.checked_expr(env, v.rows[i][k], none)?
+            expr.check_no_windows(e, "VALUES")?
+            row.push(e)
+        }
+        rows.push(row)
+    }
+    if cx.table_schema is .Some(t) && t.len() > 0 { return expr.new_values_as(rows, t, env.reg)? }
+    expr.new_values(rows, env.reg)?
+}
+
+/// Plan the CTEs and make their names known. Returns those that are to be computed once.
+fn Context.with_clause(mut cx: Context, env: Env, w: sqlparse.With) -> Vec<Materialized> fails { expr.SqlError } {
+    let out: Vec<Materialized> = []
+    for i in 0..w.cte_tables.len() {
+        let alias = w.cte_tables[i].alias
+        let name = ident_text(alias.name, env.config)
+        if cx.cte(name).is_some() { fail expr.SqlError.Plan("WITH query name ${expr.quoted(name)} specified more than once") }
+        let p: expr.LogicalPlan = if w.recursive { cx.recursive_cte(env, name, alias.columns, w.cte_tables[i].query)? } else { cx.query(env, w.cte_tables[i].query)? }
+        let once = w.cte_tables[i].materialized is .Some(true) && p.outer_refs().is_empty()
+        p = if w.recursive { p.aliased(expr.TableRef.bare(name), env.reg)? } else { alias_plan(p, alias, env)? }
+        if once {
+            let id = cx.fresh_id()
+            let scan = expr.LogicalPlan { node: .MaterializedCteScan { id, name: name.clone(), projection: .None }, own_schema: p.schema().to_owned() }
+            cx.put_cte(name, scan)
+            out.push(Materialized { id, name, plan: p })
+            continue
+        }
+        cx.put_cte(name, p)
+    }
+    out
+}
+
+/// `name AS (first UNION [ALL] rest)`, where `rest` reads the rows of the step before.
+fn Context.recursive_cte(
+    mut cx: Context, env: Env, name: str, columns: [sqlparse.TableAliasColumnDef], q: sqlparse.Query
+) -> expr.LogicalPlan fails { expr.SqlError } {
+    if !env.config.enable_recursive_ctes { fail expr.SqlError.NotImplemented("Recursive CTEs are not enabled") }
+    if q.body is .SetOperation { left, op, quantifier, right } && op is .Union {
+        let first = rename_columns(cx.set_expr(env, left)?, columns, env)?
+        let id = cx.fresh_id()
+        let schema = first.schema().schema.clone()
+        for f in mut schema.fields { f.nullable = true }
+        let work = expr.scan_table(expr.TableRef.bare(name), expr.TableSource { id, schema }, env.reg)?
+        cx.put_cte(name, work)
+        let rest = cx.set_expr(env, right)?
+        if !reads_source(rest, id) {
+            if cx.cte(name) is .Some(i) { let _ = cx.ctes.remove(i) catch { _ => fail expr.SqlError.Internal("no such CTE") } }
+            return set_operation(first, op, quantifier, rest, env.reg)?
+        }
+        return expr.recursive_query(name, first, rest, !(quantifier is .All | .AllByName), env.reg)?
+    }
+    rename_columns(cx.query(env, q)?, columns, env)?
+}
+
+fn reads_source(p: expr.LogicalPlan, id: u64) -> bool {
+    p.any({ n => n.node is .TableScan(t) && t.source.id == id })
+}
+
+/// Apply one `|>` step.
+fn Context.pipe(mut cx: Context, env: Env, move p: expr.LogicalPlan, step: sqlparse.PipeOperator) -> expr.LogicalPlan fails { expr.SqlError } {
+    if step is .Where(e) { return cx.where_clause(env, e, p)? }
+    if step is .OrderBy(es) {
+        let sorts = cx.sorts(env, es, p.schema(), .None, true)?
+        return order_plan(p, sorts, env.reg)?
+    }
+    if step is .Limit { expr: limit, offset } {
+        let none = expr.DFSchema.empty()
+        let skip = cx.optional_expr(env, offset, none)?
+        return p.limit(skip, .Some(cx.checked_expr(env, limit, none)?))
+    }
+    if step is .Select(items) {
+        let es = cx.select_items(env, items, p, p.node is .EmptyRelation { .. })?
+        return p.project(es, env.reg)?
+    }
+    if step is .Extend(items) {
+        let es = expr.expand_wildcard(p, [])?
+        es.append_move(cx.select_items(env, items, p, p.node is .EmptyRelation { .. })?)
+        return p.project(es, env.reg)?
+    }
+    if step is .As(name) { return p.aliased(expr.TableRef.bare(ident_text(name, env.config)), env.reg)? }
+    if step is .Union { quantifier, queries } { return cx.pipe_set(env, p, .Union, quantifier, queries)? }
+    if step is .Intersect { quantifier, queries } { return cx.pipe_set(env, p, .Intersect, quantifier, queries)? }
+    if step is .Except { quantifier, queries } { return cx.pipe_set(env, p, .Except, quantifier, queries)? }
+    if step is .Aggregate { full_table_exprs, group_by_expr } {
+        let aggr = cx.pipe_items(env, full_table_exprs, p.schema())?
+        let group = cx.pipe_items(env, group_by_expr, p.schema())?
+        return p.aggregate(group, aggr, false, env.reg)?
+    }
+    if step is .Join(j) { return cx.join(env, p, j)? }
+    fail expr.SqlError.NotImplemented("this pipe operator is not supported yet")
+}
+
+fn Context.pipe_items(mut cx: Context, env: Env, es: [sqlparse.ExprWithAliasAndOrderBy], s: expr.DFSchema) -> Vec<expr.Expr> fails { expr.SqlError } {
+    let out: Vec<expr.Expr> = []
+    for i in 0..es.len() {
+        let e = cx.checked_expr(env, es[i].expr.expr, s)?
+        if es[i].expr.alias is .Some(a) && e.schema_name() != a.value { e = e.alias(a.value) }
+        out.push(e)
+    }
+    out
+}
+
+fn Context.pipe_set(
+    mut cx: Context, env: Env, move p: expr.LogicalPlan, op: sqlparse.SetOperator, quantifier: sqlparse.SetQuantifier, queries: [sqlparse.Expr]
+) -> expr.LogicalPlan fails { expr.SqlError } {
+    let out: expr.LogicalPlan = p
+    for i in 0..queries.len() {
+        if queries[i] is .Subquery(q) {
+            let r = cx.query(env, q)?
+            out = set_operation(out, op, quantifier, r, env.reg)?
+        }
+    }
+    out
+}

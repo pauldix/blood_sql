@@ -1,0 +1,302 @@
+/// Function calls: scalar, aggregate, window, higher-order functions and `unnest`.
+namespace plan
+
+/// What the clauses of a call say.
+struct CallParts {
+    distinct: bool
+    nulls: Option<expr.NullTreatment>
+    /// Position of the `ORDER BY` in the clauses.
+    order_clause: Option<u64>
+    no_parens: bool
+}
+
+fn call_parts(f: sqlparse.Function, name: str) -> CallParts fails { expr.SqlError } {
+    let nulls = null_treatment(f.null_treatment)
+    if f.args is .List(l) {
+        let order_clause: Option<u64> = .None
+        for i in 0..l.clauses.len() {
+            if l.clauses[i] is .IgnoreOrRespectNulls(t) {
+                if nulls.is_some() { fail not_in_call(name, "Duplicated null treatment clause") }
+                nulls = null_treatment(.Some(t))
+            }
+            if l.clauses[i] is .OrderBy(_) {
+                if order_clause.is_some() {
+                    if f.within_group.len() > 0 { fail expr.SqlError.Plan("ORDER BY clause is only permitted in WITHIN GROUP clause when a WITHIN GROUP is used") }
+                    fail not_in_call(name, "Duplicated ORDER BY clause in function arguments")
+                }
+                order_clause = .Some(i)
+            }
+            if l.clauses[i] is .Limit(e) { fail not_in_call(name, "LIMIT not supported in function arguments: ${sql_text(e)}") }
+            if l.clauses[i] is .Where(e) { fail not_in_call(name, "WHERE not supported in function arguments: ${sql_text(e)}") }
+            if l.clauses[i] is .OnOverflowError | .OnOverflowTruncate { .. } { fail not_in_call(name, "ON OVERFLOW not supported in function arguments") }
+            if l.clauses[i] is .Having { .. } { fail not_in_call(name, "HAVING not supported in function arguments") }
+            if l.clauses[i] is .Separator(v) { fail not_in_call(name, "SEPARATOR not supported in function arguments: $v") }
+            if l.clauses[i] is .JsonNullClause { .. } { fail not_in_call(name, "JSON NULL clause not supported in function arguments") }
+            if l.clauses[i] is .JsonReturning(_) { fail not_in_call(name, "JSON RETURNING clause not supported in function arguments") }
+        }
+        if f.within_group.len() > 1 { fail expr.SqlError.NotImplemented("Only a single ordering expression is permitted in a WITHIN GROUP clause") }
+        return CallParts { distinct: l.duplicate_treatment is .Some(.Distinct), nulls, order_clause, no_parens: false }
+    }
+    CallParts { distinct: false, nulls, order_clause: .None, no_parens: f.args is .None }
+}
+
+fn not_in_call(name: str, what: str) -> expr.SqlError { .NotImplemented("Calling $name: $what") }
+
+fn null_treatment(t: Option<sqlparse.NullTreatment>) -> Option<expr.NullTreatment> {
+    match t {
+        .Some(.IgnoreNulls) => .Some(.IgnoreNulls)
+        .Some(.RespectNulls) => .Some(.RespectNulls)
+        .None => .None
+    }
+}
+
+/// The name in `f(name => value)`.
+struct ArgName { value: str, quoted: bool }
+
+/// Arguments with the names they were given.
+struct NamedArgs { args: Vec<expr.Expr> = [], names: Vec<Option<ArgName>> = [] }
+
+fn arg_name(a: sqlparse.FunctionArg) -> Option<ArgName> {
+    if a is .Named { name, .. } { return .Some(ArgName { value: name.value.clone(), quoted: name.is_quoted() }) }
+    if a is .ExprNamed { name: .Identifier(name), .. } { return .Some(ArgName { value: name.value.clone(), quoted: name.is_quoted() }) }
+    .None
+}
+
+/// `*` or `t.*` as written, if the argument is one.
+fn arg_star(a: sqlparse.FunctionArg) -> Option<str> {
+    if a is .Unnamed(.Wildcard) { return .Some("*") }
+    if a is .Unnamed(.QualifiedWildcard(n)) { return .Some("$n.*") }
+    .None
+}
+
+fn Context.arg(mut cx: Context, env: Env, a: sqlparse.FunctionArg, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    if arg_expr(a) is .Some(e) { return cx.sql_expr(env, e, s)? }
+    if arg_star(a) is .Some(t) { fail expr.SqlError.Plan("Unsupported function argument type: $t") }
+    fail expr.SqlError.NotImplemented("Unsupported qualified wildcard argument")
+}
+
+fn Context.call_args(mut cx: Context, env: Env, args: [sqlparse.FunctionArg], s: expr.DFSchema) -> NamedArgs fails { expr.SqlError } {
+    let out = NamedArgs {}
+    for i in 0..args.len() {
+        out.args.push(cx.arg(env, args[i], s)?)
+        out.names.push(arg_name(args[i]))
+    }
+    out
+}
+
+/// The arguments of a call without a star.
+fn Context.function_args(mut cx: Context, env: Env, f: sqlparse.Function, s: expr.DFSchema) -> NamedArgs fails { expr.SqlError } {
+    if f.args is .List(l) { return cx.call_args(env, l.args, s)? }
+    NamedArgs {}
+}
+
+/// Put named arguments at the positions of their parameters.
+fn NamedArgs.resolve(move a: NamedArgs, params: [str], what: str) -> Vec<expr.Expr> fails { expr.SqlError } {
+    let NamedArgs { args, names } = move a
+    let positional: u64 = 0
+    let any_named = false
+    for i in 0..names.len() { if names[i].is_some() { any_named = true } else { positional += 1 } }
+    if !any_named { return args }
+    if params.is_empty() { fail expr.SqlError.Plan("$what does not support named arguments") }
+    let seen = false
+    for i in 0..names.len() {
+        if names[i].is_some() { seen = true }
+        else if seen { fail expr.SqlError.Plan("Positional argument at position $i follows named argument. All positional arguments must come before named arguments.") }
+    }
+    if positional > params.len() { fail expr.SqlError.Plan("Too many positional arguments: expected at most ${params.len()}, got $positional") }
+    let slots: Vec<Option<expr.Expr>> = [.None for _ in 0..params.len()]
+    for i in 0..args.len() {
+        let at: u64 = i
+        if names[i] is .Some(n) {
+            let found: Option<u64> = .None
+            for k in 0..params.len() {
+                if params[k] == n.value || (!n.quoted && std.text.ascii_lower_str(params[k]) == std.text.ascii_lower_str(n.value)) {
+                    found = .Some(k)
+                    break
+                }
+            }
+            let .Some(k) = found else { fail expr.SqlError.Plan("Unknown parameter name '${n.value}'. Valid parameters are: [${std.text.join([p.clone() for p in params], ", ")}]") }
+            if slots[k].is_some() { fail expr.SqlError.Plan("Parameter '${n.value}' specified multiple times") }
+            at = k
+        }
+        slots[at] = .Some(args[i].take())
+    }
+    let out: Vec<expr.Expr> = []
+    for i in 0..args.len() {
+        let one = std.mem.replace(mut slots[i], .None)
+        let .Some(e) = move one else { fail expr.SqlError.Plan("Missing required parameter '${params[i]}'") }
+        out.push(e)
+    }
+    out
+}
+
+/// `name(args)` when the SQL used an alias of the function, so that the column gets that name.
+fn alias_if_renamed(move e: expr.Expr, args: [expr.Expr], used: str, real: str) -> expr.Expr {
+    if std.text.ascii_lower_str(used) == std.text.ascii_lower_str(real) { return e }
+    let name = "$used(${std.text.join(["$a" for a in args], ",")})"
+    e.alias(name)
+}
+
+fn Context.function(mut cx: Context, env: Env, f: sqlparse.Function, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    let name: str = if f.name.parts.len() > 1 { "${f.name}" } else if f.name.parts[0].is_quoted() { f.name.parts[0].value.clone() } else { std.text.ascii_lower_str(f.name.parts[0].value) }
+    let parts = call_parts(f, "${f.name}")?
+    if f.over.is_some() && f.within_group.len() > 0 {
+        fail expr.SqlError.Plan("OVER and WITHIN GROUP clause cannot be used together. OVER is for window functions, whereas WITHIN GROUP is for ordered set aggregate functions")
+    }
+    if parts.order_clause.is_some() && f.within_group.len() > 0 {
+        fail expr.SqlError.Plan("ORDER BY and WITHIN GROUP clauses cannot be used together in the same aggregate function")
+    }
+    if name == "make_map" || name == "map" {
+        let args = cx.function_args(env, f, s)?.args
+        let lists = args.len() == 2 && name == "map"
+        for i in 0..args.len() { if lists { if (try args[i].data_type(s, env.reg)) is .Ok(t) { lists = is_list(t) } else { lists = false } } }
+        if !lists {
+            if args.is_empty() && name == "map" { fail expr.SqlError.Plan("Function 'map' expected at least one argument but received 0") }
+            return make_map(env, args)?
+        }
+    }
+    if env.reg.scalar(name) is .Some(r) {
+        let args = cx.function_args(env, f, s)?.resolve(env.reg.scalar_def(r).signature.parameter_names, "Function '${r.name}'")?
+        let shown: Vec<expr.Expr> = if r.name == name { [] } else { args.clone() }
+        return alias_if_renamed(expr.Expr.call(r.clone(), args), shown, name, r.name)
+    }
+    if env.reg.higher_order_fn(name) is .Some(r) { return cx.higher_order(env, r, f, name, s)? }
+    if name == "unnest" || name == "unnest_outer" {
+        let args = cx.function_args(env, f, s)?.args
+        if args.len() != 1 { fail expr.SqlError.Plan("$name() requires exactly one argument") }
+        check_unnest_arg(args[0], s, env.reg)?
+        return expr.Expr.unary(.Unnest { outer: name == "unnest_outer" }, args[0].take())
+    }
+    if parts.order_clause.is_some() && f.over.is_some() { fail expr.SqlError.Plan("Aggregate ORDER BY is not implemented for window functions") }
+    if f.over is .Some(w) {
+        if window_function_of(env.reg, name) is .Some(fun) { return cx.window_call(env, f, parts, fun, name, w, s)? }
+    } else if env.reg.aggregate(name) is .Some(r) { return cx.aggregate_call(env, f, parts, r, name, s)? }
+    if parts.no_parens {
+        if f.name.parts.len() == 1 { return cx.identifier(env, f.name.parts[0], s)? }
+        return cx.compound_identifier(env, f.name.parts, s)?
+    }
+    let known: Vec<str> = []
+    if f.over.is_some() {
+        for d in env.reg.aggregates { add_names(d.name, d.aliases, mut known) }
+        for d in env.reg.windows { add_names(d.name, d.aliases, mut known) }
+    } else {
+        for d in env.reg.scalars { add_names(d.name, d.aliases, mut known) }
+        for d in env.reg.higher_order { add_names(d.name, d.aliases, mut known) }
+        for d in env.reg.aggregates { add_names(d.name, d.aliases, mut known) }
+    }
+    if known.is_empty() { fail expr.SqlError.Plan("No functions registered with this context.") }
+    if closest(known, name) is .Some(hint) { fail expr.SqlError.Plan("Invalid function '$name'.\nDid you mean '$hint'?") }
+    fail expr.SqlError.Plan("Invalid function '$name'.")
+}
+
+fn add_names(name: str, aliases: [str], mut out: Vec<str>) {
+    out.push(name.clone())
+    for a in aliases { out.push(a.clone()) }
+}
+
+/// The name most like `target`, if less than half of its letters differ. Ties go to the longer name, then to
+/// the first in the alphabet.
+fn closest(names: [str], target: str) -> Option<str> {
+    let t = std.text.ascii_lower_str(target)
+    let best: Option<str> = .None
+    let best_d: u64 = 0
+    let best_len: u64 = 0
+    for n in names {
+        let low = std.text.ascii_lower_str(n)
+        let d = expr.levenshtein(low, t)
+        let len = std.num.max(t.len(), low.len())
+        if len == 0 || d * 2 >= len { continue }
+        let better: bool = match best {
+            .None => true
+            .Some(b) => d < best_d || (d == best_d && (len > best_len || (len == best_len && low < b)))
+        }
+        if better {
+            best = .Some(low)
+            best_d = d
+            best_len = len
+        }
+    }
+    best
+}
+
+fn check_unnest_arg(e: expr.Expr, s: expr.DFSchema, reg: expr.Registry) fails { expr.SqlError } {
+    let t = e.data_type(s, reg)?
+    if t.item().is_some() || t is .Struct { .. } { return }
+    if t is .Null { fail expr.SqlError.NotImplemented("unnest() does not support null yet") }
+    fail expr.SqlError.Plan("unnest() can only be applied to array, struct and null")
+}
+
+/// The function that `OVER` applies, and whether it is an aggregate.
+struct WindowFunction { func: expr.FuncRef, is_aggregate: bool }
+
+fn window_function_of(reg: expr.Registry, name: str) -> Option<WindowFunction> {
+    if reg.aggregate(name) is .Some(r) && r.name != "first_value" && r.name != "last_value" && r.name != "nth_value" {
+        return .Some(WindowFunction { func: r, is_aggregate: true })
+    }
+    if reg.window(name) is .Some(r) { return .Some(WindowFunction { func: r, is_aggregate: false }) }
+    .None
+}
+
+/// For `count(*)` and the like: the star as written. Its columns must exist.
+fn star_of(f: sqlparse.Function, env: Env, s: expr.DFSchema) -> Option<str> fails { expr.SqlError } {
+    if f.args is .List(l) { return star_in(l.args, env, s)? }
+    .None
+}
+
+fn star_in(args: [sqlparse.FunctionArg], env: Env, s: expr.DFSchema) -> Option<str> fails { expr.SqlError } {
+    if args.len() != 1 { return .None }
+    if args[0] is .Unnamed(.QualifiedWildcard(n)) {
+        let q = table_ref(n, env)?
+        if s.indices_qualified(q).is_empty() { fail expr.SqlError.Plan("Invalid qualifier $q") }
+    }
+    arg_star(args[0])
+}
+
+fn Context.aggregate_call(
+    mut cx: Context, env: Env, f: sqlparse.Function, parts: CallParts, r: expr.FuncRef, name: str, s: expr.DFSchema
+) -> expr.Expr fails { expr.SqlError } {
+    let d = env.reg.aggregate_def(r)
+    if parts.nulls.is_some() && !d.supports_null_handling { fail expr.SqlError.Plan("[IGNORE | RESPECT] NULLS are not permitted for ${r.name}") }
+    let star = star_of(f, env, s)?
+    let given = if star.is_some() { NamedArgs {} } else { cx.function_args(env, f, s)? }
+    let within = d.supports_within_group
+    if !within && f.within_group.len() > 0 { fail expr.SqlError.Plan("WITHIN GROUP is only supported for ordered-set aggregate functions") }
+    let order_by: Vec<expr.SortExpr> = []
+    if f.within_group.len() > 0 { order_by = cx.sorts(env, f.within_group, s, .None, !within)? }
+    if parts.order_clause is .Some(i) && f.args is .List(l) && l.clauses[i] is .OrderBy(es) { order_by = cx.sorts(env, es, s, .None, !within)? }
+    if within && order_by.len() > 0 {
+        if order_by.len() != 1 { fail expr.SqlError.Plan("Only a single ordering expression is permitted in WITHIN GROUP clause") }
+        // With `f(x ORDER BY x)` the value is there twice.
+        let skip: u64 = if f.within_group.is_empty() && given.args.len() > 0 && given.args[0] == order_by[0].expr { 1 } else { 0 }
+        let all = NamedArgs { args: [order_by[0].expr.clone()], names: [.None] }
+        for i in skip..given.args.len() {
+            all.args.push(given.args[i].take())
+            all.names.push(std.mem.replace(mut given.names[i], .None))
+        }
+        given = all
+    }
+    let filter: Option<expr.Expr> = .None
+    if f.filter is .Some(x) { filter = .Some(cx.sql_expr(env, x, s)?) }
+    let args = given.resolve(d.signature.parameter_names, "Aggregate function '${r.name}'")?
+    let shown: Vec<expr.Expr> = if r.name == name { [] } else { args.clone() }
+    let e = expr.Expr.aggregate(expr.AggregateParts {
+        func: r.clone(), args, distinct: parts.distinct, filter, order_by, null_treatment: parts.nulls, within_group: within
+    })
+    let written = e.schema_name()
+    if r.name == "count" && e.kind is .AggregateFn(i) && i.n_args == 0 {
+        // `count()` and `count(*)` count a constant, and keep their name.
+        let .Some(p) = (move e).into_aggregate() else { fail expr.SqlError.Internal("not an aggregate") }
+        p.args.push(expr.Expr.int(1))
+        return expr.Expr.aggregate(p).alias(starred(written, star))
+    }
+    if star is .Some(t) { fail expr.SqlError.Plan("Wildcard argument is not supported in $name($t)") }
+    alias_if_renamed(e, shown, name, r.name)
+}
+
+/// The name with the star in the parentheses: `count(*) FILTER (..)`.
+fn starred(name: str, star: Option<str>) -> str {
+    let .Some(t) = star else { return name.clone() }
+    if (try name.find("()")).ok() is .Some(i) { return "${name[..i + 1]}$t${name[i + 1..]}" }
+    if (try name.find("(DISTINCT )")).ok() is .Some(i) { return "${name[..i + 10]}$t${name[i + 10..]}" }
+    name.clone()
+}

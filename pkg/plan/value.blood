@@ -1,0 +1,210 @@
+/// Constants.
+namespace plan
+
+/// A literal or a placeholder.
+fn value_expr(v: sqlparse.Value, params: [Option<col.Field>], config: expr.PlanConfig) -> expr.Expr fails { expr.SqlError } {
+    match v {
+        .Number { text, .. } => number_expr(text, false, config)?
+        .SingleQuotedString(s) => expr.Expr.text(s)
+        .DoubleQuotedString(s) => expr.Expr.text(s)
+        .DollarQuotedString { value, .. } => expr.Expr.text(value)
+        .EscapedStringLiteral(s) => expr.Expr.text(s)
+        .Null => expr.Expr.null(.Null)
+        .Boolean(b) => expr.Expr.bool(b)
+        .Placeholder(p) => placeholder(p, params)?
+        .HexStringLiteral(s) => {
+            let .Some(b) = hex_bytes(s) else { fail expr.SqlError.Plan("Invalid HexStringLiteral '$s'") }
+            expr.Expr.literal(col.Scalar.new(.Binary, .Bytes(b)))
+        }
+        _ => fail expr.SqlError.Plan("Unsupported Value '$v'")
+    }
+}
+
+/// `Int64` if it fits, else `UInt64`, else `Float64` or a decimal.
+fn number_expr(text: str, negative: bool, config: expr.PlanConfig) -> expr.Expr fails { expr.SqlError } {
+    let digits = text.replace("_", "")
+    let signed = if negative { "-$digits" } else { digits.clone() }
+    let int: Option<i64> = try std.num.parse_i64(signed)
+    if int is .Some(n) { return expr.Expr.int(n) }
+    let unsigned: Option<u64> = try std.num.parse_u64(digits)
+    if !negative && unsigned is .Some(n) { return expr.Expr.literal(col.Scalar.new(.UInt64, .UInt(n))) }
+    if config.parse_float_as_decimal { return decimal_expr(text, digits, negative)? }
+    let float: Option<f64> = try std.num.parse_f64(signed)
+    if float is .Some(f) { return expr.Expr.literal(col.Scalar.new(.Float64, .Float(f))) }
+    fail expr.SqlError.Sql("ParserError(${expr.quoted("Cannot parse $signed as f64")})")
+}
+
+/// A decimal with exactly the digits that were written.
+fn decimal_expr(text: str, number: str, negative: bool) -> expr.Expr fails { expr.SqlError } {
+    let bad = expr.SqlError.Sql("ParserError(${expr.quoted("Cannot parse $text as decimal")})")
+    let b: [u8] = number
+    let digits = ""
+    let fraction: i64 = 0
+    let exponent: i64 = 0
+    let after_point = false
+    let any = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 'e' || c == 'E' {
+            exponent = std.num.parse_i64(number[i + 1..]) catch { _ => fail bad.clone() }
+            break
+        }
+        if c == '.' && !after_point { after_point = true }
+        else if c >= '0' && c <= '9' {
+            any = true
+            if c != '0' || digits.len() > 0 { digits.push(number[i..i + 1]) }
+            if after_point { fraction += 1 }
+        } else { fail bad }
+        i += 1
+    }
+    if !any { fail bad }
+    if digits.len() == 0 { digits = "0" }
+    let scale: i64 = fraction - exponent
+    if scale < -128 { fail expr.SqlError.NotImplemented("Decimal scale $scale exceeds the minimum supported scale: -128") }
+    let n = digits.len().to_i64()
+    let precision: i64 = if scale > n { scale } else { n }
+    if precision > 76 { fail expr.SqlError.NotImplemented("Decimal precision $precision exceeds the maximum supported precision: 76") }
+    let wide = col.parse_decimal(digits, 76, 0) catch { _ => fail bad.clone() }
+    if negative { wide = wide.wrapping_neg() }
+    let (p, sc) = (precision.to_u8(), scale.to_i8())
+    if precision <= 38 && wide.to_i128() is .Some(x) { return expr.Expr.literal(col.Scalar.new(.Decimal128 { precision: p, scale: sc }, .I128(x))) }
+    expr.Expr.literal(col.Scalar.new(.Decimal256 { precision: p, scale: sc }, .I256(wide)))
+}
+
+fn hex_bytes(s: str) -> Option<Vec<u8>> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let half: Option<u8> = if b.len() % 2 == 1 { .Some(0) } else { .None }
+    for i in 0..b.len() {
+        let c = b[i]
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        if half is .Some(h) {
+            out.push(h * 16 + d)
+            half = .None
+        } else { half = .Some(d) }
+    }
+    .Some(out)
+}
+
+/// `$1` or `$name`. With `PREPARE` the types are known, and names stand for positions.
+fn placeholder(p: str, params: [Option<col.Field>]) -> expr.Expr fails { expr.SqlError } {
+    let name = p[1..]
+    let position: Option<u64> = try std.num.parse_u64(name)
+    if position is .Some(n) {
+        if n == 0 { fail expr.SqlError.Plan("Invalid placeholder, zero is not a valid index: $p") }
+        return placeholder_of(p, if n <= params.len() { params[n - 1] } else { .None })
+    }
+    if params.is_empty() { return placeholder_of(p, .None) }
+    for i in 0..params.len() {
+        if params[i] is .Some(f) && f.name == name { return placeholder_of("$${i + 1}", params[i]) }
+    }
+    fail expr.SqlError.Plan("Unknown placeholder: $p")
+}
+
+fn placeholder_of(id: str, f: Option<col.Field>) -> expr.Expr {
+    let field: Option<Box<col.Field>> = if f is .Some(x) { .Some(Box.new(x.clone())) } else { .None }
+    expr.Expr.leaf(.Placeholder { id: id.clone(), field })
+}
+
+/// `INTERVAL ..`, also over a sum of texts.
+fn interval_expr(i: sqlparse.Interval, negative: bool) -> expr.Expr fails { expr.SqlError } {
+    if i.leading_precision.is_some() { fail expr.SqlError.NotImplemented("Unsupported Interval Expression with leading_precision") }
+    if i.last_field.is_some() { fail expr.SqlError.NotImplemented("Unsupported Interval Expression with last_field") }
+    if i.fractional_seconds_precision.is_some() { fail expr.SqlError.NotImplemented("Unsupported Interval Expression with fractional_seconds_precision") }
+    let unit: str = if i.leading_field is .Some(f) { field_text(f) } else { "" }
+    interval_of(i.value, unit, negative)?
+}
+
+fn interval_of(e: sqlparse.Expr, unit: str, negative: bool) -> expr.Expr fails { expr.SqlError } {
+    if e is .BinaryOp { left, op, right } {
+        let o: expr.Operator = match op {
+            .Plus => .Plus
+            .Minus => .Minus
+            _ => fail expr.SqlError.NotImplemented("Unsupported interval operator: ${op_text(op)}")
+        }
+        return expr.Expr.binary(interval_of(left, unit, negative)?, o, interval_of(right, unit, false)?)
+    }
+    let text = interval_text(e, negative)?
+    let whole = if unit == "" { text } else { "$text $unit" }
+    let v = cal.parse_interval(whole, cal.IntervalOptions { default_unit: .Second }) catch { err => fail func.cal_error(err) }
+    expr.Expr.literal(col.Scalar.new(.Interval { unit: .MonthDayNano }, .MonthDayNano(col.MonthDayNano { months: v.months, days: v.days, nanos: v.nanos })))
+}
+
+fn interval_text(e: sqlparse.Expr, negative: bool) -> str fails { expr.SqlError } {
+    let text: str = ""
+    if e is .Value(v) && v.value is .SingleQuotedString(s) { text = s.clone() }
+    else if e is .Value(v) && v.value is .DoubleQuotedString(s) { text = s.clone() }
+    else if e is .Value(v) && v.value is .Number { text: s, long } {
+        if long { fail expr.SqlError.NotImplemented("Unsupported interval argument. Long number not supported: $s") }
+        text = s.clone()
+    }
+    else if e is .UnaryOp { op, expr: x } {
+        let inner = match op {
+            .Minus => !negative
+            .Plus => negative
+            _ => fail expr.SqlError.NotImplemented("Unsupported SQL unary operator in interval")
+        }
+        text = interval_text(x, inner)?
+    }
+    else { fail expr.SqlError.NotImplemented("Unsupported interval argument. Expected string literal or number, got: ${sql_text(e)}") }
+    if negative { "-$text" } else { text }
+}
+
+/// The name of a part of a date, as DataFusion passes it to `date_part`.
+fn field_text(f: sqlparse.DateTimeField) -> str {
+    match f {
+        .Year => "YEAR"
+        .Years => "YEARS"
+        .Month => "MONTH"
+        .Months => "MONTHS"
+        .Week(d) => if d is .Some(x) { "WEEK($x)" } else { "WEEK" }
+        .Weeks => "WEEKS"
+        .Day => "DAY"
+        .DayOfWeek => "DAYOFWEEK"
+        .DayOfYear => "DAYOFYEAR"
+        .Days => "DAYS"
+        .Date => "DATE"
+        .Datetime => "DATETIME"
+        .Hour => "HOUR"
+        .Hours => "HOURS"
+        .Minute => "MINUTE"
+        .Minutes => "MINUTES"
+        .Second => "SECOND"
+        .Seconds => "SECONDS"
+        .Century => "CENTURY"
+        .Decade => "DECADE"
+        .Dow => "DOW"
+        .Doy => "DOY"
+        .Epoch => "EPOCH"
+        .Isodow => "ISODOW"
+        .Isoyear => "ISOYEAR"
+        .IsoWeek => "ISOWEEK"
+        .Julian => "JULIAN"
+        .Microsecond => "MICROSECOND"
+        .Microseconds => "MICROSECONDS"
+        .Millenium => "MILLENIUM"
+        .Millennium => "MILLENNIUM"
+        .Millisecond => "MILLISECOND"
+        .Milliseconds => "MILLISECONDS"
+        .Nanosecond => "NANOSECOND"
+        .Nanoseconds => "NANOSECONDS"
+        .Quarter => "QUARTER"
+        .Time => "TIME"
+        .Timezone => "TIMEZONE"
+        .TimezoneAbbr => "TIMEZONE_ABBR"
+        .TimezoneHour => "TIMEZONE_HOUR"
+        .TimezoneMinute => "TIMEZONE_MINUTE"
+        .TimezoneRegion => "TIMEZONE_REGION"
+        .NoDateTime => "NODATETIME"
+        .Custom(i) => "$i"
+    }
+}
+
+/// An expression as SQL, for error messages.
+fn sql_text(e: sqlparse.Expr) -> str {
+    if e is .Value(v) { return "$v" }
+    if e is .Identifier(i) { return "$i" }
+    // The parser package cannot print other expressions yet.
+    "an expression"
+}

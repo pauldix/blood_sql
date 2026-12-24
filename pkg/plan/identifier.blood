@@ -1,0 +1,71 @@
+/// What a name in an expression stands for.
+namespace plan
+
+const UNNAMED_TABLE: str = "?table?"
+
+/// A name without a qualifier: a lambda parameter, a column, or a column of an enclosing query.
+fn Context.identifier(mut cx: Context, env: Env, id: sqlparse.Ident, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    if id.value.starts_with("@") && !id.is_quoted() { fail expr.SqlError.Plan("variable [${expr.quoted(id.value)}] has no type information") }
+    let name = ident_text(id, env.config)
+    for k in 0..cx.lambda_params.len() {
+        let i = cx.lambda_params.len() - 1 - k
+        if cx.lambda_params[i].name == name {
+            return expr.Expr.leaf(.LambdaVar { name, field: .Some(Box.new(cx.lambda_params[i].clone())) })
+        }
+    }
+    if (try s.resolve(.None, name)) is .Ok(i) {
+        let c = s.column(i)
+        if c.relation is .Some(q) && q.table == UNNAMED_TABLE { c.relation = .None }
+        return expr.Expr.column(c)
+    }
+    for back in 0..cx.outer.len() {
+        let k = cx.outer.len() - 1 - back
+        if (try cx.outer[k].resolve(.None, name)) is .Ok(i) { return outer_column(cx.outer[k], i) }
+    }
+    expr.Expr.column(expr.Column.bare(name))
+}
+
+fn outer_column(s: expr.DFSchema, i: u64) -> expr.Expr {
+    expr.Expr.leaf(.OuterRef { field: Box.new(s.field(i).to_owned()), column: s.column(i) })
+}
+
+/// A field found for `a.b.c`: its position, and how many of the names were used for it.
+struct FoundField { index: u64, used: u64 }
+
+/// Try the longest qualifier first: `a.b.c` is column `c` of `a.b`, else column `b` of `a`, else column `a`.
+fn search(ids: [str], s: expr.DFSchema) -> Option<FoundField> {
+    let most = std.num.min(ids.len(), 4)
+    for back in 0..most {
+        let n = most - back
+        let relation: Option<expr.TableRef> = if n == 1 { .None } else { expr.TableRef.from_parts(ids[0..n - 1]) }
+        if (try s.resolve(relation, ids[n - 1])) is .Ok(index) { return .Some(FoundField { index, used: n }) }
+    }
+    .None
+}
+
+/// `a.b.c`: a qualified column, or a field inside a struct column.
+fn Context.compound_identifier(mut cx: Context, env: Env, ids: [sqlparse.Ident], s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    let names: Vec<str> = []
+    for i in 0..ids.len() { names.push(ident_text(ids[i], env.config)) }
+    if ids[0].value.starts_with("@") && !ids[0].is_quoted() { fail expr.SqlError.Execution("variable ${name_list(names)} has no type information") }
+    if search(names, s) is .Some(f) {
+        let e = expr.Expr.column(s.column(f.index))
+        for i in f.used..names.len() { e = call(env, "get_field", [e, expr.Expr.text(names[i])])? }
+        return e
+    }
+    if names.len() >= 5 { fail expr.SqlError.NotImplemented("compound identifier: ${name_list(names)}") }
+    for back in 0..cx.outer.len() {
+        let k = cx.outer.len() - 1 - back
+        if search(names, cx.outer[k]) is .Some(f) {
+            if f.used < names.len() {
+                fail expr.SqlError.NotImplemented("Nested identifiers are not yet supported for OuterReferenceColumn ${cx.outer[k].column(f.index).quoted_flat_name()}")
+            }
+            return outer_column(cx.outer[k], f.index)
+        }
+    }
+    let last = names.len() - 1
+    expr.Expr.column(expr.Column.new(expr.TableRef.from_parts(names[0..last]), names[last]))
+}
+
+/// `["a", "b"]`
+fn name_list(names: [str]) -> str { "[${std.text.join([expr.quoted(n) for n in names], ", ")}]" }

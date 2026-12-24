@@ -1,0 +1,221 @@
+/// `unnest(..)` in expressions: moved into `Unnest` nodes below the projection.
+namespace plan
+
+/// One output of an unnested list column.
+struct ListOutput { output: expr.Column, depth: u64 }
+
+/// A column to unnest: a struct, or a list with the depths that are read from it.
+struct UnnestColumn { column: expr.Column, is_struct: bool, lists: Vec<ListOutput> = [] }
+
+/// One round of unnesting.
+struct UnnestRound {
+    columns: Vec<UnnestColumn> = []
+    /// The projection below the unnest, each name once.
+    inner: Vec<expr.Expr> = []
+}
+
+fn UnnestRound.push(mut r: UnnestRound, e: expr.Expr) -> str {
+    let name = e.schema_name()
+    for x in r.inner { if x.schema_name() == name { return name } }
+    r.inner.push(e.clone())
+    name
+}
+
+/// A plan and the expressions over it, in groups.
+struct Unnested { plan: expr.LogicalPlan, groups: Vec<Vec<expr.Expr>> }
+
+fn has_unnest(e: expr.Expr) -> bool { e.any({ x => x.kind is .Unnest { .. } }) }
+
+/// Project `es` over the plan, with unnest nodes for the calls of `unnest`.
+fn project_unnested(move p: expr.LogicalPlan, move es: Vec<expr.Expr>, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    let u = move_unnests(p, [[e.clone()] for e in es], reg)?
+    let Unnested { plan, groups } = move u
+    let out: Vec<expr.Expr> = []
+    for g in move groups { out.append_move(move g) }
+    plan.project(out, reg)?
+}
+
+/// Move the calls of `unnest` into nodes below, one round for each level of calls inside calls.
+fn move_unnests(move p: expr.LogicalPlan, move groups: Vec<Vec<expr.Expr>>, reg: expr.Registry) -> Unnested fails { expr.SqlError } {
+    let plan = unnest_in_groups(p, reg)?
+    let now: Vec<Vec<expr.Expr>> = groups
+    while true {
+        let any = false
+        for g in now { for e in g { if has_unnest(e) { any = true } } }
+        if !any { return Unnested { plan, groups: now } }
+        let round = UnnestRound {}
+        let next: Vec<Vec<expr.Expr>> = []
+        for g in now {
+            let out: Vec<expr.Expr> = []
+            for e in g {
+                let es = round.rewrite(e, plan.schema(), reg)?
+                if struct_columns(e, plan.schema(), reg)? is .Some(names) {
+                    for i in 0..std.num.min(es.len(), names.len()) { out.push(es[i].clone().alias(names[i])) }
+                } else { out.append_move(es) }
+            }
+            next.push(out)
+        }
+        let outer = unnest_is_outer(now)?
+        plan = round.apply(plan, outer, [], reg)?
+        now = next
+    }
+    Unnested { plan, groups: now }
+}
+
+/// Project the inner expressions, then unnest.
+fn UnnestRound.apply(
+    move r: UnnestRound, move p: expr.LogicalPlan, preserve_nulls: bool, first: [expr.Expr], reg: expr.Registry
+) -> expr.LogicalPlan fails { expr.SqlError } {
+    let options = expr.UnnestOptions { preserve_nulls }
+    let columns: Vec<expr.Column> = []
+    for c in r.columns {
+        for l in c.lists { options.recursions.push(expr.RecursionUnnest { input: c.column.clone(), output: l.output.clone(), depth: l.depth }) }
+        columns.push(c.column.clone())
+    }
+    let es: Vec<expr.Expr> = [e.clone() for e in first]
+    for e in r.inner { if !es.contains(e) { es.push(e.clone()) } }
+    expr.new_unnest(columns, options, p.project(es, reg)?)?
+}
+
+/// Whether the calls are `unnest_outer`; a select list cannot mix both.
+fn unnest_is_outer(groups: [Vec<expr.Expr>]) -> bool fails { expr.SqlError } {
+    let outer = false
+    let inner = false
+    for g in groups {
+        for e in g {
+            if e.any({ x => x.kind is .Unnest { outer: true } }) { outer = true }
+            if e.any({ x => x.kind is .Unnest { outer: false } }) { inner = true }
+        }
+    }
+    if outer && inner {
+        fail expr.SqlError.Plan("Cannot mix `unnest(...)` with `unnest_outer(...)` in the same SELECT — the unnest operator carries a single null-handling mode. Split the query so each unnest projection uses one mode.")
+    }
+    outer
+}
+
+/// The names of the columns that `unnest(struct)` at the top of `e` becomes.
+fn struct_columns(e: expr.Expr, s: expr.DFSchema, reg: expr.Registry) -> Option<Vec<str>> fails { expr.SqlError } {
+    let u = below_alias(e)
+    if !(u.kind is .Unnest { .. }) { return .None }
+    let t = u.args[0].data_type(s, reg)?
+    let .Struct { fields } = t else { return .None }
+    let name = u.args[0].schema_name()
+    .Some(["$name.${f.name}" for f in fields])
+}
+
+/// Replace the calls of `unnest` in one expression by columns of the unnest node. More than one expression
+/// comes out for a struct.
+fn UnnestRound.rewrite(mut r: UnnestRound, e: expr.Expr, s: expr.DFSchema, reg: expr.Registry) -> Vec<expr.Expr> fails { expr.SqlError } {
+    if !has_unnest(e) {
+        if e.kind is .Column(_) {
+            let _ = r.push(e)
+            return [e.clone()]
+        }
+        let name = r.push(e)
+        return [expr.Expr.column(expr.Column.bare(name))]
+    }
+    // Only an unnest at the top can give several columns.
+    let top = below_alias(e)
+    if top.kind is .Unnest { .. } && !(top.args[0].kind is .Unnest { .. }) && top.args[0].data_type(s, reg)? is .Struct { fields } {
+        if !has_unnest(top.args[0]) {
+            let name = "__unnest_placeholder(${top.args[0].schema_name()})"
+            let _ = r.push(top.args[0].clone().alias(name))
+            r.add_struct(name)
+            let columns: Vec<expr.Expr> = [expr.Expr.column(expr.Column.bare("$name.${f.name}")) for f in fields]
+            if columns.len() > 1 { return columns }
+            if e.kind is .Alias(a) { return [columns[0].clone().alias_qualified(a.relation, a.name)] }
+            return columns
+        }
+    }
+    let out = e.clone()
+    r.rewrite_inside(mut out, s, reg)?
+    [out]
+}
+
+fn UnnestRound.add_struct(mut r: UnnestRound, name: str) {
+    let c = expr.Column.bare(name)
+    for x in r.columns { if x.column == c { return } }
+    r.columns.push(UnnestColumn { column: c, is_struct: true })
+}
+
+/// Unnest the innermost chains of calls; keep the columns outside them.
+fn UnnestRound.rewrite_inside(mut r: UnnestRound, mut e: expr.Expr, s: expr.DFSchema, reg: expr.Registry) fails { expr.SqlError } {
+    if e.kind is .Column(_) {
+        let _ = r.push(e)
+        return
+    }
+    if !(e.kind is .Unnest { .. }) {
+        for i in 0..e.args.len() { r.rewrite_inside(mut e.args[i], s, reg)? }
+        return
+    }
+    let (depth, inner) = (chain_length(e), below_unnests(e))
+    if has_unnest(inner) {
+        // An inner call first; the next round finds this one again.
+        let found: expr.Expr = move_inner(mut r, e, s, reg)?
+        e = found
+        return
+    }
+    let t = inner.data_type(s, reg)?
+    if t is .Struct { .. } { fail expr.SqlError.Internal("Assertion failed: struct_allowed: unnest on struct can only be applied at the root level of select expression") }
+    if t.item().is_none() { fail expr.SqlError.Internal("unnest on non-list or struct type is not supported") }
+    let name = inner.schema_name()
+    let placeholder = "__unnest_placeholder($name)"
+    let after = "__unnest_placeholder($name,depth=$depth)"
+    let _ = r.push(inner.to_owned().alias(placeholder))
+    r.add_list(expr.Column.bare(placeholder), expr.Column.bare(after), depth)
+    e = expr.Expr.column(expr.Column.bare(after)).alias(e.schema_name())
+}
+
+/// How many calls of `unnest` directly inside each other start at `e`.
+fn chain_length(e: expr.Expr) -> u64 { if e.kind is .Unnest { .. } { 1 + chain_length(e.args[0]) } else { 0 } }
+
+fn below_unnests(e: view expr.Expr) -> view expr.Expr from { e } {
+    if e.kind is .Unnest { .. } { return below_unnests(e.args[0]) }
+    e
+}
+
+/// Unnest the calls below a chain of calls, and keep the chain.
+fn move_inner(mut r: UnnestRound, e: expr.Expr, s: expr.DFSchema, reg: expr.Registry) -> expr.Expr fails { expr.SqlError } {
+    let out = e.clone()
+    if out.args[0].kind is .Unnest { .. } { out.args[0] = move_inner(mut r, out.args[0], s, reg)? }
+    else { r.rewrite_inside(mut out.args[0], s, reg)? }
+    out
+}
+
+fn UnnestRound.add_list(mut r: UnnestRound, input: expr.Column, output: expr.Column, depth: u64) {
+    let at: Option<u64> = .None
+    for i in 0..r.columns.len() { if r.columns[i].column == input { at = .Some(i) } }
+    if at.is_none() { r.columns.push(UnnestColumn { column: input.clone(), is_struct: false }) }
+    let i: u64 = at ?? r.columns.len() - 1
+    for l in r.columns[i].lists { if l.depth == depth && l.output == output { return } }
+    r.columns[i].lists.push(ListOutput { output: output.clone(), depth })
+}
+
+/// Unnest calls in the group keys of the aggregate at the top of the plan, below filters.
+fn unnest_in_groups(move p: expr.LogicalPlan, reg: expr.Registry) -> expr.LogicalPlan fails { expr.SqlError } {
+    let q: expr.LogicalPlan = p
+    if q.node is .Filter { .. } {
+        let input = unnest_in_groups(q.take_input(0), reg)?
+        q.inputs = [input]
+        return q
+    }
+    let found: bool = if q.node is .Aggregate { group, .. } { group.any({ e => has_unnest(e) }) } else { false }
+    if !found { return q }
+    let input = q.take_input(0)
+    let node = q.take_node()
+    let .Aggregate { group, aggr } = move node else { fail expr.SqlError.Internal("not an aggregate") }
+    let used: Vec<expr.Expr> = []
+    for e in aggr { for c in e.column_refs() {
+        let x = expr.Expr.column(c.clone())
+        if !used.contains(x) { used.push(x) }
+    } }
+    let keys: Vec<expr.Expr> = group
+    while keys.any({ e => has_unnest(e) }) {
+        let round = UnnestRound {}
+        let next: Vec<expr.Expr> = []
+        for e in keys { next.append_move(round.rewrite(e, input.schema(), reg)?) }
+        input = round.apply(input, false, used, reg)?
+        keys = next
+    }
+    input.aggregate(keys, aggr, true, reg)?
+}

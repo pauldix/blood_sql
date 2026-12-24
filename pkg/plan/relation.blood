@@ -1,0 +1,256 @@
+/// `FROM`: tables, subqueries, table functions and joins.
+namespace plan
+
+fn Context.table_with_joins(mut cx: Context, env: Env, t: sqlparse.TableWithJoins) -> expr.LogicalPlan fails { expr.SqlError } {
+    let left = if is_lateral(t.relation) { cx.lateral(env, t.relation)? } else { cx.relation(env, t.relation)? }
+    if t.joins.is_empty() { return left }
+    let saved = cx.outer_from.clone()
+    for i in 0..t.joins.len() {
+        if cx.outer_from is .Some(s) {
+            let all = s.clone()
+            all.merge(left.schema())
+            cx.outer_from = .Some(all)
+        } else { cx.outer_from = .Some(left.schema().to_owned()) }
+        left = cx.join(env, left, t.joins[i])?
+    }
+    cx.outer_from = saved
+    left
+}
+
+fn is_lateral(t: sqlparse.TableFactor) -> bool {
+    if t is .Derived { lateral, .. } { return lateral }
+    if t is .Function { lateral, .. } { return lateral }
+    t is .Unnest { .. }
+}
+
+/// One relation with its alias.
+fn Context.relation(mut cx: Context, env: Env, t: sqlparse.TableFactor) -> expr.LogicalPlan fails { expr.SqlError } {
+    let p = drop_sorts(cx.plain_relation(env, t)?, env.config)
+    if t is .Table(r) && r.alias is .Some(a) { return alias_plan(p, a, env)? }
+    if t is .Derived { alias: .Some(a), .. } { return alias_plan(p, a, env)? }
+    if t is .Function { alias: .Some(a), .. } { return alias_plan(p, a, env)? }
+    if t is .Unnest { alias: .Some(a), .. } { return alias_plan(p, a, env)? }
+    if t is .NestedJoin { alias: .Some(a), .. } { return alias_plan(p, a, env)? }
+    p
+}
+
+/// The order of a subquery means nothing outside it, unless a limit is above the sort.
+fn drop_sorts(move p: expr.LogicalPlan, config: expr.PlanConfig) -> expr.LogicalPlan {
+    let q: expr.LogicalPlan = p
+    if !config.enable_subquery_sort_elimination { return q }
+    drop_sorts_below(mut q)
+    q
+}
+
+/// Returns whether a limit was met, as for the plans that are visited later.
+fn drop_sorts_below(mut p: expr.LogicalPlan) -> bool {
+    if p.node is .Limit { .. } { return true }
+    while p.node is .Sort { .. } { p = p.take_input(0) }
+    if p.node is .Limit { .. } { return true }
+    for i in 0..p.inputs.len() { if drop_sorts_below(mut p.inputs[i]) { return true } }
+    false
+}
+
+/// `plan AS name (columns)`
+fn alias_plan(move p: expr.LogicalPlan, a: sqlparse.TableAlias, env: Env) -> expr.LogicalPlan fails { expr.SqlError } {
+    rename_columns(p, a.columns, env)?.aliased(expr.TableRef.bare(ident_text(a.name, env.config)), env.reg)?
+}
+
+fn rename_columns(move p: expr.LogicalPlan, names: [sqlparse.TableAliasColumnDef], env: Env) -> expr.LogicalPlan fails { expr.SqlError } {
+    if names.is_empty() { return p }
+    let s = p.schema()
+    if names.len() != s.len() { fail expr.SqlError.Plan("Source table contains ${s.len()} columns but only ${names.len()} names given as column alias") }
+    let es: Vec<expr.Expr> = [expr.Expr.column(s.column(i)).alias(ident_text(names[i].name, env.config)) for i in 0..names.len()]
+    p.project(es, env.reg)?
+}
+
+fn Context.plain_relation(mut cx: Context, env: Env, t: sqlparse.TableFactor) -> expr.LogicalPlan fails { expr.SqlError } {
+    if t is .Table(r) {
+        if r.args is .Some(args) {
+            let name = "${r.name.parts[0]}"
+            let none = expr.DFSchema.empty()
+            let es: Vec<expr.Expr> = []
+            for i in 0..args.len() {
+                if args[i] is .Unnamed(.Expr(e)) { es.push(cx.sql_expr(env, e, none)?) }
+                else { fail expr.SqlError.Plan("Unsupported function argument type: ${arg_text(args[i])}") }
+            }
+            return cx.table_function(env, name, "$name()", es)?
+        }
+        return cx.table(env, table_ref(r.name, env)?)?
+    }
+    if t is .Derived { subquery, .. } { return cx.query(env, subquery)? }
+    if t is .NestedJoin { table_with_joins, .. } { return cx.table_with_joins(env, table_with_joins)? }
+    if t is .Unnest { array_exprs, with_offset, with_offset_alias, with_ordinality, .. } {
+        if with_offset || with_offset_alias.is_some() { fail expr.SqlError.NotImplemented("UNNEST table factor with offset is not supported yet") }
+        if with_ordinality { fail expr.SqlError.NotImplemented("UNNEST with ordinality is not supported yet") }
+        let none = expr.DFSchema.empty()
+        let es: Vec<expr.Expr> = []
+        for i in 0..array_exprs.len() {
+            let e = cx.sql_expr(env, array_exprs[i], none)?
+            check_unnest_arg(e, none, env.reg)?
+            es.push(expr.Expr.unary(.Unnest { outer: false }, e))
+        }
+        if es.is_empty() { fail expr.SqlError.Plan("UNNEST must have at least one argument") }
+        return project_unnested(expr.LogicalPlan.empty(true), es, env.reg)?
+    }
+    if t is .Function { name, args, .. } {
+        let r = table_ref(name, env)?
+        let s = if cx.outer.len() > 0 { cx.outer[cx.outer.len() - 1].clone() } else { expr.DFSchema.empty() }
+        let es: Vec<expr.Expr> = []
+        for i in 0..args.len() {
+            if arg_expr(args[i]) is .Some(e) { es.push(cx.sql_expr(env, e, s)?) }
+            else { fail expr.SqlError.Plan("Unsupported function argument: ${arg_text(args[i])}") }
+        }
+        return cx.table_function(env, r.table, r.table, es)?
+    }
+    fail expr.SqlError.NotImplemented("Unsupported ast node in create_relation")
+}
+
+/// An argument as SQL, for messages.
+fn arg_text(a: sqlparse.FunctionArg) -> str {
+    if arg_star(a) is .Some(s) { return s }
+    if arg_expr(a) is .Some(e) {
+        if arg_name(a) is .Some(n) { return "${n.value} => ${sql_text(e)}" }
+        return sql_text(e)
+    }
+    "an argument"
+}
+
+/// A CTE, or a table of the catalog.
+fn Context.table(mut cx: Context, env: Env, r: expr.TableRef) -> expr.LogicalPlan fails { expr.SqlError } {
+    if cx.cte("$r") is .Some(i) { return cx.ctes[i].plan.clone() }
+    let full = r.resolve(env.config.default_catalog, env.config.default_schema)
+    let .Some(s) = env.tables.find(full) else { fail expr.SqlError.Plan("table '$full' not found") }
+    expr.scan_table(r, s.to_owned(), env.reg)?
+}
+
+fn Context.table_function(mut cx: Context, env: Env, name: str, scan: str, move args: Vec<expr.Expr>) -> expr.LogicalPlan fails { expr.SqlError } {
+    let .Some(f) = env.reg.table(name) else { fail expr.SqlError.Plan("table function '$name' not found") }
+    let schema_of = env.reg.tables[f.id].schema
+    let schema = schema_of(args).clone()?
+    let source = expr.TableSource { id: cx.fresh_id(), schema, function: .Some(expr.TableCall { func: f, args }) }
+    expr.scan_table(expr.TableRef.bare(scan), source, env.reg)?
+}
+
+/// A relation that can read the tables before it. If it does, it becomes a `Subquery` node.
+fn Context.lateral(mut cx: Context, env: Env, t: sqlparse.TableFactor) -> expr.LogicalPlan fails { expr.SqlError } {
+    let from = std.mem.replace(mut cx.outer_from, .None) ?? expr.DFSchema.empty()
+    let visible = from.clone()
+    let enclosing: Option<expr.DFSchema> = (try cx.outer.pop()).ok()
+    if enclosing is .Some(s) { visible.merge(s) }
+    cx.outer.push(visible)
+    let p = cx.relation(env, t)?
+    cx.outer.truncate(cx.outer.len() - 1)
+    if move enclosing is .Some(s) { cx.outer.push(s) }
+    cx.outer_from = .Some(from)
+    let refs = p.outer_refs()
+    if refs.is_empty() { return p }
+    if p.node is .SubqueryAlias { alias } {
+        let a = alias.clone()
+        return expr.pass1(.Subquery { outer_refs: refs }, p.take_input(0)).aliased(a, env.reg)?
+    }
+    expr.pass1(.Subquery { outer_refs: refs }, p)
+}
+
+/// Join one more relation to the plan.
+fn Context.join(mut cx: Context, env: Env, move left: expr.LogicalPlan, j: sqlparse.Join) -> expr.LogicalPlan fails { expr.SqlError } {
+    let lateral = is_lateral(j.relation)
+    let o = j.join_operator
+    if lateral && o is .FullOuter(_) | .Right(_) | .RightOuter(_) | .RightAnti(_) | .RightSemi(_) {
+        fail expr.SqlError.NotImplemented("LATERAL syntax is not supported for FULL OUTER and RIGHT [OUTER | ANTI | SEMI] joins")
+    }
+    let right = if lateral || o is .CrossApply | .OuterApply { cx.lateral(env, j.relation)? } else { cx.relation(env, j.relation)? }
+    if o is .CrossJoin(.None) { return expr.cross_join(left, right)? }
+    if o is .AsOf { match_condition, constraint } { return cx.asof_join(env, left, right, match_condition, constraint)? }
+    let .Some(t) = join_type(o) else { fail expr.SqlError.NotImplemented("Unsupported JOIN operator ${join_debug(o)}") }
+    let .Some(c) = join_constraint(o) else { fail expr.SqlError.Internal("a join without a constraint") }
+    if c is .On(e) {
+        let s = left.schema().join(right.schema())?
+        let on = cx.checked_expr(env, e, s)?
+        expr.check_no_windows(on, "JOIN ON")?
+        return expr.join_on(left, right, t, .Some(on))?
+    }
+    if c is .Using(names) { return expr.join_using(left, right, t, using_names(names, env, "")?, env.reg)? }
+    if c is .Natural {
+        let shared: Vec<expr.Column> = []
+        for f in right.schema().fields() { if left.schema().indices_named(f.name).len() > 0 { shared.push(expr.Column.bare(f.name)) } }
+        if shared.is_empty() { return expr.cross_join(left, right)? }
+        return expr.join_using(left, right, t, shared, env.reg)?
+    }
+    expr.join_on(left, right, t, .None)?
+}
+
+fn join_type(o: sqlparse.JoinOperator) -> Option<expr.JoinType> {
+    if o is .Join(_) | .Inner(_) { return .Some(.Inner) }
+    if o is .Left(_) | .LeftOuter(_) { return .Some(.Left) }
+    if o is .Right(_) | .RightOuter(_) { return .Some(.Right) }
+    if o is .FullOuter(_) { return .Some(.Full) }
+    if o is .LeftSemi(_) { return .Some(.LeftSemi) }
+    if o is .RightSemi(_) { return .Some(.RightSemi) }
+    if o is .LeftAnti(_) { return .Some(.LeftAnti) }
+    if o is .RightAnti(_) { return .Some(.RightAnti) }
+    .None
+}
+
+/// The operator as Rust's `Debug` shows it, for a message.
+fn join_debug(o: sqlparse.JoinOperator) -> str {
+    let kind = ""
+    if o is .CrossJoin(_) { kind = "CrossJoin" }
+    if o is .Semi(_) { kind = "Semi" }
+    if o is .Anti(_) { kind = "Anti" }
+    if o is .StraightJoin(_) { kind = "StraightJoin" }
+    if kind != "" {
+        let c = "On"
+        if join_constraint(o) is .Some(.None) { c = "None" }
+        if join_constraint(o) is .Some(.Natural) { c = "Natural" }
+        return "$kind($c)"
+    }
+    if o is .CrossApply { return "CrossApply" }
+    if o is .OuterApply { return "OuterApply" }
+    if o is .ArrayJoin { return "ArrayJoin" }
+    if o is .LeftArrayJoin { return "LeftArrayJoin" }
+    "InnerArrayJoin"
+}
+
+/// The columns of `USING (a, b)`.
+fn using_names(names: [sqlparse.ObjectName], env: Env, sort: str) -> Vec<expr.Column> fails { expr.SqlError } {
+    let out: Vec<expr.Column> = []
+    for i in 0..names.len() {
+        if names[i].parts.len() != 1 { fail expr.SqlError.NotImplemented("Invalid identifier in ${sort}USING clause. Expected single identifier, got ${names[i]}") }
+        out.push(expr.Column.bare(ident_text(names[i].parts[0], env.config)))
+    }
+    out
+}
+
+/// `ASOF JOIN r MATCH_CONDITION (e) ON ..`
+fn Context.asof_join(
+    mut cx: Context, env: Env, move left: expr.LogicalPlan, move right: expr.LogicalPlan, condition: sqlparse.Expr, c: sqlparse.JoinConstraint
+) -> expr.LogicalPlan fails { expr.SqlError } {
+    let ls = left.schema()
+    let rs = right.schema()
+    let s = ls.join(rs)?
+    let m = cx.checked_expr(env, condition, s)?
+    let on: Vec<(expr.Expr, expr.Expr)> = []
+    if c is .Natural { fail expr.SqlError.Plan("NATURAL ASOF JOIN is not supported") }
+    if c is .On(e) {
+        let x = cx.checked_expr(env, e, s)?
+        expr.check_no_windows(x, "JOIN ON")?
+        for p in expr.split_and(x) {
+            if !(p.kind is .Binary(.Eq)) { fail expr.SqlError.Plan("ASOF ON accepts only equality conditions combined with AND") }
+            let .Some(pair) = expr.equijoin_pair(p.args[0], p.args[1], ls, rs) else {
+                fail expr.SqlError.Plan("Each ASOF equality condition must compare one left expression with one right expression")
+            }
+            on.push(pair)
+        }
+    }
+    let using = c is .Using(_)
+    if c is .Using(names) {
+        for k in using_names(names, env, "ASOF ")? {
+            on.push((expr.Expr.column(expr.normalize_column(k, left)?), expr.Expr.column(expr.normalize_column(k, right)?)))
+        }
+    }
+    let .Binary(op) = m.kind else { fail expr.SqlError.Plan("ASOF MATCH_CONDITION must be a comparison") }
+    let a = m.take_arg(0)
+    let b = m.take_arg(1)
+    expr.new_asof_join(on, a, op, b, using, left, right, env.reg)?
+}

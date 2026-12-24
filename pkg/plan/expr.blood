@@ -1,0 +1,387 @@
+/// Expressions, from the syntax tree to `expr.Expr`.
+///
+/// `cx.sql_expr` translates without looking at the result; `cx.checked_expr` also makes sure that every column
+/// exists. Functions are in `function.blood`, names in `identifier.blood`, constants in `value.blood`.
+namespace plan
+
+/// Translate an expression over the columns of `s`, and check that its columns exist.
+fn Context.checked_expr(mut cx: Context, env: Env, e: sqlparse.Expr, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    let out = cx.sql_expr(env, e, s)?
+    complete_qualifier(mut out, s)
+    check_columns(out, s)?
+    infer_placeholders(mut out, s, env.reg)?
+    out
+}
+
+/// `cx.checked_expr`, or nothing for nothing.
+fn Context.optional_expr(mut cx: Context, env: Env, e: Option<sqlparse.Expr>, s: expr.DFSchema) -> Option<expr.Expr> fails { expr.SqlError } {
+    if e is .Some(x) { return .Some(cx.checked_expr(env, x, s)?) }
+    .None
+}
+
+/// For a column whose qualifier is only the end of the field's, use the field's.
+fn complete_qualifier(mut e: expr.Expr, s: expr.DFSchema) {
+    let found: Option<u64> = {
+        if e.as_column() is .Some(c) && c.relation is .Some(q) {
+            let end = ".$q"
+            let hit: Option<u64> = .None
+            for i in 0..s.len() {
+                if s.field(i).name == c.name && s.qualifier(i) is .Some(f) && "$f".ends_with(end) {
+                    hit = .Some(i)
+                    break
+                }
+            }
+            hit
+        } else { .None }
+    }
+    if found is .Some(i) { e = expr.Expr.column(s.column(i)) }
+}
+
+/// Fail for a column that the schema does not have.
+fn check_columns(e: expr.Expr, s: expr.DFSchema) fails { expr.SqlError } {
+    for c in e.column_refs() {
+        if c.relation.is_some() {
+            if s.index_of_name(c.relation, c.name).is_none() { fail expr.field_not_found(c.relation, c.name, s) }
+        } else if s.indices_named(c.name).is_empty() { fail expr.field_not_found(.None, c.name, s) }
+    }
+}
+
+fn unsupported_node(e: sqlparse.Expr) -> expr.SqlError { .NotImplemented("Unsupported ast node in sqltorel: ${sql_text(e)}") }
+
+/// A call of a function that must exist.
+fn call(env: Env, name: str, move args: Vec<expr.Expr>) -> expr.Expr fails { expr.SqlError } {
+    let .Some(f) = env.reg.scalar(name) else { fail expr.SqlError.Internal("Unable to find expected '$name' function") }
+    expr.Expr.call(f, move args)
+}
+
+fn Context.unary(mut cx: Context, env: Env, move kind: expr.ExprKind, e: sqlparse.Expr, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    expr.Expr.unary(move kind, cx.sql_expr(env, e, s)?)
+}
+
+fn Context.binary(mut cx: Context, env: Env, l: sqlparse.Expr, op: expr.Operator, r: sqlparse.Expr, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    let a = cx.sql_expr(env, l, s)?
+    let b = cx.sql_expr(env, r, s)?
+    expr.Expr.binary(a, op, b)
+}
+
+/// Translate each expression of a list.
+fn Context.exprs(mut cx: Context, env: Env, es: [sqlparse.Expr], s: expr.DFSchema) -> Vec<expr.Expr> fails { expr.SqlError } {
+    let out: Vec<expr.Expr> = Vec.with_capacity(es.len())
+    for i in 0..es.len() { out.push(cx.sql_expr(env, es[i], s)?) }
+    out
+}
+
+/// Translate an expression over the columns of `s`.
+fn Context.sql_expr(mut cx: Context, env: Env, e: sqlparse.Expr, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    if e is .Identifier(i) { return cx.identifier(env, i, s)? }
+    if e is .CompoundIdentifier(ids) { return cx.compound_identifier(env, ids, s)? }
+    if e is .Value(v) { return value_expr(v.value, cx.params, env.config)? }
+    if e is .BinaryOp { left, op, right } {
+        let l = cx.sql_expr(env, left, s)?
+        let r = cx.sql_expr(env, right, s)?
+        return binary_expr(env, l, op, r, s)?
+    }
+    if e is .Function(f) { return cx.function(env, f, s)? }
+    if e is .Nested(x) { return cx.sql_expr(env, x, s)? }
+    if e is .Cast { kind, expr: x, data_type, format } { return cx.cast(env, x, kind, data_type, format.is_some(), s)? }
+    if e is .UnaryOp { op, expr: x } { return cx.unary_op(env, op, x, s)? }
+    if e is .IsNull(x) { return cx.unary(env, .IsNull, x, s)? }
+    if e is .IsNotNull(x) { return cx.unary(env, .IsNotNull, x, s)? }
+    if e is .IsTrue(x) { return cx.unary(env, .IsTrue, x, s)? }
+    if e is .IsFalse(x) { return cx.unary(env, .IsFalse, x, s)? }
+    if e is .IsNotTrue(x) { return cx.unary(env, .IsNotTrue, x, s)? }
+    if e is .IsNotFalse(x) { return cx.unary(env, .IsNotFalse, x, s)? }
+    if e is .IsUnknown(x) { return cx.unary(env, .IsUnknown, x, s)? }
+    if e is .IsNotUnknown(x) { return cx.unary(env, .IsNotUnknown, x, s)? }
+    if e is .IsDistinctFrom { left, right } { return cx.binary(env, left, .IsDistinctFrom, right, s)? }
+    if e is .IsNotDistinctFrom { left, right } { return cx.binary(env, left, .IsNotDistinctFrom, right, s)? }
+    if e is .Between { expr: x, negated, low, high } {
+        let args: Vec<expr.Expr> = [cx.sql_expr(env, x, s)?, cx.sql_expr(env, low, s)?, cx.sql_expr(env, high, s)?]
+        return expr.Expr { kind: .Between { negated }, args }
+    }
+    if e is .InList { expr: x, list, negated } {
+        let items = cx.exprs(env, list, s)?
+        let args: Vec<expr.Expr> = [cx.sql_expr(env, x, s)?]
+        args.append_move(move items)
+        return expr.Expr { kind: .InList { negated }, args }
+    }
+    if e is .Case { operand, conditions, else_result, .. } { return cx.case(env, operand, conditions, else_result, s)? }
+    if e is .Like { negated, any, expr: x, pattern, escape_char } { return cx.like(env, x, pattern, escape_char, negated, false, any, s)? }
+    if e is .ILike { negated, any, expr: x, pattern, escape_char } { return cx.like(env, x, pattern, escape_char, negated, true, any, s)? }
+    if e is .SimilarTo { negated, expr: x, pattern, escape_char } {
+        let p = cx.sql_expr(env, pattern, s)?
+        let escape = escape_of(escape_char, "SIMILAR TO")?
+        let args: Vec<expr.Expr> = [cx.sql_expr(env, x, s)?, p]
+        return expr.Expr { kind: .SimilarTo { negated, escape }, args }
+    }
+    if e is .Exists { subquery, negated } { return cx.exists(env, subquery, negated, s)? }
+    if e is .InSubquery { expr: x, subquery, negated } { return cx.in_subquery(env, x, subquery, negated, s)? }
+    if e is .Subquery(q) { return cx.scalar_subquery(env, q, s)? }
+    if e is .Interval(i) { return interval_expr(i, false)? }
+    if e is .TypedString { data_type, value, .. } {
+        let .Some(t) = value.value.string_text() else { fail expr.SqlError.Plan("Typed literal requires a string payload") }
+        return cast_field(expr.Expr.text(t), type_field(data_type, env.config)?)
+    }
+    cx.rare_expr(env, e, s)?
+}
+
+fn Context.rare_expr(mut cx: Context, env: Env, e: sqlparse.Expr, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    if e is .Extract { field, expr: x, .. } { return call(env, "date_part", [expr.Expr.text(field_text(field)), cx.sql_expr(env, x, s)?])? }
+    if e is .Array { elem, .. } { return cx.array(env, elem, s)? }
+    if e is .CompoundFieldAccess { root, access_chain } { return cx.field_access(env, root, access_chain, s)? }
+    if e is .RLike { negated, expr: x, pattern, .. } {
+        let c = call(env, "regexp_like", [cx.sql_expr(env, x, s)?, cx.sql_expr(env, pattern, s)?])?
+        return if negated { expr.Expr.unary(.Not, c) } else { c }
+    }
+    if e is .Substring { expr: x, from, length, .. } { return cx.substring(env, e, x, from, length, s)? }
+    if e is .Trim { trim_where, trim_what, expr: x, trim_characters } { return cx.trim(env, x, trim_where, trim_what, trim_characters, s)? }
+    if e is .Rollup(sets) { return cx.rollup(env, sets, .Rollup, s)? }
+    if e is .Cube(sets) { return cx.rollup(env, sets, .Cube, s)? }
+    if e is .GroupingSets(sets) {
+        let sizes: Vec<u64> = []
+        let args: Vec<expr.Expr> = []
+        for i in 0..sets.len() {
+            sizes.push(sets[i].len())
+            args.append_move(cx.exprs(env, sets[i], s)?)
+        }
+        return expr.Expr { kind: .GroupingSets { sizes }, args }
+    }
+    if e is .Floor { expr: x, field } { return cx.round_to(env, "floor", "FLOOR", x, field, s)? }
+    if e is .Ceil { expr: x, field } { return cx.round_to(env, "ceil", "CEIL", x, field, s)? }
+    if e is .Overlay { expr: x, what, from, length } {
+        let args: Vec<expr.Expr> = [cx.sql_expr(env, x, s)?, cx.sql_expr(env, what, s)?, cx.sql_expr(env, from, s)?]
+        if length is .Some(l) { args.push(cx.sql_expr(env, l, s)?) }
+        return call(env, "overlay", args)?
+    }
+    if e is .Struct { values, fields } {
+        if fields.len() > 0 { fail expr.SqlError.NotImplemented("Struct fields are not supported yet") }
+        return cx.struct_literal(env, values, s)?
+    }
+    if e is .Position { expr: x, within } {
+        let part = cx.sql_expr(env, x, s)?
+        return call(env, "strpos", [cx.sql_expr(env, within, s)?, part])?
+    }
+    if e is .AtTimeZone { timestamp, time_zone } {
+        if time_zone is .Value(v) && v.value is .SingleQuotedString(z) {
+            return call(env, "timezone", [expr.Expr.text(z), cx.sql_expr(env, timestamp, s)?])?
+        }
+        fail unsupported_node(time_zone)
+    }
+    if e is .Dictionary(fields) {
+        let args: Vec<expr.Expr> = []
+        for i in 0..fields.len() {
+            args.push(expr.Expr.text(fields[i].key.value))
+            args.push(cx.sql_expr(env, fields[i].value, s)?)
+        }
+        return call(env, "named_struct", args)?
+    }
+    if e is .Map(entries) {
+        let args: Vec<expr.Expr> = []
+        for i in 0..entries.len() {
+            args.push(cx.sql_expr(env, entries[i].key, s)?)
+            args.push(cx.sql_expr(env, entries[i].value, s)?)
+        }
+        return make_map(env, move args)?
+    }
+    if e is .AnyOp { left, compare_op, right, .. } { return cx.any_op(env, left, compare_op, right, s)? }
+    if e is .AllOp { left, compare_op, right } { return cx.all_op(env, left, compare_op, right, s)? }
+    if e is .Tuple(values) {
+        if values.is_empty() { fail expr.SqlError.NotImplemented("Empty tuple not supported yet") }
+        if values[0] is .Identifier(_) | .Value(_) | .CompoundIdentifier(_) { return cx.struct_literal(env, values, s)? }
+        fail expr.SqlError.NotImplemented("Only identifiers and literals are supported in tuples")
+    }
+    if e is .JsonAccess { value, path } { return cx.json_access(env, value, path, s)? }
+    fail unsupported_node(e)
+}
+
+/// `make_array`, or what `ARRAY[..]` stands for.
+fn Context.array(mut cx: Context, env: Env, items: [sqlparse.Expr], s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    // As in DataFusion, the elements do not see outer queries, CTEs or lambda parameters.
+    let saved = std.mem.replace(mut cx, Context { next_id: cx.next_id })
+    let args = cx.exprs(env, items, s)?
+    let used = cx.next_id
+    cx = move saved
+    cx.next_id = used
+    call(env, "make_array", move args)?
+}
+
+/// `map(make_array(keys..), make_array(values..))` from alternating keys and values.
+fn make_map(env: Env, move args: Vec<expr.Expr>) -> expr.Expr fails { expr.SqlError } {
+    if args.len() % 2 != 0 { fail expr.SqlError.Plan("make_map requires an even number of arguments") }
+    let keys: Vec<expr.Expr> = []
+    let values: Vec<expr.Expr> = []
+    for i in 0..args.len() { if i % 2 == 0 { keys.push(args[i].take()) } else { values.push(args[i].take()) } }
+    call(env, "map", [call(env, "make_array", keys)?, call(env, "make_array", values)?])?
+}
+
+fn Context.struct_literal(mut cx: Context, env: Env, values: [sqlparse.Expr], s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    let named = false
+    for i in 0..values.len() { if values[i] is .Named { .. } { named = true } }
+    if !named { return call(env, "struct", cx.exprs(env, values, s)?)? }
+    let args: Vec<expr.Expr> = []
+    for i in 0..values.len() {
+        if values[i] is .Named { expr: x, name } {
+            args.push(expr.Expr.text(name.value))
+            args.push(cx.sql_expr(env, x, s)?)
+        } else {
+            args.push(expr.Expr.text("c$i"))
+            args.push(cx.sql_expr(env, values[i], s)?)
+        }
+    }
+    call(env, "named_struct", args)?
+}
+
+fn Context.case(
+    mut cx: Context, env: Env, operand: Option<sqlparse.Expr>, conditions: [sqlparse.CaseWhen]
+    otherwise: Option<sqlparse.Expr>, s: expr.DFSchema
+) -> expr.Expr fails { expr.SqlError } {
+    let base: Option<expr.Expr> = .None
+    if operand is .Some(x) { base = .Some(cx.sql_expr(env, x, s)?) }
+    let whens: Vec<(expr.Expr, expr.Expr)> = []
+    for i in 0..conditions.len() {
+        let c = cx.sql_expr(env, conditions[i].condition, s)?
+        let t = cx.sql_expr(env, conditions[i].result, s)?
+        whens.push((c, t))
+    }
+    let last: Option<expr.Expr> = .None
+    if otherwise is .Some(x) { last = .Some(cx.sql_expr(env, x, s)?) }
+    expr.Expr.case(expr.CaseParts { base, whens, otherwise: last })
+}
+
+/// The escape character of `LIKE`, empty if there is none.
+fn escape_of(e: Option<sqlparse.Expr>, what: str) -> str fails { expr.SqlError } {
+    if e is .Some(x) {
+        if x is .Value(v) && v.value is .SingleQuotedString(c) && c.len() == 1 { return c.clone() }
+        fail expr.SqlError.Plan("Invalid escape character in $what expression. Expected a single character wrapped with single quotes, got ${sql_text(x)}")
+    }
+    ""
+}
+
+fn Context.like(
+    mut cx: Context, env: Env, x: sqlparse.Expr, pattern: sqlparse.Expr, escape_char: Option<sqlparse.Expr>
+    negated: bool, case_insensitive: bool, any: bool, s: expr.DFSchema
+) -> expr.Expr fails { expr.SqlError } {
+    let escape = escape_of(escape_char, "LIKE")?
+    if any { return cx.like_any(env, x, pattern, escape, negated, case_insensitive, s)? }
+    let p = cx.sql_expr(env, pattern, s)?
+    let args: Vec<expr.Expr> = [cx.sql_expr(env, x, s)?, p]
+    expr.Expr { kind: .Like { negated, case_insensitive, escape }, args }
+}
+
+/// `x LIKE ANY (p, ..)`: one `LIKE` for each pattern.
+fn Context.like_any(
+    mut cx: Context, env: Env, x: sqlparse.Expr, pattern: sqlparse.Expr, escape: str
+    negated: bool, case_insensitive: bool, s: expr.DFSchema
+) -> expr.Expr fails { expr.SqlError } {
+    let left = cx.sql_expr(env, x, s)?
+    let patterns: Vec<expr.Expr> = []
+    if pattern is .Tuple(ps) { patterns = cx.exprs(env, ps, s)? }
+    else if pattern is .Nested(p) && !(p is .Array { .. }) { patterns.push(cx.sql_expr(env, p, s)?) }
+    else { fail expr.SqlError.NotImplemented("ANY in LIKE expression is only supported with a parenthesized list of patterns, got ${sql_text(pattern)}") }
+    if left.is_volatile(env.reg) { fail expr.SqlError.NotImplemented("ANY in LIKE expression does not support a volatile left-hand side, got $left") }
+    let likes: Vec<expr.Expr> = []
+    for i in 0..patterns.len() {
+        if (try patterns[i].data_type(s, env.reg)) is .Ok(t) && is_list(t) {
+            fail expr.SqlError.NotImplemented("ANY in LIKE expression does not support an array of patterns, got ${patterns[i]}")
+        }
+        let args: Vec<expr.Expr> = [left.clone(), patterns[i].take()]
+        likes.push(expr.Expr { kind: .Like { negated, case_insensitive, escape: escape.clone() }, args })
+    }
+    let .Some(out) = expr.join_or(likes) else { fail expr.SqlError.Internal("ANY in LIKE expression requires at least one pattern") }
+    out
+}
+
+/// Whether the type is `List`, `LargeList` or `FixedSizeList`.
+fn is_list(t: col.DataType) -> bool { t is .List { .. } | .LargeList { .. } | .FixedSizeList { .. } }
+
+/// `CAST` to a type given as a field, which can have metadata.
+fn cast_field(move e: expr.Expr, move f: col.Field) -> expr.Expr { expr.Expr.unary(.Cast(Box.new(move f)), move e) }
+
+fn Context.cast(
+    mut cx: Context, env: Env, x: sqlparse.Expr, kind: sqlparse.CastKind, t: sqlparse.DataType, has_format: bool, s: expr.DFSchema
+) -> expr.Expr fails { expr.SqlError } {
+    if has_format { fail expr.SqlError.NotImplemented("CAST with format is not supported") }
+    if kind is .TryCast | .SafeCast {
+        let e = cx.sql_expr(env, x, s)?
+        return expr.Expr.unary(.TryCast(Box.new(type_field(t, env.config)?)), e)
+    }
+    let f = type_field(t, env.config)?
+    let e = cx.sql_expr(env, x, s)?
+    // An integer cast to a timestamp counts seconds.
+    if f.data_type is .Timestamp { unit: .Nanosecond, tz } && e.data_type(s, env.reg)? is .Int64 {
+        e = e.cast(.Timestamp { unit: .Second, tz: tz.clone() })
+    }
+    cast_field(e, f)
+}
+
+fn Context.substring(
+    mut cx: Context, env: Env, whole: sqlparse.Expr, x: sqlparse.Expr, from: Option<sqlparse.Expr>, length: Option<sqlparse.Expr>, s: expr.DFSchema
+) -> expr.Expr fails { expr.SqlError } {
+    if from.is_none() && length.is_none() { fail expr.SqlError.Plan("Substring without for/from is not valid ${sql_text(whole)}") }
+    let args: Vec<expr.Expr> = [cx.sql_expr(env, x, s)?]
+    if from is .Some(f) { args.push(cx.sql_expr(env, f, s)?) } else { args.push(expr.Expr.int(1)) }
+    if length is .Some(l) { args.push(cx.sql_expr(env, l, s)?) }
+    call(env, "substr", args)?
+}
+
+fn Context.trim(
+    mut cx: Context, env: Env, x: sqlparse.Expr, side: Option<sqlparse.TrimWhereField>, what: Option<sqlparse.Expr>
+    characters: Option<Vec<sqlparse.Expr>>, s: expr.DFSchema
+) -> expr.Expr fails { expr.SqlError } {
+    let args: Vec<expr.Expr> = [cx.sql_expr(env, x, s)?]
+    if what is .Some(w) {
+        if characters.is_some() { fail expr.SqlError.Plan("Both TRIM and TRIM CHARACTERS cannot be specified") }
+        args.push(cx.sql_expr(env, w, s)?)
+    }
+    if characters is .Some(cs) {
+        if cs.is_empty() { fail expr.SqlError.Plan("TRIM CHARACTERS cannot be empty") }
+        args.push(cx.sql_expr(env, cs[0], s)?)
+    }
+    let name = match side {
+        .Some(.Leading) => "ltrim"
+        .Some(.Trailing) => "rtrim"
+        .Some(.Both) => "btrim"
+        .None => "trim"
+    }
+    call(env, name, args)?
+}
+
+fn Context.rollup(mut cx: Context, env: Env, sets: [Vec<sqlparse.Expr>], move kind: expr.ExprKind, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    let name = if kind is .Cube { "not are supported for Cube" } else { "are not supported for Rollup" }
+    let args: Vec<expr.Expr> = []
+    for i in 0..sets.len() {
+        if sets[i].len() != 1 { fail expr.SqlError.Plan("Tuple expressions $name expressions") }
+        args.push(cx.sql_expr(env, sets[i][0], s)?)
+    }
+    expr.Expr { kind: move kind, args }
+}
+
+fn Context.round_to(
+    mut cx: Context, env: Env, name: str, upper: str, x: sqlparse.Expr, field: sqlparse.CeilFloorKind, s: expr.DFSchema
+) -> expr.Expr fails { expr.SqlError } {
+    if field is .Scale(_) { fail expr.SqlError.NotImplemented("$upper with scale is not supported") }
+    if !(field is .DateTimeField(.NoDateTime)) { fail expr.SqlError.NotImplemented("$upper with datetime is not supported") }
+    call(env, name, [cx.sql_expr(env, x, s)?])?
+}
+
+/// Give the placeholders in comparisons the type of the other side.
+fn infer_placeholders(mut e: expr.Expr, s: expr.DFSchema, reg: expr.Registry) fails { expr.SqlError } {
+    e.rewrite_up<expr.SqlError>({ mut x =>
+        if x.kind is .Binary(_) {
+            infer_one(mut x, 0, 1, s, reg)?
+            infer_one(mut x, 1, 0, s, reg)?
+        }
+        if x.kind is .Between { .. } | .InList { .. } | .Like { .. } | .SimilarTo { .. } {
+            for i in 1..x.args.len() { infer_one(mut x, i, 0, s, reg)? }
+        }
+    })?
+}
+
+fn infer_one(mut x: expr.Expr, at: u64, other: u64, s: expr.DFSchema, reg: expr.Registry) fails { expr.SqlError } {
+    let id: str = if x.args[at].kind is .Placeholder { id, field } && field.is_none() { id.clone() } else { return }
+    let f: col.Field = x.args[other].to_field(s, reg) catch {
+        err => fail err.context("Can not find type of ${x.args[other]} needed to infer type of ${x.args[at]}")
+    }
+    f.nullable = true
+    x.args[at].kind = .Placeholder { id, field: .Some(Box.new(f)) }
+}

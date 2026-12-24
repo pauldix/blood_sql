@@ -1,0 +1,162 @@
+/// `GROUP BY`, and rewriting expressions over the plans below them.
+namespace plan
+
+/// An aliased expression of a select list.
+struct NamedExpr { name: str, value: expr.Expr }
+
+fn aliases_of(es: [expr.Expr]) -> Vec<NamedExpr> {
+    let out: Vec<NamedExpr> = []
+    for e in es { if e.kind is .Alias(a) { out.push(NamedExpr { name: a.name.clone(), value: e.args[0].clone() }) } }
+    out
+}
+
+/// What an unqualified column stands for if it is an alias. The last alias of a name counts.
+fn alias_value(e: expr.Expr, aliases: [NamedExpr]) -> Option<expr.Expr> {
+    if e.as_column() is .Some(c) && c.relation.is_none() {
+        for k in 0..aliases.len() {
+            let i = aliases.len() - 1 - k
+            if aliases[i].name == c.name { return .Some(aliases[i].value.clone()) }
+        }
+    }
+    .None
+}
+
+/// Replace unqualified columns that are aliases by what they stand for.
+fn resolve_aliases(mut e: expr.Expr, aliases: [NamedExpr]) {
+    if alias_value(e, aliases) is .Some(x) {
+        e = x.clone()
+        return
+    }
+    for i in 0..e.args.len() { resolve_aliases(mut e.args[i], aliases) }
+}
+
+/// The same for the expression itself only.
+fn replace_alias(mut e: expr.Expr, aliases: [NamedExpr]) { if alias_value(e, aliases) is .Some(x) { e = x.clone() } }
+
+fn reads_volatile_alias(e: expr.Expr, aliases: [NamedExpr], reg: expr.Registry) -> bool {
+    for c in e.column_refs() { if alias_value(expr.Expr.column(c.clone()), aliases) is .Some(x) && x.is_volatile(reg) { return true } }
+    false
+}
+
+fn has(es: [expr.Expr], e: expr.Expr) -> bool {
+    for x in es { if x == e { return true } }
+    false
+}
+
+/// The expression below an alias.
+fn below_alias(e: view expr.Expr) -> view expr.Expr from { e } {
+    if e.kind is .Alias(_) { return e.args[0] }
+    e
+}
+
+/// An integer in `GROUP BY` is a position in the select list.
+fn resolve_position(move e: expr.Expr, select: [expr.Expr]) -> expr.Expr fails { expr.SqlError } {
+    let n: i64 = if e.as_literal() is .Some(v) && v.data_type is .Int64 && v.value is .Int(k) { k } else { return e }
+    if n < 1 || n > select.len().to_i64() {
+        fail expr.SqlError.Plan("Cannot find column with position $n in SELECT clause. Valid columns: 1 to ${select.len()}")
+    }
+    below_alias(select[(n - 1).to_u64()]).to_owned()
+}
+
+/// Give columns the qualifier of the field they mean.
+fn resolve_columns(mut e: expr.Expr, s: expr.DFSchema) fails { expr.SqlError } {
+    e.rewrite_up<expr.SqlError>({ mut x =>
+        let at: Option<u64> = if x.as_column() is .Some(c) { .Some(s.index_of(c)?) } else { .None }
+        if at is .Some(i) { x = expr.Expr.column(s.column(i)) }
+    })?
+}
+
+/// The column that holds the value of `e` once a plan has computed it over `s`.
+fn computed_column(e: expr.Expr, s: expr.DFSchema) -> expr.Expr fails { expr.SqlError } {
+    if e.as_column() is .Some(c) { return expr.Expr.column(s.column(s.index_of(c)?)) }
+    expr.Expr.column(expr.Column.bare(e.schema_name()))
+}
+
+/// Replace the parts of `e` that are among `known` by the columns that hold them.
+fn rebase(mut e: expr.Expr, known: [expr.Expr], s: expr.DFSchema) fails { expr.SqlError } {
+    if has(known, e) {
+        let c = computed_column(e, s)?
+        // Moving down goes on inside the replacement, which has nothing inside.
+        e = c
+        return
+    }
+    for i in 0..e.args.len() { rebase(mut e.args[i], known, s)? }
+}
+
+/// Fail if an expression reads a column that is not among `valid`.
+fn check_grouped(valid: [expr.Expr], es: [expr.Expr], clause: str) fails { expr.SqlError } {
+    for e in es {
+        for c in e.column_refs() {
+            let x = expr.Expr.column(c.clone())
+            if has(valid, x) { continue }
+            let shown = std.text.join(["$v" for v in valid], ", ")
+            fail expr.SqlError.Plan("Column in $clause must be in GROUP BY or an aggregate function: While expanding wildcard, column \"$x\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"$shown\" appears in the SELECT clause satisfies this requirement")
+        }
+    }
+}
+
+/// Whether `e` reads the alias of a select item outside aggregate and window calls.
+fn reads_alias(e: expr.Expr, select: [expr.Expr]) -> bool {
+    if e.kind is .AggregateFn(_) | .WindowFn(_) { return false }
+    if e.as_column() is .Some(c) && c.relation.is_none() {
+        for s in select { if s.kind is .Alias(a) && a.name == c.name { return true } }
+    }
+    for a in e.args { if reads_alias(a, select) { return true } }
+    false
+}
+
+/// Aggregate the input, and make the outputs read its results.
+fn group_by(
+    move input: expr.LogicalPlan, mut out: Outputs, group: [expr.Expr], calls: [expr.Expr], reg: expr.Registry
+) -> expr.LogicalPlan fails { expr.SqlError } {
+    let s = input.schema().to_owned()
+    let (g, a): (Vec<expr.Expr>, Vec<expr.Expr>) = ([e.clone() for e in group], [e.clone() for e in calls])
+    let p = input.aggregate(g, a, true, reg)?
+    let known: Vec<expr.Expr> = []
+    if p.node is .Aggregate { group: keys, .. } {
+        for k in keys {
+            if k.kind is .Rollup | .Cube | .GroupingSets { .. } { for x in k.args { known.push(x.clone()) } }
+            else { known.push(k.clone()) }
+        }
+    }
+    for c in calls { known.push(c.clone()) }
+    for k in mut known { resolve_columns(mut k, s)? }
+    let valid: Vec<expr.Expr> = []
+    for k in known { valid.push(computed_column(k, s)?) }
+    let before = std.mem.take(mut out.select)
+    out.select = [e.clone() for e in before]
+    for e in mut out.select { rebase(mut e, known, s)? }
+    check_grouped(valid, out.select, "SELECT")?
+    if out.having is .Some(h) {
+        let e = h.clone()
+        rebase(mut e, known, s)?
+        check_grouped(valid, [e.clone()], "HAVING")?
+        out.having = .Some(e)
+    }
+    if out.qualify is .Some(h) {
+        let e = h.clone()
+        rebase(mut e, known, s)?
+        check_grouped(valid, [e.clone()], "QUALIFY")?
+        out.qualify = .Some(e)
+    }
+    for o in mut out.order_by {
+        let by_alias = reads_alias(o.expr, before)
+        rebase(mut o.expr, known, s)?
+        if by_alias { continue }
+        let name: Option<str> = .None
+        let plain = below_alias(o.expr).to_owned()
+        for e in out.select {
+            if e.kind is .Alias(a) && e.args[0] == plain {
+                name = .Some(a.name.clone())
+                break
+            }
+        }
+        if name is .Some(n) { o.expr = expr.Expr.column(expr.Column.bare(n)) }
+    }
+    for e in out.select { if e.kind is .Alias(a) { valid.push(expr.Expr.column(expr.Column.bare(a.name))) } }
+    let keys: Vec<expr.Expr> = [o.expr.clone() for o in out.order_by]
+    check_grouped(valid, keys, "ORDER BY")?
+    for e in mut out.on { rebase(mut e, known, s)? }
+    check_grouped(valid, out.on, "DISTINCT ON")?
+    p
+}
