@@ -43,6 +43,9 @@ Tabs, line breaks and backslashes in a cell are written `\t`, `\n`, `\r`, `\\`.
 
 A record that did not run is never counted as passed:
 
+- No process starts while less than `BLOOD_SQL_MIN_MB` (default 5000) of memory is available. The runner lets those
+  that run end, waits, and goes on. After 10 minutes it gives up with status 75 and writes no results. The build goes
+  through `scripts/heavy.sh`, so do not wrap `scripts/slt.sh` in it.
 - Each file runs in its own process, once per `configMatrix` combination. The process first lists
   its records, then writes a line for each result, so a crash loses nothing. The record it was
   working on fails with reason `crash` or `timeout` and those after it fail as `not run`.

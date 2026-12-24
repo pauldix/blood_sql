@@ -36,10 +36,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# Do not wrap this script in heavy.sh: the build goes through it, and the runner itself starts no process
+# while memory is low.
 # The runner is copied so that a build by a later call cannot replace it under a running one.
-nice -n 10 blood build slt.main -o target/slt/slt >/dev/null
+scripts/heavy.sh blood build slt.main -o target/slt/slt >/dev/null
 exe=target/slt/slt.$$
 cp target/slt/slt "$exe"
 trap 'rm -f "$exe"' EXIT
 [ -n "$save" ] && args+=(--out "target/slt/$save.tsv")
-"$exe" "${args[@]}"
+nice -n 10 "$exe" "${args[@]}"

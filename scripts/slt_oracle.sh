@@ -7,8 +7,8 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 reference=${SLT_REFERENCE:-$HOME/blood_sql_ref/datafusion}
 out=$repo/target/slt/oracle
 mkdir -p "$out"
-(cd "$repo/tools/slt-oracle" && nice -n 10 cargo build --release -q -j "${CARGO_JOBS:-3}")
-(cd "$repo" && nice -n 10 blood build slt.main -o target/slt/slt >/dev/null)
+(cd "$repo/tools/slt-oracle" && "$repo/scripts/heavy.sh" cargo build --release -q -j "${CARGO_JOBS:-3}")
+(cd "$repo" && scripts/heavy.sh blood build slt.main -o target/slt/slt >/dev/null)
 rust=$repo/tools/slt-oracle/target/release/slt-oracle
 slt=$repo/target/slt/slt
 failed=0

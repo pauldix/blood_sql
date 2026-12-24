@@ -7,7 +7,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
 out=target/slt/selftest
 mkdir -p "$out"
-nice -n 10 blood build slt.main -o target/slt/slt >/dev/null
+scripts/heavy.sh blood build slt.main -o target/slt/slt >/dev/null
 failed=0
 fail() { echo "FAILED: $*"; failed=1; }
 

@@ -23,7 +23,8 @@ const USAGE: str = """
       --list            list the files that would run
 
     Exit status: 0 if every record passed, or with --compare if none is newly failing; 1 if
-    not; 2 if the run itself failed.
+    not; 2 if the run itself failed; 75 if less than BLOOD_SQL_MIN_MB (default 5000) of memory
+    was available for 10 minutes. No file starts below that, and such a run writes no results.
     """
 
 struct Options {
@@ -34,6 +35,8 @@ struct Options {
     engine: str = "blood",
     jobs: u64 = 4,
     timeout: u64 = 120,
+    /// Megabytes that must be available before another process starts.
+    min_mb: u64 = 5000,
     work: str = "target/slt/work",
     out: str = "target/slt/last.tsv",
     compare: str = "",
@@ -54,6 +57,7 @@ struct UsageError { why: str }
 
 fn parse_options(args: Vec<str>) -> Options needs { std.sys.Env } fails { UsageError } {
     let o = Options { reference: "${std.sys.Env.var("HOME") ?? ""}/blood_sql_ref/datafusion" }
+    if std.sys.Env.var("BLOOD_SQL_MIN_MB") is .Some(v) { o.min_mb = std.text.parse_u64(v) ?? o.min_mb }
     let i: u64 = 0
     while i < args.len() {
         let a: view str = args[i]
@@ -118,6 +122,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
     } catch {
         UsageError { why } => { std.sys.Stdio.eprintln("slt: $why"); 2 }
         std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("slt: $path: ${io_words(kind)}"); 2 }
+        NoMemory { min_mb } => {
+            std.sys.Stdio.eprintln("slt: less than $min_mb MB of memory available for 10 minutes; the run was given up, no results written")
+            75
+        }
     }
 }
 
@@ -156,7 +164,8 @@ struct Planned { rel: str, path: str, combo: u64, config: str }
 
 const SQLITE_DATA: str = "../../datafusion-testing/data/"
 
-fn run_all(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, UsageError } {
+fn run_all(o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, UsageError, NoMemory } {
     let started = std.sys.Clock.now()
     let own = !o.tests.is_empty()
     let reference: str = if own && !std.sys.Fs.exists(o.reference)? { "" } else { std.sys.Fs.resolve(o.reference)? }
@@ -175,7 +184,10 @@ fn run_all(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, s
     let before: Vec<Row> = if o.compare.is_empty() { [] } else { read_results(o.compare)? }
     std.sys.Fs.make_dir_all(o.work)?
     let work = "${std.sys.Fs.resolve(o.work)?}/${std.sys.Clock.wall().ns}"
-    let rows = run_plan(o, plan, work, tests, reference)?
+    let rows = run_plan(o, plan, work, tests, reference) catch {
+        NoMemory { min_mb } => { std.sys.Fs.remove_tree(work)?; fail NoMemory { min_mb } }
+        _ => ?
+    }
     rows.append_move(move early)
     std.sys.Fs.remove_tree(work)?
     write_results(o.out, rows)?
@@ -232,7 +244,8 @@ fn file_failure(rel: str, why: str) -> Row {
 }
 
 /// Runs every planned process and gathers the rows, in order of file and combination.
-fn run_plan(o: Options, plan: Vec<Planned>, work: str, tests: str, reference: str) -> Vec<Row> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn run_plan(o: Options, plan: Vec<Planned>, work: str, tests: str, reference: str) -> Vec<Row>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, NoMemory } {
     let program = std.sys.Fs.resolve("/proc/self/exe")?
     let cmds: Vec<std.sys.Command> = Vec.with_capacity(plan.len())
     for i in 0..plan.len() {
@@ -252,14 +265,7 @@ fn run_plan(o: Options, plan: Vec<Planned>, work: str, tests: str, reference: st
         cmd.timeout_ns = o.timeout * 1_000_000_000
         cmds.push(move cmd)
     }
-    let outs: Vec<std.sys.Output> = []
-    let progress = std.sys.batch_progress()
-    let step = std.num.max(plan.len() / 10, 1)
-    let err = std.sys.run_batch_each(cmds, o.jobs, mut outs, mut progress, |now, _one| {
-        if now.completed % step == 0 && now.total > 1 { std.sys.Stdio.eprintln("${now.completed}/${now.total} files done") }
-        true
-    })
-    if err is .Some(e) && outs.len() != plan.len() { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+    let outs = run_commands(o, cmds)?
     // Rows in the order of the files' names, whatever order they ran in.
     let order: Vec<u64> = []
     for i in 0..plan.len() { order.push(i) }
@@ -277,6 +283,68 @@ fn run_plan(o: Options, plan: Vec<Planned>, work: str, tests: str, reference: st
         if o.show { std.sys.Stdio.write_out(lossy(root, "out"))? }
     }
     rows
+}
+
+/// Runs all commands, `jobs` at once. While memory is low it starts no new one: it lets those that run end, and
+/// goes on when there is enough again.
+fn run_commands(o: Options, cmds: Vec<std.sys.Command>) -> Vec<std.sys.Output>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, NoMemory } {
+    let outs: Vec<Option<std.sys.Output>> = Vec.filled(cmds.len(), .None)
+    let left: Vec<u64> = []
+    for i in 0..cmds.len() { left.push(i) }
+    let step = std.num.max(cmds.len() / 10, 1)
+    while !left.is_empty() {
+        wait_for_memory(o.min_mb)?
+        let batch: Vec<std.sys.Command> = []
+        for i in left { batch.push(cmds[i].clone()) }
+        let got: Vec<std.sys.Output> = []
+        let progress = std.sys.batch_progress()
+        let before = cmds.len() - left.len()
+        let err = std.sys.run_batch_each(batch, o.jobs, mut got, mut progress, |now, _one| {
+            let done = before + now.completed
+            if done % step == 0 && cmds.len() > 1 { std.sys.Stdio.eprintln("$done/${cmds.len()} files done") }
+            enough_memory(o.min_mb)
+        })
+        if err is .Some(e) && got.len() != batch.len() { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+        // Only those in `order` ran.
+        for k in progress.order { outs[left[k]] = .Some(got[k].clone()) }
+        let rest: Vec<u64> = []
+        for i in left { if outs[i] is .None { rest.push(i) } }
+        left = move rest
+    }
+    let all: Vec<std.sys.Output> = []
+    for x in outs { if x is .Some(one) { all.push(one.clone()) } }
+    all
+}
+
+/// Memory stayed low for so long that the run was given up.
+struct NoMemory { min_mb: u64 }
+
+const MEMORY_WAIT_SECONDS: u64 = 600
+
+fn wait_for_memory(min_mb: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { NoMemory } {
+    let waited: u64 = 0
+    while !enough_memory(min_mb) {
+        if waited >= MEMORY_WAIT_SECONDS { fail NoMemory { min_mb } }
+        if waited == 0 { std.sys.Stdio.eprintln("slt: waiting until $min_mb MB of memory are available") }
+        std.sys.Clock.sleep(std.time.millis(3000))
+        waited += 3
+    }
+}
+
+fn enough_memory(min_mb: u64) -> bool needs { std.sys.Fs } { available_mb(lossy("/proc", "meminfo")) >= min_mb }
+
+/// The available memory by the text of `/proc/meminfo`; without that file there is no limit.
+fn available_mb(meminfo: str) -> u64 {
+    for line in meminfo.split("\n") {
+        if !line.starts_with("MemAvailable:") { continue }
+        for word in line.split(" ") {
+            let kb = std.text.parse_u64(word) ?? 0
+            if kb > 0 { return kb / 1024 }
+        }
+        return 0
+    }
+    std.u64.MAX
 }
 
 fn plan_order(a: Planned, b: Planned) -> Ordering {
