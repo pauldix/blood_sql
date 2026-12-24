@@ -59,6 +59,8 @@ Rules:
   `UserDefined` needs `coerce_types`. The signature types are in `pkg/expr/signature.blood`.
 - Give `return_type`, or `return_field` if DataFusion overrides `return_field_from_args`.
   They see types after coercion. The planner reports a missing hook as an internal error.
+  `ReturnArgs.time_zone` is the session's time zone. It comes from `Registry.time_zone`, which the
+  session must set whenever `datafusion.execution.time_zone` changes.
 - Hooks return `Result`. Inside one, `?` works on results and options; call a function that `fails` with
   `(try f())?`. Their arguments are borrowed, so clone what goes into the result.
 - `simplify` returns `.Original(args)` when it changes nothing.
