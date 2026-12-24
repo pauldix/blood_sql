@@ -175,6 +175,8 @@ them from there.
 Not counted are the results of sorts, windows, materialized CTEs, the keys of sort-merge joins, and rows that wait
 between two pipelines.
 Without a limit nothing is counted.
+Files with spilled rows are not synced to the disk, as nobody reads them after the query.
+Files that `COPY` and `INSERT` write are.
 
 ### Scalar subqueries and materialized CTEs
 
@@ -192,7 +194,8 @@ Position decides last, so sorting is stable. Prefixes are sorted with a radix so
 Large inputs are first divided by prefix, at bounds from a sample, so that workers sort parts with nothing to merge.
 A top-k keeps the best rows per worker and drops rows by prefix before it copies them.
 For the first ranks of each partition (`PartitionedTopK`) each worker keeps the best prefixes per partition and drops
-rows that come after all of them (`ranks.blood`), and only the rows that are left are sorted.
+rows that come after all of them (`ranks.blood`).
+At the end the workers share these prefixes and drop more, and only the rows that are left are sorted.
 
 ### Files
 
