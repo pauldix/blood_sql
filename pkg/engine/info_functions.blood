@@ -1,14 +1,329 @@
-/// Functions as `information_schema.routines`, `information_schema.parameters` and `SHOW FUNCTIONS` list them.
+/// Functions in `information_schema` and `SHOW FUNCTIONS`: which argument types each takes, and what it returns.
 namespace engine
 
-/// `information_schema.routines`
-priv fn routines(s: InfoSource) -> exec.MemTable fails { expr.SqlError } {
+/// One way to call a function, with logical types as text. No return type if the arguments do not tell it.
+struct Overload { args: Vec<str>, returns: Option<str> }
+
+/// A function as it is listed: aliases have entries of their own.
+struct Routine {
+    name: str
+    kind: str
+    overloads: Vec<Overload>
+    deterministic: bool
+    variadic: bool
+    doc: Option<expr.Documentation>
+}
+
+/// All rows with one type out of each set, the last set changing fastest.
+priv fn product(sets: Vec<Vec<expr.LogicalType>>) -> Vec<Vec<expr.LogicalType>> {
+    let out: Vec<Vec<expr.LogicalType>> = [[]]
+    for set in sets {
+        let next: Vec<Vec<expr.LogicalType>> = []
+        for head in out {
+            for t in set {
+                let row = head.clone()
+                row.push(t.clone())
+                next.push(row)
+            }
+        }
+        out = next
+    }
+    out
+}
+
+/// Types that stand for a class.
+priv fn class_types(c: expr.TypeClass) -> Vec<expr.LogicalType> {
+    let decimal: expr.LogicalType = .Decimal { precision: 38, scale: 10 }
+    match c {
+        .Any => []
+        .Native(t) => [t.clone()]
+        .Timestamp => [.Timestamp { unit: .Nanosecond, tz: .None }, .Timestamp { unit: .Nanosecond, tz: .Some(expr.ANY_ZONE) }]
+        .Time => [.Time(.Nanosecond)]
+        .Interval => [.Interval(.DayTime)]
+        .Duration => [.Duration(.Nanosecond)]
+        .Integer => [.Int64]
+        .Binary => [.Binary]
+        .Decimal => [decimal]
+        .Float => [.Float64]
+        .Numeric => [.Float64, .Int64, decimal]
+    }
+}
+
+/// Argument types that the signature accepts. None for signatures that do not list types.
+priv fn signature_types(s: expr.TypeSignature) -> Vec<Vec<expr.LogicalType>> {
+    match s {
+        .Exact(ts) => [[expr.logical_type(t) for t in ts]]
+        .OneOf(ss) => {
+            let out: Vec<Vec<expr.LogicalType>> = []
+            for x in ss { for row in signature_types(x) { out.push(row.clone()) } }
+            out
+        }
+        .Uniform { n, types } => [[expr.logical_type(t) for _ in 0..n] for t in types]
+        .Variadic(types) => [[expr.logical_type(t)] for t in types]
+        .Coercible(rules) => {
+            let sets: Vec<Vec<expr.LogicalType>> = []
+            for r in rules {
+                let set = class_types(r.desired)
+                for c in r.sources { for t in class_types(c) { if !set.contains(t) { set.push(t.clone()) } } }
+                sets.push(set)
+            }
+            product(sets)
+        }
+        .Numeric(n) => [[t.clone() for _ in 0..n] for t in class_types(.Numeric)]
+        .String(n) => {
+            let row: Vec<expr.LogicalType> = []
+            for _ in 0..n { row.push(.String) }
+            [row]
+        }
+        _ => []
+    }
+}
+
+/// The Arrow types that a value of the logical type can have. The return type may depend on which it is.
+priv fn arrow_types(t: expr.LogicalType) -> Vec<col.DataType> {
+    let out: Vec<col.DataType> = []
+    let origins: Vec<col.DataType> = [.Null, .LargeUtf8]
+    for o in origins {
+        if (try t.default_cast(o)).ok() is .Some(d) { if !out.contains(d) { out.push(d.clone()) } }
+    }
+    out
+}
+
+priv fn cmp_overloads(a: Overload, b: Overload) -> Ordering {
+    let n = std.num.min(a.args.len(), b.args.len())
+    for i in 0..n {
+        let c = a.args[i].cmp(b.args[i])
+        if c != .Equal { return c }
+    }
+    let c = a.args.len().cmp(b.args.len())
+    if c != .Equal { return c }
+    match (a.returns, b.returns) {
+        (.Some(x), .Some(y)) => x.cmp(y)
+        (.None, .Some(_)) => .Less
+        (.Some(_), .None) => .Greater
+        _ => .Equal
+    }
+}
+
+/// The ways to call a function, sorted, each once. `returns` gives the result type for coerced arguments.
+priv fn overloads(
+    name: str, sig: expr.Signature, coerce: Option<fn([col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError>>,
+    returns: ([col.Field]) -> Option<col.DataType>
+) -> Vec<Overload> {
+    let rows = signature_types(sig.types)
+    if rows.is_empty() { return [Overload { args: [], returns: .None }] }
+    let all: Vec<Overload> = []
+    for row in rows {
+        let combinations: Vec<Vec<col.DataType>> = [[]]
+        for t in row {
+            let next: Vec<Vec<col.DataType>> = []
+            for head in combinations {
+                for d in arrow_types(t) {
+                    let longer = head.clone()
+                    longer.push(d.clone())
+                    next.push(longer)
+                }
+            }
+            combinations = next
+        }
+        let found: Vec<str> = []
+        for types in combinations {
+            let fields: Vec<col.Field> = [col.Field.new("arg_$i", types[i].clone(), true) for i in 0..types.len()]
+            let .Some(coerced) = (try expr.resolve_args(name, sig, coerce, fields)).ok() else { continue }
+            let .Some(t) = returns(coerced) else { continue }
+            let text: str = "${expr.logical_type(t)}"
+            if !found.contains(text) { found.push(text) }
+        }
+        let args: Vec<str> = ["$t" for t in row]
+        if found.is_empty() { all.push(Overload { args: args.clone(), returns: .None }) }
+        for f in found { all.push(Overload { args: args.clone(), returns: .Some(f.clone()) }) }
+    }
+    all.sort_by { a, b => cmp_overloads(a, b) }
+    let out: Vec<Overload> = []
+    for o in all {
+        if out.len() > 0 && cmp_overloads(out[out.len() - 1], o) == .Equal { continue }
+        out.push(Overload { args: o.args.clone(), returns: o.returns.clone() })
+    }
+    out
+}
+
+priv fn add_routine(
+    name: str, aliases: [str], kind: str, sig: expr.Signature, doc: Option<expr.Documentation>, move ways: Vec<Overload>,
+    mut out: Vec<Routine>
+) {
+    let names: Vec<str> = [name.clone()]
+    for a in aliases { names.push(a.clone()) }
+    for n in names {
+        out.push(Routine {
+            name: n.clone()
+            kind: kind.clone()
+            overloads: [Overload { args: o.args.clone(), returns: o.returns.clone() } for o in ways]
+            deterministic: sig.volatility is .Immutable
+            variadic: sig.types is .Variadic(_) | .VariadicAny
+            doc: doc.clone()
+        })
+    }
+}
+
+/// The type of the field, if there is one.
+priv fn type_of(r: Result<col.Field, expr.SqlError>) -> Option<col.DataType> {
+    if r is .Ok(f) { .Some(f.data_type.clone()) } else { .None }
+}
+
+priv fn scalar_overloads(d: expr.ScalarDef, reg: expr.Registry) -> Vec<Overload> {
+    overloads(d.name, d.signature, d.coerce_types, { fields => type_of(try expr.scalar_return_field(d, fields.to_vec(), [], reg)) })
+}
+
+priv fn aggregate_overloads(d: expr.AggregateDef) -> Vec<Overload> {
+    overloads(d.name, d.signature, d.coerce_types, { fields => type_of(try expr.aggregate_return_field(d, fields)) })
+}
+
+priv fn window_overloads(d: expr.WindowDef) -> Vec<Overload> {
+    let f = d.return_field
+    overloads(d.name, d.signature, d.coerce_types, { fields => type_of(f(fields, d.name)) })
+}
+
+/// Every function but table functions, whose arguments have no declared types.
+priv fn all_routines(reg: expr.Registry) -> Vec<Routine> {
+    let out: Vec<Routine> = []
+    for d in reg.scalars { add_routine(d.name, d.aliases, "SCALAR", d.signature, d.doc, scalar_overloads(d, reg), mut out) }
+    for d in reg.aggregates { add_routine(d.name, d.aliases, "AGGREGATE", d.signature, d.doc, aggregate_overloads(d), mut out) }
+    for d in reg.windows { add_routine(d.name, d.aliases, "WINDOW", d.signature, d.doc, window_overloads(d), mut out) }
+    out
+}
+
+/// `information_schema.routines`: a row per function and return type.
+fn routines(s: InfoSource) -> exec.MemTable fails { expr.SqlError } {
+    let catalog = s.config.text("catalog.default_catalog")
+    let schema = s.config.text("catalog.default_schema")
     let b = RowBuilder.new(InfoTable.Routines.schema())
+    for r in all_routines(s.registry) {
+        let seen: Vec<Option<str>> = []
+        for o in r.overloads {
+            if seen.contains(o.returns) { continue }
+            seen.push(o.returns.clone())
+            push_names(catalog, schema, r.name, mut b)?
+            push_names(catalog, schema, r.name, mut b)?
+            b.text("FUNCTION")?
+            b.flag(r.deterministic)?
+            b.maybe(o.returns)?
+            b.text(r.kind)?
+            push_doc(r.doc, mut b)?
+        }
+    }
+    for d in s.registry.tables {
+        push_names(catalog, schema, d.name, mut b)?
+        push_names(catalog, schema, d.name, mut b)?
+        b.text("FUNCTION")?
+        b.flag(false)?
+        b.text("TABLE")?
+        b.text("TABLE")?
+        push_doc(.None, mut b)?
+    }
     b.finish()
 }
 
-/// `information_schema.parameters`
-priv fn parameters(s: InfoSource) -> exec.MemTable fails { expr.SqlError } {
+priv fn push_names(catalog: str, schema: str, name: str, mut b: RowBuilder) fails { expr.SqlError } {
+    b.text(catalog)?
+    b.text(schema)?
+    b.text(name)?
+}
+
+/// Description and syntax.
+priv fn push_doc(doc: Option<expr.Documentation>, mut b: RowBuilder) fails { expr.SqlError } {
+    if doc is .Some(d) {
+        b.text(d.description)?
+        b.text(d.syntax)?
+    } else {
+        b.null()
+        b.null()
+    }
+}
+
+/// The documented name of the argument at `i`.
+priv fn arg_name(doc: Option<expr.Documentation>, i: u64) -> Option<str> {
+    let .Some(d) = doc else { return .None }
+    if i < d.arguments.len() { .Some(d.arguments[i].0.clone()) } else { .None }
+}
+
+/// `information_schema.parameters`: a row per argument and one for the result, for each way to call a function.
+/// Table functions are left out, since a scalar function can have the same name.
+fn parameters(s: InfoSource) -> exec.MemTable fails { expr.SqlError } {
+    let catalog = s.config.text("catalog.default_catalog")
+    let schema = s.config.text("catalog.default_schema")
     let b = RowBuilder.new(InfoTable.Parameters.schema())
+    for r in all_routines(s.registry) {
+        for k in 0..r.overloads.len() {
+            let o: view Overload = r.overloads[k]
+            let rid: Option<u64> = .Some(k % 256)
+            for i in 0..o.args.len() {
+                push_names(catalog, schema, r.name, mut b)?
+                b.uint(.Some(i + 1))?
+                b.text("IN")?
+                b.maybe(arg_name(r.doc, i))?
+                b.text(o.args[i])?
+                b.null()
+                b.flag(r.variadic)?
+                b.uint(rid)?
+            }
+            let .Some(t) = o.returns else { continue }
+            push_names(catalog, schema, r.name, mut b)?
+            b.uint(.Some(1))?
+            b.text("OUT")?
+            b.null()
+            b.text(t)?
+            b.null()
+            b.flag(false)?
+            b.uint(rid)?
+        }
+    }
     b.finish()
+}
+
+/// The columns of `SHOW FUNCTIONS`.
+pub fn functions_schema() -> col.Schema {
+    col.Schema.new([
+        text_field("function_name", false)
+        text_field("return_type", true)
+        col.Field.new("parameters", .List(Box.new(text_field("item", true))), true)
+        col.Field.new("parameter_types", .List(Box.new(text_field("item", true))), true)
+        text_field("function_type", true)
+        text_field("description", true)
+        text_field("syntax_example", true)
+    ])
+}
+
+priv fn matches_text(p: func.LikePattern, s: str) -> bool {
+    p.matches(col.BytesData { offsets: [0, s.len()], bytes: [s.byte(i) for i in 0..s.len()] }, 1).get(0)
+}
+
+/// `SHOW FUNCTIONS [LIKE filter]`: a row for each way to call a function.
+fn show_functions(reg: expr.Registry, filter: Option<str>) -> exec.MemTable fails { expr.SqlError } {
+    let pattern: Option<func.LikePattern> = if filter is .Some(f) { .Some(func.LikePattern.compile(f, false)) } else { .None }
+    let b = RowBuilder.new(functions_schema())
+    for r in all_routines(reg) {
+        if !fits(pattern, r.name) { continue }
+        for o in r.overloads {
+            b.text(r.name)?
+            b.maybe(o.returns)?
+            b.texts(.Some([arg_name(r.doc, i) for i in 0..o.args.len()]))?
+            b.texts(.Some([.Some(a.clone()) for a in o.args]))?
+            b.text(r.kind)?
+            push_doc(r.doc, mut b)?
+        }
+    }
+    for d in reg.tables {
+        if !fits(pattern, d.name) { continue }
+        b.text(d.name)?
+        b.text("TABLE")?
+        b.texts(.None)?
+        b.texts(.None)?
+        b.text("TABLE")?
+        push_doc(.None, mut b)?
+    }
+    b.finish()
+}
+
+priv fn fits(pattern: Option<func.LikePattern>, name: str) -> bool {
+    if pattern is .Some(p) { matches_text(p, name) } else { true }
 }

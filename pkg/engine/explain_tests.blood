@@ -1,0 +1,65 @@
+namespace engine
+
+priv fn explain_plan(s: Session, options: expr.ExplainOptions) -> expr.LogicalPlan {
+    let name = expr.TableRef.bare("t")
+    let source = s.catalog.tables[0].source.clone()
+    let scan = expr.LogicalPlan {
+        node: .TableScan(expr.TableScan { name: name.clone(), source: source.clone() })
+        inputs: []
+        own_schema: expr.DFSchema.from_schema(source.schema, .Some(name))
+    }
+    expr.LogicalPlan { node: .Explain { options: options.clone() }, inputs: [scan], own_schema: expr.DFSchema.empty() }
+}
+
+/// The plan types, and the plans of those in `shown`.
+priv fn rows_of(r: QueryResult, shown: str) -> Vec<str> {
+    let f = col.Formatter.new(col.FormatOptions.new())
+    let out: Vec<str> = []
+    for b in r.batches { for i in 0..b.len {
+        let kind = f.text(b.columns[0], i)
+        out.push(if shown == kind || shown == "*" { "$kind=${f.text(b.columns[1], i)}" } else { kind })
+    } }
+    out
+}
+
+priv fn explains() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let r = func.registry()
+    let s = Session.new(4, "/")
+    let schema = col.Schema.new([text_field("a", true)])
+    s.register_table(expr.TableRef.bare("t"), exec.MemTable { schema, partitions: [[]] })?
+    let plain = rows_of(s.run_plan(r, explain_plan(s, expr.ExplainOptions {}))?, "logical_plan")
+    assert plain.len() == 2 && plain[0].starts_with("logical_plan=TableScan: t") && plain[1] == "physical_plan"
+    assert !plain[0].ends_with("\n")
+
+    let all = rows_of(s.run_plan(r, explain_plan(s, expr.ExplainOptions { verbose: true }))?, "analyzed_logical_plan")
+    assert all[0] == "initial_logical_plan" && all[1].starts_with("logical_plan after ")
+    // Nothing changed since the last analyzer rule.
+    assert all.contains("analyzed_logical_plan=SAME TEXT AS ABOVE")
+    assert all.contains("logical_plan") && all.contains("physical_plan")
+    assert all[all.len() - 1] == "physical_plan_with_schema" && all[all.len() - 2] == "physical_plan_with_stats"
+
+    s.config.set("datafusion.explain.logical_plan_only", "true")?
+    assert rows_of(s.run_plan(r, explain_plan(s, expr.ExplainOptions {}))?, "") == ["logical_plan"]
+    s.config.set("datafusion.explain.logical_plan_only", "false")?
+    s.config.set("datafusion.explain.physical_plan_only", "true")?
+    assert rows_of(s.run_plan(r, explain_plan(s, expr.ExplainOptions {}))?, "") == ["physical_plan"]
+    let tree = rows_of(s.run_plan(r, explain_plan(s, expr.ExplainOptions { format: .Tree }))?, "*")
+    assert tree.len() == 1 && tree[0].contains("┌")
+
+    // A statement that cannot run still has a logical plan.
+    let p = explain_plan(s, expr.ExplainOptions {})
+    s.config.set("datafusion.explain.physical_plan_only", "false")?
+    let scan = p.take_input(0)
+    let target = s.catalog.tables[0].source.clone()
+    p.inputs[0] = expr.LogicalPlan {
+        node: .Dml(expr.DmlStatement { table: expr.TableRef.bare("t"), target, op: .Truncate })
+        inputs: [scan]
+        own_schema: expr.DFSchema.empty()
+    }
+    let failed = rows_of(s.run_plan(r, move p)?, "physical_plan_error")
+    assert failed.len() == 2 && failed[1] == "physical_plan_error=TRUNCATE operation on table 't'\ncaused by\nThis feature is not implemented: TRUNCATE not supported for Base table"
+}
+
+test "explain" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks } { explains()? }
+}

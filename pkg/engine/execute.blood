@@ -1,0 +1,86 @@
+/// `EXECUTE`: a prepared statement with values for its parameters.
+namespace engine
+
+/// Run the prepared statement `name`.
+fn Session.execute_prepared(mut s: Session, registry: expr.Registry, name: str, params: [expr.Expr]) -> QueryResult
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let at: Option<u64> = .None
+    for i in 0..s.prepared.len() { if s.prepared[i].name == name { at = .Some(i) } }
+    let .Some(i) = at else { fail expr.SqlError.Execution("Prepared statement '$name' does not exist") }
+    let plan = s.prepared[i].plan.clone()
+    let types: Vec<col.DataType> = [f.data_type.clone() for f in s.prepared[i].fields]
+    let values = s.constants(registry, params)?
+    if types.len() > 0 {
+        if values.len() != types.len() {
+            fail expr.SqlError.Execution("Prepared statement '$name' expects ${types.len()} parameters, but ${values.len()} provided")
+        }
+        for k in 0..values.len() { values[k].value = cast_value(registry, values[k].value, types[k])? }
+    }
+    fill_parameters(mut plan, values, registry)?
+    s.run_plan(registry, move plan)?
+}
+
+priv fn cast_value(registry: expr.Registry, v: col.Scalar, t: col.DataType) -> col.Scalar fails { expr.SqlError } {
+    if v.data_type == t { return v.clone() }
+    let .Some(f) = registry.cast else { fail expr.SqlError.Internal("no cast in the registry") }
+    f(v, t).clone()?
+}
+
+/// The values of expressions that refer to nothing.
+priv fn Session.constants(mut s: Session, registry: expr.Registry, es: [expr.Expr]) -> Vec<expr.Literal>
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let out: Vec<expr.Literal> = []
+    for e in es {
+        if literal_of(e) is .Some(l) {
+            out.push(l)
+            continue
+        }
+        if e.is_volatile(registry) || depends_on_rows(e) { fail expr.SqlError.NotImplemented("Unsupported parameter type: $e") }
+        let r = s.query(registry, expr.new_projection([e.clone()], expr.LogicalPlan.empty(true), registry)?)?
+        out.push(expr.Literal { value: r.batches[0].columns[0].scalar(0), metadata: r.schema.fields[0].metadata.clone() })
+    }
+    out
+}
+
+priv fn literal_of(e: expr.Expr) -> Option<expr.Literal> { if e.kind is .Literal(l) { .Some(l.clone()) } else { .None } }
+
+priv fn depends_on_rows(e: expr.Expr) -> bool {
+    e.any { x => x.subquery().is_some() || x.kind is .Column(_) | .OuterRef { .. } | .Placeholder { .. } | .AggregateFn(_) | .WindowFn(_) }
+}
+
+/// Put the values in place of `$1`, `$2`, ... Output columns keep their names, since nodes above refer to them.
+fn fill_parameters(mut p: expr.LogicalPlan, values: [expr.Literal], registry: expr.Registry) fails { expr.SqlError } {
+    p.rewrite_up_all<expr.SqlError> { mut q =>
+        let named = q.node is .Projection { .. } | .Aggregate { .. } | .Window { .. }
+        let changed: bool = false
+        q.map_exprs<expr.SqlError> { mut e =>
+            let has: bool = false
+            e.visit { x =>
+                if x.kind is .Placeholder { .. } { has = true }
+                !has
+            }
+            if !has { return }
+            changed = true
+            let before = e.schema_name()
+            e.rewrite_up<expr.SqlError>({ mut x => fill(mut x, values)? })?
+            if named && e.schema_name() != before { e = e.take().alias(before) }
+        }?
+        if changed && q.node is .Values { .. } {
+            let .Values { rows, .. } = q.take_node() else { return }
+            q = expr.new_values(move rows, registry)?
+        } else {
+            q.recompute_schema(registry)?
+        }
+    }?
+}
+
+priv fn fill(mut e: expr.Expr, values: [expr.Literal]) fails { expr.SqlError } {
+    let .Placeholder { id, .. } = e.kind else { return }
+    if id.is_empty() { fail expr.SqlError.Plan("Empty placeholder id") }
+    let .Some(n) = (try std.num.parse_u64(id[1..id.len()])).ok() else {
+        fail expr.SqlError.Plan("Failed to parse placeholder id: invalid digit found in string")
+    }
+    if n == 0 || n > values.len() { fail expr.SqlError.Plan("No value found for placeholder with id $id") }
+    let l: expr.Literal = values[n - 1].clone()
+    e = expr.Expr { kind: .Literal(l) }
+}

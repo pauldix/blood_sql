@@ -1,0 +1,130 @@
+/// `EXPLAIN`: which plans to show, and in which form.
+namespace engine
+
+/// One row of the result. `always`: not only in verbose output.
+struct ExplainRow { kind: str, text: str, always: bool = false }
+
+/// Collects the plans in the order in which planning makes them.
+struct ExplainRows { rows: Vec<ExplainRow> = [], error: Option<expr.SqlError> = .None }
+
+fn ExplainRows.add(mut r: ExplainRows, kind: str, move text: str) {
+    // Plans are shown without the line end after the last node.
+    while text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+    r.rows.push(ExplainRow {
+        kind: kind.clone(), text, always: kind == "logical_plan" || kind == "physical_plan" || kind == "physical_plan_error"
+    })
+}
+
+/// The rows as a table of plan types and plans. A plan that repeats the one before it is only mentioned.
+fn ExplainRows.finish(r: ExplainRows, verbose: bool) -> QueryResult fails { expr.SqlError } {
+    let b = RowBuilder.new(col.Schema.new([text_field("plan_type", false), text_field("plan", false)]))
+    let last: Option<u64> = .None
+    for i in 0..r.rows.len() {
+        let x: view ExplainRow = r.rows[i]
+        if !verbose && !x.always { continue }
+        b.text(x.kind)?
+        let same = if last is .Some(k) { r.rows[k].text == x.text && !x.always } else { false }
+        b.text(if same { "SAME TEXT AS ABOVE" } else { x.text.clone() })?
+        last = .Some(i)
+    }
+    result_of(b.finish())
+}
+
+/// Run an `Explain` plan.
+fn Session.run_explain(mut s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> QueryResult
+    needs { std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
+    let o = explain_options(p)?
+    let config = s.config.plan_config(std.sys.Clock.wall().ns)
+    let out = ExplainRows {}
+    let query = p.take_input(0)
+    match move out.apply_rules(move query, config, registry)? {
+        .Some(best) => s.explain_best(registry, best, config, o, mut out)?
+        .None => out.finish(true)?
+    }
+}
+
+priv fn explain_options(p: expr.LogicalPlan) -> expr.ExplainOptions fails { expr.SqlError } {
+    if p.node is .Explain { options } { return options.clone() }
+    fail expr.SqlError.Internal("not EXPLAIN")
+}
+
+/// Analyze and optimize with a row for each rule. `.None` if a rule failed.
+priv fn ExplainRows.apply_rules(mut r: ExplainRows, move query: expr.LogicalPlan, config: expr.PlanConfig, registry: expr.Registry)
+    -> Option<expr.LogicalPlan> fails { expr.SqlError } {
+    r.add("initial_logical_plan", query.display_indent(false))
+    let analyzed = try opt.analyze_with(move query, config, registry, { name, plan => r.add("logical_plan after $name", plan.display_indent(false)) })
+    match move r.keep(move analyzed)? {
+        .None => .None
+        .Some(p) => {
+            r.add("analyzed_logical_plan", p.display_indent(false))
+            let best = try opt.optimize_with(move p, config, registry, { name, plan => r.add("logical_plan after $name", plan.display_indent(false)) })
+            r.keep(move best)?
+        }
+    }
+}
+
+/// The rows from the optimized plan on.
+priv fn Session.explain_best(
+    s: Session, registry: expr.Registry, best: expr.LogicalPlan, config: expr.PlanConfig, o: expr.ExplainOptions, mut out: ExplainRows
+) -> QueryResult needs { std.sys.Fs } fails { expr.SqlError } {
+    if o.format is .Tree { return s.explain_tree(registry, best, config)? }
+    if o.format is .PgJson { fail expr.SqlError.NotImplemented("EXPLAIN FORMAT PGJSON") }
+    if o.format is .Graphviz { fail expr.SqlError.NotImplemented("EXPLAIN FORMAT GRAPHVIZ") }
+    if s.config.flag("explain.physical_plan_only") { out.rows = [] } else { out.add("logical_plan", best.display_indent(false)) }
+    if !s.config.flag("explain.logical_plan_only") { s.explain_physical(registry, best, config, o, mut out) }
+    out.finish(o.verbose)?
+}
+
+/// `EXPLAIN FORMAT TREE` shows nothing but the physical plan.
+priv fn Session.explain_tree(s: Session, registry: expr.Registry, best: expr.LogicalPlan, config: expr.PlanConfig) -> QueryResult
+    needs { std.sys.Fs } fails { expr.SqlError } {
+    let made = s.lower(registry, best, config)?
+    let only = ExplainRows {}
+    only.add("physical_plan", made.0.tree(s.config.num("explain.tree_maximum_render_width"), s.config.flag("explain.show_equivalences")))
+    only.finish(false)?
+}
+
+/// The plan, or a row about the rule that failed: its error is the end of the explanation, not of the statement.
+priv fn ExplainRows.keep(mut r: ExplainRows, move step: Result<expr.LogicalPlan, expr.SqlError>) -> Option<expr.LogicalPlan>
+    fails { expr.SqlError } {
+    match move step {
+        .Ok(p) => .Some(p)
+        .Err(e) => {
+            let text = rule_error(e)
+            if text.0.is_empty() { fail e }
+            r.add("logical_plan after ${text.0}", text.1.clone())
+            .None
+        }
+    }
+}
+
+priv fn Session.explain_physical(
+    s: Session, registry: expr.Registry, p: expr.LogicalPlan, config: expr.PlanConfig, o: expr.ExplainOptions,
+    mut out: ExplainRows
+) needs { std.sys.Fs } {
+    let r = try s.lower(registry, p, config)
+    let plan = match move r {
+        .Ok(x) => x.0
+        .Err(e) => {
+            out.add("physical_plan_error", "$e")
+            return
+        }
+    }
+    let sizes = s.config.flag("explain.show_sizes")
+    let equivalences = s.config.flag("explain.show_equivalences")
+    let schema = s.config.flag("explain.show_schema")
+    let statistics = o.show_statistics ?? s.config.flag("explain.show_statistics")
+    let verbose = o.verbose
+    out.add("physical_plan", plan.text(phys.ShowPlan { verbose, sizes, statistics, schema, equivalences }))
+    if verbose && !statistics {
+        out.add("physical_plan_with_stats", plan.text(phys.ShowPlan { verbose, sizes, statistics: true, equivalences }))
+    }
+    if verbose && !schema {
+        out.add("physical_plan_with_schema", plan.text(phys.ShowPlan { verbose, sizes, schema: true }))
+    }
+}
+
+/// The rule in which an error happened, empty if none is named, and the error itself.
+priv fn rule_error(e: expr.SqlError) -> (str, str) {
+    if e is .Context { description, source } { (description.clone(), "$source") } else { ("", "") }
+}

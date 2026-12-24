@@ -1,0 +1,206 @@
+/// Statements that need no query planner: settings, `SHOW`, `DROP`, schemas, transactions.
+///
+/// One `match` for all: each `is` or `match` over `sqlparse.Statement` takes the compiler about 10 seconds,
+/// however many arms it has.
+namespace engine
+
+/// The name of an identifier: unquoted ones are in lower case, whatever the settings say.
+priv fn ident_name(i: sqlparse.Ident) -> str { if i.is_quoted() { i.value.clone() } else { std.text.lower(i.value) } }
+
+priv fn joined_name(n: sqlparse.ObjectName) -> str { std.text.join([ident_name(p) for p in n.parts], ".") }
+
+/// A name in a statement that refers to a table, or has the same form.
+priv fn table_name(n: sqlparse.ObjectName, c: Config) -> expr.TableRef fails { expr.SqlError } {
+    let lower = c.flag("sql_parser.enable_ident_normalization")
+    let parts: Vec<str> = [if lower { ident_name(p) } else { p.value.clone() } for p in n.parts]
+    let .Some(r) = expr.TableRef.from_parts(parts) else {
+        fail expr.SqlError.Plan("Unsupported compound identifier '${joined_name(n)}'. Expected 1, 2 or 3 parts, got ${n.parts.len()}")
+    }
+    r
+}
+
+priv fn missing(move what: str) -> expr.SqlError { .NotImplemented(move what) }
+
+priv fn leaf(move node: expr.PlanNode) -> expr.LogicalPlan {
+    expr.LogicalPlan { node: move node, inputs: [], own_schema: expr.DFSchema.empty() }
+}
+
+/// The plan of a statement that needs no query planner, `.None` for the others.
+fn plan_simple(st: sqlparse.Statement, c: Config) -> Option<expr.LogicalPlan> fails { expr.SqlError } {
+    match st {
+        .Set(s) => setting(plan_set(s)?)
+        .Reset(name) => setting(.ResetVariable(variable_name(name)))
+        .Deallocate { name, .. } => setting(.Deallocate(ident_name(name)))
+        .StartTransaction(t) => setting(plan_begin(t)?)
+        .Commit { chain, end, modifier } => {
+            if end { fail missing("COMMIT AND END not supported") }
+            if modifier.is_some() { fail missing("COMMIT with a modifier not supported") }
+            setting(.TransactionEnd { commit: true, chain })
+        }
+        .Rollback { chain, savepoint } => {
+            if savepoint.is_some() { fail expr.SqlError.Plan("Savepoints not supported") }
+            setting(.TransactionEnd { commit: false, chain })
+        }
+        .ShowVariable(parts) => showing(plan_show_variable(parts)?)
+        .ShowFunctions(filter) => showing(plan_show_functions(filter)?)
+        .ShowTables { terse, history, extended, full, external, options } => {
+            if extended { fail missing("SHOW TABLES EXTENDED not supported") }
+            if full { fail missing("SHOW FULL TABLES not supported") }
+            if terse { fail missing("SHOW TERSE TABLES not supported") }
+            if history { fail missing("SHOW TABLES HISTORY not supported") }
+            if external { fail missing("SHOW EXTERNAL TABLES not supported") }
+            if options.show_in.is_some() { fail missing("SHOW TABLES IN not supported") }
+            refuse_options(options, "TABLES", "SHOW TABLES FILTER not supported")?
+            showing(.Tables)
+        }
+        .ShowColumns { extended, full, options } => showing(plan_show_columns(extended, full, options, c)?)
+        .ShowCreate { object_type, name } => {
+            if !(object_type is .Table) { fail missing("Only `SHOW CREATE TABLE  ...` statement is supported") }
+            showing(.CreateTable(table_name(name, c)?))
+        }
+        .ExplainTable { alias, name, .. } => {
+            if alias is .Explain { return .None }
+            showing(.Columns { table: table_name(name, c)?, extended: false, full: false, describe: true })
+        }
+        .CreateSchema(s) => defining(plan_create_schema(s)?)
+        .CreateDatabase(d) => defining(.CreateCatalog { name: joined_name(d.name), if_not_exists: d.if_not_exists })
+        .DropCatalog { name, if_exists, cascade } => defining(.DropCatalog { name: joined_name(name), if_exists, cascade })
+        .Drop(d) => defining(plan_drop(d, c)?)
+        _ => .None
+    }
+}
+
+priv fn setting(move s: expr.Statement) -> Option<expr.LogicalPlan> { .Some(leaf(.Statement(move s))) }
+
+priv fn showing(move k: expr.ShowKind) -> Option<expr.LogicalPlan> { .Some(leaf(.Show(move k))) }
+
+priv fn defining(move d: expr.DdlStatement) -> Option<expr.LogicalPlan> { .Some(leaf(.Ddl(move d))) }
+
+/// The option that a variable name stands for. Postgres and MySQL have names of their own for the time zone.
+priv fn variable_name(n: sqlparse.ObjectName) -> str {
+    let name = std.text.lower(joined_name(n))
+    if name == "timezone" || name == "time.zone" { "datafusion.execution.time_zone" } else { name }
+}
+
+priv fn plan_set(s: sqlparse.SetStatement) -> expr.Statement fails { expr.SqlError } {
+    if s is .SingleAssignment { scope, hivevar, variable, values } {
+        if scope.is_some() { fail missing("SET with scope modifiers is not supported") }
+        if hivevar { fail missing("SET HIVEVAR is not supported") }
+        if values.len() != 1 { fail expr.SqlError.Plan("SET only supports single value assignment") }
+        return .SetVariable { name: variable_name(variable), value: setting_text(values[0])? }
+    }
+    fail missing("SET variant not implemented yet: ${set_variant(s)}")
+}
+
+priv fn plan_begin(t: sqlparse.StartTransaction) -> expr.Statement fails { expr.SqlError } {
+    if t.begin { fail missing("Unsupported SQL statement: BEGIN") }
+    let isolation: str = "Serializable"
+    let read_only: bool = false
+    for m in t.modes {
+        match m {
+            .ReadOnly => read_only = true
+            .ReadWrite => read_only = false
+            .ReadUncommitted => isolation = "ReadUncommitted"
+            .ReadCommitted => isolation = "ReadCommitted"
+            .RepeatableRead => isolation = "RepeatableRead"
+            .Serializable => isolation = "Serializable"
+            .Snapshot => isolation = "Snapshot"
+        }
+    }
+    .TransactionStart { read_only, isolation }
+}
+
+priv fn set_variant(s: sqlparse.SetStatement) -> str {
+    match s {
+        .SingleAssignment { .. } => "SingleAssignment"
+        .ParenthesizedAssignments { .. } => "ParenthesizedAssignments"
+        .MultipleAssignments(_) => "MultipleAssignments"
+        .SetRole { .. } => "SetRole"
+        .SetTimeZone { .. } => "SetTimeZone"
+        .SetNames { .. } => "SetNames"
+        .SetTransaction { .. } => "SetTransaction"
+    }
+}
+
+/// The value of an option as text.
+priv fn setting_text(e: sqlparse.Expr) -> str fails { expr.SqlError } {
+    if e is .Identifier(i) { return ident_name(i) }
+    if e is .Value(v) {
+        let x: view sqlparse.Value = v.value
+        if x is .SingleQuotedString(s) { return s.clone() }
+        if x is .EscapedStringLiteral(s) { return s.clone() }
+        if x is .UnicodeStringLiteral(s) { return s.clone() }
+        if x is .DollarQuotedString { value, .. } { return value.clone() }
+        if x is .QuoteDelimitedStringLiteral { value, .. } { return value.clone() }
+        if x is .Number { .. } | .Boolean(_) { return "$x" }
+        if x is .Null { fail expr.SqlError.Plan("Unsupported value Null") }
+        fail expr.SqlError.Plan("Unsupported value $x")
+    }
+    if e is .UnaryOp { op, expr: inner } {
+        if inner is .Value(v) {
+            if op is .Plus { return "+$v" }
+            if op is .Minus { return "-$v" }
+        }
+        fail expr.SqlError.Plan("Unsupported unary op in SET")
+    }
+    fail expr.SqlError.Plan("Unsupported expr in SET")
+}
+
+priv fn plan_show_variable(parts: [sqlparse.Ident]) -> expr.ShowKind fails { expr.SqlError } {
+    let names: Vec<str> = [ident_name(p) for p in parts]
+    let verbose = names.len() > 0 && names[names.len() - 1] == "verbose"
+    if verbose { let _ = try names.pop() }
+    let name = std.text.join(names, ".")
+    .Variables { name: if name == "all" { .None } else { .Some(name) }, verbose }
+}
+
+priv fn plan_show_functions(filter: Option<sqlparse.ShowFilter>) -> expr.ShowKind fails { expr.SqlError } {
+    if filter is .None { return .Functions { filter: .None } }
+    if filter is .Some(.Like(p)) { return .Functions { filter: .Some(p.clone()) } }
+    fail expr.SqlError.Plan("Unsupported SHOW FUNCTIONS filter")
+}
+
+priv fn plan_show_columns(extended: bool, full: bool, options: sqlparse.ShowOptions, c: Config) -> expr.ShowKind fails { expr.SqlError } {
+    refuse_options(options, "COLUMNS", "SHOW COLUMNS with WHERE or LIKE is not supported")?
+    let .Some(from) = options.show_in else { fail expr.SqlError.Plan("SHOW COLUMNS requires a table name") }
+    if from.parent_type is .Some(t) { fail missing("SHOW COLUMNS IN $t not supported") }
+    let .Some(n) = from.parent_name else { fail expr.SqlError.Plan("SHOW COLUMNS requires a table name") }
+    .Columns { table: table_name(n, c)?, extended, full: full || extended, describe: false }
+}
+
+priv fn refuse_options(o: sqlparse.ShowOptions, what: str, filter: str) fails { expr.SqlError } {
+    if o.starts_with.is_some() { fail missing("SHOW $what LIKE not supported") }
+    if o.limit.is_some() { fail missing("SHOW $what LIMIT not supported") }
+    if o.limit_from.is_some() { fail missing("SHOW $what LIMIT FROM not supported") }
+    if o.filter.is_some() { fail missing(filter.clone()) }
+}
+
+priv fn plan_create_schema(s: sqlparse.CreateSchema) -> expr.DdlStatement fails { expr.SqlError } {
+    let name: str = match s.name {
+        .Simple(n) => joined_name(n)
+        .UnnamedAuthorization(user) => ident_name(user)
+        .NamedAuthorization { name, user } => "${joined_name(name)}.${ident_name(user)}"
+    }
+    .CreateCatalogSchema { name, if_not_exists: s.if_not_exists }
+}
+
+priv fn plan_drop(d: sqlparse.Drop, c: Config) -> expr.DdlStatement fails { expr.SqlError } {
+    if d.names.len() == 0 { fail sql_error("Missing table name.") }
+    if d.names.len() > 1 { fail sql_error("Multiple objects not supported") }
+    let n: view sqlparse.ObjectName = d.names[0]
+    let if_exists = d.if_exists
+    if d.object_type is .Table { return .DropTable { name: table_name(n, c)?, if_exists } }
+    if d.object_type is .View { return .DropView { name: table_name(n, c)?, if_exists } }
+    if d.object_type is .Database { return .DropCatalog { name: joined_name(n), if_exists, cascade: d.cascade } }
+    if d.object_type is .Schema {
+        let r = table_name(n, c)?
+        if r.catalog.is_some() { fail sql_error("Invalid schema specifier (has 3 parts)") }
+        let name: Vec<str> = []
+        if r.schema is .Some(catalog) { name.push(catalog.clone()) }
+        name.push(r.table.clone())
+        return .DropCatalogSchema { name, if_exists, cascade: d.cascade }
+    }
+    fail missing("Only `DROP TABLE/VIEW/SCHEMA/CATALOG/DATABASE  ...` statement is supported currently")
+}
+
+priv fn sql_error(move text: str) -> expr.SqlError { parse_error(.ParserError(move text), 0) }

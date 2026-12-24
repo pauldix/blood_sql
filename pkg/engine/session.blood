@@ -83,19 +83,18 @@ pub fn Session.prepare_registry(s: Session, mut registry: expr.Registry) {
     registry.time_zone = if zone.is_empty() { .None } else { .Some(zone) }
 }
 
-/// The logical plan of one statement, before any optimization. Only queries so far.
+/// The logical plan of one statement, before any optimization.
+///
+/// This is where package `plan` goes in. Until it exists every statement that parses is refused.
 priv fn Session.plan_sql(s: Session, registry: expr.Registry, text: str) -> expr.LogicalPlan
     needs { std.sys.Clock } fails { expr.SqlError } {
     let statement = s.parse_one(text)?
+    if plan_simple(statement, s.config)? is .Some(p) { return p }
     let config = s.config.plan_config(std.sys.Clock.wall().ns)
     let tables = plan.Tables {}
-    if statement is .Query(q) {
-        for r in plan.query_tables(q, config) {
-            if s.catalog.find(r) is .Some(i) { tables.add(r, s.catalog.tables[i].source.clone()) }
-        }
-        return plan.plan_query(q, tables, registry, config)?
-    }
-    fail expr.SqlError.NotImplemented("SQL planning")
+    for r in plan.statement_tables(statement, config) { if s.source_of(r) is .Some(t) { tables.add(r, t) } }
+    let info = plan.StatementInfo { text: text.clone(), show_statistics: s.config.flag("explain.show_statistics") }
+    plan.plan_statement(statement, info, tables, registry, config)?
 }
 
 /// Parse a text that has to be one statement.
@@ -104,8 +103,9 @@ fn Session.parse_one(s: Session, text: str) -> sqlparse.Statement fails { expr.S
     let .Some(dialect) = sqlparse.Dialect.from_name(name) else {
         fail expr.SqlError.Plan("Unsupported SQL dialect: $name")
     }
-    let all = try { sqlparse.parse_sql(text, dialect, s.config.num("sql_parser.recursion_limit"))? } catch {
-        e => { fail parse_error(e) }
+    let limit = s.config.num("sql_parser.recursion_limit")
+    let all = try { sqlparse.parse_sql(text, dialect, limit)? } catch {
+        e => { fail parse_error(e, limit) }
     }
     if all.len() > 1 {
         fail expr.SqlError.NotImplemented("The context currently only supports a single SQL statement")
@@ -115,9 +115,10 @@ fn Session.parse_one(s: Session, text: str) -> sqlparse.Statement fails { expr.S
 }
 
 /// An error of the parser as DataFusion reports it.
-fn parse_error(e: sqlparse.ParseError) -> expr.SqlError {
+fn parse_error(e: sqlparse.ParseError, limit: u64) -> expr.SqlError {
     match e {
-        .TokenizerError(_) | .ParserError(_) | .RecursionLimitExceeded => .Sql(e.debug())
+        .TokenizerError(_) | .ParserError(_) => .Sql(e.debug())
+        .RecursionLimitExceeded => .Sql("${e.debug()} (current limit: $limit)")
         .Configuration(m) => .Configuration(m.clone())
         .Plan(m) => .Plan(m.clone())
         .NotImplemented(m) => .NotImplemented(m.clone())
@@ -133,6 +134,7 @@ pub fn Session.run_plan(mut s: Session, registry: expr.Registry, move p: expr.Lo
         .Ddl(_) => { return s.run_ddl(registry, move p)? }
         .Dml(_) => { return s.run_dml(registry, move p)? }
         .Copy(_) => { return s.run_copy(registry, move p)? }
+        .Explain { .. } => { return s.run_explain(registry, move p)? }
         _ => {}
     }
     s.query(registry, move p)?
@@ -155,7 +157,13 @@ priv fn Session.run_statement(mut s: Session, registry: expr.Registry, move p: e
             for q in s.prepared {
                 if q.name == name { fail expr.SqlError.Execution("Prepared statement '$name' already exists") }
             }
-            s.prepared.push(Prepared { name, fields, plan: p.take_input(0) })
+            let input = p.take_input(0)
+            let used: Vec<(str, Option<col.Field>)> = []
+            plan.parameters_of(input, mut used)?
+            if fields.len() > 0 && fields.len() != used.len() {
+                fail expr.SqlError.Plan("Prepare specifies ${fields.len()} data types but query has ${used.len()} parameters")
+            }
+            s.prepared.push(Prepared { name, fields, plan: input })
         }
         .Deallocate(name) => {
             let before = s.prepared.len()
@@ -164,7 +172,7 @@ priv fn Session.run_statement(mut s: Session, registry: expr.Registry, move p: e
                 fail expr.SqlError.Execution("Prepared statement '$name' does not exist")
             }
         }
-        .Execute { .. } => { fail expr.SqlError.NotImplemented("EXECUTE") }
+        .Execute { name, params } => { return s.execute_prepared(registry, name, params)? }
         .TransactionStart { .. } => { fail expr.SqlError.NotImplemented("Unsupported logical plan: Statement(TransactionStart)") }
         .TransactionEnd { .. } => { fail expr.SqlError.NotImplemented("Unsupported logical plan: Statement(TransactionEnd)") }
     }
@@ -182,32 +190,47 @@ fn Session.query(mut s: Session, registry: expr.Registry, move p: expr.LogicalPl
     QueryResult { schema: planned.plan.schema.clone(), batches }
 }
 
-/// Make the physical plan of a query, or of a statement that writes rows.
+/// Optimize a query, or a statement that writes rows, and make its physical plan.
 fn Session.physical(s: Session, registry: expr.Registry, move p: expr.LogicalPlan) -> Planned
     needs { std.sys.Fs, std.sys.Clock } fails { expr.SqlError } {
-    s.check_write(p)?
     let config = s.config.plan_config(std.sys.Clock.wall().ns)
     let analyzed = opt.analyze(move p, config, registry)?
     let best = opt.optimize(move analyzed, config, registry)?
+    let (plan, tables) = s.lower(registry, best, config)?
+    Planned { plan, config, tables }
+}
+
+/// The physical plan of an optimized plan, and the ids of the tables it reads.
+fn Session.lower(s: Session, registry: expr.Registry, p: expr.LogicalPlan, config: expr.PlanConfig)
+    -> (phys.PhysicalPlan, Vec<u64>) needs { std.sys.Fs } fails { expr.SqlError } {
+    s.check_write(p)?
     let options = s.config.phys_options()
     let used: Vec<u64> = []
-    collect_tables(best, mut used)
+    collect_tables(p, mut used)
     let infos: Vec<phys.TableInfo> = []
     for id in used {
+        if s.info_rows(registry, id)? is .Some(t) {
+            infos.push(info_table(id, t))
+            continue
+        }
         let .Some(i) = s.catalog.find_id(id) else { fail expr.SqlError.Internal("no table with id $id") }
         infos.push(s.table_info(s.catalog.tables[i])?)
     }
     let tables = phys.Tables { items: infos }
-    let plan = plan_statement(best, phys.PlanContext { registry, config, options, tables, evaluate: .Some(exec.eval_row) })?
-    Planned { plan, config, tables: used }
+    let plan = plan_statement(p, phys.PlanContext { registry, config, options, tables, evaluate: .Some(exec.eval_row) })?
+    (plan, used)
 }
 
 /// Run `plan`, which is that of `made` or a part of it.
 fn Session.collect(s: Session, registry: expr.Registry, made: Planned, plan: phys.PhysicalPlan) -> Vec<col.Batch>
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let options = s.config.phys_options()
+    let info: Vec<(u64, exec.MemTable)> = []
+    for id in made.tables { if s.info_rows(registry, id)? is .Some(t) { info.push((id, t)) } }
     let rows: Vec<exec.TableRef> = []
+    for i in 0..info.len() { rows.push(exec.TableRef { id: info[i].0, table: info[i].1 }) }
     for id in made.tables {
+        if id >= INFO_IDS { continue }
         let .Some(i) = s.catalog.find_id(id) else { fail expr.SqlError.Internal("no table with id $id") }
         rows.push(exec.TableRef { id, table: s.catalog.tables[i].rows })
     }
@@ -216,7 +239,8 @@ fn Session.collect(s: Session, registry: expr.Registry, made: Planned, plan: phy
 
 /// The ids of the tables that a plan scans, also in subqueries, each once.
 priv fn collect_tables(p: expr.LogicalPlan, mut out: Vec<u64>) {
-    if p.node is .TableScan(t) && !out.contains(t.source.id) { out.push(t.source.id) }
+    // The planner's own ids are those of work tables of recursive queries.
+    if p.node is .TableScan(t) && t.source.id < 2 * INFO_IDS && !out.contains(t.source.id) { out.push(t.source.id) }
     for e in p.exprs() { collect_expr_tables(e, mut out) }
     for i in p.inputs { collect_tables(i, mut out) }
 }

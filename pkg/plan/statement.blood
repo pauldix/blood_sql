@@ -1,0 +1,187 @@
+/// Statements other than queries. Each becomes one plan node, over the plan of the query that it contains.
+///
+/// The engine asks `statement_tables` for the names of the tables, looks them up and calls `plan_statement`.
+/// Settings, `SHOW` and `DROP` need neither tables nor expressions; the engine plans those itself.
+namespace plan
+
+/// What `plan_statement` has to know besides the tables.
+pub struct StatementInfo {
+    /// The statement as written, for the definition of a view or an external table.
+    pub text: str
+    /// `datafusion.explain.show_statistics`
+    pub show_statistics: bool = false
+}
+
+/// Every table that the statement may read or write, with catalog and schema, each once. As with
+/// `query_tables`, a name without a table is not an error yet.
+pub fn statement_tables(st: sqlparse.Statement, config: expr.PlanConfig) -> Vec<expr.TableRef> {
+    let names: Vec<sqlparse.ObjectName> = []
+    in_statement(st, mut names)
+    complete(names, config)
+}
+
+// One `match`: each `is` or `match` over `sqlparse.Statement` takes the compiler about 10 seconds, however many
+// arms it has.
+fn in_statement(st: sqlparse.Statement, mut out: Vec<sqlparse.ObjectName>) {
+    match st {
+        .Query(q) => in_query(q, mut out)
+        .Explain { statement, .. } => in_statement(statement, mut out)
+        .ExplainStatement(e) => in_statement(e.statement, mut out)
+        .Prepare { statement, .. } => in_statement(statement, mut out)
+        _ => {}
+    }
+}
+
+/// The logical plan of a query or of a statement that contains one: neither coerced nor optimized.
+pub fn plan_statement(
+    st: sqlparse.Statement, info: StatementInfo, tables: Tables, registry: expr.Registry, config: expr.PlanConfig
+) -> expr.LogicalPlan fails { expr.SqlError } {
+    let cx = Context {}
+    cx.statement(Env { tables, reg: registry, config, windows: [] }, st, info)?
+}
+
+fn Context.statement(mut cx: Context, env: Env, st: sqlparse.Statement, info: StatementInfo) -> expr.LogicalPlan
+    fails { expr.SqlError } {
+    match st {
+        .Query(q) => cx.query(env, q)?
+        .Explain { options, statement } => cx.explain(env, options, statement, info)?
+        .ExplainStatement(e) => cx.explain_statement(env, e, info)?
+        .Prepare { name, data_types, statement } => cx.prepare(env, name, data_types, statement, info)?
+        .Execute(e) => cx.execute(env, e)?
+        // The others follow.
+        _ => { fail expr.SqlError.NotImplemented("SQL planning") }
+    }
+}
+
+/// A name whose unquoted parts are in lower case, whatever the settings say.
+fn lower_name(n: sqlparse.ObjectName) -> str { std.text.join([lower_ident(n.parts[i]) for i in 0..n.parts.len()], ".") }
+
+fn lower_ident(i: sqlparse.Ident) -> str { if i.is_quoted() { i.value.clone() } else { std.text.lower(i.value) } }
+
+fn explain_schema() -> expr.DFSchema {
+    expr.DFSchema.from_schema(col.Schema.new([col.Field.new("plan_type", .Utf8, false), col.Field.new("plan", .Utf8, false)]), .None)
+}
+
+fn Context.explain(mut cx: Context, env: Env, o: sqlparse.ExplainOptions, st: sqlparse.Statement, info: StatementInfo)
+    -> expr.LogicalPlan fails { expr.SqlError } {
+    let input = cx.statement(env, st, info)?
+    if input.node is .Explain { .. } { fail expr.SqlError.Plan("Nested EXPLAINs are not supported") }
+    if o.verbose && o.format.is_some() { fail expr.SqlError.Plan("EXPLAIN VERBOSE with FORMAT is not supported") }
+    if !o.analyze && o.analyze_level.is_some() { fail expr.SqlError.Plan("EXPLAIN option LEVEL requires ANALYZE") }
+    if !o.analyze && o.analyze_categories.is_some() { fail expr.SqlError.Plan("EXPLAIN option METRICS requires ANALYZE") }
+    if o.analyze && o.show_statistics.is_some() { fail expr.SqlError.Plan("EXPLAIN option COSTS cannot be combined with ANALYZE") }
+    let format: expr.ExplainFormat = .Indent
+    if !o.verbose {
+        if o.format is .Some(f) { format = match f { .Indent => .Indent, .Tree => .Tree, .PostgresJson => .PgJson, .Graphviz => .Graphviz } }
+        else if !o.analyze { format = env.config.explain_format }
+    }
+    if o.analyze {
+        if format is .Tree { fail expr.SqlError.Plan("EXPLAIN ANALYZE with FORMAT tree is not supported") }
+        if format is .Graphviz { fail expr.SqlError.Plan("EXPLAIN ANALYZE with FORMAT graphviz is not supported") }
+        if format is .PgJson && info.show_statistics {
+            fail expr.SqlError.Plan("EXPLAIN ANALYZE with FORMAT pgjson does not support show_statistics")
+        }
+    }
+    let level: Option<str> = .None
+    if o.analyze_level is .Some(l) { level = .Some(match l { .Summary => "summary", .Dev => "dev" }) }
+    let categories: Option<str> = .None
+    if o.analyze_categories is .Some(c) { categories = .Some(categories_text(c)) }
+    let options = expr.ExplainOptions {
+        verbose: o.verbose, analyze: o.analyze, format, show_statistics: o.show_statistics, analyze_level: level
+        analyze_categories: categories
+    }
+    let node: expr.PlanNode = if o.analyze { .Analyze { options } } else { .Explain { options } }
+    expr.LogicalPlan { node, inputs: [input], own_schema: explain_schema() }
+}
+
+fn categories_text(c: sqlparse.ExplainCategories) -> str {
+    let .Only(list) = c else { return "all" }
+    if list.is_empty() { return "none" }
+    let names: Vec<str> = [match x { .Rows => "rows", .Bytes => "bytes", .Timing => "timing", .Uncategorized => "uncategorized" } for x in list]
+    std.text.join(names, ",")
+}
+
+/// `DESCRIBE query`, and `EXPLAIN` inside other statements.
+fn Context.explain_statement(mut cx: Context, env: Env, e: sqlparse.ExplainStatement, info: StatementInfo)
+    -> expr.LogicalPlan fails { expr.SqlError } {
+    if !(e.alias is .Explain) {
+        let p = cx.statement(env, e.statement, info)?
+        if p.node is .Statement(_) | .Explain { .. } | .Analyze { .. } {
+            fail expr.SqlError.NotImplemented("Describing statements other than SELECT not supported")
+        }
+        return expr.LogicalPlan { node: .Show(.Describe(p.schema().schema.clone())), inputs: [], own_schema: expr.DFSchema.empty() }
+    }
+    let format: Option<sqlparse.ExplainFormat> = .None
+    if e.format is .Some(f) {
+        format = .Some(match std.text.lower(f.name) {
+            "indent" => .Indent
+            "tree" => .Tree
+            "pgjson" => .PostgresJson
+            "graphviz" => .Graphviz
+            other => { fail expr.SqlError.Configuration("Invalid explain format. Expected 'indent', 'tree', 'pgjson' or 'graphviz'. Got '$other'") }
+        })
+    }
+    cx.explain(env, sqlparse.ExplainOptions { analyze: e.analyze, verbose: e.verbose, format }, e.statement, info)?
+}
+
+fn Context.prepare(
+    mut cx: Context, env: Env, name: sqlparse.Ident, types: [sqlparse.DataType], st: sqlparse.Statement, info: StatementInfo
+) -> expr.LogicalPlan fails { expr.SqlError } {
+    let fields: Vec<col.Field> = []
+    for i in 0..types.len() { fields.push(type_field(types[i], env.config)?) }
+    for f in fields { cx.params.push(.Some(f.clone())) }
+    let input = cx.statement(env, st, info)?
+    if fields.is_empty() { fields = parameter_fields(input)? }
+    expr.LogicalPlan { node: .Statement(.Prepare { name: lower_ident(name), fields }), inputs: [input], own_schema: expr.DFSchema.empty() }
+}
+
+/// The fields of `$1`, `$2`, .. if the plan tells the type of each.
+fn parameter_fields(p: expr.LogicalPlan) -> Vec<col.Field> fails { expr.SqlError } {
+    let found: Vec<(str, Option<col.Field>)> = []
+    parameters_of(p, mut found)?
+    let out: Vec<col.Field> = []
+    for n in 1..found.len() + 1 {
+        let id = "$$$n"
+        for x in found { if x.0 == id && x.1 is .Some(f) { out.push(f.clone()) } }
+    }
+    if out.len() == found.len() { out } else { [] }
+}
+
+/// Each parameter once, with its field where some use of it has one.
+pub fn parameters_of(p: expr.LogicalPlan, mut found: Vec<(str, Option<col.Field>)>) fails { expr.SqlError } {
+    let conflict: Option<str> = .None
+    let below: Vec<expr.LogicalPlan> = []
+    for e in p.exprs() {
+        e.visit { x =>
+            if x.subquery() is .Some(q) { below.push(q.plan.clone()) }
+            if x.kind is .Placeholder { id, field } {
+                let at: Option<u64> = .None
+                for i in 0..found.len() { if found[i].0 == id { at = .Some(i) } }
+                let f: Option<col.Field> = if field is .Some(b) { .Some(b.view().to_owned()) } else { .None }
+                if at is .Some(i) {
+                    if f is .Some(new) {
+                        if found[i].1 is .Some(old) && old.data_type != new.data_type { conflict = .Some(id.clone()) }
+                        found[i].1 = .Some(new.clone())
+                    }
+                } else {
+                    found.push((id.clone(), f))
+                }
+            }
+            true
+        }
+    }
+    if conflict is .Some(id) { fail expr.SqlError.Plan("Conflicting types for $id") }
+    for q in below { parameters_of(q, mut found)? }
+    for q in p.inputs { parameters_of(q, mut found)? }
+}
+
+fn Context.execute(mut cx: Context, env: Env, e: sqlparse.Execute) -> expr.LogicalPlan fails { expr.SqlError } {
+    if e.using.len() > 0 { fail expr.SqlError.NotImplemented("Execute statement with USING is not supported") }
+    if e.immediate { fail expr.SqlError.NotImplemented("Execute statement with IMMEDIATE is not supported") }
+    if e.into.len() > 0 { fail expr.SqlError.NotImplemented("Execute statement with INTO is not supported") }
+    let .Some(n) = e.name else { fail expr.SqlError.Plan("EXECUTE statement requires a name") }
+    let params: Vec<expr.Expr> = []
+    let none = expr.DFSchema.empty()
+    for i in 0..e.parameters.len() { params.push(cx.checked_expr(env, e.parameters[i], none)?) }
+    expr.LogicalPlan { node: .Statement(.Execute { name: lower_name(n), params }), inputs: [], own_schema: expr.DFSchema.empty() }
+}
