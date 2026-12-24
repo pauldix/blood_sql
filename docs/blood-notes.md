@@ -29,6 +29,9 @@ Say so if you did not find the cause.
 - A layer with state needs a typed `let` and a plain call that is not generic, or `layer_step` is unsupported.
 - A closure cannot get a mutable slice of its caller's local (`cannot_mutate_immutable_borrow`). Let it return the value.
 
+- A closure that calls the function it is written in (recursion through `visit { .. }`) passes `blood check` and is
+  refused by the build with `unsupported link: bad_callback`. Recurse through a second named function instead.
+
 ## Language surprises
 
 - There is no `panic`. Use `assert "message" == ""` in tests, `fail` in library code.
