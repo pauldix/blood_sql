@@ -3,6 +3,31 @@
 Pass counts of DataFusion's test files, without the sqlite corpus: `scripts/slt.sh --save NAME`.
 Newest first.
 
+## 2026-12-24: tables from programs, metrics of Parquet scans, struct fields in bounds (2b73fe9)
+
+A build without optimizations, while other work kept the machine busy.
+
+| Kind | Passed | Total | Loose |
+|---|---|---|---|
+| statement | 14522 | 14539 | 0 |
+| query | 16032 | 16040 | 0 |
+| error | 1747 | 1748 | 165 |
+| explain | 2641 | 2749 | 0 |
+
+17 statements and 1 query are skipped: they are for Postgres only.
+What still fails:
+
+| Records | Files | Reason | Package |
+|---|---|---|---|
+| 56 explain | `push_down_filter_parquet`, `parquet_nested_schema_pruning`, `parquet_mixed_predicate_pruning`, `parquet_struct_field_pruning`, `dynamic_row_group_pruning`, .. | Parquet scans: conditions that rule out fewer row groups and pages than DataFusion's, leaves of structs that are read although nobody needs them, bytes and rows that are derived from footers | `exec`, `parquet_io` |
+| 25 explain | `aggregate_memory_spill`, `ordered_aggregate_spill`, `nested_loop_join_spill`, `nested_loop_join_existence`, .. | files, rows and passes of operators that write to disk; `docs/execution.md` names the known differences | `exec` |
+| 14 explain | `explain_analyze`, `joins` | sizes of buffers with DataFusion's reserved space, and times for each aggregate | none, `exec` |
+| 6 explain | `sort_pushdown` | names plan nodes of DataFusion's runner; see `docs/slt.md` | none |
+| 3 explain | `statistics_registry` | an estimate that DataFusion's runner supplies with code of its own | none |
+| 4 explain | `join_limit_pushdown`, `sort_merge_join_batches`, `window` | batches and rows that are read before a limit stops the join, and batches that a window gives | `exec` |
+| 5 query | `limit`, `window`, `clickbench_extended` | rows with equal sort keys below a `LIMIT` come in another order | `exec` |
+| 2 query, 1 error | `encrypted_parquet` | the options for encryption are refused | `engine` |
+
 ## 2026-12-24: Avro files, asynchronous functions, metrics of every node (78eeaea)
 
 A build without optimizations, while other work kept the machine busy.
