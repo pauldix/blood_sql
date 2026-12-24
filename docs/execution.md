@@ -267,8 +267,8 @@ A few records of `EXPLAIN ANALYZE` show how DataFusion works through data that d
 - `nested_loop_join_spill.slt:297`, `312`, `343` and `356` count the batches of its passes over the right side.
 - `nested_loop_join_spill.slt:154` and `sort_merge_join_spill.slt:252` expect a spill where our rows fit.
 - `cte_materialized.slt:459` expects a CTE to be written to disk.
-- `ordered_aggregate_spill.slt:104`, `128` and `155` expect the second step of an aggregation to spill where ours has only
-  the groups of one run in memory, which fit.
+- `ordered_aggregate_spill.slt:155` expects the first step of an aggregation not to spill, where a run of our groups with
+  texts is just too large for the limit.
 
 ### Speed
 
