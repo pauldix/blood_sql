@@ -16,6 +16,9 @@ struct Collected {
     /// Bytes taken from the pool, and for how many of the worker's batches.
     held: u64 = 0
     counted: u64 = 0
+    /// The morsel of the last row that was written, and how many of its rows were.
+    seq: u64 = std.u64.MAX
+    at: u64 = 0
     /// No more rows come, for rows that wait to be divided.
     last: bool = false
     runs: Vec<SpillFile> = []
@@ -33,11 +36,11 @@ priv fn chunk_keys(b: col.Batch, keys: [phys.SortKey], cx: EvalCx) -> SortKeys f
     k
 }
 
-/// Count what the worker collected in the last morsel, and write everything to a run if that is too much.
+/// Count what the worker collected last, and write everything to a run if that is too much.
 fn Local.settle_rows(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) needs { std.sys.Fs } fails { expr.SqlError } {
     let more: u64 = 0
     for i in l.sorting.counted..l.batches.len() { more += sum_bytes(l.batches[i].batch.columns) + l.batches[i].batch.len * 8 }
-    if m.try_grow(more) {
+    if m.try_grow_share(l.sorting.held, more) {
         l.sorting.held += more
         l.sorting.counted = l.batches.len()
         return
@@ -49,8 +52,8 @@ fn Local.settle_rows(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: Eval
 fn Local.write_run(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) needs { std.sys.Fs } fails { expr.SqlError } {
     let places: Vec<u64> = []
     let rows: Vec<col.Batch> = []
-    let last: u64 = std.u64.MAX
-    let at: u64 = 0
+    let last: u64 = l.sorting.seq
+    let at: u64 = l.sorting.at
     for t in move std.mem.replace(mut l.batches, []) {
         let Tagged { seq, batch } = move t
         if seq != last { at = 0 }
@@ -59,32 +62,45 @@ fn Local.write_run(mut l: Local, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx
         at += batch.len
         rows.push(batch)
     }
+    l.sorting.seq = last
+    l.sorting.at = at
+    l.sorting.counted = 0
+    if places.len() > 0 { l.sorting.runs.push(write_rows(move rows, move places, keys, m, cx)?) }
+    // Not before, so that others do not collect more while there are still two copies of these.
     m.shrink(l.sorting.held)
     l.sorting.held = 0
-    l.sorting.counted = 0
-    if places.len() == 0 { return }
+}
+
+/// Sort rows and write them to a file. `places` says where each was in the input.
+priv fn write_rows(move rows: Vec<col.Batch>, move places: Vec<u64>, keys: [phys.SortKey], m: MemoryPool, cx: EvalCx) -> SpillFile
+    needs { std.sys.Fs } fails { expr.SqlError } {
     let all = concat_all(move rows)?
     all.columns.push(col.Column.new(.UInt64, .None, .U64(places)))
     let k = chunk_keys(all, keys, cx)?
     let order = sort_alone(k, all.len)
     let size: u64 = sum_bytes(all.columns) / all.len + 1
     let step: u64 = std.num.max(LEAST_CHUNK, std.num.min(CHUNK_ROWS, m.limit / 32 / size))
-    let w = ipc_io.IpcWriter.new(run_schema(all), ipc_io.IpcOptions {})
-    let out = std.bytes.Bytes.new()
-    w.start(mut out)
-    let chunks: u64 = 0
-    let from: u64 = 0
-    while from < all.len {
-        let to: u64 = std.num.min(from + step, all.len)
-        w.write(all.take(order.view_of()[from..to]), mut out) catch { e => fail arrow_error(e) }
-        chunks += 1
-        from = to
-    }
-    w.finish(mut out) catch { e => fail arrow_error(e) }
-    let bytes: u64 = out.len()
     let path = m.new_path()
-    write_temporary(path, out.view_of())?
-    l.sorting.runs.push(SpillFile { path, parts: [], chunks, bytes, rows: all.len })
+    let fd = open_temporary(path)?
+    let done = try {
+        let w = ipc_io.IpcWriter.new(run_schema(all), ipc_io.IpcOptions {})
+        let out = std.bytes.Bytes.new()
+        w.start(mut out)
+        let (chunks, bytes): (u64, u64) = (0, 0)
+        let from: u64 = 0
+        while from < all.len {
+            let to: u64 = std.num.min(from + step, all.len)
+            w.write(all.take(order.view_of()[from..to]), mut out) catch { e => fail arrow_error(e) }
+            bytes += pour(fd, mut out, false)?
+            chunks += 1
+            from = to
+        }
+        w.finish(mut out) catch { e => fail arrow_error(e) }
+        bytes += pour(fd, mut out, true)?
+        (chunks, bytes)
+    }
+    let (chunks, bytes) = close_temporary(move fd, path, move done)?
+    SpillFile { path, parts: [], chunks, bytes, rows: all.len }
 }
 
 /// The schema of a run. The names do not matter.

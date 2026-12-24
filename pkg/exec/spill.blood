@@ -18,15 +18,18 @@ pub struct MemoryPool {
     /// Where files go, and how many there were.
     directory: str
     files: std.sync.Atomic<u64>
+    /// What each worker may keep of an input even if the others have taken everything, so that nobody writes tiny files.
+    /// All shares together are a quarter of the limit.
+    share: u64
 }
 
 /// The pool for a limit in bytes.
-pub fn MemoryPool.new(limit: u64, directory: Option<str>) -> MemoryPool {
+pub fn MemoryPool.new(limit: u64, directory: Option<str>, workers: u64) -> MemoryPool {
     let at: str = match directory {
         .Some(d) => d.clone()
         .None => "/tmp"
     }
-    MemoryPool { limit, used: std.sync.Atomic.new(0), apart: std.sync.Atomic.new(0), directory: at, files: std.sync.Atomic.new(0) }
+    MemoryPool { limit, used: std.sync.Atomic.new(0), apart: std.sync.Atomic.new(0), directory: at, files: std.sync.Atomic.new(0), share: limit / 4 / std.num.max(1, workers) }
 }
 
 /// Take `n` more bytes, unless that is over the limit.
@@ -35,6 +38,14 @@ fn MemoryPool.try_grow(m: MemoryPool, n: u64) -> bool {
     if before + n <= m.limit { return true }
     let _ = m.used.fetch_sub(n, .Relaxed)
     false
+}
+
+/// Take `n` more bytes for a worker that has `held` for the same input.
+fn MemoryPool.try_grow_share(m: MemoryPool, held: u64, n: u64) -> bool {
+    if m.try_grow(n) { return true }
+    if held + n > m.share { return false }
+    let _ = m.used.fetch_add(n, .Relaxed)
+    true
 }
 
 /// Take `n` more bytes if half of the limit stays free. For operators that can do with less while others wait for rows.
@@ -99,6 +110,41 @@ fn write_temporary(path: str, bytes: [u8]) needs { std.sys.Fs } fails { expr.Sql
     fail spill_error(e)
 }
 
+/// Open a new file for this query, see `write_temporary`.
+fn open_temporary(path: str) -> std.os.Fd needs { std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) catch { e => fail spill_error(e) }
+}
+
+/// Bytes that are written to a file at a time, about.
+const POUR_BYTES: u64 = 262144
+
+/// Write what is in the buffer to a file if that is worthwhile, or if it is the last part. The answer is how much that was.
+fn pour(fd: view std.os.Fd, mut out: std.bytes.Bytes, last: bool) -> u64 needs { std.sys.Fs } fails { expr.SqlError } {
+    let n: u64 = out.len()
+    if n < POUR_BYTES && !last { return 0 }
+    std.sys.Fs.write_all(fd, out.view_of()) catch { e => fail spill_error(e) }
+    out.clear()
+    n
+}
+
+/// Close a new file, and remove it if writing went wrong.
+fn close_temporary<T>(move fd: std.os.Fd, path: str, move done: Result<T, expr.SqlError>) -> T needs { std.sys.Fs } fails { expr.SqlError } {
+    let closed = try std.sys.Fs.close(move fd)
+    match move done {
+        .Ok(x) => {
+            if move closed is .Err(e) {
+                let _ = try std.sys.Fs.remove(path)
+                fail spill_error(e)
+            }
+            x
+        }
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(path)
+            fail e
+        }
+    }
+}
+
 /// Write partial results to a new file. Its last column says where each group first appeared, null if that is not
 /// known.
 fn write_parts(parts: [AggPart], m: MemoryPool) -> SpillFile needs { std.sys.Fs } fails { expr.SqlError } {
@@ -106,25 +152,29 @@ fn write_parts(parts: [AggPart], m: MemoryPool) -> SpillFile needs { std.sys.Fs 
     for k in parts[0].keys { fields.push(col.Field.new("", k.data_type.clone(), true)) }
     for a in parts[0].states { for s in a { fields.push(col.Field.new("", s.data_type.clone(), true)) } }
     fields.push(col.Field.new("", .UInt64, true))
-    let w = ipc_io.IpcWriter.new(col.Schema { fields }, ipc_io.IpcOptions {})
-    let out = std.bytes.Bytes.new()
-    w.start(mut out)
-    let of: Vec<u64> = []
+    let of: Vec<u64> = [d.part for d in parts]
     let rows: u64 = 0
-    for d in parts {
-        let columns: Vec<col.Column> = [k.clone() for k in d.keys]
-        for a in d.states { for s in a { columns.push(s.clone()) } }
-        columns.push(if d.first.len() == d.len {
-            col.Column.new(.UInt64, .None, .U64(d.first.clone()))
-        } else { col.Column.new_null(.UInt64, d.len) })
-        w.write(col.Batch { columns, len: d.len }, mut out) catch { e => fail arrow_error(e) }
-        of.push(d.part)
-        rows += d.len
-    }
-    w.finish(mut out) catch { e => fail arrow_error(e) }
+    for d in parts { rows += d.len }
     let path = m.new_path()
-    let bytes: u64 = out.len()
-    write_temporary(path, out.view_of())?
+    let fd = open_temporary(path)?
+    let done = try {
+        let w = ipc_io.IpcWriter.new(col.Schema { fields }, ipc_io.IpcOptions {})
+        let out = std.bytes.Bytes.new()
+        w.start(mut out)
+        let bytes: u64 = 0
+        for d in parts {
+            let columns: Vec<col.Column> = [k.clone() for k in d.keys]
+            for a in d.states { for s in a { columns.push(s.clone()) } }
+            columns.push(if d.first.len() == d.len {
+                col.Column.new(.UInt64, .None, .U64(d.first.clone()))
+            } else { col.Column.new_null(.UInt64, d.len) })
+            w.write(col.Batch { columns, len: d.len }, mut out) catch { e => fail arrow_error(e) }
+            bytes += pour(fd, mut out, false)?
+        }
+        w.finish(mut out) catch { e => fail arrow_error(e) }
+        bytes + pour(fd, mut out, true)?
+    }
+    let bytes: u64 = close_temporary(move fd, path, move done)?
     SpillFile { path, parts: of, bytes, rows }
 }
 
@@ -223,7 +273,7 @@ priv fn state_bytes(table: GroupTable, accs: [func.Accumulator]) -> u64 {
 fn AggLocal.settle(mut l: AggLocal, p: AggPlan, m: MemoryPool) needs { std.sys.Fs } fails { expr.SqlError } {
     let now: u64 = state_bytes(l.table, l.accs) + l.first.len() * 8 + sum_bytes(l.raw) + parts_bytes(l.divided)
     if now <= l.held { return }
-    if m.try_grow(now - l.held) {
+    if m.try_grow_share(l.held, now - l.held) {
         l.held = now
         return
     }
