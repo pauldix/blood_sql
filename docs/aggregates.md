@@ -77,6 +77,16 @@ out, updates it and moves it back, which costs a few hundred bytes of copying pe
   `AggSeen` knows which groups have a value; `AggPrim` is one value per group; `AggSumCount` keeps a sum and
   its count side by side, so that a group costs one cache miss.
 - `min` and `max` of floats keep integers that order as `total_cmp` does.
+- `agg_moments.blood`: variance, covariance, correlation and regression, one struct of sums per group.
+- `agg_pick.blood`: one row per group, for `first_value`, `last_value`, `any_value`, and `min` and `max` of
+  nested types. Picked rows are copied together now and then, so that old batches can be dropped.
+- `agg_buffer.blood`: all rows, for `array_agg`, `string_agg`, `nth_value`, `median` and `percentile_cont`.
+  Batches are kept as columns, and `seal` makes one permutation of rows for all groups.
+- `agg_set.blood`: the hash set of (group, value) behind `DISTINCT`. `sum(DISTINCT x)` and the like feed new
+  values to the plain function in `seal`.
+- `agg_hll.blood`, `agg_digest.blood`, `agg_topk.blood`: the approximate functions. They give DataFusion's
+  estimates, because they use its hash (`agg_sketch_hash.blood`) and its algorithms. The estimates of the
+  t-digests also depend on how rows are cut into batches: 8192 rows, as there.
 
 ## Window functions
 
@@ -99,11 +109,13 @@ let c = func.eval_window(func.WindowSpec {
 - `args` are the function's arguments; constants (`lag(x, 2, 0)`, `ntile(4)`, `nth_value(x, 3)`) as scalars.
 - Ranking functions ignore the frame. `first_value`, `last_value`, `nth_value` and aggregates use it.
 - Aggregates over a frame that only grows are running aggregates. When its start moves too, `sum`, `count`,
-  `avg` and the others that can take rows out again do so, and `min` and `max` keep a queue of candidates.
-  Others fail with DataFusion's message, as they do there.
+  `avg`, variance and the like take rows out again, and `min` and `max` keep a queue of candidates.
+- `array_agg`, `median`, `percentile_cont`, `bit_xor` and `DISTINCT` calls write out the rows of each frame and
+  aggregate them as one group per frame, about 200,000 rows at a time. Over a frame that only grows, `DISTINCT`
+  is a filter instead: only the first row of a value in its partition counts.
+- Functions that DataFusion cannot evaluate over a sliding frame fail with its message.
 
 ## Status
 
-Done: `count`, `sum`, `min`, `max`, `avg`, without `DISTINCT`, for all types except `min` and `max` of nested
-types; all window functions, and those aggregates over any frame. Next, in this order: `DISTINCT`, `ORDER BY`
-in calls, the other aggregates. The interface above is meant to stay.
+Every aggregate and window function of DataFusion is there. `sum(x + 1)` is not rewritten to
+`sum(x) + count(x)`: that is a rule of DataFusion's optimizer, not of the function.

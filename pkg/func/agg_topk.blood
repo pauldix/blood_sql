@@ -1,0 +1,490 @@
+/// `approx_top_k`: the Space-Saving summary of DataFusion, with the same hash, admission filter, ranking and
+/// state format, so that the estimates are the same.
+///
+/// A summary tracks up to `3 * k` values. Values are compared as bytes: text as it is, numbers as their
+/// little-endian bytes.
+namespace func
+
+/// Ends a chain of counters.
+priv const TOP_K_END: u32 = 0xffff_ffff
+/// Up to this many counters are searched one by one.
+priv const TOP_K_SCAN: u64 = 8
+
+struct AggCounter {
+    item: Vec<u8>
+    hash: u64
+    /// An upper bound of how often the value occurred, and how much of it may be wrong.
+    count: u64
+    error: u64
+}
+
+struct AggTopKGroup {
+    counters: Vec<AggCounter> = []
+    /// Counter numbers as a binary heap with the worst one first, and where each counter is in it.
+    heap: Vec<u32> = []
+    places: Vec<u32> = []
+    /// A chained hash table of the counters. Empty while there are few.
+    heads: Vec<u32> = []
+    links: Vec<u32> = []
+    /// How often untracked values may have occurred, by the low bits of their hash. Empty until needed.
+    filter: Vec<u64> = []
+}
+
+struct AggTopK {
+    groups: Vec<AggTopKGroup> = []
+    k: u64
+    item: col.DataType
+}
+
+/// Whether `approx_top_k` takes values of this type.
+fn agg_top_k_supports(t: col.DataType) -> bool {
+    match t {
+        .Null | .Boolean | .Utf8 | .LargeUtf8 | .Utf8View | .Binary | .LargeBinary | .BinaryView | .Int8 | .Int16
+            | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Float32 | .Float64 | .Date32 | .Date64 => true
+        .FixedSizeBinary { .. } | .Decimal32 { .. } | .Decimal64 { .. } | .Decimal128 { .. } | .Decimal256 { .. }
+            | .Time32 { .. } | .Time64 { .. } | .Timestamp { .. } => true
+        _ => false
+    }
+}
+
+/// `k` from the constant argument.
+priv fn agg_top_k_limit(x: Option<col.Scalar>) -> u64 fails { expr.SqlError } {
+    let .Some(s) = x else { fail expr.SqlError.Plan("approx_top_k requires k to be a literal integer, got a column") }
+    let k: i64 = match s.value {
+        .Int(n) => n
+        .UInt(n) => if n > 10_000 { fail agg_top_k_range("$n") } else { n.to_i64() }
+        _ => { fail expr.SqlError.Plan("approx_top_k requires k to be a literal integer, got ${expr.scalar_text(s)}") }
+    }
+    if k < 1 || k > 10_000 { fail agg_top_k_range("$k") }
+    k.to_u64()
+}
+
+priv fn agg_top_k_range(k: str) -> expr.SqlError { .Plan("approx_top_k requires k to be between 1 and 10000, got $k") }
+
+/// Whether counter `a` ranks below counter `b`: a lower count, then a larger error, then a larger value.
+priv fn agg_counter_below(a: AggCounter, b: AggCounter) -> bool {
+    if a.count != b.count { return a.count < b.count }
+    if a.error != b.error { return a.error > b.error }
+    agg_bytes_cmp(a.item, b.item) is .Greater
+}
+
+priv fn agg_bytes_cmp(a: [u8], b: [u8]) -> std.Ordering {
+    let n: u64 = std.num.min(a.len(), b.len())
+    for i in 0..n { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len().cmp(b.len())
+}
+
+priv fn agg_top_k_find(s: AggTopKGroup, item: [u8], hash: u64) -> Option<u64> {
+    if s.heads.len() == 0 {
+        for i in 0..s.counters.len() { if s.counters[i].hash == hash && s.counters[i].item.view_of() == item { return .Some(i) } }
+        return .None
+    }
+    let i: u32 = s.heads[hash & (s.heads.len() - 1)]
+    while i != TOP_K_END {
+        let c: view AggCounter = s.counters[i.to_u64()]
+        if c.hash == hash && c.item.view_of() == item { return .Some(i.to_u64()) }
+        i = s.links[i.to_u64()]
+    }
+    .None
+}
+
+/// Put counter `i` into the hash table, which is made or enlarged when it has to be.
+priv fn agg_top_k_link(mut s: AggTopKGroup, i: u64) {
+    let n: u64 = s.counters.len()
+    if n > TOP_K_SCAN && n > s.heads.len() {
+        s.heads = Vec.filled(std.num.max(s.heads.len() * 4, 32), TOP_K_END)
+        s.links = Vec.filled(n, TOP_K_END)
+        for k in 0..n { agg_top_k_chain(mut s, k) }
+    } else if s.heads.len() > 0 {
+        agg_grow(mut s.links, n, TOP_K_END)
+        agg_top_k_chain(mut s, i)
+    }
+}
+
+priv fn agg_top_k_chain(mut s: AggTopKGroup, i: u64) {
+    let at: u64 = s.counters[i].hash & (s.heads.len() - 1)
+    s.links[i] = s.heads[at]
+    s.heads[at] = i.to_u32()
+}
+
+/// Take counter `i` out of the hash table.
+priv fn agg_top_k_unlink(mut s: AggTopKGroup, i: u64) {
+    if s.heads.len() == 0 { return }
+    let at: u64 = s.counters[i].hash & (s.heads.len() - 1)
+    let next: u32 = s.links[i]
+    let k: u32 = s.heads[at]
+    if k == i.to_u32() {
+        s.heads[at] = next
+        return
+    }
+    while k != TOP_K_END {
+        let after: u32 = s.links[k.to_u64()]
+        if after == i.to_u32() {
+            s.links[k.to_u64()] = next
+            return
+        }
+        k = after
+    }
+}
+
+priv fn agg_top_k_swap(mut s: AggTopKGroup, a: u64, b: u64) {
+    let x: u32 = s.heap[a]
+    let y: u32 = s.heap[b]
+    s.heap[a] = y
+    s.heap[b] = x
+    s.places[y.to_u64()] = a.to_u32()
+    s.places[x.to_u64()] = b.to_u32()
+}
+
+priv fn agg_top_k_below(s: AggTopKGroup, a: u64, b: u64) -> bool {
+    agg_counter_below(s.counters[s.heap[a].to_u64()], s.counters[s.heap[b].to_u64()])
+}
+
+/// Move the counter at heap position `at` to where it belongs.
+priv fn agg_top_k_settle(mut s: AggTopKGroup, at: u64) {
+    let p: u64 = at
+    while p > 0 && agg_top_k_below(s, p, (p - 1) / 2) {
+        agg_top_k_swap(mut s, p, (p - 1) / 2)
+        p = (p - 1) / 2
+    }
+    loop {
+        let worst: u64 = p * 2 + 1
+        if worst >= s.heap.len() { return }
+        if worst + 1 < s.heap.len() && agg_top_k_below(s, worst + 1, worst) { worst += 1 }
+        if !agg_top_k_below(s, worst, p) { return }
+        agg_top_k_swap(mut s, p, worst)
+        p = worst
+    }
+}
+
+priv fn agg_top_k_insert(mut s: AggTopKGroup, move c: AggCounter) {
+    let i: u64 = s.counters.len()
+    s.counters.push(move c)
+    s.heap.push(i.to_u32())
+    s.places.push(i.to_u32())
+    agg_top_k_link(mut s, i)
+    agg_top_k_settle(mut s, i)
+}
+
+@inline
+priv fn agg_saturating(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+
+/// The number of filter cells: at least six per counter, a power of two.
+priv fn agg_top_k_cells(capacity: u64) -> u64 {
+    let n: u64 = 1
+    while n < capacity * 6 { n *= 2 }
+    n
+}
+
+priv fn agg_top_k_filter(s: AggTopKGroup, hash: u64) -> u64 {
+    if s.filter.len() == 0 { 0 } else { s.filter[hash & (s.filter.len() - 1)] }
+}
+
+priv fn agg_top_k_raise(mut s: AggTopKGroup, capacity: u64, cell_of: u64, value: u64) {
+    if s.filter.len() == 0 { s.filter = Vec.filled(agg_top_k_cells(capacity), 0) }
+    let at: u64 = cell_of & (s.filter.len() - 1)
+    if value > s.filter[at] { s.filter[at] = value }
+}
+
+/// Count a value `count` times, of which `error` are doubtful.
+priv fn agg_top_k_add(mut s: AggTopKGroup, capacity: u64, item: [u8], hash: u64, count: u64, error: u64) {
+    if agg_top_k_find(s, item, hash) is .Some(i) {
+        s.counters[i].count = agg_saturating(s.counters[i].count, count)
+        s.counters[i].error = agg_saturating(s.counters[i].error, error)
+        agg_top_k_settle(mut s, s.places[i].to_u64())
+        return
+    }
+    if s.counters.len() < capacity {
+        agg_top_k_insert(mut s, AggCounter { item: col.copy_vec(item), hash, count, error })
+        return
+    }
+    let before: u64 = agg_top_k_filter(s, hash)
+    let worst: u64 = s.heap[0].to_u64()
+    let least: u64 = s.counters[worst].count
+    if agg_saturating(before, count) < least {
+        agg_top_k_raise(mut s, capacity, hash, agg_saturating(before, count))
+        return
+    }
+    // The value takes the place of the worst one, which may be in the same filter cell.
+    agg_top_k_raise(mut s, capacity, s.counters[worst].hash, least)
+    let missed: u64 = agg_top_k_filter(s, hash)
+    agg_top_k_unlink(mut s, worst)
+    s.counters[worst] = AggCounter {
+        item: col.copy_vec(item), hash, count: agg_saturating(missed, count), error: agg_saturating(missed, error)
+    }
+    if s.heads.len() > 0 { agg_top_k_chain(mut s, worst) }
+    agg_top_k_settle(mut s, 0)
+}
+
+/// Best first.
+priv fn agg_top_k_sort(mut v: Vec<AggCounter>) {
+    v.sort_unstable_by({ a, b => if agg_counter_below(b, a) { .Less } else if agg_counter_below(a, b) { .Greater } else { .Equal } })
+}
+
+priv fn agg_top_k_merge_groups(mut s: AggTopKGroup, capacity: u64, move from: AggTopKGroup) {
+    if from.counters.len() == 0 { return }
+    if s.counters.len() == 0 {
+        s = move from
+        return
+    }
+    let other: AggTopKGroup = move from
+    // A summary with free counters has seen no other values, so its counts are exact.
+    if s.counters.len() < capacity && other.counters.len() >= capacity {
+        let mine: AggTopKGroup = std.mem.replace(mut s, move other)
+        other = move mine
+    }
+    if other.counters.len() < capacity {
+        agg_top_k_sort(mut other.counters)
+        for c in other.counters { agg_top_k_add(mut s, capacity, c.item, c.hash, c.count, c.error) }
+        return
+    }
+    let all: Vec<AggCounter> = []
+    for c in s.counters {
+        let (count, error): (u64, u64) = if agg_top_k_find(other, c.item, c.hash) is .Some(i) {
+            (other.counters[i].count, other.counters[i].error)
+        } else {
+            (agg_top_k_filter(other, c.hash), agg_top_k_filter(other, c.hash))
+        }
+        all.push(AggCounter {
+            item: col.copy_vec(c.item), hash: c.hash, count: agg_saturating(c.count, count), error: agg_saturating(c.error, error)
+        })
+    }
+    for c in other.counters {
+        if agg_top_k_find(s, c.item, c.hash).is_some() { continue }
+        let missed: u64 = agg_top_k_filter(s, c.hash)
+        all.push(AggCounter {
+            item: col.copy_vec(c.item), hash: c.hash, count: agg_saturating(c.count, missed), error: agg_saturating(c.error, missed)
+        })
+    }
+    let out: AggTopKGroup = AggTopKGroup { filter: col.copy_vec(s.filter) }
+    if other.filter.len() > 0 {
+        if out.filter.len() == 0 { out.filter = Vec.filled(other.filter.len(), 0) }
+        for i in 0..out.filter.len() { out.filter[i] = agg_saturating(out.filter[i], other.filter[i]) }
+    }
+    agg_top_k_sort(mut all)
+    let rank: u64 = 0
+    for c in move all {
+        if rank < capacity { agg_top_k_insert(mut out, move c) } else { agg_top_k_raise(mut out, capacity, c.hash, c.count) }
+        rank += 1
+    }
+    s = move out
+}
+
+/// The values of a column as bytes. Rows that are null have no bytes.
+priv fn agg_top_k_encode(c: col.Column, from: u64, to: u64) -> Option<col.BytesData> {
+    match c.data {
+        .Bytes(b) => {
+            let first: u64 = b.offsets[from]
+            .Some(col.BytesData { offsets: [b.offsets[i] - first for i in from..to + 1], bytes: col.copy_vec(b.bytes.view_of()[first..b.offsets[to]]) })
+        }
+        .Bool(v) => .Some(agg_top_k_words(from, to, 1) { i, k => if v.get(i) { 1 } else { 0 } })
+        .I8(v) => .Some(agg_top_k_words(from, to, 1) { i, k => v[i].to_u64() })
+        .I16(v) => .Some(agg_top_k_words(from, to, 2) { i, k => v[i].to_u64() })
+        .I32(v) => .Some(agg_top_k_words(from, to, 4) { i, k => v[i].to_u64() })
+        .I64(v) => .Some(agg_top_k_words(from, to, 8) { i, k => v[i].to_u64() })
+        .U8(v) => .Some(agg_top_k_words(from, to, 1) { i, k => v[i].to_u64() })
+        .U16(v) => .Some(agg_top_k_words(from, to, 2) { i, k => v[i].to_u64() })
+        .U32(v) => .Some(agg_top_k_words(from, to, 4) { i, k => v[i].to_u64() })
+        .U64(v) => .Some(agg_top_k_words(from, to, 8) { i, k => v[i] })
+        .F32(v) => .Some(agg_top_k_words(from, to, 4) { i, k => if v[i] == 0.0 { 0 } else { v[i].to_bits().to_u64() } })
+        .F64(v) => .Some(agg_top_k_words(from, to, 8) { i, k => if v[i] == 0.0 { 0 } else { v[i].to_bits() } })
+        .I128(v) => .Some(agg_top_k_words(from, to, 16) { i, k => if k == 0 { v[i].lo } else { v[i].hi.to_u64() } })
+        .I256(v) => .Some(agg_top_k_words(from, to, 32) { i, k => if k == 0 { v[i].w0 } else if k == 1 { v[i].w1 } else if k == 2 { v[i].w2 } else { v[i].w3.to_u64() } })
+        _ => .None
+    }
+}
+
+/// Values of `width` bytes. `word(i, k)` is the `k`-th 64-bit part of row `i`, the lowest first.
+@inline(always)
+@overflow(wrap)
+priv fn agg_top_k_words(from: u64, to: u64, width: u64, word: (u64, u64) -> u64) -> col.BytesData {
+    let bytes: Vec<u8> = []
+    let offsets: Vec<u64> = [0]
+    for i in from..to {
+        for k in 0..(width + 7) / 8 {
+            let x: u64 = word(i, k)
+            for b in 0..std.num.min(width, 8) { bytes.push(((x >> (8 * b)) & 0xff).to_u8()) }
+        }
+        offsets.push(bytes.len())
+    }
+    col.BytesData { offsets, bytes }
+}
+
+/// The column that `agg_top_k_encode` made these bytes from.
+priv fn agg_top_k_decode(t: col.DataType, move b: col.BytesData) -> col.Column {
+    let n: u64 = b.offsets.len() - 1
+    if t is .Null { return col.Column.new_null(.Null, n) }
+    let like: col.Column = col.Column.new_null(t.clone(), 0)
+    let data: col.ColumnData = match like.data {
+        .Bool(_) => .Bool(col.pack(n) { i => b.bytes[i] == 1 })
+        .I8(_) => .I8([b.bytes[i].to_i8() for i in 0..n])
+        .I16(_) => .I16([sketch_part(b.bytes, i * 2, 2).to_i16() for i in 0..n])
+        .I32(_) => .I32([sketch_part(b.bytes, i * 4, 4).to_i32() for i in 0..n])
+        .I64(_) => .I64([sketch_part(b.bytes, i * 8, 8).to_i64() for i in 0..n])
+        .U8(_) => .U8([b.bytes[i] for i in 0..n])
+        .U16(_) => .U16([sketch_part(b.bytes, i * 2, 2).to_u16() for i in 0..n])
+        .U32(_) => .U32([sketch_part(b.bytes, i * 4, 4).to_u32() for i in 0..n])
+        .U64(_) => .U64([sketch_part(b.bytes, i * 8, 8) for i in 0..n])
+        .F32(_) => .F32([std.f32.from_bits(sketch_part(b.bytes, i * 4, 4).to_u32()) for i in 0..n])
+        .F64(_) => .F64([std.f64.from_bits(sketch_part(b.bytes, i * 8, 8)) for i in 0..n])
+        .I128(_) => .I128([col.I128 { lo: sketch_part(b.bytes, i * 16, 8), hi: sketch_part(b.bytes, i * 16 + 8, 8).to_i64() } for i in 0..n])
+        .I256(_) => .I256([
+            col.I256 {
+                w0: sketch_part(b.bytes, i * 32, 8), w1: sketch_part(b.bytes, i * 32 + 8, 8)
+                w2: sketch_part(b.bytes, i * 32 + 16, 8), w3: sketch_part(b.bytes, i * 32 + 24, 8).to_i64()
+            } for i in 0..n
+        ])
+        _ => .Bytes(move b)
+    }
+    col.Column.new(t.clone(), .None, move data)
+}
+
+priv fn agg_top_k_resize(mut s: AggTopK, n: u64) { while s.groups.len() < n { s.groups.push(AggTopKGroup {}) } }
+
+/// Add rows. Returns false for types it cannot count.
+@overflow(wrap)
+priv fn agg_top_k_update(mut s: AggTopK, c: col.Column, from: u64, r: AggRows, n: u64) -> bool {
+    agg_top_k_resize(mut s, n)
+    let .Some(b) = agg_top_k_encode(c, from, from + r.len) else { return c.data is .Null }
+    let capacity: u64 = s.k * 3
+    agg_each(r) { i, g =>
+        let item: [u8] = b.bytes.view_of()[b.offsets[i]..b.offsets[i + 1]]
+        agg_top_k_add(mut s.groups[g], capacity, item, sketch_binary(SKETCH_SEED, item), 1, 0)
+    }
+    true
+}
+
+/// Add states: the counters and the filters. Returns false when they are malformed.
+@overflow(wrap)
+priv fn agg_top_k_merge(mut s: AggTopK, states: [view col.Column], r: AggRows, n: u64) -> bool {
+    agg_top_k_resize(mut s, n)
+    if states.len() < 2 { return false }
+    let .List(l) = states[0].data else { return false }
+    let .Struct(parts) = l.items.view().data else { return false }
+    let .U64(counts) = parts[1].data else { return false }
+    let .U64(errors) = parts[2].data else { return false }
+    let .List(f) = states[1].data else { return false }
+    let .Struct(cells) = f.items.view().data else { return false }
+    let .U32(slots) = cells[0].data else { return false }
+    let .U64(alphas) = cells[1].data else { return false }
+    let .Some(b) = agg_top_k_encode(parts[0], 0, parts[0].len) else { return parts[0].data is .Null }
+    let capacity: u64 = s.k * 3
+    let ok: bool = true
+    agg_each(r) { i, g =>
+        let made: AggTopKGroup = AggTopKGroup {}
+        for k in l.offsets[i]..l.offsets[i + 1] {
+            let item: [u8] = b.bytes.view_of()[b.offsets[k]..b.offsets[k + 1]]
+            agg_top_k_insert(mut made, AggCounter { item: col.copy_vec(item), hash: sketch_binary(SKETCH_SEED, item), count: counts[k], error: errors[k] })
+        }
+        if made.counters.len() > capacity { ok = false }
+        for k in f.offsets[i]..f.offsets[i + 1] {
+            if slots[k].to_u64() < agg_top_k_cells(capacity) { agg_top_k_raise(mut made, capacity, slots[k].to_u64(), alphas[k]) } else { ok = false }
+        }
+        agg_top_k_merge_groups(mut s.groups[g], capacity, move made)
+    }
+    ok
+}
+
+/// The lists of values and counts, best first.
+priv fn agg_top_k_column(s: AggTopK, t: col.DataType, from: u64, to: u64) -> col.Column {
+    let items: col.BytesData = col.BytesData { offsets: [0], bytes: [] }
+    let counts: Vec<u64> = []
+    let offsets: Vec<u64> = [0]
+    for g in from..to {
+        if g < s.groups.len() {
+            let c: [AggCounter] = s.groups[g].counters
+            let ranks: Vec<u32> = [i.to_u32() for i in 0..c.len()]
+            ranks.sort_unstable_by({ a, b =>
+                if agg_counter_below(c[b.to_u64()], c[a.to_u64()]) { .Less } else if a == b { .Equal } else { .Greater }
+            })
+            for i in 0..std.num.min(s.k, c.len()) {
+                let x: view AggCounter = c[ranks[i].to_u64()]
+                col.append_slice(mut items.bytes, x.item)
+                items.offsets.push(items.bytes.len())
+                counts.push(x.count)
+            }
+        }
+        offsets.push(counts.len())
+    }
+    let parts: Vec<col.Column> = [agg_top_k_decode(s.item, move items), col.Column.new(.UInt64, .None, .U64(move counts))]
+    let list: col.Column = col.Column.new(agg_item_type(t), .None, .Struct(move parts))
+    col.Column.new(t.clone(), .None, .List(col.ListData { offsets, items: Box.new(list) }))
+}
+
+priv fn agg_top_k_state_fields(name: str, args: [col.Field], distinct: bool, order: [col.Field]) -> Result<Vec<col.Field>, expr.SqlError> {
+    let out: Vec<col.Field> = []
+    out.push(col.Field.new(agg_state_name(name, "counters"), agg_top_k_counters(args[0].data_type), true))
+    out.push(col.Field.new(agg_state_name(name, "alpha"), agg_top_k_cells_type(), true))
+    .Ok(move out)
+}
+
+priv fn agg_top_k_counters(item: col.DataType) -> col.DataType {
+    let fields: Vec<col.Field> = [
+        col.Field.new("value", item.clone(), true), col.Field.new("count", .UInt64, false), col.Field.new("error", .UInt64, false)
+    ]
+    .List(Box.new(col.Field.new("item", .Struct(move fields), false)))
+}
+
+priv fn agg_top_k_cells_type() -> col.DataType {
+    let fields: Vec<col.Field> = [col.Field.new("slot", .UInt32, false), col.Field.new("alpha", .UInt64, false)]
+    .List(Box.new(col.Field.new("item", .Struct(move fields), false)))
+}
+
+priv fn agg_top_k_state(s: AggTopK, from: u64, to: u64) -> Vec<col.Column> {
+    let items: col.BytesData = col.BytesData { offsets: [0], bytes: [] }
+    let counts: Vec<u64> = []
+    let errors: Vec<u64> = []
+    let ends: Vec<u64> = [0]
+    let slots: Vec<u32> = []
+    let alphas: Vec<u64> = []
+    let cell_ends: Vec<u64> = [0]
+    for g in from..to {
+        if g < s.groups.len() {
+            for c in s.groups[g].counters {
+                col.append_slice(mut items.bytes, c.item)
+                items.offsets.push(items.bytes.len())
+                counts.push(c.count)
+                errors.push(c.error)
+            }
+            let f: [u64] = s.groups[g].filter
+            for i in 0..f.len() {
+                if f[i] == 0 { continue }
+                slots.push(i.to_u32())
+                alphas.push(f[i])
+            }
+        }
+        ends.push(counts.len())
+        cell_ends.push(slots.len())
+    }
+    let parts: Vec<col.Column> = [
+        agg_top_k_decode(s.item, move items)
+        col.Column.new(.UInt64, .None, .U64(move counts))
+        col.Column.new(.UInt64, .None, .U64(move errors))
+    ]
+    let cells: Vec<col.Column> = [col.Column.new(.UInt32, .None, .U32(move slots)), col.Column.new(.UInt64, .None, .U64(move alphas))]
+    let types: [col.DataType; 2] = [agg_top_k_counters(s.item), agg_top_k_cells_type()]
+    let a: col.Column = col.Column.new(agg_item_type(types[0]), .None, .Struct(move parts))
+    let b: col.Column = col.Column.new(agg_item_type(types[1]), .None, .Struct(move cells))
+    let out: Vec<col.Column> = []
+    out.push(col.Column.new(types[0].clone(), .None, .List(col.ListData { offsets: move ends, items: Box.new(a) })))
+    out.push(col.Column.new(types[1].clone(), .None, .List(col.ListData { offsets: move cell_ends, items: Box.new(b) })))
+    out
+}
+
+priv fn agg_top_k_drop(mut s: AggTopK, n: u64) {
+    let all: Vec<AggTopKGroup> = std.mem.replace(mut s.groups, [])
+    let i: u64 = 0
+    for x in move all {
+        if i >= n { s.groups.push(move x) }
+        i += 1
+    }
+}
+
+priv fn agg_top_k_size(s: AggTopK) -> u64 {
+    let n: u64 = s.groups.cap() * 144
+    for g in s.groups {
+        n += g.counters.cap() * 48 + (g.heap.cap() + g.places.cap() + g.heads.cap() + g.links.cap()) * 4 + g.filter.cap() * 8
+        for c in g.counters { n += c.item.cap() }
+    }
+    n
+}

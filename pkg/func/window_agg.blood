@@ -8,10 +8,102 @@ priv fn window_aggregate(s: WindowSpec, a: AggSpec, w: WindowLayout, b: WindowIn
         return window_whole(a, w, b)?
     }
     let f: WindowFrames = window_frames(s.frame, w)?
-    if !a.distinct {
-        if window_rolling(a, f, w, b)? is .Some(c) { return c }
+    // This also rejects types that the function does not support.
+    let acc: Accumulator = Accumulator.new(a.clone())?
+    if !grows { window_check_sliding(s, a)? }
+    let dedupe: bool = a.distinct && acc.state is .Distinct(_) | .Buffer(_)
+    if dedupe && grows {
+        // The first row of each value in a partition stands for all of them, as the frame never leaves it.
+        let first: col.Bits = window_first_seen(b, w)?
+        let plain: AggSpec = a.clone()
+        plain.distinct = false
+        return window_plain(plain, true, f, w, WindowInput { args: b.args, filter: .Some(first) })?
     }
-    window_replay(s, a, grows, f, w, b)?
+    if dedupe { return window_expand(a, f, w, b)? }
+    window_plain(a, grows, f, w, b)?
+}
+
+/// Evaluate a function without `DISTINCT`, or one that does not care.
+priv fn window_plain(a: AggSpec, grows: bool, f: WindowFrames, w: WindowLayout, b: WindowInput) -> col.Column fails { expr.SqlError } {
+    if window_rolling(a, f, w, b)? is .Some(c) { return c }
+    let acc: Accumulator = Accumulator.new(a.clone())?
+    if acc.can_retract() || (grows && !(acc.state is .Buffer(_))) { window_replay(a, f, w, b)? } else { window_expand(a, f, w, b)? }
+}
+
+/// Fail for functions that DataFusion cannot evaluate when the start of the frame moves.
+priv fn window_check_sliding(s: WindowSpec, a: AggSpec) fails { expr.SqlError } {
+    if a.code == AGG_SUM && a.distinct && !(a.return_field.data_type is .Int64) {
+        fail expr.SqlError.NotImplemented("SUM(DISTINCT) over sliding window frames is only supported for Int64, got ${a.arg_fields[0].data_type}")
+    }
+    let slides: bool = match a.code {
+        AGG_COUNT | AGG_SUM | AGG_MIN | AGG_MAX | AGG_MEDIAN | AGG_PERCENTILE_CONT => true
+        AGG_ARRAY_AGG => a.order.len() == 0 || a.distinct
+        AGG_AVG | AGG_VAR_SAMP | AGG_VAR_POP | AGG_STDDEV_SAMP | AGG_STDDEV_POP | AGG_BIT_XOR => !a.distinct
+        _ => a.code >= AGG_COVAR_SAMP && a.code <= AGG_REGR_SXY
+    }
+    if !slides {
+        fail expr.SqlError.NotImplemented("Aggregate can not be used as a sliding accumulator because `retract_batch` is not implemented: ${s.name}")
+    }
+}
+
+/// The rows that pass the filter and whose first argument has not occurred before in their partition.
+priv fn window_first_seen(b: WindowInput, w: WindowLayout) -> col.Bits fails { expr.SqlError } {
+    let made: Vec<col.Column> = window_columns(b.args[0..1], w.rows)?
+    let cols: Vec<view col.Column> = agg_all_columns(b.args[0..1], made)
+    let rows: Vec<u32> = []
+    let groups: Vec<u32> = []
+    for p in 0..w.partitions.len() - 1 {
+        for i in w.partitions[p]..w.partitions[p + 1] {
+            if b.filter is .Some(f) { if !f.get(i) { continue } }
+            rows.push(i.to_u32())
+            groups.push(p.to_u32())
+        }
+    }
+    let set: AggSet = AggSet {}
+    let kept: Vec<u32> = []
+    let first: Vec<u32> = agg_set_insert(mut set, cols[0], rows, groups, mut kept, [])
+    let out: col.Bits = col.Bits.filled(w.rows, false)
+    for r in first { out.set(r.to_u64(), true) }
+    out
+}
+
+/// Any aggregate over any frames: the rows of each frame are written out, as one group each. The work is
+/// that of all frames together, done in pieces so that the memory stays bounded.
+priv fn window_expand(a: AggSpec, f: WindowFrames, w: WindowLayout, b: WindowInput) -> col.Column fails { expr.SqlError } {
+    let parts: Vec<col.Column> = []
+    let at: u64 = 0
+    while at < w.rows {
+        let rows: Vec<u32> = []
+        let groups: Vec<u32> = []
+        let from: u64 = at
+        while at < w.rows && (at == from || rows.len() < 200_000) {
+            for i in f.starts[at]..f.ends[at] {
+                if b.filter is .Some(x) { if !x.get(i.to_u64()) { continue } }
+                rows.push(i)
+                groups.push((at - from).to_u32())
+            }
+            at += 1
+        }
+        let cols: Vec<col.Column> = []
+        for x in b.args { if x is .Column(c) { cols.push(c.take(rows)) } }
+        let args: Vec<col.Arg> = []
+        let next: u64 = 0
+        for x in b.args {
+            match x {
+                .Scalar(s) => args.push(.Scalar(s))
+                .Column(_) => {
+                    args.push(.Column(cols[next]))
+                    next += 1
+                }
+            }
+        }
+        let acc: Accumulator = Accumulator.new(a.clone())?
+        acc.resize(at - from)
+        if rows.len() > 0 { acc.update(AggInput { args, to: rows.len(), groups: .Ids(groups) }, at - from)? }
+        acc.seal()?
+        parts.push(acc.evaluate(0, at - from)?)
+    }
+    col.concat(a.return_field.data_type, agg_views(parts)) catch { e => { fail expr.SqlError.from_col(e) } }
 }
 
 /// Whether the bound is an end of the partition.
@@ -36,12 +128,9 @@ priv fn window_whole(a: AggSpec, w: WindowLayout, b: WindowInput) -> col.Column 
 }
 
 /// Any aggregate, by adding and removing rows as the frame moves.
-priv fn window_replay(s: WindowSpec, a: AggSpec, grows: bool, f: WindowFrames, w: WindowLayout, b: WindowInput) -> col.Column fails { expr.SqlError } {
+priv fn window_replay(a: AggSpec, f: WindowFrames, w: WindowLayout, b: WindowInput) -> col.Column fails { expr.SqlError } {
     let out = col.Builder.new(a.return_field.data_type.clone(), w.rows)
     let acc: Accumulator = Accumulator.new(a.clone())?
-    if !grows && !acc.can_retract() {
-        fail expr.SqlError.NotImplemented("Aggregate can not be used as a sliding accumulator because `retract_batch` is not implemented: ${s.name}")
-    }
     // What an empty frame gives.
     acc.resize(1)
     acc.seal()?
@@ -87,13 +176,13 @@ priv fn window_rolling(a: AggSpec, f: WindowFrames, w: WindowLayout, b: WindowIn
     if a.code == AGG_COUNT {
         let made: Vec<col.Column> = window_columns(b.args, n)?
         let cols: Vec<view col.Column> = agg_all_columns(b.args, made)
-        return .Some(window_count(agg_mask(cols, b.filter, 0, n), f, n))
+        return .Some(window_count(agg_mask(cols, b.filter, 0, n, false), f, n))
     }
     if a.code > AGG_AVG { return .None }
     let made: Vec<col.Column> = window_columns(b.args[0..1], n)?
     let cols: Vec<view col.Column> = agg_all_columns(b.args[0..1], made)
     let c: view col.Column = cols[0]
-    let m: AggMask = agg_mask(cols, b.filter, 0, n)
+    let m: AggMask = agg_mask(cols, b.filter, 0, n, false)
     let mask: Option<[u64]> = agg_mask_words(m)
     match a.code {
         AGG_SUM => window_sum(c, t, mask, f, w)

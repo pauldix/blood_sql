@@ -46,6 +46,10 @@ pub struct Accumulator {
     priv spec: AggSpec
     priv state: AggState
     priv groups: u64 = 0
+    /// Which of the inputs the state reads: the arguments that are not parameters, and the sort keys.
+    priv keep: Vec<u64> = []
+    /// `resize` made groups that have no rows.
+    priv gaps: bool = false
 }
 
 /// One variant per layout of the state, and one per function where that needs its own.
@@ -76,12 +80,87 @@ enum AggState {
     AvgI64(Vec<AggSumCount<i64>>)
     AvgI128(Vec<AggSumCount<col.I128>>)
     AvgI256(Vec<AggSumCount<col.I256>>)
+    Var(Vec<AggVar>)
+    Pair(Vec<AggPair>)
+    /// One row per group.
+    Pick(AggPick)
+    /// All rows, or all distinct ones.
+    Buffer(AggBuffer)
+    /// `DISTINCT` for functions that then see each value once.
+    Distinct(AggDistinct)
+    Hll(AggHll)
+    Digest(AggDigests)
+    TopK(AggTopK)
+}
+
+/// The distinct values, and the function over them.
+struct AggDistinct {
+    seen: AggBuffer
+    inner: Box<Accumulator>
+    /// How many of the values the function has been given.
+    fed: u64 = 0
 }
 
 /// An accumulator without groups. Fails for argument types that the function does not support.
 pub fn Accumulator.new(move spec: AggSpec) -> Accumulator fails { expr.SqlError } {
-    let state = agg_new_state(spec)?
-    Accumulator { spec: move spec, state: move state }
+    let state = if spec.distinct { agg_new_distinct(spec)? } else { agg_new_state(spec)? }
+    let keep: Vec<u64> = []
+    let n: u64 = spec.arg_fields.len()
+    match state {
+        .Pick(_) => keep.push(0)
+        .Buffer(b) => for i in 0..b.values { keep.push(i) }
+        .TopK(_) => keep.push(0)
+        .Digest(d) => {
+            keep.push(0)
+            if d.weighted { keep.push(1) }
+            if d.fraction.is_none() { keep.push(if d.weighted { 2 } else { 1 }) }
+        }
+        _ => for i in 0..n { keep.push(i) }
+    }
+    if state is .Pick(_) | .Buffer(_) { for i in 0..spec.order.len() { keep.push(n + i) } }
+    Accumulator { spec: move spec, state: move state, keep }
+}
+
+/// The state with `DISTINCT`.
+priv fn agg_new_distinct(s: AggSpec) -> AggState fails { expr.SqlError } {
+    match s.code {
+        AGG_COUNT => if s.arg_fields.len() > 1 { fail expr.SqlError.NotImplemented("COUNT DISTINCT with multiple arguments") } else {}
+        AGG_SUM | AGG_AVG | AGG_VAR_SAMP | AGG_VAR_POP | AGG_STDDEV_SAMP | AGG_STDDEV_POP | AGG_BIT_XOR => {}
+        AGG_ARRAY_AGG | AGG_STRING_AGG | AGG_MEDIAN | AGG_PERCENTILE_CONT => { return agg_new_buffer(s)? }
+        AGG_COVAR_SAMP | AGG_COVAR_POP | AGG_CORR | AGG_REGR_SLOPE | AGG_REGR_INTERCEPT | AGG_REGR_COUNT | AGG_REGR_R2
+            | AGG_REGR_AVGX | AGG_REGR_AVGY | AGG_REGR_SXX | AGG_REGR_SYY | AGG_REGR_SXY => {
+            fail expr.SqlError.NotImplemented("${agg_function_name(s.code)}(DISTINCT) aggregations are not available")
+        }
+        AGG_APPROX_DISTINCT => {
+            let small: bool = agg_small_domain(s.arg_fields[0].data_type)
+            if !small { return agg_new_state(s)? }
+        }
+        AGG_APPROX_MEDIAN => { fail expr.SqlError.NotImplemented("APPROX_MEDIAN(DISTINCT) aggregations are not available") }
+        AGG_APPROX_PERCENTILE_WEIGHT => {
+            fail expr.SqlError.NotImplemented("approx_percentile_cont_with_weight(DISTINCT) aggregations are not available")
+        }
+        AGG_APPROX_TOP_K => { fail expr.SqlError.NotImplemented("approx_top_k does not support DISTINCT") }
+        // The others give the same result either way.
+        _ => { return agg_new_state(s)? }
+    }
+    let t: view col.DataType = s.arg_fields[0].data_type
+    if s.code == AGG_AVG && !(t is .Float64) && agg_decimal(t).is_none() {
+        fail expr.SqlError.Execution("AVG(DISTINCT) for ($t --> ${s.return_field.data_type}) not supported")
+    }
+    let plain: AggSpec = s.clone()
+    plain.distinct = false
+    if s.code == AGG_APPROX_DISTINCT { plain.code = AGG_COUNT }
+    let inner: Accumulator = Accumulator { state: agg_new_state(plain)?, keep: [0], spec: move plain }
+    .Distinct(AggDistinct { seen: AggBuffer { skip_nulls: true, set: .Some(AggSet {}) }, inner: Box.new(inner) })
+}
+
+/// The function's name as error messages write it.
+priv fn agg_function_name(code: u32) -> str {
+    let names: [str; 12] = [
+        "COVAR_SAMP", "COVAR_POP", "CORR", "REGR_SLOPE", "REGR_INTERCEPT", "REGR_COUNT", "REGR_R2", "REGR_AVGX", "REGR_AVGY",
+        "REGR_SXX", "REGR_SYY", "REGR_SXY"
+    ]
+    names[(code - AGG_COVAR_SAMP).to_u64()].clone()
 }
 
 priv fn agg_new_state(s: AggSpec) -> AggState fails { expr.SqlError } {
@@ -91,7 +170,117 @@ priv fn agg_new_state(s: AggSpec) -> AggState fails { expr.SqlError } {
         AGG_AVG => agg_new_avg(s)?
         AGG_MIN => agg_new_extreme(s, .Min)?
         AGG_MAX => agg_new_extreme(s, .Max)?
+        AGG_VAR_SAMP | AGG_VAR_POP | AGG_STDDEV_SAMP | AGG_STDDEV_POP => .Var([])
+        AGG_COVAR_SAMP | AGG_COVAR_POP | AGG_CORR | AGG_REGR_SLOPE | AGG_REGR_INTERCEPT | AGG_REGR_COUNT | AGG_REGR_R2
+            | AGG_REGR_AVGX | AGG_REGR_AVGY | AGG_REGR_SXX | AGG_REGR_SYY | AGG_REGR_SXY => .Pair([])
+        AGG_BIT_AND | AGG_BOOL_AND => agg_new_bits(s, .And)?
+        AGG_BIT_OR | AGG_BOOL_OR => agg_new_bits(s, .Or)?
+        AGG_BIT_XOR => agg_new_bits(s, .Xor)?
+        AGG_FIRST_VALUE | AGG_LAST_VALUE => .Pick(AggPick {
+            last: s.code == AGG_LAST_VALUE
+            skip_nulls: s.ignore_nulls
+            // Rows that arrive in order need no comparisons.
+            order: if s.input_ordered { [] } else { s.order.clone() }
+        })
+        AGG_ANY_VALUE => .Pick(AggPick { skip_nulls: true })
+        AGG_NTH_VALUE | AGG_ARRAY_AGG | AGG_STRING_AGG | AGG_MEDIAN | AGG_PERCENTILE_CONT => agg_new_buffer(s)?
+        AGG_APPROX_DISTINCT => {
+            let t: view col.DataType = s.arg_fields[0].data_type
+            if !agg_sketch_supports(t) {
+                fail expr.SqlError.NotImplemented("Support for 'approx_distinct' for data type $t is not implemented")
+            }
+            if agg_small_domain(t) { agg_new_distinct(s)? } else { .Hll(AggHll {}) }
+        }
+        AGG_APPROX_MEDIAN | AGG_APPROX_PERCENTILE | AGG_APPROX_PERCENTILE_WEIGHT => agg_new_digest(s)?
+        AGG_APPROX_TOP_K => .TopK(AggTopK { k: agg_top_k_limit(agg_constant(s, 1))?, item: s.arg_fields[0].data_type.clone() })
+        AGG_GROUPING => { fail expr.SqlError.NotImplemented("physical plan is not yet implemented for GROUPING aggregate function") }
         _ => { fail expr.SqlError.NotImplemented("aggregate function ${s.name}") }
+    }
+}
+
+/// The constant that argument `i` is, if it is one.
+priv fn agg_constant(s: AggSpec, i: u64) -> Option<col.Scalar> { if i < s.constants.len() { s.constants[i].clone() } else { .None } }
+
+priv fn agg_new_digest(s: AggSpec) -> AggState fails { expr.SqlError } {
+    let t: view col.DataType = s.arg_fields[0].data_type
+    if t is .Null { return .Null }
+    if s.code == AGG_APPROX_MEDIAN { return .Digest(AggDigests { fraction: .Some(0.5), name: "APPROX_MEDIAN" }) }
+    let weighted: bool = s.code == AGG_APPROX_PERCENTILE_WEIGHT
+    let at: u64 = if weighted { 2 } else { 1 }
+    let fraction: Option<f64> = match agg_constant(s, at) {
+        .Some(x) => .Some(agg_percentile_constant(x, "APPROX_PERCENTILE_CONT")?)
+        .None => .None
+    }
+    let max_size: u64 = if s.arg_fields.len() > at + 1 { agg_digest_max_size(agg_constant(s, at + 1))? } else { 100 }
+    if !(t is .Float16 | .Float32 | .Float64) {
+        fail expr.SqlError.NotImplemented("Support for 'APPROX_PERCENTILE_CONT' for data type $t is not implemented")
+    }
+    .Digest(AggDigests {
+        max_size, weighted, fraction, descending: s.order.len() > 0 && s.order[0].descending, name: "APPROX_PERCENTILE_CONT"
+    })
+}
+
+/// The functions that need all rows.
+priv fn agg_new_buffer(s: AggSpec) -> AggState fails { expr.SqlError } {
+    let b: AggBuffer = AggBuffer {
+        order: if s.input_ordered { [] } else { s.order.clone() }
+        set: if s.distinct { .Some(AggSet {}) } else { .None }
+    }
+    match s.code {
+        AGG_ARRAY_AGG => { b.skip_nulls = s.ignore_nulls && s.arg_fields[0].nullable }
+        AGG_NTH_VALUE => {
+            let .Some(n) = agg_constant(s, 1) else { fail expr.SqlError.NotImplemented("nth_value not supported for n: a column") }
+            match n.value {
+                .Int(k) => {
+                    if k == 0 { fail expr.SqlError.Internal("Nth value indices are 1 based. 0 is invalid index") }
+                    b.param = .Nth(k)
+                }
+                _ => { fail expr.SqlError.NotImplemented("nth_value not supported for n: ${expr.scalar_text(n)}") }
+            }
+        }
+        AGG_STRING_AGG => {
+            let .Some(d) = agg_constant(s, 1) else { fail expr.SqlError.NotImplemented("string_agg delimiter must be a string literal") }
+            b.skip_nulls = true
+            b.param = .Text(match d.value {
+                .Str(x) => x.clone()
+                .Null => ""
+                _ => { fail expr.SqlError.NotImplemented("string_agg not supported for delimiter \"${expr.scalar_text(d)}\"") }
+            })
+        }
+        AGG_MEDIAN => {
+            b.skip_nulls = true
+            b.order = []
+            b.param = .Percentile(AggPercentile { fraction: .Some(0.5), descending: false })
+        }
+        _ => {
+            let descending: bool = s.order.len() > 0 && s.order[0].descending
+            b.order = []
+            let fraction: Option<f64> = match agg_constant(s, 1) {
+                .Some(x) => .Some(agg_percentile_constant(x, "PERCENTILE_CONT")?)
+                .None => .None
+            }
+            if fraction.is_none() { b.values = 2 } else { b.skip_nulls = true }
+            b.param = .Percentile(AggPercentile { fraction, descending })
+        }
+    }
+    .Buffer(b)
+}
+
+/// `bit_and` and the like, and the same over booleans, which are stored as 0 and 1.
+priv fn agg_new_bits(s: AggSpec, op: AggOp) -> AggState fails { expr.SqlError } {
+    let t: view col.DataType = s.return_field.data_type
+    match t {
+        .Null => .Null
+        .Boolean => .Bool(agg_prim_new(op))
+        .Int8 => .I8(agg_prim_new(op))
+        .Int16 => .I16(agg_prim_new(op))
+        .Int32 => .I32(agg_prim_new(op))
+        .Int64 => .I64(agg_prim_new(op))
+        .UInt8 => .U8(agg_prim_new(op))
+        .UInt16 => .U16(agg_prim_new(op))
+        .UInt32 => .U32(agg_prim_new(op))
+        .UInt64 => .U64(agg_prim_new(op))
+        _ => { fail expr.SqlError.NotImplemented("${if op is .And { "And" } else if op is .Or { "Or" } else { "Xor" }} not supported for ${s.name}: $t") }
     }
 }
 
@@ -131,7 +320,7 @@ priv fn agg_new_extreme(s: AggSpec, op: AggOp) -> AggState fails { expr.SqlError
         .DayTime => .DayTime(agg_prim_new(op))
         .MonthDayNano => .MonthDayNano(agg_prim_new(op))
         .Bytes => .Bytes(AggBytes { max: op is .Max })
-        _ => { fail expr.SqlError.NotImplemented("${s.name} of $t") }
+        _ => .Pick(AggPick { skip_nulls: true, by_value: true, order: [col.SortOptions { descending: op is .Max, nulls_first: false }] })
     }
 }
 
@@ -158,7 +347,6 @@ pub fn Accumulator.len(a: Accumulator) -> u64 { a.groups }
 pub fn Accumulator.update(mut a: Accumulator, b: AggInput, n_groups: u64) fails { expr.SqlError } {
     if n_groups > a.groups { a.groups = n_groups }
     let n: u64 = a.groups
-    let given: u64 = std.num.min(b.args.len(), a.spec.arg_fields.len() + a.spec.order.len())
     // `count(*)` and `count(1)` need no column.
     if a.spec.code == AGG_COUNT && !a.spec.distinct {
         for x in b.args {
@@ -170,7 +358,7 @@ pub fn Accumulator.update(mut a: Accumulator, b: AggInput, n_groups: u64) fails 
             }
         }
         let cols: Vec<view col.Column> = agg_columns(b.args)
-        let m: AggMask = agg_mask(cols, b.filter, b.from, b.to)
+        let m: AggMask = agg_mask(cols, b.filter, b.from, b.to, false)
         let r: AggRows = agg_rows(b, m)
         let st: AggState = std.mem.replace(mut a.state, .Null)
         a.state = match move st {
@@ -182,14 +370,32 @@ pub fn Accumulator.update(mut a: Accumulator, b: AggInput, n_groups: u64) fails 
         }
         return
     }
-    let made: Vec<col.Column> = agg_expand(b.args[0..given], b.to)?
-    let cols: Vec<view col.Column> = agg_all_columns(b.args[0..given], made)
-    let m: AggMask = agg_mask(cols, b.filter, b.from, b.to)
+    let args: Vec<col.Arg> = agg_kept_args(b.args, a.keep)
+    let made: Vec<col.Column> = agg_expand(args, b.to)?
+    let cols: Vec<view col.Column> = agg_all_columns(args, made)
+    // The states that keep rows look at nulls themselves.
+    let rows: bool = a.state is .Pick(_) | .Buffer(_) | .Distinct(_) | .Digest(_)
+    let m: AggMask = agg_mask(if rows { cols[0..0] } else { cols.view_of() }, b.filter, b.from, b.to, a.gaps)
+    a.gaps = false
     let r: AggRows = agg_rows(b, m)
     let st: AggState = std.mem.replace(mut a.state, .Null)
     let ok: bool = true
-    a.state = agg_state_update(move st, cols, b.from, b.to, r, n, mut ok)
+    a.state = agg_state_update(move st, a.spec.code, cols, b.from, b.to, r, n, mut ok)
     if !ok { fail agg_wrong_type(a.spec, cols[0].data_type) }
+    if a.state is .Digest(d) { if d.error is .Some(e) { fail e.clone() } }
+}
+
+/// The arguments at these positions.
+priv fn agg_kept_args(args: [col.Arg], keep: [u64]) -> Vec<col.Arg> from { args } {
+    let out: Vec<col.Arg> = []
+    for i in keep {
+        if i >= args.len() { continue }
+        match args[i] {
+            .Column(c) => out.push(.Column(c))
+            .Scalar(s) => out.push(.Scalar(s))
+        }
+    }
+    out
 }
 
 priv fn agg_wrong_type(s: AggSpec, t: col.DataType) -> expr.SqlError {
@@ -246,7 +452,7 @@ priv fn agg_all_columns(args: [col.Arg], made: [col.Column]) -> Vec<view col.Col
 }
 
 /// Add rows to any state but a count. Clears `ok` when a column has the wrong layout.
-priv fn agg_state_update(move st: AggState, cols: [view col.Column], from: u64, to: u64, r: AggRows, n: u64, mut ok: bool) -> AggState {
+priv fn agg_state_update(move st: AggState, code: u32, cols: [view col.Column], from: u64, to: u64, r: AggRows, n: u64, mut ok: bool) -> AggState {
     let d: view col.ColumnData = cols[0].data
     match move st {
         .I8(p) => {
@@ -321,13 +527,53 @@ priv fn agg_state_update(move st: AggState, cols: [view col.Column], from: u64, 
             if d is .Bytes(v) { agg_bytes_update(mut p, v, from, r, n) } else { ok = false }
             .Bytes(move p)
         }
-        other => agg_avg_state_update(false, move other, d, from, to, r, n, mut ok)
+        .Pick(p) => {
+            agg_pick_update(mut p, cols, from, r, n)
+            .Pick(move p)
+        }
+        .Buffer(p) => {
+            agg_buffer_update(mut p, cols, from, r)
+            .Buffer(move p)
+        }
+        .Distinct(p) => {
+            agg_buffer_update(mut p.seen, cols, from, r)
+            .Distinct(move p)
+        }
+        .Hll(p) => {
+            agg_hll_update(mut p, cols[0], from, r, n)
+            .Hll(move p)
+        }
+        .Digest(p) => {
+            agg_digest_update(mut p, cols, from, r, n)
+            .Digest(move p)
+        }
+        .TopK(p) => {
+            ok = agg_top_k_update(mut p, cols[0], from, r, n)
+            .TopK(move p)
+        }
+        other => agg_moment_state_update(false, move other, code, cols, from, to, r, n, mut ok)
     }
 }
 
-/// Add rows to one of the averages, or take them out again.
-priv fn agg_avg_state_update(retract: bool, move st: AggState, d: col.ColumnData, from: u64, to: u64, r: AggRows, n: u64, mut ok: bool) -> AggState {
+/// Add rows to one of the states made of sums and moments, or take them out again.
+priv fn agg_moment_state_update(retract: bool, move st: AggState, code: u32, cols: [view col.Column], from: u64, to: u64, r: AggRows, n: u64, mut ok: bool) -> AggState {
+    let d: view col.ColumnData = cols[0].data
     match move st {
+        .Var(s) => {
+            if d is .F64(v) { agg_var_update(retract, mut s, v[from..to], r, n) } else { ok = false }
+            .Var(move s)
+        }
+        .Pair(s) => {
+            if d is .F64(v) && cols[1].data is .F64(w) {
+                // `regr_*(y, x)`, but `corr(x, y)`.
+                if code >= AGG_REGR_SLOPE {
+                    agg_pair_update(retract, mut s, w[from..to], v[from..to], r, n)
+                } else {
+                    agg_pair_update(retract, mut s, v[from..to], w[from..to], r, n)
+                }
+            } else { ok = false }
+            .Pair(move s)
+        }
         .AvgF64(s) => {
             match d {
                 .F64(v) => agg_avg_update_f64(retract, mut s, v[from..to], r, n)
@@ -372,11 +618,19 @@ pub fn Accumulator.merge(mut a: Accumulator, states: [view col.Column], groups: 
     if n_groups > a.groups { a.groups = n_groups }
     let n: u64 = a.groups
     let rows: u64 = states[0].len
-    let m: AggMask = agg_mask(states[0..1], .None, 0, rows)
     let ids: Option<[u32]> = match groups {
         .One => .None
         .Ids(g) => .Some(g)
     }
+    if a.spec.distinct && a.state is .Distinct(_) && !(states[0].data is .List(_)) { fail agg_wrong_type(a.spec, states[0].data_type) }
+    // For rows picked from each group the last column says whether there was one.
+    let set: Option<col.Bits> = if a.state is .Pick(p) && !p.by_value {
+        .Some(states[states.len() - 1].true_rows() catch { e => { fail expr.SqlError.from_col(e) } })
+    } else { .None }
+    let none: [view col.Column] = states[0..0]
+    let by_row: bool = a.state is .Pick(_) | .Buffer(_)
+    let m: AggMask = agg_mask(if by_row { none } else { states[0..1] }, agg_some(set), 0, rows, a.gaps)
+    a.gaps = false
     let r: AggRows = AggRows { len: rows, ids, mask: agg_mask_words(m) }
     let ok: bool = true
     let st: AggState = std.mem.replace(mut a.state, .Null)
@@ -402,26 +656,111 @@ pub fn Accumulator.merge(mut a: Accumulator, states: [view col.Column], groups: 
             .AvgI256(move s)
         }
         .Null => .Null
-        other => agg_state_update(move other, states, 0, rows, r, n, mut ok)
+        .Var(v) => {
+            if agg_moment_columns(states) is .Some(p) { agg_var_merge_all(mut v, p, r, n) } else { ok = false }
+            .Var(move v)
+        }
+        .Pair(v) => {
+            if agg_moment_columns(states) is .Some(p) { agg_pair_merge_all(mut v, a.spec.code, p, r, n) } else { ok = false }
+            .Pair(move v)
+        }
+        .Pick(p) => {
+            // With a sorted input the keys are there but not needed.
+            agg_pick_update(mut p, if p.by_value { states } else { states[0..1 + p.order.len()] }, 0, r, n)
+            .Pick(move p)
+        }
+        .Buffer(p) => {
+            if a.spec.code == AGG_STRING_AGG && !(states[0].data is .List(_)) {
+                agg_buffer_update(mut p, states, 0, r)
+            } else {
+                agg_buffer_merge(mut p, states, ids, mut ok)
+            }
+            .Buffer(move p)
+        }
+        .Distinct(p) => {
+            agg_buffer_merge(mut p.seen, states, ids, mut ok)
+            .Distinct(move p)
+        }
+        .Hll(p) => {
+            // The state of an argument of type `Null` is null.
+            ok = states[0].data is .Null || agg_hll_merge(mut p, states[0], r, n)
+            .Hll(move p)
+        }
+        .Digest(p) => {
+            ok = agg_digest_merge(mut p, states, r, n)
+            .Digest(move p)
+        }
+        .TopK(p) => {
+            ok = agg_top_k_merge(mut p, states, r, n)
+            .TopK(move p)
+        }
+        other => agg_state_update(move other, a.spec.code, states, 0, rows, r, n, mut ok)
     }
     if !ok { fail agg_wrong_type(a.spec, states[0].data_type) }
 }
 
 /// Add groups without rows, so that there are at least `n_groups`.
 pub fn Accumulator.resize(mut a: Accumulator, n_groups: u64) {
-    if n_groups > a.groups { a.groups = n_groups }
+    if n_groups > a.groups {
+        a.groups = n_groups
+        a.gaps = true
+    }
 }
 
 /// Do the work that needs all rows, such as sorting. Call this after the last `update` or `merge` and before
 /// `evaluate` or `state`. More updates may follow, and then another `seal`.
-pub fn Accumulator.seal(mut a: Accumulator) fails { expr.SqlError } {}
+pub fn Accumulator.seal(mut a: Accumulator) fails { expr.SqlError } {
+    let n: u64 = a.groups
+    if !(a.state is .Pick(_) | .Buffer(_) | .Distinct(_)) { return }
+    let failed: Option<expr.SqlError> = .None
+    let st: AggState = std.mem.replace(mut a.state, .Null)
+    a.state = match move st {
+        .Pick(p) => {
+            agg_grow(mut p.refs, n, AGG_NO_ROW)
+            agg_pick_compact(mut p)
+            .Pick(move p)
+        }
+        .Buffer(p) => {
+            agg_buffer_seal(mut p, n)
+            .Buffer(move p)
+        }
+        .Distinct(p) => {
+            failed = agg_distinct_seal(mut p, n)
+            .Distinct(move p)
+        }
+        other => other
+    }
+    if failed is .Some(e) { fail e.clone() }
+}
+
+/// Give the function the values that it has not seen.
+priv fn agg_distinct_seal(mut p: AggDistinct, n: u64) -> Option<expr.SqlError> {
+    agg_buffer_seal(mut p.seen, n)
+    let inner: Accumulator = p.inner.take()
+    inner.resize(n)
+    let total: u64 = p.seen.groups.len()
+    let failed: Option<expr.SqlError> = if p.fed == total { .None } else {
+        let args: Vec<col.Arg> = [.Column(p.seen.chunks[0][0])]
+        try {
+            inner.update(AggInput { args, from: p.fed, to: total, groups: .Ids(p.seen.groups) }, n)?
+            .None
+        } catch { e => .Some(e.clone()) }
+    }
+    p.fed = total
+    p.inner.set(move inner)
+    failed
+}
 
 /// The results of groups `from..to`. The state stays as it was, so several threads can each make a part.
 pub fn Accumulator.evaluate(a: Accumulator, from: u64, to: u64) -> col.Column fails { expr.SqlError } {
     let t: view col.DataType = a.spec.return_field.data_type
     match a.state {
         .Null => col.Column.new_null(t.to_owned(), to - from)
-        .Count(v) => col.Column.new(t.to_owned(), .None, .I64(agg_range(v, from, to, 0)))
+        .Count(v) => {
+            let counts: Vec<i64> = agg_range(v, from, to, 0)
+            // `approx_distinct` counts small types exactly.
+            col.Column.new(t.to_owned(), .None, if t is .UInt64 { .U64(agg_map(counts, 0u64, { x => x.to_u64() })) } else { .I64(move counts) })
+        }
         .AvgF64(v) => agg_avg_float(v, from, to)
         .AvgI64(v) => {
             if agg_decimal(t).is_some() { return agg_avg_decimal_i64(v, a.spec, from, to)? }
@@ -429,6 +768,19 @@ pub fn Accumulator.evaluate(a: Accumulator, from: u64, to: u64) -> col.Column fa
         }
         .AvgI128(v) => agg_avg_decimal_i128(v, a.spec, from, to)?
         .AvgI256(v) => agg_avg_decimal_i256(v, a.spec, from, to)?
+        .Var(v) => agg_var_column(v, a.spec.code, from, to)
+        .Pair(v) => agg_pair_column(v, a.spec.code, from, to)
+        .Pick(p) => agg_pick_column(p, 0, t, from, to)
+        .Buffer(b) => match b.param {
+            .Nth(k) => agg_buffer_nth(b, k, t, from, to)
+            .Text(d) => agg_buffer_join(b, d, t, from, to)
+            .Percentile(p) => agg_percentile_column(b, p, agg_percentile_name(a.spec.code), t, from, to)?
+            .None => agg_buffer_lists(b, 0, t, true, from, to)
+        }
+        .Distinct(p) => p.inner.view().evaluate(from, to)?
+        .Hll(p) => col.Column.new(.UInt64, .None, .U64(agg_hll_estimates(p, from, to)))
+        .Digest(p) => agg_digest_column(p, t, from, to)?
+        .TopK(p) => agg_top_k_column(p, t, from, to)
         _ => agg_prim_column(a.state, t, from, to)
     }
 }
@@ -487,12 +839,70 @@ pub fn Accumulator.state(a: Accumulator, from: u64, to: u64) -> Vec<col.Column> 
         }
         .AvgI128(v) => agg_avg_state(v, agg_avg_sum_type(a.spec.arg_fields[0].data_type), from, to) { move s => .I128(move s) }
         .AvgI256(v) => agg_avg_state(v, agg_avg_sum_type(a.spec.arg_fields[0].data_type), from, to) { move s => .I256(move s) }
+        .Var(v) => agg_var_state(v, from, to)
+        .Pair(v) => agg_pair_state(v, a.spec.code, from, to)
+        .Pick(p) => {
+            let out: Vec<col.Column> = []
+            out.push(agg_pick_column(p, 0, a.spec.return_field.data_type, from, to))
+            if p.by_value { return out }
+            for k in 0..a.spec.order.len() {
+                let t: view col.DataType = a.spec.order_fields[k].data_type
+                // A state that relies on the input's order has no keys.
+                out.push(if k < p.order.len() { agg_pick_column(p, k + 1, t, from, to) } else { col.Column.new_null(t.to_owned(), to - from) })
+            }
+            out.push(agg_pick_set(p, from, to))
+            out
+        }
+        .Buffer(b) => agg_buffer_state(a.spec, b, from, to)?
+        .Hll(p) => {
+            let out: Vec<col.Column> = []
+            out.push(if a.spec.arg_fields[0].data_type is .Null { col.Column.new_null(.Null, to - from) } else { agg_hll_state(p, from, to) })
+            out
+        }
+        .Digest(p) => agg_digest_state(p, from, to)
+        .TopK(p) => agg_top_k_state(p, from, to)
+        .Distinct(p) => {
+            let out: Vec<col.Column> = []
+            out.push(agg_buffer_lists(p.seen, 0, col.DataType.list_of(a.spec.arg_fields[0].data_type.clone()), false, from, to))
+            out
+        }
         _ => {
             let out: Vec<col.Column> = []
             out.push(a.evaluate(from, to)?)
             out
         }
     }
+}
+
+priv fn agg_buffer_state(s: AggSpec, b: AggBuffer, from: u64, to: u64) -> Vec<col.Column> fails { expr.SqlError } {
+    let out: Vec<col.Column> = []
+    let ordered: bool = s.order.len() > 0
+    if b.param is .Text(d) && !s.distinct && !ordered {
+        out.push(agg_buffer_join(b, d, s.return_field.data_type, from, to))
+        return out
+    }
+    let item: view col.DataType = s.arg_fields[0].data_type
+    if b.param is .Percentile(p) {
+        if item is .Null {
+            out.push(col.Column.new_null(.Null, to - from))
+            return out
+        }
+        out.push(agg_buffer_lists(b, 0, col.DataType.list_of(item.to_owned()), false, from, to))
+        out.push(match p.fraction {
+            .Some(x) => col.Column.new(.Float64, .None, .F64(Vec.filled(to - from, x)))
+            .None => agg_retype(agg_buffer_nth(AggBuffer {
+                chunks: if b.chunks.len() > 0 { [[b.chunks[0][1].clone()]] } else { [] }
+                rows: b.rows.clone()
+                bounds: b.bounds.clone()
+            }, 1, .Float64, from, to), .Float64)
+        })
+        return out
+    }
+    let list: col.DataType = if s.code == AGG_ARRAY_AGG { s.return_field.data_type.clone() } else { col.DataType.list_of(item.to_owned()) }
+    out.push(agg_buffer_lists(b, 0, list, s.code != AGG_NTH_VALUE, from, to))
+    // With `DISTINCT` the key is the value itself.
+    if ordered && !s.distinct { out.push(agg_buffer_keys(b, s.order_fields, from, to)) }
+    out
 }
 
 /// Forget groups `0..n`; group `n` becomes group 0. For input that is sorted by a group key, whose groups
@@ -522,6 +932,21 @@ pub fn Accumulator.drop_first(mut a: Accumulator, n: u64) {
         .AvgI64(v) => { agg_drop(mut v, n); .AvgI64(move v) }
         .AvgI128(v) => { agg_drop(mut v, n); .AvgI128(move v) }
         .AvgI256(v) => { agg_drop(mut v, n); .AvgI256(move v) }
+        .Var(v) => { agg_drop(mut v, n); .Var(move v) }
+        .Pair(v) => { agg_drop(mut v, n); .Pair(move v) }
+        .Pick(p) => { agg_pick_drop(mut p, n); .Pick(move p) }
+        .Buffer(p) => { agg_buffer_drop(mut p, n); .Buffer(move p) }
+        .Hll(p) => { agg_hll_drop(mut p, n); .Hll(move p) }
+        .Digest(p) => { agg_digest_drop(mut p, n); .Digest(move p) }
+        .TopK(p) => { agg_top_k_drop(mut p, n); .TopK(move p) }
+        .Distinct(p) => {
+            agg_buffer_drop(mut p.seen, n)
+            let inner: Accumulator = p.inner.take()
+            inner.drop_first(n)
+            p.inner.set(move inner)
+            p.fed = p.seen.groups.len()
+            .Distinct(move p)
+        }
     }
 }
 
@@ -530,14 +955,14 @@ pub fn Accumulator.clear(mut a: Accumulator) { a.drop_first(a.groups) }
 
 /// Whether `retract` works.
 pub fn Accumulator.can_retract(a: Accumulator) -> bool {
-    a.state is .Count(_) | .AvgF64(_) | .AvgI64(_) | .AvgI128(_) | .AvgI256(_)
+    a.state is .Count(_) | .AvgF64(_) | .AvgI64(_) | .AvgI128(_) | .AvgI256(_) | .Var(_) | .Pair(_)
 }
 
 /// Take out rows that were added before, for sliding windows. Only if `can_retract`.
 pub fn Accumulator.retract(mut a: Accumulator, b: AggInput) fails { expr.SqlError } {
     let made: Vec<col.Column> = agg_expand(b.args, b.to)?
     let cols: Vec<view col.Column> = agg_all_columns(b.args, made)
-    let m: AggMask = agg_mask(cols, b.filter, b.from, b.to)
+    let m: AggMask = agg_mask(cols, b.filter, b.from, b.to, false)
     let r: AggRows = agg_rows(b, m)
     let ok: bool = true
     let st: AggState = std.mem.replace(mut a.state, .Null)
@@ -546,9 +971,10 @@ pub fn Accumulator.retract(mut a: Accumulator, b: AggInput) fails { expr.SqlErro
             agg_count_retract(mut v, r)
             .Count(move v)
         }
-        other => agg_avg_state_update(true, move other, cols[0].data, b.from, b.to, r, a.groups, mut ok)
+        other => agg_moment_state_update(true, move other, a.spec.code, cols, b.from, b.to, r, a.groups, mut ok)
     }
     if !ok { fail agg_wrong_type(a.spec, cols[0].data_type) }
+    if a.state is .Digest(d) { if d.error is .Some(e) { fail e.clone() } }
 }
 
 /// The memory in use, in bytes.
@@ -576,6 +1002,14 @@ pub fn Accumulator.size(a: Accumulator) -> u64 {
         .AvgI64(v) => v.cap() * 16
         .AvgI128(v) => v.cap() * 24
         .AvgI256(v) => v.cap() * 40
+        .Var(v) => v.cap() * 24
+        .Pair(v) => v.cap() * 48
+        .Pick(p) => p.refs.cap() * 12 + agg_chunks_size(p.chunks)
+        .Buffer(b) => agg_buffer_size(b)
+        .Hll(p) => agg_hll_size(p)
+        .Digest(p) => agg_digest_size(p)
+        .TopK(p) => agg_top_k_size(p)
+        .Distinct(p) => agg_buffer_size(p.seen) + p.inner.view().size()
     })
 }
 

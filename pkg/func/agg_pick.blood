@@ -1,0 +1,157 @@
+/// Aggregates that keep one row per group: `first_value`, `last_value`, `any_value`, and `min` and `max` of
+/// nested types. The rows are kept as columns, so any type works.
+namespace func
+
+/// A group without a row.
+const AGG_NO_ROW: u64 = std.u64.MAX
+
+struct AggPick {
+    /// Keep the last row in the order, not the first.
+    last: bool = false
+    /// Rows whose value is null do not count.
+    skip_nulls: bool = false
+    /// The value is its own sort key.
+    by_value: bool = false
+    /// The directions of the sort keys; empty for the order of arrival.
+    order: Vec<col.SortOptions> = []
+    /// The kept rows: for each chunk, the value and the keys.
+    chunks: Vec<Vec<col.Column>> = []
+    /// How many rows the chunks have; some may be out of use.
+    stored: u64 = 0
+    /// For each group its chunk, times 2^32, plus the row in it.
+    refs: Vec<u64> = []
+    /// Scratch: the best row of each group in the current batch.
+    best: Vec<u32> = []
+}
+
+/// Compare the keys of a row in `a` with those of a row in `b`.
+priv fn agg_pick_cmp(p: AggPick, a: [view col.Column], i: u64, b: [view col.Column], j: u64) -> Ordering {
+    if p.by_value { return a[0].cmp_rows(i, b[0], j, p.order[0]) }
+    for k in 0..p.order.len() {
+        let o: Ordering = a[k + 1].cmp_rows(i, b[k + 1], j, p.order[k])
+        if !(o is .Equal) { return o }
+    }
+    .Equal
+}
+
+/// Views of owned columns.
+priv fn agg_views(cols: [col.Column]) -> Vec<view col.Column> from { cols } {
+    let out: Vec<view col.Column> = []
+    for i in 0..cols.len() {
+        let c: view col.Column = cols[i]
+        out.push(c)
+    }
+    out
+}
+
+/// Add rows. `cols` has the value and the keys; row `from` of them is row 0 of `r`, whose mask has the filter.
+@overflow(wrap)
+priv fn agg_pick_update(mut p: AggPick, cols: [view col.Column], from: u64, r: AggRows, n: u64) {
+    agg_grow(mut p.refs, n, AGG_NO_ROW)
+    agg_grow(mut p.best, n, col.NULL_ROW)
+    let keyed: bool = p.order.len() > 0
+    // With one group, the last of equal rows is the last one in the batch.
+    let later: bool = p.last && r.ids.is_none()
+    let touched: Vec<u32> = []
+    let best: Vec<u32> = std.mem.take(mut p.best)
+    for i in 0..r.len {
+        if !window_counts(r.mask, i) { continue }
+        let row: u64 = from + i
+        if p.skip_nulls && cols[0].is_null(row) { continue }
+        let g: u64 = if r.ids is .Some(ids) { ids[i].to_u64() } else { 0 }
+        if best[g] == col.NULL_ROW {
+            if !keyed && !p.last && p.refs[g] != AGG_NO_ROW { continue }
+            best[g] = row.to_u32()
+            touched.push(g.to_u32())
+            continue
+        }
+        let better: bool = if !keyed { p.last } else {
+            match agg_pick_cmp(p, cols, best[g].to_u64(), cols, row) {
+                .Less => p.last
+                .Greater => !p.last
+                .Equal => later
+            }
+        }
+        if better { best[g] = row.to_u32() }
+    }
+    // The winners of the batch against the rows kept so far.
+    let rows: Vec<u32> = []
+    let chunk: u64 = p.chunks.len()
+    for g32 in touched {
+        let g: u64 = g32.to_u64()
+        let row: u32 = best[g]
+        best[g] = col.NULL_ROW
+        if keyed && p.refs[g] != AGG_NO_ROW {
+            let old: Vec<view col.Column> = agg_views(p.chunks[p.refs[g] >> 32])
+            let o: Ordering = agg_pick_cmp(p, old, p.refs[g] & 0xffff_ffff, cols, row.to_u64())
+            if !(if p.last { o is .Less } else { o is .Greater }) { continue }
+        }
+        p.refs[g] = (chunk << 32) | rows.len()
+        rows.push(row)
+    }
+    p.best = move best
+    if rows.len() == 0 { return }
+    let kept: Vec<col.Column> = []
+    for c in cols { kept.push(c.take(rows)) }
+    p.chunks.push(move kept)
+    p.stored += rows.len()
+    if p.stored > p.refs.len() * 2 + 4096 { agg_pick_compact(mut p) }
+}
+
+/// Put the rows in use in one chunk, in the order of the groups.
+priv fn agg_pick_compact(mut p: AggPick) {
+    if p.chunks.len() == 0 || (p.chunks.len() == 1 && p.stored <= p.refs.len()) { return }
+    // The rows of all chunks counted through.
+    let base: Vec<u64> = []
+    let total: u64 = 0
+    for c in p.chunks {
+        base.push(total)
+        total += c[0].len
+    }
+    let rows: Vec<u32> = []
+    for g in 0..p.refs.len() {
+        if p.refs[g] == AGG_NO_ROW { continue }
+        let row: u64 = base[p.refs[g] >> 32] + (p.refs[g] & 0xffff_ffff)
+        p.refs[g] = rows.len()
+        rows.push(row.to_u32())
+    }
+    let kept: Vec<col.Column> = []
+    for k in 0..p.chunks[0].len() { kept.push(agg_concat(p.chunks, k).take(rows)) }
+    p.stored = rows.len()
+    p.chunks = [move kept]
+}
+
+/// Column `k` of all chunks in one.
+priv fn agg_concat(chunks: [Vec<col.Column>], k: u64) -> col.Column {
+    let parts: Vec<view col.Column> = []
+    for i in 0..chunks.len() {
+        let c: view col.Column = chunks[i][k]
+        parts.push(c)
+    }
+    // This cannot fail: the chunks of one column have the same type.
+    col.concat(chunks[0][k].data_type, parts) catch { _ => col.Column.new_null(.Null, 0) }
+}
+
+/// Column `k` for groups `from..to`, once `agg_pick_compact` has run.
+priv fn agg_pick_column(p: AggPick, k: u64, t: col.DataType, from: u64, to: u64) -> col.Column {
+    if p.chunks.len() == 0 { return col.Column.new_null(t.clone(), to - from) }
+    let refs: Vec<u64> = agg_range(p.refs, from, to, AGG_NO_ROW)
+    let rows: Vec<u32> = [if x == AGG_NO_ROW { col.NULL_ROW } else { x.to_u32() } for x in refs]
+    let c: col.Column = p.chunks[0][k].take_or_null(rows)
+    col.Column.with_len(t.clone(), c.len, c.nulls.clone(), c.data.clone())
+}
+
+/// Whether the groups `from..to` have a row.
+priv fn agg_pick_set(p: AggPick, from: u64, to: u64) -> col.Column {
+    let refs: Vec<u64> = agg_range(p.refs, from, to, AGG_NO_ROW)
+    col.Column.new(.Boolean, .None, .Bool(col.pack(refs.len()) { i => refs[i] != AGG_NO_ROW }))
+}
+
+priv fn agg_pick_drop(mut p: AggPick, n: u64) {
+    agg_drop(mut p.refs, n)
+    agg_drop(mut p.best, n)
+    if p.refs.len() == 0 {
+        p.chunks = []
+        p.stored = 0
+    }
+}

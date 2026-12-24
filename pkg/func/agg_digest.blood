@@ -1,0 +1,443 @@
+/// `approx_percentile_cont` and `approx_median`: a t-digest per group.
+///
+/// The results of a t-digest depend on how the rows were divided into updates, so an update here does what
+/// DataFusion's does for one batch: it sorts the values of a group and merges them in one pass.
+namespace func
+
+@derive(Copy)
+struct AggCentroid { mean: f64, weight: f64 }
+
+struct AggDigest {
+    centroids: Vec<AggCentroid> = []
+    max_size: u64
+    sum: f64 = 0.0
+    count: f64 = 0.0
+    max: f64 = std.f64.NAN
+    min: f64 = std.f64.NAN
+    /// The percentile that was asked for, once known.
+    fraction: Option<f64> = .None
+}
+
+struct AggDigests {
+    groups: Vec<AggDigest> = []
+    max_size: u64 = 100
+    /// Column 1 has weights.
+    weighted: bool = false
+    /// `.None` when the percentile is the last column.
+    fraction: Option<f64> = .None
+    descending: bool = false
+    /// What error messages call the function.
+    name: str
+    error: Option<expr.SqlError> = .None
+}
+
+/// The smaller number; a NaN gives way.
+priv fn agg_float_min(a: f64, b: f64) -> f64 { if a.is_nan() || b < a { b } else { a } }
+priv fn agg_float_max(a: f64, b: f64) -> f64 { if a.is_nan() || b > a { b } else { a } }
+
+/// The number of centroids from a constant argument.
+priv fn agg_digest_max_size(x: Option<col.Scalar>) -> u64 fails { expr.SqlError } {
+    let .Some(s) = x else { fail expr.SqlError.Plan("Tdigest max_size value for 'APPROX_PERCENTILE_CONT' must be a literal") }
+    match s.value {
+        .UInt(n) => { return n }
+        .Int(n) => if n > 0 { return n.to_u64() } else {}
+        _ => {}
+    }
+    fail expr.SqlError.Plan("Tdigest max_size value for 'APPROX_PERCENTILE_CONT' must be UInt > 0 literal (got data type ${s.data_type}).")
+}
+
+/// The part of all values that the first `k` centroids may hold.
+priv fn agg_digest_limit(k: f64, size: u64) -> f64 {
+    let x: f64 = k / size.to_f64()
+    if x >= 0.5 { 1.0 - 2.0 * (1.0 - x) * (1.0 - x) } else { 2.0 * x * x }
+}
+
+/// Merges centroids that arrive sorted by mean.
+priv struct AggDigestMerge {
+    out: Vec<AggCentroid> = []
+    size: u64
+    count: f64
+    current: AggCentroid
+    so_far: f64
+    limit: f64
+    k: f64 = 2.0
+    sums: f64 = 0.0
+    weights: f64 = 0.0
+    sum: f64 = 0.0
+}
+
+priv fn agg_digest_start(first: AggCentroid, size: u64, count: f64) -> AggDigestMerge {
+    AggDigestMerge { size, count, current: first, so_far: first.weight, limit: agg_digest_limit(1.0, size) * count }
+}
+
+@inline
+priv fn agg_digest_push(mut m: AggDigestMerge, c: AggCentroid) {
+    m.so_far += c.weight
+    if m.so_far <= m.limit {
+        m.sums += c.mean * c.weight
+        m.weights += c.weight
+        return
+    }
+    agg_digest_flush(mut m)
+    m.sums = 0.0
+    m.weights = 0.0
+    m.limit = agg_digest_limit(m.k, m.size) * m.count
+    m.k += 1.0
+    m.current = c
+}
+
+priv fn agg_digest_flush(mut m: AggDigestMerge) {
+    let sum: f64 = m.sums + m.current.weight * m.current.mean
+    let weight: f64 = m.current.weight + m.weights
+    m.out.push(AggCentroid { mean: sum / weight, weight })
+    m.sum += sum
+}
+
+/// An integer that orders as the float does, NaNs last.
+@inline
+priv fn agg_float_key(x: f64) -> i64 { agg_key_64(x.to_bits().to_i64()) }
+
+priv fn agg_sort_centroids(mut v: Vec<AggCentroid>) { v.sort_by({ a, b => agg_float_key(a.mean).cmp(agg_float_key(b.mean)) }) }
+
+/// Add sorted values, each with weight 1.
+priv fn agg_digest_add(d: AggDigest, values: [f64]) -> AggDigest {
+    let n: u64 = values.len()
+    let count: f64 = d.count + n.to_f64()
+    let i: u64 = 0
+    let k: u64 = 0
+    let first: AggCentroid = if d.centroids.len() > 0 && d.centroids[0].mean < values[0] {
+        k = 1
+        d.centroids[0]
+    } else {
+        i = 1
+        AggCentroid { mean: values[0], weight: 1.0 }
+    }
+    let m: AggDigestMerge = agg_digest_start(first, d.max_size, count)
+    while k < d.centroids.len() || i < n {
+        if k < d.centroids.len() && (i == n || d.centroids[k].mean < values[i]) {
+            agg_digest_push(mut m, d.centroids[k])
+            k += 1
+        } else {
+            agg_digest_push(mut m, AggCentroid { mean: values[i], weight: 1.0 })
+            i += 1
+        }
+    }
+    agg_digest_flush(mut m)
+    let old: bool = d.count > 0.0
+    agg_sort_centroids(mut m.out)
+    AggDigest {
+        centroids: move m.out
+        max_size: d.max_size
+        sum: m.sum
+        count
+        max: if old { agg_float_max(d.max, values[n - 1]) } else { values[n - 1] }
+        min: if old { agg_float_min(d.min, values[0]) } else { values[0] }
+        fraction: d.fraction
+    }
+}
+
+/// Merge several digests: all their centroids in order, and their totals.
+priv fn agg_digest_join(move all: Vec<AggCentroid>, size: u64, count: f64, min: f64, max: f64, fraction: Option<f64>) -> AggDigest {
+    if all.len() == 0 { return AggDigest { max_size: 100, fraction } }
+    agg_sort_centroids(mut all)
+    let m: AggDigestMerge = agg_digest_start(all[0], size, count)
+    // The first limit is used twice here, in DataFusion too, but not when values are added.
+    m.k = 1.0
+    for i in 1..all.len() { agg_digest_push(mut m, all[i]) }
+    agg_digest_flush(mut m)
+    agg_sort_centroids(mut m.out)
+    AggDigest { centroids: move m.out, max_size: size, sum: m.sum, count, max, min, fraction }
+}
+
+/// The value below which the part `q` of all values lies.
+priv fn agg_digest_quantile(d: AggDigest, q: f64) -> f64 {
+    let c: [AggCentroid] = d.centroids
+    let n: u64 = c.len()
+    if n == 0 { return 0.0 }
+    let rank: f64 = q * d.count
+    let pos: u64 = 0
+    let t: f64 = 0.0
+    if q > 0.5 {
+        if q >= 1.0 { return d.max }
+        t = d.count
+        let k: u64 = n
+        while k > 0 {
+            k -= 1
+            t -= c[k].weight
+            if rank >= t {
+                pos = k
+                break
+            }
+        }
+    } else {
+        if q <= 0.0 { return d.min }
+        pos = n - 1
+        for k in 0..n {
+            if rank < t + c[k].weight {
+                pos = k
+                break
+            }
+            t += c[k].weight
+        }
+    }
+    let delta: f64 = 0.0
+    let min: f64 = d.min
+    let max: f64 = d.max
+    if n > 1 {
+        if pos == 0 {
+            delta = c[1].mean - c[0].mean
+            max = c[1].mean
+        } else if pos == n - 1 {
+            delta = c[pos].mean - c[pos - 1].mean
+            min = c[pos - 1].mean
+        } else {
+            delta = (c[pos + 1].mean - c[pos - 1].mean) / 2.0
+            min = c[pos - 1].mean
+            max = c[pos + 1].mean
+        }
+    }
+    let value: f64 = c[pos].mean + ((rank - t) / c[pos].weight - 0.5) * delta
+    // Infinite neighbours must not cut off everything.
+    if !min.is_finite() && min.to_bits() >> 63 == 0 { min = -std.f64.INFINITY }
+    if !max.is_finite() && max.to_bits() >> 63 == 1 { max = std.f64.INFINITY }
+    if min.is_nan() || max.is_nan() { return value }
+    if min > max {
+        let x: f64 = min
+        min = max
+        max = x
+    }
+    if value < min { min } else if value > max { max } else { value }
+}
+
+/// A floating point column as f64.
+priv fn agg_floats(c: col.Column, from: u64, to: u64) -> Option<Vec<f64>> {
+    match c.data {
+        .F64(v) => .Some(col.copy_vec(v[from..to]))
+        .F32(v) => .Some(agg_map(v[from..to], 0.0f64, { x => x.to_f64() }))
+        .F16(v) => .Some(agg_map(v[from..to], 0.0f64, { x => x.to_f64() }))
+        _ => .None
+    }
+}
+
+/// The rows that count, as `group << 32 | row`, sorted.
+@overflow(wrap)
+priv fn agg_rows_by_group(r: AggRows) -> Vec<u64> {
+    let out: Vec<u64> = []
+    agg_each(r) { i, g => out.push((g << 32) | i) }
+    if r.ids.is_some() { std.slice.sort_u64(mut out) }
+    out
+}
+
+/// Where the run of rows of one group that starts at `at` ends.
+@inline
+priv fn agg_run_end(rows: [u64], at: u64) -> u64 {
+    let end: u64 = at + 1
+    while end < rows.len() && rows[end] >> 32 == rows[at] >> 32 { end += 1 }
+    end
+}
+
+priv fn agg_digest_resize(mut d: AggDigests, n: u64) {
+    while d.groups.len() < n { d.groups.push(AggDigest { max_size: d.max_size, fraction: d.fraction }) }
+}
+
+/// Add rows. `cols`: the value, then the weight, then the percentile, as far as there are any.
+priv fn agg_digest_update(mut d: AggDigests, cols: [view col.Column], from: u64, r: AggRows, n: u64) {
+    agg_digest_resize(mut d, n)
+    let .Some(values) = agg_floats(cols[0], from, from + r.len) else {
+        d.error = .Some(.NotImplemented("Support for '${d.name}' for data type ${cols[0].data_type} is not implemented"))
+        return
+    }
+    let weights: Vec<f64> = if d.weighted { agg_floats(cols[1], from, from + r.len) ?? [] } else { [] }
+    if d.weighted && weights.len() != values.len() {
+        d.error = .Some(.Internal("APPROX_PERCENTILE_CONT is not expected to receive the type ${cols[1].data_type}"))
+        return
+    }
+    let rows: Vec<u64> = agg_rows_by_group(r)
+    let at: u64 = 0
+    while at < rows.len() {
+        let end: u64 = agg_run_end(rows, at)
+        let g: u64 = rows[at] >> 32
+        if d.fraction.is_none() {
+            let part: Vec<u32> = [((x & 0xffff_ffff) + from).to_u32() for x in rows.view_of()[at..end]]
+            match agg_digest_fraction(cols[cols.len() - 1], part, d.name, d.groups[g].fraction) {
+                .Ok(p) => { d.groups[g].fraction = p }
+                .Err(e) => {
+                    d.error = .Some(e.clone())
+                    return
+                }
+            }
+        }
+        if d.weighted {
+            let all: Vec<AggCentroid> = []
+            let count: f64 = 0.0
+            let min: f64 = std.f64.INFINITY
+            let max: f64 = -std.f64.INFINITY
+            for x in rows.view_of()[at..end] {
+                let i: u64 = x & 0xffff_ffff
+                if cols[0].is_null(from + i) || cols[1].is_null(from + i) || !(weights[i] > 0.0) { continue }
+                all.push(AggCentroid { mean: values[i], weight: weights[i] })
+                count += weights[i]
+                min = agg_float_min(min, values[i])
+                max = agg_float_max(max, values[i])
+            }
+            let size: u64 = d.groups[g].max_size
+            agg_digest_join_group(mut d, g, move all, size, count, min, max)
+        } else {
+            let part: Vec<f64> = []
+            for x in rows.view_of()[at..end] {
+                let i: u64 = x & 0xffff_ffff
+                if !cols[0].is_null(from + i) { part.push(values[i]) }
+            }
+            if part.len() > 0 {
+                part.sort_unstable_by({ x, y => agg_float_key(x).cmp(agg_float_key(y)) })
+                d.groups[g] = agg_digest_add(d.groups[g], part)
+            }
+        }
+        at = end
+    }
+}
+
+/// The percentile that a group's rows agree on, if one of them has it.
+priv fn agg_digest_fraction(c: col.Column, part: [u32], name: str, known: Option<f64>) -> Result<Option<f64>, expr.SqlError> {
+    let any: bool = false
+    for r in part { if !c.is_null(r.to_u64()) { any = true; break } }
+    if !any { return .Ok(known) }
+    let p: f64 = (try agg_group_percentile(c, part, name))?
+    if known is .Some(q) && q != p {
+        return .Err(.Execution("Percentile value for '$name' must be constant across the aggregation, found differing values ${agg_float_text(p)} and ${agg_float_text(q)}"))
+    }
+    .Ok(.Some(p))
+}
+
+/// Merge centroids and then the group's own, so that the new ones come first among equals.
+priv fn agg_digest_join_group(mut d: AggDigests, g: u64, move all: Vec<AggCentroid>, size: u64, count: f64, min: f64, max: f64) {
+    let own: view AggDigest = d.groups[g]
+    let total: f64 = count
+    let low: f64 = min
+    let high: f64 = max
+    if own.count > 0.0 {
+        for c in own.centroids { all.push(c) }
+        total += own.count
+        low = agg_float_min(low, own.min)
+        high = agg_float_max(high, own.max)
+    }
+    let made: AggDigest = agg_digest_join(move all, size, total, low, high, own.fraction)
+    d.groups[g] = move made
+}
+
+/// Add states: size, sum, count, max, min, centroids, percentile. Returns false for other columns.
+priv fn agg_digest_merge(mut d: AggDigests, s: [view col.Column], r: AggRows, n: u64) -> bool {
+    agg_digest_resize(mut d, n)
+    if s.len() < 7 { return false }
+    let .U64(sizes) = s[0].data else { return false }
+    let .F64(counts) = s[2].data else { return false }
+    let .F64(maxes) = s[3].data else { return false }
+    let .F64(mins) = s[4].data else { return false }
+    let .List(l) = s[5].data else { return false }
+    let .F64(items) = l.items.view().data else { return false }
+    let rows: Vec<u64> = agg_rows_by_group(r)
+    let at: u64 = 0
+    while at < rows.len() {
+        let end: u64 = agg_run_end(rows, at)
+        let g: u64 = rows[at] >> 32
+        let all: Vec<AggCentroid> = []
+        let count: f64 = 0.0
+        let min: f64 = std.f64.INFINITY
+        let max: f64 = -std.f64.INFINITY
+        let part: Vec<u32> = []
+        for x in rows.view_of()[at..end] {
+            let i: u64 = x & 0xffff_ffff
+            part.push(i.to_u32())
+            if !(counts[i] > 0.0) { continue }
+            let k: u64 = l.offsets[i]
+            while k + 1 < l.offsets[i + 1] {
+                all.push(AggCentroid { mean: items[k], weight: items[k + 1] })
+                k += 2
+            }
+            count += counts[i]
+            min = agg_float_min(min, mins[i])
+            max = agg_float_max(max, maxes[i])
+        }
+        match agg_digest_fraction(s[6], part, d.name, d.groups[g].fraction) {
+            .Ok(p) => { d.groups[g].fraction = p }
+            .Err(e) => {
+                d.error = .Some(e.clone())
+                return true
+            }
+        }
+        agg_digest_join_group(mut d, g, move all, sizes[rows[at] & 0xffff_ffff], count, min, max)
+        at = end
+    }
+    true
+}
+
+priv fn agg_digest_column(d: AggDigests, t: col.DataType, from: u64, to: u64) -> col.Column fails { expr.SqlError } {
+    let out: Vec<f64> = []
+    let valid: Vec<bool> = []
+    for g in from..to {
+        if g >= d.groups.len() || d.groups[g].count == 0.0 {
+            out.push(0.0)
+            valid.push(false)
+            continue
+        }
+        let .Some(p) = d.groups[g].fraction else {
+            fail expr.SqlError.Execution("Percentile value for '${d.name}' could not be determined: no non-null percentile value was seen")
+        }
+        out.push(agg_digest_quantile(d.groups[g], if d.descending { 1.0 - p } else { p }))
+        valid.push(true)
+    }
+    let data: col.ColumnData = match t {
+        .Float32 => .F32(agg_map(out, 0.0f32, { x => x.to_f32() }))
+        .Float16 => .F16(agg_map(out, 0.0f64.to_f16(), { x => x.to_f16() }))
+        .Float64 => .F64(move out)
+        _ => { return col.Column.new_null(t.clone(), to - from) }
+    }
+    col.Column.new(t.clone(), col.Bits.from_bools(valid).into_nulls(), move data)
+}
+
+priv fn agg_digest_state(d: AggDigests, from: u64, to: u64) -> Vec<col.Column> {
+    let empty: AggDigest = AggDigest { max_size: d.max_size, fraction: d.fraction }
+    let sizes: Vec<u64> = []
+    let totals: Vec<Vec<f64>> = [[], [], [], []]
+    let fractions: Vec<f64> = []
+    let known: Vec<bool> = []
+    let items: Vec<f64> = []
+    let offsets: Vec<u64> = [0]
+    for g in from..to {
+        let x: view AggDigest = if g < d.groups.len() { d.groups[g] } else { empty }
+        sizes.push(x.max_size)
+        totals[0].push(x.sum)
+        totals[1].push(x.count)
+        totals[2].push(x.max)
+        totals[3].push(x.min)
+        fractions.push(x.fraction ?? 0.0)
+        known.push(x.fraction.is_some())
+        for c in x.centroids {
+            items.push(c.mean)
+            items.push(c.weight)
+        }
+        offsets.push(items.len())
+    }
+    let out: Vec<col.Column> = []
+    out.push(col.Column.new(.UInt64, .None, .U64(move sizes)))
+    for t in totals { out.push(col.Column.new(.Float64, .None, .F64(col.copy_vec(t)))) }
+    let list: col.Column = col.Column.new(.Float64, .None, .F64(move items))
+    out.push(col.Column.new(col.DataType.list_of(.Float64), .None, .List(col.ListData { offsets, items: Box.new(list) })))
+    out.push(col.Column.new(.Float64, col.Bits.from_bools(known).into_nulls(), .F64(move fractions)))
+    out
+}
+
+priv fn agg_digest_drop(mut d: AggDigests, n: u64) {
+    let all: Vec<AggDigest> = std.mem.replace(mut d.groups, [])
+    let i: u64 = 0
+    for x in move all {
+        if i >= n { d.groups.push(move x) }
+        i += 1
+    }
+}
+
+priv fn agg_digest_size(d: AggDigests) -> u64 {
+    let n: u64 = d.groups.cap() * 96
+    for g in d.groups { n += g.centroids.cap() * 16 }
+    n
+}

@@ -1,0 +1,356 @@
+/// Aggregate functions over small inputs. Most cases are those of the reference's `aggregate.slt`.
+namespace func
+
+/// One call. Texts are values separated by spaces.
+struct TestCall {
+    name: str
+    args: Vec<col.Datum>
+    order: Vec<col.Column> = []
+    options: Vec<col.SortOptions> = []
+    distinct: bool = false
+    ignore_nulls: bool = false
+    filter: Option<col.Bits> = .None
+}
+
+/// A column from text, `null` for null and `_` for an empty string.
+fn test_col(t: col.DataType, text: str) -> col.Column {
+    let b = col.Builder.new(.Utf8, 8)
+    for w in text.split(" ") {
+        if w == "null" || w == "" { b.push_null() } else { b.push_str(if w == "_" { "" } else { w }) catch { _ => assert false } }
+    }
+    let c: col.Column = b.finish()
+    if t is .Utf8 { return c }
+    let made: Option<col.Column> = try { .Some(cast_column(c, t, false)?) } catch { _ => .None }
+    assert made.is_some()
+    made ?? col.Column.new_null(t.clone(), c.len)
+}
+
+fn test_arg(t: col.DataType, text: str) -> col.Datum { .Column(test_col(t, text)) }
+fn test_const(t: col.DataType, text: str) -> col.Datum { .Scalar(test_col(t, text).scalar(0)) }
+
+fn test_order(descending: bool, nulls_first: bool) -> col.SortOptions { col.SortOptions { descending, nulls_first } }
+
+fn test_text(c: col.Column) -> str {
+    let f = col.Formatter.new(col.FormatOptions.new())
+    let s: str = ""
+    for i in 0..c.len {
+        if i > 0 { s.push(" ") }
+        s.push(f.text(c, i))
+    }
+    s
+}
+
+/// The values, floats rounded to a multiple of `1 / scale`.
+fn test_rounded(c: col.Column, scale: f64) -> str {
+    let .F64(v) = c.data else { return test_text(c) }
+    let s: str = ""
+    for i in 0..c.len {
+        if i > 0 { s.push(" ") }
+        s.push(if c.is_null(i) { "NULL" } else { "${(v[i] * scale).round() / scale + 0.0}" })
+    }
+    s
+}
+
+fn test_call_acc(t: TestCall) -> Accumulator fails { expr.SqlError } {
+    let r = registry()
+    let .Some(f) = r.aggregate(t.name) else { fail expr.SqlError.Internal("no ${t.name}") }
+    let d: view expr.AggregateDef = r.aggregate_def(f)
+    let fields: Vec<col.Field> = []
+    let constants: Vec<Option<col.Scalar>> = []
+    for a in t.args {
+        match a {
+            .Column(c) => {
+                fields.push(col.Field.new("x", c.data_type.clone(), true))
+                constants.push(.None)
+            }
+            .Scalar(s) => {
+                fields.push(col.Field.new("x", s.data_type.clone(), true))
+                constants.push(.Some(s.clone()))
+            }
+            .Input(_) => {}
+        }
+    }
+    let out: col.Field = test_result_field(d, fields)?
+    let keys: Vec<col.Field> = [col.Field.new("k", c.data_type.clone(), true) for c in t.order]
+    Accumulator.new(AggSpec {
+        code: d.code, name: t.name.clone(), arg_fields: move fields, return_field: move out, distinct: t.distinct
+        ignore_nulls: t.ignore_nulls, order_fields: move keys, order: col.copy_vec(t.options), constants: move constants
+    })?
+}
+
+/// The result for all rows, `;`, and the results for the groups `ids`. The latter are computed in one go and
+/// from partial states of the two halves, both with the first group removed again; they must agree.
+fn test_call(t: TestCall, ids: [u32]) -> str {
+    try { test_call_groups(t, ids)? } catch { e => "$e" }
+}
+
+/// The arguments and the sort keys, as an accumulator wants them.
+fn test_inputs(t: TestCall) -> Vec<col.Arg> from { t } {
+    let args: Vec<col.Arg> = [d.arg(t.order) for d in t.args]
+    for i in 0..t.order.len() { args.push(.Column(t.order[i])) }
+    args
+}
+
+priv fn test_call_groups(t: TestCall, ids: [u32]) -> str fails { expr.SqlError } {
+    let args: Vec<col.Arg> = test_inputs(t)
+    let filter: Option<view col.Bits> = match t.filter {
+        .None => .None
+        .Some(f) => .Some(f)
+    }
+    let n: u64 = ids.len()
+    let groups: u64 = 0
+    for g in ids { groups = std.num.max(groups, g.to_u64() + 1) }
+    let one = test_call_acc(t)?
+    // In pieces, with `seal` in between.
+    one.update(AggInput { args, to: n / 3, groups: .One, filter }, 1)?
+    one.seal()?
+    one.update(AggInput { args, from: n / 3, to: n, groups: .One, filter }, 1)?
+    one.seal()?
+    let all = test_call_acc(t)?
+    all.update(AggInput { args, to: n, groups: .Ids(ids), filter }, groups)?
+    all.seal()?
+    let parts: Vec<Vec<col.Column>> = []
+    for half in 0u64..2 {
+        let from: u64 = if half == 0 { 0 } else { n / 2 }
+        let to: u64 = if half == 0 { n / 2 } else { n }
+        let a = test_call_acc(t)?
+        a.resize(groups)
+        if to > from { a.update(AggInput { args, from, to, groups: .Ids(ids), filter }, groups)? }
+        a.seal()?
+        parts.push(a.state(0, groups)?)
+    }
+    let m = test_call_acc(t)?
+    let to: Vec<u32> = [g.to_u32() for g in 0..groups]
+    for s in parts {
+        let cols: Vec<view col.Column> = agg_views(s)
+        m.merge(cols, .Ids(to), groups)?
+    }
+    m.seal()?
+    let whole: str = test_text(one.evaluate(0, 1)?)
+    let direct: str = test_text(all.evaluate(0, groups)?)
+    let merged: str = test_text(m.evaluate(0, groups)?)
+    // Merging floats rounds differently.
+    if direct != merged && test_rounded(all.evaluate(0, groups)?, 1e12) != test_rounded(m.evaluate(0, groups)?, 1e12) { return "direct $direct, merged $merged" }
+    if groups > 1 {
+        for a in 0u64..2 {
+            let rest: str = test_text(if a == 0 { all.evaluate(1, groups)? } else { m.evaluate(1, groups)? })
+            let left: str = if a == 0 {
+                all.drop_first(1)
+                all.seal()?
+                test_text(all.evaluate(0, groups - 1)?)
+            } else {
+                m.drop_first(1)
+                m.seal()?
+                test_text(m.evaluate(0, groups - 1)?)
+            }
+            if left != rest { return "after drop_first $left, expected $rest" }
+        }
+    }
+    "$whole ; $direct"
+}
+
+/// Add to `bad` what is wrong, if anything.
+fn test_eq(mut bad: str, what: str, got: str, want: str) {
+    if got != want { bad.push("$what: got $got, want $want\n") }
+}
+
+test "variance and standard deviation" {
+    let x = "1 2 null 3 4 null"
+    let ids: [u32; 6] = [0, 1, 0, 0, 1, 2]
+    let want: [(str, str); 4] = [
+        ("var", "1.6666666666666667 ; 2.0 2.0 NULL"), ("var_pop", "1.25 ; 1.0 1.0 NULL")
+        ("stddev", "1.2909944487358056 ; 1.4142135623730951 1.4142135623730951 NULL"), ("stddev_pop", "1.118033988749895 ; 1.0 1.0 NULL")
+    ]
+    let bad: str = ""
+    for (name, text) in want { test_eq(mut bad, name, test_call(TestCall { name: name.clone(), args: [test_arg(.Float64, x)] }, ids), text) }
+    test_eq(mut bad, "var of one value", test_call(TestCall { name: "var", args: [test_arg(.Float64, "7")] }, [0]), "NULL ; NULL")
+    test_eq(mut bad, "var_pop of one value", test_call(TestCall { name: "var_pop", args: [test_arg(.Float64, "7")] }, [0]), "0.0 ; 0.0")
+    test_eq(mut bad, "var distinct", test_call(TestCall { name: "var", args: [test_arg(.Float64, "1 1 2 null 2 3")], distinct: true }, [0, 0, 0, 0, 1, 1]), "1.0 ; 0.5 0.5")
+    assert bad == ""
+}
+
+test "functions of pairs" {
+    let y = "1 2 3 4 5 null 6"
+    let x = "2 4 5 4 5 1 null"
+    let ids: [u32; 7] = [0, 0, 0, 0, 0, 0, 1]
+    let want: [(str, str); 12] = [
+        ("covar_samp", "1.5 ; 1.5 NULL"), ("covar_pop", "1.2 ; 1.2 NULL"), ("corr", "0.7745966692414833 ; 0.7745966692414833 NULL")
+        ("regr_slope", "1.0 ; 1.0 NULL"), ("regr_intercept", "-1.0 ; -1.0 NULL"), ("regr_count", "5 ; 5 0")
+        ("regr_r2", "0.6 ; 0.6 NULL"), ("regr_avgx", "4.0 ; 4.0 NULL"), ("regr_avgy", "3.0 ; 3.0 NULL")
+        ("regr_sxx", "6.0 ; 6.0 NULL"), ("regr_syy", "10.0 ; 10.0 NULL"), ("regr_sxy", "6.0 ; 6.0 NULL")
+    ]
+    let bad: str = ""
+    for (name, text) in want {
+        let t = TestCall { name: name.clone(), args: [test_arg(.Float64, y), test_arg(.Float64, x)] }
+        test_eq(mut bad, name, test_call(t, ids), text)
+    }
+    let d = TestCall { name: "regr_slope", args: [test_arg(.Float64, y), test_arg(.Float64, x)], distinct: true }
+    test_eq(mut bad, "distinct", test_call(d, ids), "${expr.SqlError.NotImplemented("REGR_SLOPE(DISTINCT) aggregations are not available")}")
+    assert bad == ""
+}
+
+test "bits and booleans" {
+    let ids: [u32; 5] = [0, 0, 1, 1, 2]
+    let bad: str = ""
+    let x = "6 5 12 null null"
+    let types: [col.DataType; 8] = [.Int8, .Int16, .Int32, .Int64, .UInt8, .UInt16, .UInt32, .UInt64]
+    for t in types {
+        let names: [(str, str); 3] = [("bit_and", "4 ; 4 12 NULL"), ("bit_or", "15 ; 7 12 NULL"), ("bit_xor", "15 ; 3 12 NULL")]
+        for (name, text) in names {
+            test_eq(mut bad, "$name $t", test_call(TestCall { name: name.clone(), args: [test_arg(t, x)] }, ids), text)
+        }
+    }
+    test_eq(mut bad, "bit_and of negative", test_call(TestCall { name: "bit_and", args: [test_arg(.Int32, "-1 -8")] }, [0, 0]), "-8 ; -8")
+    test_eq(mut bad, "bit_xor distinct", test_call(TestCall { name: "bit_xor", args: [test_arg(.Int32, "5 5 3 3 1")], distinct: true }, [0, 0, 0, 0, 1]), "7 ; 6 1")
+    let b = "true false true null null"
+    test_eq(mut bad, "bool_and", test_call(TestCall { name: "bool_and", args: [test_arg(.Boolean, b)] }, ids), "false ; false true NULL")
+    test_eq(mut bad, "bool_or", test_call(TestCall { name: "bool_or", args: [test_arg(.Boolean, b)] }, ids), "true ; true true NULL")
+    assert bad == ""
+}
+
+test "first, last, any and nth value" {
+    let ids: [u32; 6] = [0, 1, 0, 1, 0, 2]
+    let x = "null b c d null null"
+    let k = "3 1 2 1 9 1"
+    let bad: str = ""
+    let plain: [(str, bool, str); 5] = [
+        ("first_value", false, "NULL ; NULL b NULL"), ("first_value", true, "b ; c b NULL"), ("last_value", false, "NULL ; NULL d NULL")
+        ("last_value", true, "d ; c d NULL"), ("any_value", false, "b ; c b NULL")
+    ]
+    for (name, ignore_nulls, text) in plain {
+        test_eq(mut bad, "$name $ignore_nulls", test_call(TestCall { name: name.clone(), args: [test_arg(.Utf8, x)], ignore_nulls }, ids), text)
+    }
+    let sorted: [(str, bool, bool, str); 4] = [
+        ("first_value", false, false, "b ; c b NULL"), ("first_value", true, false, "NULL ; NULL b NULL")
+        ("first_value", true, true, "c ; c b NULL"), ("last_value", false, false, "NULL ; NULL b NULL")
+    ]
+    for (name, descending, ignore_nulls, text) in sorted {
+        let t = TestCall { name: name.clone(), args: [test_arg(.Utf8, x)], order: [test_col(.Int64, k)], options: [test_order(descending, false)], ignore_nulls }
+        test_eq(mut bad, "$name by k, $descending $ignore_nulls", test_call(t, ids), text)
+    }
+    let nth: [(str, str); 4] = [("1", "NULL ; NULL b NULL"), ("2", "b ; c d NULL"), ("-1", "NULL ; NULL d NULL"), ("-2", "NULL ; c b NULL")]
+    for (n, text) in nth {
+        test_eq(mut bad, "nth_value $n", test_call(TestCall { name: "nth_value", args: [test_arg(.Utf8, x), test_const(.Int64, n)] }, ids), text)
+    }
+    let t = TestCall { name: "nth_value", args: [test_arg(.Utf8, x), test_const(.Int64, "2")], order: [test_col(.Int64, k)], options: [test_order(false, false)] }
+    test_eq(mut bad, "nth_value by k", test_call(t, [0, 1, 0, 1, 0, 1]), "d ; NULL d")
+    assert bad == ""
+}
+
+test "array_agg and string_agg" {
+    let ids: [u32; 6] = [0, 1, 0, 1, 0, 2]
+    let x = "c a b a null null"
+    let bad: str = ""
+    test_eq(mut bad, "plain", test_array_call("array_agg", x, false, false, "", false, ids), "[c, a, b, a, NULL, NULL] ; [c, b, NULL] [a, a] [NULL]")
+    test_eq(mut bad, "ignore nulls", test_array_call("array_agg", x, false, true, "", false, ids), "[c, a, b, a] ; [c, b] [a, a] NULL")
+    test_eq(mut bad, "distinct", test_array_call("array_agg", x, true, false, "", false, ids), "[c, a, b, NULL] ; [c, b, NULL] [a] [NULL]")
+    test_eq(mut bad, "ordered", test_array_call("array_agg", x, false, false, "1 2 3 4 5 6", true, ids), "[NULL, NULL, a, b, a, c] ; [NULL, b, c] [a, a] [NULL]")
+    test_eq(mut bad, "distinct and ordered", test_array_call("array_agg", x, true, false, x, false, ids), "[a, b, c, NULL] ; [b, c, NULL] [a] [NULL]")
+    test_eq(mut bad, "string_agg", test_array_call("string_agg", x, false, false, "", false, ids), "c,a,b,a ; c,b a,a NULL")
+    test_eq(mut bad, "string_agg distinct", test_array_call("string_agg", x, true, false, "", false, ids), "c,a,b ; c,b a NULL")
+    test_eq(mut bad, "string_agg ordered", test_array_call("string_agg", x, false, false, "6 5 4 3 2 1", false, ids), "a,b,a,c ; b,c a,a NULL")
+    assert bad == ""
+}
+priv fn test_array_call(name: str, x: str, distinct: bool, ignore_nulls: bool, k: str, descending: bool, ids: [u32]) -> str {
+    let t = TestCall { name: name.clone(), args: [test_arg(.Utf8, x)], distinct, ignore_nulls }
+    if name == "string_agg" { t.args.push(test_const(.Utf8, ",")) }
+    if k != "" {
+        t.order.push(test_col(.Utf8, k))
+        t.options.push(test_order(descending, false))
+    }
+    test_call(t, ids)
+}
+
+test "nested values" {
+    let ids: [u32; 4] = [0, 0, 1, 1]
+    let l: col.Column = test_lists("3 4 ; 1 9 ; null ; 2")
+    let bad: str = ""
+    test_eq(mut bad, "min", test_call(TestCall { name: "min", args: [.Column(l.clone())] }, ids), "[1, 9] ; [1, 9] [2]")
+    test_eq(mut bad, "max", test_call(TestCall { name: "max", args: [.Column(l.clone())] }, ids), "[3, 4] ; [3, 4] [2]")
+    test_eq(mut bad, "array_agg", test_call(TestCall { name: "array_agg", args: [.Column(l.clone())] }, ids), "[[3, 4], [1, 9], NULL, [2]] ; [[3, 4], [1, 9]] [NULL, [2]]")
+    test_eq(mut bad, "count distinct", test_call(TestCall { name: "count", args: [.Column(l.clone())], distinct: true }, ids), "3 ; 2 1")
+    assert bad == ""
+}
+/// Lists of integers, separated by `;`.
+fn test_lists(text: str) -> col.Column {
+    let items: str = ""
+    let offsets: Vec<u64> = [0]
+    let valid: Vec<bool> = []
+    let n: u64 = 0
+    for part in text.split(" ; ") {
+        valid.push(part != "null")
+        if part != "null" {
+            for w in part.split(" ") {
+                if n > 0 { items.push(" ") }
+                items.push(w)
+                n += 1
+            }
+        }
+        offsets.push(n)
+    }
+    let c: col.Column = test_col(.Int32, items)
+    col.Column.new(col.DataType.list_of(.Int32), col.Bits.from_bools(valid).into_nulls(), .List(col.ListData { offsets, items: Box.new(c) }))
+}
+
+test "distinct sums and averages" {
+    let ids: [u32; 6] = [0, 0, 0, 1, 1, 1]
+    let x = "1 1 3 3 null 5"
+    let bad: str = ""
+    let types: [(col.DataType, str, str); 3] = [
+        (.Int64, "9 ; 4 8", ""), (.Float64, "9.0 ; 4.0 8.0", "3.0 ; 2.0 4.0")
+        (.Decimal128 { precision: 10, scale: 2 }, "9.00 ; 4.00 8.00", "3.000000 ; 2.000000 4.000000")
+    ]
+    for (t, sum, avg) in types {
+        test_eq(mut bad, "sum $t", test_call(TestCall { name: "sum", args: [test_arg(t, x)], distinct: true }, ids), sum)
+        if avg != "" { test_eq(mut bad, "avg $t", test_call(TestCall { name: "avg", args: [test_arg(t, x)], distinct: true }, ids), avg) }
+    }
+    test_eq(mut bad, "filter", test_call(TestCall { name: "sum", args: [test_arg(.Int64, x)], distinct: true, filter: .Some(col.Bits.from_bools([false, true, true, false, true, false])) }, ids), "4 ; 4 NULL")
+    assert bad == ""
+}
+
+test "median and percentile_cont" {
+    let ids: [u32; 6] = [0, 0, 0, 1, 1, 2]
+    let x = "1 9 3 null 4 null"
+    let bad: str = ""
+    let types: [(col.DataType, str, str); 5] = [
+        (.Float64, "3.5 ; 3.0 4.0 NULL", "2.5 ; 2.0 4.0 NULL"), (.Float32, "3.5 ; 3.0 4.0 NULL", "2.5 ; 2.0 4.0 NULL")
+        (.Float16, "3.5 ; 3 4 NULL", "2.5 ; 2 4 NULL")
+        (.Decimal64 { precision: 10, scale: 1 }, "3.5 ; 3.0 4.0 NULL", "2.5 ; 2.0 4.0 NULL")
+        (.Decimal256 { precision: 50, scale: 1 }, "3.5 ; 3.0 4.0 NULL", "2.5 ; 2.0 4.0 NULL")
+    ]
+    for (t, median, quarter) in types {
+        test_eq(mut bad, "median $t", test_call(TestCall { name: "median", args: [test_arg(t, x)] }, ids), median)
+        test_eq(mut bad, "percentile $t", test_call(TestCall { name: "percentile_cont", args: [test_arg(t, x), test_const(.Float64, "0.25")], order: [test_col(t, x)], options: [test_order(false, false)] }, ids), quarter)
+    }
+    let d = TestCall { name: "percentile_cont", args: [test_arg(.Float64, x), test_const(.Float64, "0.25")], order: [test_col(.Float64, x)], options: [test_order(true, false)] }
+    test_eq(mut bad, "descending", test_call(d, ids), "5.25 ; 6.0 4.0 NULL")
+    let c = TestCall { name: "percentile_cont", args: [test_arg(.Float64, x), test_arg(.Float64, "0.5 0.5 0.5 0.5 0.5 0.5")], order: [test_col(.Float64, x)], options: [test_order(false, false)] }
+    test_eq(mut bad, "percentile from a column", test_call(c, ids), "3.5 ; 3.0 4.0 NULL")
+    let u = TestCall { name: "median", args: [test_arg(.Float64, "1 1 1 2 3 3")], distinct: true }
+    test_eq(mut bad, "distinct", test_call(u, [0, 0, 0, 0, 1, 1]), "2.0 ; 1.5 3.0")
+    let e = TestCall { name: "percentile_cont", args: [test_arg(.Float64, x), test_const(.Float64, "1.5")] }
+    test_eq(mut bad, "range", test_call(e, ids), "${expr.SqlError.Plan("Percentile value must be between 0.0 and 1.0 inclusive, 1.5 is invalid")}")
+    assert bad == ""
+}
+
+test "approximate functions over few values" {
+    let ids: [u32; 6] = [0, 0, 0, 1, 1, 2]
+    let x = "7 7 3 null 4 null"
+    let bad: str = ""
+    let types: [col.DataType; 14] = [
+        .Int8, .Int32, .Int64, .UInt16, .UInt32, .UInt64, .Utf8, .Utf8View, .Binary, .Decimal128 { precision: 10, scale: 2 }
+        .Decimal256 { precision: 40, scale: 2 }, .Date32, .LargeUtf8, .Dictionary { key: Box.new(.Int32), value: Box.new(.Utf8) }
+    ]
+    for t in types {
+        let c: col.Datum = if t is .Date32 { test_arg(t, "2020-01-07 2020-01-07 2020-01-03 null 2020-01-04 null") } else { test_arg(t, x) }
+        test_eq(mut bad, "approx_distinct $t", test_call(TestCall { name: "approx_distinct", args: [move c] }, ids), "3 ; 2 1 0")
+    }
+    test_eq(mut bad, "lists", test_call(TestCall { name: "approx_distinct", args: [.Column(test_lists("1 2 ; 1 2 ; 2 ; null"))] }, [0, 0, 0, 1]), "2 ; 2 0")
+    test_eq(mut bad, "floats", test_call(TestCall { name: "approx_distinct", args: [test_arg(.Float64, x)] }, ids), "${expr.SqlError.NotImplemented("Support for 'approx_distinct' for data type Float64 is not implemented")}")
+    test_eq(mut bad, "approx_median", test_call(TestCall { name: "approx_median", args: [test_arg(.Float64, x)] }, ids), "6.25 ; 7.0 4.0 NULL")
+    let w = TestCall { name: "approx_percentile_cont_with_weight", args: [test_arg(.Float64, x), test_arg(.Float64, "1 1 1 1 1 1"), test_const(.Float64, "0.5")] }
+    test_eq(mut bad, "with weight", test_call(w, ids), "6.25 ; 7.0 4.0 NULL")
+    let k = TestCall { name: "approx_top_k", args: [test_arg(.Utf8, "a b a c b a null"), test_const(.Int64, "2")] }
+    test_eq(mut bad, "approx_top_k", test_call(k, [0, 0, 0, 0, 1, 1, 2]), "[{value: a, count: 3}, {value: b, count: 2}] ; [{value: a, count: 2}, {value: b, count: 1}] [{value: a, count: 1}, {value: b, count: 1}] []")
+    assert bad == ""
+}

@@ -1,0 +1,123 @@
+/// The set of (group, value) pairs behind `DISTINCT`.
+namespace func
+
+/// An open-addressing hash table over the rows that an `AggBuffer` keeps.
+struct AggSet {
+    /// The number of a kept row plus 1, or 0 for a free slot. The length is a power of two.
+    slots: Vec<u32> = Vec.filled(1024, 0)
+    /// The hash of each kept row.
+    hashes: Vec<u64> = []
+    /// The value of each kept row, when it is a single one of at most 64 bits.
+    bits: Vec<u64> = []
+    /// Which of those are null; empty as long as none is.
+    null_rows: Vec<bool> = []
+}
+
+/// The values as 64-bit patterns, if they fit. Floats are told apart by their bits, as in DataFusion.
+priv fn agg_bits(c: col.Column) -> Option<Vec<u64>> {
+    match c.data {
+        .Bool(v) => .Some([if v.get(i) { 1u64 } else { 0u64 } for i in 0..c.len])
+        .I8(v) => .Some(agg_map(v, 0u64, { x => x.to_u64() }))
+        .I16(v) => .Some(agg_map(v, 0u64, { x => x.to_u64() }))
+        .I32(v) => .Some(agg_map(v, 0u64, { x => x.to_u64() }))
+        .I64(v) => .Some(agg_map(v, 0u64, { x => x.to_u64() }))
+        .U8(v) => .Some(agg_map(v, 0u64, { x => x.to_u64() }))
+        .U16(v) => .Some(agg_map(v, 0u64, { x => x.to_u64() }))
+        .U32(v) => .Some(agg_map(v, 0u64, { x => x.to_u64() }))
+        .U64(v) => .Some(col.copy_vec(v))
+        .F16(v) => .Some(agg_map(v, 0u64, { x => x.to_bits().to_u64() }))
+        .F32(v) => .Some(agg_map(v, 0u64, { x => x.to_bits().to_u64() }))
+        .F64(v) => .Some(agg_map(v, 0u64, { x => x.to_bits() }))
+        _ => .None
+    }
+}
+
+/// Of `rows`, which belong to `groups`, those whose value is new in their group. They become kept rows, whose
+/// groups are added to `kept`. `chunks` has the kept rows of earlier batches; its first column is the value.
+@overflow(wrap)
+priv fn agg_set_insert(mut s: AggSet, c: col.Column, rows: [u32], groups: [u32], mut kept: Vec<u32>, chunks: [Vec<col.Column>]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n: u64 = rows.len()
+    if n == 0 { return out }
+    let small: Vec<u64> = agg_bits(c) ?? []
+    let use_bits: bool = small.len() > 0
+    let hashes: Vec<u64> = Vec.filled(c.len, 0)
+    if use_bits {
+        // Cheaper than hashing the column: null rows are told apart below.
+        for i in 0..c.len { hashes[i] = small[i] }
+    } else {
+        for h in mut hashes { h = 0x517c_c1b7_2722_0a95 }
+        c.hash_into(mut hashes)
+    }
+    // Where each kept row of an earlier batch is.
+    let base: Vec<u64> = []
+    let before: u64 = 0
+    if !use_bits { for k in chunks { base.push(before); before += k[0].len } }
+    before = kept.len()
+    for k in 0..n {
+        let row: u64 = rows[k].to_u64()
+        let g: u32 = groups[k]
+        let null: bool = c.is_null(row)
+        let h: u64 = col.hash_mix(col.hash_mix(0x9216_d5d9_8979_fb1b, hashes[row]) ^ (if null { 1 } else { 0 }), g.to_u64())
+        if (s.hashes.len() + 1) * 2 > s.slots.len() { agg_set_grow(mut s) }
+        let mask: u64 = s.slots.len() - 1
+        let at: u64 = h & mask
+        let found: bool = false
+        while s.slots[at] != 0 {
+            let old: u64 = s.slots[at].to_u64() - 1
+            if s.hashes[old] == h && kept[old] == g {
+                let same: bool = if use_bits {
+                    let old_null: bool = old < s.null_rows.len() && s.null_rows[old]
+                    if null || old_null { null && old_null } else { s.bits[old] == small[row] }
+                } else if old >= before {
+                    c.eq_rows(row, c, out[old - before].to_u64())
+                } else {
+                    let chunk: u64 = agg_find_chunk(base, old)
+                    c.eq_rows(row, chunks[chunk][0], old - base[chunk])
+                }
+                if same {
+                    found = true
+                    break
+                }
+            }
+            at = (at + 1) & mask
+        }
+        if found { continue }
+        s.slots[at] = s.hashes.len().to_u32() + 1
+        if use_bits {
+            if null {
+                agg_grow(mut s.null_rows, s.bits.len(), false)
+                s.null_rows.push(true)
+            }
+            s.bits.push(small[row])
+        }
+        s.hashes.push(h)
+        kept.push(g)
+        out.push(rows[k])
+    }
+    out
+}
+
+/// The last chunk that starts at or before `row`.
+@inline
+priv fn agg_find_chunk(base: [u64], row: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = base.len()
+    while hi - lo > 1 {
+        let mid: u64 = (lo + hi) / 2
+        if base[mid] <= row { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+@overflow(wrap)
+priv fn agg_set_grow(mut s: AggSet) {
+    let slots: Vec<u32> = Vec.filled(s.slots.len() * 4, 0)
+    let mask: u64 = slots.len() - 1
+    for i in 0..s.hashes.len() {
+        let at: u64 = s.hashes[i] & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = i.to_u32() + 1
+    }
+    s.slots = move slots
+}

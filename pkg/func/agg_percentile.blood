@@ -1,0 +1,225 @@
+/// `percentile_cont` and `median` over the rows in an `AggBuffer`.
+namespace func
+
+/// Fractions of decimals are rounded to this many parts, as in DataFusion.
+const PERCENTILE_PARTS: i64 = 1_000_000
+
+/// The percentile of a call: a constant, or a column that must be constant within every group.
+@derive(Copy)
+struct AggPercentile {
+    /// `.None` when it is a column, which then is kept column 1 of the buffer.
+    fraction: Option<f64>
+    /// The order is descending, so count from the other end.
+    descending: bool
+}
+
+/// The name in error messages.
+priv fn agg_percentile_name(code: u32) -> str { if code == AGG_MEDIAN { "MEDIAN" } else { "PERCENTILE_CONT" } }
+
+priv fn agg_check_percentile(p: f64) -> f64 fails { expr.SqlError } {
+    if p >= 0.0 && p <= 1.0 { return p }
+    fail expr.SqlError.Plan("Percentile value must be between 0.0 and 1.0 inclusive, ${agg_float_text(p)} is invalid")
+}
+
+/// A float as Rust's `{}` writes it.
+priv fn agg_float_text(x: f64) -> str {
+    let s: str = "$x"
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
+}
+
+/// The percentile from a constant argument.
+fn agg_percentile_constant(x: col.Scalar, name: str) -> f64 fails { expr.SqlError } {
+    let floats: bool = x.data_type is .Float32 | .Float64
+    match x.value {
+        .Float(p) => if floats { return agg_check_percentile(p)? } else {}
+        .Null => if floats { fail expr.SqlError.Plan("Percentile value for '$name' must be Float32 or Float64 (got null)") } else {}
+        _ => {}
+    }
+    fail expr.SqlError.Plan("Percentile value for '$name' must be Float32 or Float64 (got data type ${x.data_type})")
+}
+
+/// The percentile that the rows `part` of a group agree on.
+priv fn agg_group_percentile(c: col.Column, part: [u32], name: str) -> f64 fails { expr.SqlError } {
+    let found: Option<f64> = .None
+    for r in part {
+        let i: u64 = r.to_u64()
+        if c.is_null(i) { continue }
+        let p: f64 = match c.data {
+            .F64(v) => v[i]
+            .F32(v) => v[i].to_f64()
+            _ => { fail expr.SqlError.Execution("Percentile value for $name must be Float32 or Float64 (got ${c.data_type})") }
+        }
+        if found is .Some(q) {
+            if q == p { continue }
+            fail expr.SqlError.Execution("Percentile value for '$name' must be constant across the aggregation, found differing values ${agg_float_text(q)} and ${agg_float_text(p)}")
+        }
+        if !(p >= 0.0 && p <= 1.0) {
+            fail expr.SqlError.Execution("Error during planning: Percentile value must be between 0.0 and 1.0 inclusive, ${agg_float_text(p)} is invalid")
+        }
+        found = .Some(p)
+    }
+    if found is .Some(p) { return p }
+    fail expr.SqlError.Execution("Percentile value for '$name' could not be determined: no non-null percentile value was seen")
+}
+
+/// The results of groups `from..to`.
+priv fn agg_percentile_column(b: AggBuffer, p: AggPercentile, name: str, t: col.DataType, from: u64, to: u64) -> col.Column fails { expr.SqlError } {
+    let n: u64 = to - from
+    if b.chunks.len() == 0 || t is .Null { return col.Column.new_null(t.clone(), n) }
+    let c: view col.Column = b.chunks[0][0]
+    let valid: Vec<bool> = Vec.filled(n, false)
+    // Without nulls, a run of consecutive rows need not be gathered row by row, but the copy is needed anyway.
+    let fractions: Vec<f64> = Vec.filled(n, 0.0)
+    for g in 0..n {
+        let part: [u32] = b.rows.view_of()[b.bounds[from + g]..b.bounds[from + g + 1]]
+        let any: bool = false
+        for r in part { if !c.is_null(r.to_u64()) { any = true; break } }
+        if !any { continue }
+        valid[g] = true
+        let x: f64 = match p.fraction {
+            .Some(x) => x
+            .None => agg_group_percentile(b.chunks[0][1], part, name)?
+        }
+        fractions[g] = if p.descending { 1.0 - x } else { x }
+    }
+    let nulls: Option<col.Bits> = col.Bits.from_bools(valid).into_nulls()
+    let data: col.ColumnData = match c.data {
+        .F64(v) => .F64(agg_map(agg_percentile_floats(b, c, agg_map(v, 0i64, { x => agg_key_64(x.to_bits().to_i64()) }), fractions, from), 0.0f64, { x => x }))
+        .F32(v) => .F32(agg_map(agg_percentile_floats(b, c, agg_map(v, 0i64, { x => agg_key_64(x.to_f64().to_bits().to_i64()) }), fractions, from), 0.0f32, { x => x.to_f32() }))
+        .F16(v) => .F16(agg_map(agg_percentile_floats(b, c, agg_map(v, 0i64, { x => agg_key_64(x.to_f64().to_bits().to_i64()) }), fractions, from), 0.0f64.to_f16(), { x => x.to_f16() }))
+        .I32(v) => {
+            let picks: Vec<AggBetween<i32>> = agg_percentile_select(b, c, v, fractions, from)
+            let out: Vec<i32> = []
+            for x in picks { out.push(agg_between(col.I256.from_i64(x.low.to_i64()), col.I256.from_i64(x.high.to_i64()), x.fraction)?.w0.to_i32()) }
+            .I32(move out)
+        }
+        .I64(v) => {
+            let picks: Vec<AggBetween<i64>> = agg_percentile_select(b, c, v, fractions, from)
+            let out: Vec<i64> = []
+            for x in picks { out.push(agg_between(col.I256.from_i64(x.low), col.I256.from_i64(x.high), x.fraction)?.w0.to_i64()) }
+            .I64(move out)
+        }
+        .I128(v) => {
+            let picks: Vec<AggBetween<col.I128>> = agg_percentile_select(b, c, v, fractions, from)
+            let out: Vec<col.I128> = []
+            for x in picks {
+                let y: col.I256 = agg_between(col.I256.from_i128(x.low), col.I256.from_i128(x.high), x.fraction)?
+                out.push(col.I128 { lo: y.w0, hi: y.w1.to_i64() })
+            }
+            .I128(move out)
+        }
+        .I256(v) => {
+            let picks: Vec<AggBetween<col.I256>> = agg_percentile_select(b, c, v, fractions, from)
+            let out: Vec<col.I256> = []
+            for x in picks { out.push(agg_between(x.low, x.high, x.fraction)?) }
+            .I256(move out)
+        }
+        _ => { fail expr.SqlError.Internal("Unsupported datatype for $name with ${c.data_type}") }
+    }
+    col.Column.new(t.clone(), move nulls, move data)
+}
+
+/// The values on both sides of a percentile, and how far it is from the first to the second.
+@derive(Copy)
+priv struct AggBetween<S> { low: S, high: S, fraction: f64 }
+
+/// Find the two values for each group. A group without values gets zeros.
+priv fn agg_percentile_select<S: AggNum + std.Copy + std.Storable>(b: AggBuffer, c: col.Column, xs: [S], fractions: [f64], from: u64) -> Vec<AggBetween<S>> {
+    let out: Vec<AggBetween<S>> = []
+    let part: Vec<S> = []
+    for g in 0..fractions.len() {
+        part.clear()
+        for k in b.bounds[from + g]..b.bounds[from + g + 1] {
+            let i: u64 = b.rows[k].to_u64()
+            if !c.is_null(i) { part.push(xs[i].clone()) }
+        }
+        if part.len() == 0 {
+            out.push(AggBetween { low: AggNum.fold_zero(), high: AggNum.fold_zero(), fraction: 0.0 })
+            continue
+        }
+        let at: f64 = fractions[g] * (part.len() - 1).to_f64()
+        let low: u64 = at.to_u64()
+        let n: u64 = part.len()
+        let s: [S] = part.slice_mut(0, n)
+        agg_select_nth(mut s, low)
+        let x: S = s[low].clone()
+        let fraction: f64 = at - low.to_f64()
+        let y: S = x.clone()
+        if fraction > 0.0 && low + 1 < n {
+            // Everything after the pivot is at least as large.
+            y = s[low + 1].clone()
+            for k in low + 2..n { if AggNum.fold_less(s[k], y) { y = s[k].clone() } }
+        }
+        out.push(AggBetween { low: x, high: y, fraction })
+    }
+    out
+}
+
+/// Reorder so that item `k` is the one a sort would put there, with no larger item before it and no smaller
+/// one after it.
+priv fn agg_select_nth<S: AggNum + std.Copy + std.Storable>(mut xs: [S], k: u64) {
+    let lo: u64 = 0
+    let hi: u64 = xs.len()
+    while hi - lo > 1 {
+        // The middle one of three as the pivot; three-way partition, so that equal values are no trouble.
+        let a: S = xs[lo].clone()
+        let m: S = xs[lo + (hi - lo) / 2].clone()
+        let z: S = xs[hi - 1].clone()
+        let p: S = if AggNum.fold_less(a, m) {
+            if AggNum.fold_less(m, z) { m } else if AggNum.fold_less(a, z) { z } else { a }
+        } else {
+            if AggNum.fold_less(a, z) { a } else if AggNum.fold_less(m, z) { z } else { m }
+        }
+        let less: u64 = lo
+        let i: u64 = lo
+        let more: u64 = hi
+        while i < more {
+            let x: S = xs[i].clone()
+            if AggNum.fold_less(x, p) {
+                xs[i] = xs[less].clone()
+                xs[less] = x
+                less += 1
+                i += 1
+            } else if AggNum.fold_less(p, x) {
+                more -= 1
+                xs[i] = xs[more].clone()
+                xs[more] = x
+            } else { i += 1 }
+        }
+        if k < less { hi = less } else if k >= more { lo = more } else { return }
+    }
+}
+
+/// The percentiles of floats, given as keys that order like them.
+priv fn agg_percentile_floats(b: AggBuffer, c: col.Column, keys: [i64], fractions: [f64], from: u64) -> Vec<f64> {
+    let picks: Vec<AggBetween<i64>> = agg_percentile_select(b, c, keys, fractions, from)
+    agg_map(picks, 0.0f64) { p =>
+        let x: f64 = std.f64.from_bits(agg_key_64(p.low).to_u64())
+        let y: f64 = std.f64.from_bits(agg_key_64(p.high).to_u64())
+        let d: f64 = y - x
+        if p.fraction == 0.0 { x } else if x.is_finite() && y.is_finite() && !d.is_finite() {
+            x * (1.0 - p.fraction) + y * p.fraction
+        } else { x + d * p.fraction }
+    }
+}
+
+/// The decimal between two others, rounded toward zero.
+priv fn agg_between(x: col.I256, y: col.I256, fraction: f64) -> col.I256 fails { expr.SqlError } {
+    if fraction == 0.0 { return x }
+    let k: i64 = (fraction * PERCENTILE_PARTS.to_f64()).round().to_i64()
+    let parts: col.I256 = col.I256.from_i64(PERCENTILE_PARTS)
+    try {
+        let (qx, rx): (col.I256, col.I256) = x.checked_div_rem(parts)?
+        let (qy, ry): (col.I256, col.I256) = y.checked_div_rem(parts)?
+        let whole: col.I256 = qx.checked_mul(col.I256.from_i64(PERCENTILE_PARTS - k))?.checked_add(qy.checked_mul(col.I256.from_i64(k))?)?
+        let rest: i64 = rx.w0.to_i64() * (PERCENTILE_PARTS - k) + ry.w0.to_i64() * k
+        let carry: i64 = rest / PERCENTILE_PARTS
+        let left: i64 = rest % PERCENTILE_PARTS
+        if left < 0 {
+            carry -= 1
+            left += PERCENTILE_PARTS
+        }
+        let floor: col.I256 = whole.checked_add(col.I256.from_i64(carry))?
+        if floor.is_negative() && left != 0 { floor.checked_add(col.I256.from_i64(1))? } else { floor }
+    } catch { e => { fail expr.SqlError.Execution("Arithmetic overflow in percentile_cont: $e") } }
+}

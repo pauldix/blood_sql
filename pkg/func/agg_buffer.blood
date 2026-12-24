@@ -1,0 +1,306 @@
+/// The rows of every group, for aggregates that need all of them: `array_agg`, `string_agg`, `nth_value`, the
+/// percentiles, and everything with `DISTINCT`. Rows are kept in the order of arrival and sorted by group,
+/// and by the `ORDER BY` keys, when results are wanted.
+namespace func
+
+struct AggBuffer {
+    /// How many of the kept columns are arguments; the others are sort keys.
+    values: u64 = 1
+    /// Rows whose first value is null are not kept.
+    skip_nulls: bool = false
+    order: Vec<col.SortOptions> = []
+    /// Each value is kept once per group.
+    set: Option<AggSet> = .None
+    /// The kept rows: for each chunk, the values and the keys.
+    chunks: Vec<Vec<col.Column>> = []
+    /// The group of each kept row.
+    groups: Vec<u32> = []
+    /// Valid after `agg_buffer_seal`: the kept rows in the order of the groups, and where each group begins.
+    rows: Vec<u32> = []
+    bounds: Vec<u64> = []
+    param: AggParam = .None
+}
+
+/// The constant argument that the result depends on.
+enum AggParam {
+    None
+    /// `nth_value`: which row, from the end when negative.
+    Nth(i64)
+    /// `string_agg`: the delimiter.
+    Text(str)
+    Percentile(AggPercentile)
+}
+
+/// The memory of kept rows.
+priv fn agg_chunks_size(chunks: [Vec<col.Column>]) -> u64 {
+    let n: u64 = 0
+    for k in chunks { for c in k { n += agg_column_size(c) } }
+    n
+}
+
+/// About how many bytes a column uses.
+priv fn agg_column_size(c: col.Column) -> u64 {
+    match c.data {
+        .Null => 0
+        .Bool(_) => c.len / 8
+        .I8(_) | .U8(_) => c.len
+        .I16(_) | .U16(_) | .F16(_) => c.len * 2
+        .I32(_) | .U32(_) | .F32(_) => c.len * 4
+        .I128(_) | .MonthDayNano(_) => c.len * 16
+        .I256(_) => c.len * 32
+        .Bytes(b) => c.len * 8 + b.bytes.len()
+        .List(l) => c.len * 8 + agg_column_size(l.items.view())
+        .Struct(xs) => {
+            let n: u64 = 0
+            for x in xs { n += agg_column_size(x) }
+            n
+        }
+        _ => c.len * 8
+    }
+}
+
+priv fn agg_buffer_size(b: AggBuffer) -> u64 {
+    let set: u64 = match b.set {
+        .None => 0
+        .Some(s) => s.slots.len() * 4 + (s.hashes.cap() + s.bits.cap()) * 8
+    }
+    set + agg_chunks_size(b.chunks) + b.groups.cap() * 4 + b.rows.cap() * 4 + b.bounds.cap() * 8
+}
+
+/// Keep rows. Row `from` of `cols` is row 0 of `r`, whose mask has the filter.
+@overflow(wrap)
+priv fn agg_buffer_update(mut b: AggBuffer, cols: [view col.Column], from: u64, r: AggRows) {
+    let rows: Vec<u32> = []
+    let groups: Vec<u32> = []
+    let skip: bool = b.skip_nulls && cols[0].nulls.is_some()
+    for i in 0..r.len {
+        if !window_counts(r.mask, i) { continue }
+        if skip && cols[0].is_null(from + i) { continue }
+        rows.push((from + i).to_u32())
+        groups.push(if r.ids is .Some(ids) { ids[i] } else { 0 })
+    }
+    if rows.len() == 0 { return }
+    match std.mem.replace(mut b.set, .None) {
+        .None => col.append_slice(mut b.groups, groups)
+        .Some(s) => {
+            let new_rows: Vec<u32> = agg_set_insert(mut s, cols[0], rows, groups, mut b.groups, b.chunks)
+            b.set = .Some(s)
+            rows = new_rows
+            if rows.len() == 0 { return }
+        }
+    }
+    let kept: Vec<col.Column> = []
+    for c in cols { kept.push(if rows.len() == c.len { c.to_owned() } else { c.take(rows) }) }
+    b.chunks.push(move kept)
+}
+
+/// Sort the kept rows by group and key, for `n` groups.
+priv fn agg_buffer_seal(mut b: AggBuffer, n: u64) {
+    if b.chunks.len() > 1 {
+        let one: Vec<col.Column> = []
+        for k in 0..b.chunks[0].len() { one.push(agg_concat(b.chunks, k)) }
+        b.chunks = [move one]
+    }
+    let bounds: Vec<u64> = Vec.filled(n + 1, 0)
+    for g in b.groups { bounds[g.to_u64() + 1] = bounds[g.to_u64() + 1] + 1 }
+    for g in 0..n { bounds[g + 1] = bounds[g + 1] + bounds[g] }
+    let next: Vec<u64> = col.copy_vec(bounds)
+    let rows: Vec<u32> = Vec.filled(b.groups.len(), 0)
+    for i in 0..b.groups.len() {
+        let g: u64 = b.groups[i].to_u64()
+        rows[next[g]] = i.to_u32()
+        next[g] = next[g] + 1
+    }
+    if b.order.len() > 0 && b.chunks.len() > 0 { agg_sort_groups(mut rows, bounds, b.chunks[0], b.values, b.order) }
+    b.rows = move rows
+    b.bounds = move bounds
+}
+
+/// Sort the rows of each group by the columns from `first` on.
+priv fn agg_sort_groups(mut rows: Vec<u32>, bounds: [u64], cols: [col.Column], first: u64, order: [col.SortOptions]) {
+    let keys: Vec<view col.Column> = []
+    for k in 0..order.len() {
+        let c: view col.Column = cols[first + k]
+        keys.push(c)
+    }
+    for g in 0..bounds.len() - 1 {
+        if bounds[g + 1] - bounds[g] > 1 {
+            let part: [u32] = rows.slice_mut(bounds[g], bounds[g + 1])
+            agg_sort_rows(mut part, keys, order)
+        }
+    }
+}
+
+/// Sort row numbers by several columns, equal rows staying in order.
+priv fn agg_sort_rows(mut rows: [u32], keys: [view col.Column], order: [col.SortOptions]) {
+    let sorted: bool = true
+    for i in 1..rows.len() {
+        if agg_cmp_keys(keys, order, rows[i - 1], rows[i]) is .Greater {
+            sorted = false
+            break
+        }
+    }
+    if sorted { return }
+    rows.sort_by({ x, y => agg_cmp_keys(keys, order, x, y) })
+}
+
+priv fn agg_cmp_keys(keys: [view col.Column], order: [col.SortOptions], x: u32, y: u32) -> Ordering {
+    for k in 0..keys.len() {
+        let o: Ordering = keys[k].cmp_rows(x.to_u64(), keys[k], y.to_u64(), order[k])
+        if !(o is .Equal) { return o }
+    }
+    .Equal
+}
+
+/// The kept rows of groups `from..to`, group after group, and where each of these groups begins among them.
+priv fn agg_buffer_span(b: AggBuffer, from: u64, to: u64) -> (Vec<u32>, Vec<u64>) {
+    let first: u64 = b.bounds[from]
+    let offsets: Vec<u64> = [b.bounds[g] - first for g in from..to + 1]
+    (col.copy_vec(b.rows.view_of()[first..b.bounds[to]]), offsets)
+}
+
+/// A list per group with its items of kept column `k`. `t` is the type of the list.
+priv fn agg_buffer_lists(b: AggBuffer, k: u64, t: col.DataType, empty_is_null: bool, from: u64, to: u64) -> col.Column {
+    let (rows, offsets): (Vec<u32>, Vec<u64>) = agg_buffer_span(b, from, to)
+    let item: col.DataType = agg_item_type(t)
+    let items: col.Column = if b.chunks.len() == 0 { col.Column.new_null(item.clone(), 0) } else { b.chunks[0][k].take(rows) }
+    agg_list_column(t, agg_retype(items, item), move offsets, empty_is_null)
+}
+
+priv fn agg_list_column(t: col.DataType, move items: col.Column, move offsets: Vec<u64>, empty_is_null: bool) -> col.Column {
+    let n: u64 = offsets.len() - 1
+    let nulls: Option<col.Bits> = if empty_is_null {
+        let valid: col.Bits = col.pack(n) { i => offsets[i + 1] > offsets[i] }
+        valid.into_nulls()
+    } else { .None }
+    col.Column.new(t.clone(), move nulls, .List(col.ListData { offsets, items: Box.new(items) }))
+}
+
+/// The type of a list's items.
+priv fn agg_item_type(t: col.DataType) -> col.DataType {
+    match t.item() {
+        .Some(f) => f.view().data_type.clone()
+        .None => .Null
+    }
+}
+
+/// The same column under another type that is stored the same way, for example with other field names.
+priv fn agg_retype(move c: col.Column, t: col.DataType) -> col.Column {
+    if c.data_type == t { return c }
+    c.data_type = t.clone()
+    c
+}
+
+/// The keys of every group's rows as lists of structs, which is how DataFusion passes them on.
+priv fn agg_buffer_keys(b: AggBuffer, fields: [col.Field], from: u64, to: u64) -> col.Column {
+    let (rows, offsets): (Vec<u32>, Vec<u64>) = agg_buffer_span(b, from, to)
+    let children: Vec<col.Column> = []
+    for k in 0..fields.len() {
+        children.push(if b.chunks.len() == 0 { col.Column.new_null(fields[k].data_type.clone(), 0) } else { b.chunks[0][b.values + k].take(rows) })
+    }
+    let t: col.DataType = .Struct { fields: [f.clone() for f in fields] }
+    let n: u64 = rows.len()
+    agg_list_column(col.DataType.list_of(t.clone()), col.Column.with_len(t.clone(), n, .None, .Struct(move children)), move offsets, false)
+}
+
+/// Add partial results: `states[0]` has the lists of values, and with sort keys `states[1]` those of keys.
+priv fn agg_buffer_merge(mut b: AggBuffer, states: [view col.Column], ids: Option<[u32]>, mut ok: bool) {
+    let .List(l) = states[0].data else {
+        ok = false
+        return
+    }
+    let first: u64 = l.offsets[0]
+    let rows: u64 = l.offsets[states[0].len] - first
+    let of: Vec<u32> = Vec.filled(rows, 0)
+    if ids is .Some(g) {
+        for i in 0..states[0].len { for k in l.offsets[i]..l.offsets[i + 1] { of[k - first] = g[i] } }
+    }
+    let cols: Vec<view col.Column> = []
+    let items: view col.Column = l.items.view()
+    cols.push(items)
+    // The percentile, if it is a column.
+    let spread: col.Column = col.Column.new_null(.Null, 0)
+    if b.values == 2 && states.len() > 1 {
+        let at: Vec<u32> = []
+        for i in 0..states[0].len { for _ in l.offsets[i]..l.offsets[i + 1] { at.push(i.to_u32()) } }
+        spread = states[1].take(at)
+    }
+    if b.values == 2 { let c: view col.Column = spread; cols.push(c) }
+    if b.order.len() > 0 && b.set.is_some() {
+        cols.push(items)
+    } else if b.order.len() > 0 && states.len() > 1 {
+        let .List(k) = states[1].data else {
+            ok = false
+            return
+        }
+        let .Struct(children) = k.items.view().data else {
+            ok = false
+            return
+        }
+        for i in 0..children.len() {
+            let c: view col.Column = children[i]
+            cols.push(c)
+        }
+    }
+    agg_buffer_update(mut b, cols, first, AggRows { len: rows, ids: .Some(of), mask: .None })
+}
+
+/// Forget the first `n` groups.
+priv fn agg_buffer_drop(mut b: AggBuffer, n: u64) {
+    let rows: Vec<u32> = []
+    let groups: Vec<u32> = []
+    for i in 0..b.groups.len() {
+        if b.groups[i].to_u64() >= n {
+            rows.push(i.to_u32())
+            groups.push(b.groups[i] - n.to_u32())
+        }
+    }
+    let old: Vec<Vec<col.Column>> = std.mem.take(mut b.chunks)
+    let distinct: bool = b.set.is_some()
+    b.set = if distinct { .Some(AggSet {}) } else { .None }
+    b.groups = []
+    b.rows = []
+    b.bounds = []
+    if rows.len() == 0 { return }
+    let cols: Vec<col.Column> = []
+    for k in 0..old[0].len() { cols.push(agg_concat(old, k).take(rows)) }
+    agg_buffer_update(mut b, agg_views(cols), 0, AggRows { len: rows.len(), ids: .Some(groups), mask: .None })
+}
+
+/// The strings of every group with a delimiter between them, nulls left out; null if there are none.
+priv fn agg_buffer_join(b: AggBuffer, delimiter: str, t: col.DataType, from: u64, to: u64) -> col.Column {
+    let (rows, offsets): (Vec<u32>, Vec<u64>) = agg_buffer_span(b, from, to)
+    let n: u64 = to - from
+    let bytes: Vec<u8> = []
+    let ends: Vec<u64> = [0]
+    let valid: Vec<bool> = Vec.filled(n, false)
+    if b.chunks.len() > 0 {
+        let c: view col.Column = b.chunks[0][0]
+        if c.data is .Bytes(v) {
+            for g in 0..n {
+                for i in offsets[g]..offsets[g + 1] {
+                    let row: u64 = rows[i].to_u64()
+                    if c.is_null(row) { continue }
+                    if valid[g] { col.append_slice(mut bytes, std.bytes.of_str(delimiter)) }
+                    valid[g] = true
+                    col.append_slice(mut bytes, v.row(row))
+                }
+                ends.push(bytes.len())
+            }
+        }
+    }
+    if ends.len() == 1 { ends = Vec.filled(n + 1, 0) }
+    col.Column.new(t.clone(), col.Bits.from_bools(valid).into_nulls(), .Bytes(col.BytesData { offsets: ends, bytes }))
+}
+
+/// Row `k` of every group, counting from 1, or from the end when `k` is negative.
+priv fn agg_buffer_nth(b: AggBuffer, k: i64, t: col.DataType, from: u64, to: u64) -> col.Column {
+    if b.chunks.len() == 0 { return col.Column.new_null(t.clone(), to - from) }
+    let rows: Vec<u32> = []
+    for g in from..to {
+        let n: i64 = (b.bounds[g + 1] - b.bounds[g]).to_i64()
+        let at: i64 = if k > 0 { k - 1 } else { n + k }
+        rows.push(if at >= 0 && at < n { b.rows[b.bounds[g] + at.to_u64()] } else { col.NULL_ROW })
+    }
+    agg_retype(b.chunks[0][0].take_or_null(rows), t)
+}

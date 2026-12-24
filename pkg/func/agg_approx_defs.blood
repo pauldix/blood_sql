@@ -1,0 +1,161 @@
+/// Definitions of the approximate functions.
+namespace func
+
+priv fn register_agg_approximate(mut r: expr.Registry) {
+    r.add_aggregate(expr.AggregateDef {
+        name: "approx_distinct"
+        signature: expr.Signature.any(1, .Immutable)
+        family: expr.FAMILY_AGGREGATE
+        code: AGG_APPROX_DISTINCT
+        return_type: .Some(agg_type_uint64)
+        nullable: false
+        state_fields: .Some(agg_approx_distinct_state)
+        default_value: .Some(agg_zero_uint64)
+        order_sensitivity: .Insensitive
+        distinct_handling: .Insensitive
+        doc: .Some(expr.Documentation {
+            section: "Approximate Functions"
+            description: "Returns the approximate number of distinct input values calculated using the HyperLogLog algorithm."
+            syntax: "approx_distinct(expression)"
+            arguments: agg_one_argument()
+        })
+    })
+    r.add_aggregate(expr.AggregateDef {
+        name: "approx_median"
+        signature: agg_approx_median_signature()
+        family: expr.FAMILY_AGGREGATE
+        code: AGG_APPROX_MEDIAN
+        return_type: .Some(agg_type_same)
+        state_fields: .Some(agg_digest_state_fields)
+        distinct_handling: .Unsupported
+        doc: .Some(expr.Documentation {
+            section: "Approximate Functions"
+            description: "Returns the approximate median (50th percentile) of input values. It is an alias of `approx_percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`."
+            syntax: "approx_median(expression)"
+            arguments: agg_one_argument()
+        })
+    })
+    r.add_aggregate(expr.AggregateDef {
+        name: "approx_percentile_cont"
+        signature: agg_approx_percentile_signature(1)
+        family: expr.FAMILY_AGGREGATE
+        code: AGG_APPROX_PERCENTILE
+        return_type: .Some(agg_type_same)
+        state_fields: .Some(agg_digest_state_fields)
+        supports_within_group: true
+        distinct_handling: .Unsupported
+        doc: .Some(expr.Documentation {
+            section: "Approximate Functions"
+            description: "Returns the approximate percentile of input values using the t-digest algorithm."
+            syntax: "approx_percentile_cont(percentile [, centroids]) WITHIN GROUP (ORDER BY expression)"
+            arguments: [("expression", "The expression to operate on. Can be a constant, column, or function, and any combination of operators."), ("percentile", "Percentile to compute. Must be a float value between 0 and 1 (inclusive)."), ("centroids", "Number of centroids to use in the t-digest algorithm. _Default is 100_. A higher number results in more accurate approximation but requires more memory.")]
+        })
+    })
+    r.add_aggregate(expr.AggregateDef {
+        name: "approx_percentile_cont_with_weight"
+        signature: agg_approx_percentile_signature(2)
+        family: expr.FAMILY_AGGREGATE
+        code: AGG_APPROX_PERCENTILE_WEIGHT
+        return_type: .Some(agg_type_same)
+        state_fields: .Some(agg_digest_state_fields)
+        supports_within_group: true
+        distinct_handling: .Unsupported
+        doc: .Some(expr.Documentation {
+            section: "Approximate Functions"
+            description: "Returns the weighted approximate percentile of input values using the t-digest algorithm."
+            syntax: "approx_percentile_cont_with_weight(weight, percentile [, centroids]) WITHIN GROUP (ORDER BY expression)"
+            arguments: [("expression", "The expression to operate on. Can be a constant, column, or function, and any combination of operators."), ("weight", "Expression to use as weight. Can be a constant, column, or function, and any combination of arithmetic operators."), ("percentile", "Percentile to compute. Must be a float value between 0 and 1 (inclusive)."), ("centroids", "Number of centroids to use in the t-digest algorithm. _Default is 100_. A higher number results in more accurate approximation but requires more memory.")]
+        })
+    })
+    r.add_aggregate(expr.AggregateDef {
+        name: "approx_top_k"
+        signature: agg_top_k_signature()
+        family: expr.FAMILY_AGGREGATE
+        code: AGG_APPROX_TOP_K
+        return_type: .Some(agg_top_k_type)
+        state_fields: .Some(agg_top_k_state_fields)
+        default_value: .Some(agg_top_k_empty)
+        order_sensitivity: .Insensitive
+        distinct_handling: .Unsupported
+        doc: .Some(expr.Documentation {
+            section: "Approximate Functions"
+            description: "Returns the approximate most frequent (top-k) values with their estimated counts as a list of `{value, count}` structs. Values are ranked by estimated count, with lower-error estimates preferred when counts tie.\n\nBecause the aggregate uses bounded memory, `count` is an upper-bound estimate. It is exact for a value that has been tracked since it was first seen. A value that starts being tracked later, because it was first seen after the summary filled up or because it was evicted and seen again, starts from an estimate of how often it may already have occurred, and distributed merging may add an omission bound from partitions where that value was not tracked. Values whose frequency is far from the top-k boundary are the ones reported reliably; ties and near-ties may be resolved arbitrarily.\n\nNULL values are skipped; an empty or all-NULL input returns an empty list `[]`. For float columns, -0.0 and +0.0 are treated as the same value, while different NaN representations are tracked separately.\n\nSupported input types are strings, binary (including fixed-size binary), booleans, integers, 32- and 64-bit floats, decimals, dates, times, and timestamps. `value` has the same type as `expression`, except that dictionary-encoded inputs are returned as their value type."
+            syntax: "approx_top_k(expression, k)"
+            arguments: [("expression", "The expression to operate on. Can be a constant, column, or function, and any combination of operators."), ("k", "The number of top elements to return. Must be a literal integer between 1 and 10,000.")]
+        })
+    })
+}
+
+/// Whether `approx_distinct` takes this type: everything but floats.
+priv fn agg_sketch_supports(t: col.DataType) -> bool {
+    match t {
+        .Dictionary { value, .. } => agg_sketch_supports(value.view())
+        .RunEndEncoded { values, .. } => agg_sketch_supports(values.view().data_type)
+        .Float16 | .Float32 | .Float64 => false
+        _ => true
+    }
+}
+
+/// Types with so few values that they are counted exactly.
+priv fn agg_small_domain(t: col.DataType) -> bool { t is .Boolean | .Int8 | .Int16 | .UInt8 | .UInt16 }
+
+priv fn agg_approx_distinct_state(name: str, args: [col.Field], distinct: bool, order: [col.Field]) -> Result<Vec<col.Field>, expr.SqlError> {
+    let t: view col.DataType = args[0].data_type
+    if t is .Null { return agg_one_state(name, "approx_distinct", .Null) }
+    if agg_small_domain(t) { return .Ok(agg_distinct_state(name, "approx_distinct", t.to_owned())) }
+    let out: Vec<col.Field> = []
+    out.push(col.Field.new(agg_state_name(name, "hll_registers"), .Binary, false))
+    .Ok(move out)
+}
+
+priv fn agg_digest_state_fields(name: str, args: [col.Field], distinct: bool, order: [col.Field]) -> Result<Vec<col.Field>, expr.SqlError> {
+    if args[0].data_type is .Null { return agg_one_state(name, "approx_median", .Null) }
+    let out: Vec<col.Field> = []
+    out.push(col.Field.new(agg_state_name(name, "max_size"), .UInt64, false))
+    let sums: [str; 4] = ["sum", "count", "max", "min"]
+    for s in sums { out.push(col.Field.new(agg_state_name(name, s), .Float64, false)) }
+    out.push(col.Field.new(agg_state_name(name, "centroids"), col.DataType.list_of(.Float64), false))
+    out.push(col.Field.new(agg_state_name(name, "percentile"), .Float64, true))
+    .Ok(move out)
+}
+
+priv fn agg_approx_median_signature() -> expr.Signature {
+    expr.Signature.one_of([agg_rule(agg_to_float64(.Float, .Numeric))], .Immutable)
+}
+
+/// `columns` floating point arguments, the percentile, and maybe the number of centroids.
+priv fn agg_approx_percentile_signature(columns: u64) -> expr.Signature {
+    let rules: Vec<expr.TypeSignature> = []
+    for centroids in 0..2 {
+        let c: Vec<expr.Coercion> = []
+        for _ in 0..columns { c.push(agg_to_float64(.Float, .Numeric)) }
+        c.push(agg_to_float64(.Native(.Float64), .Numeric))
+        if centroids == 1 { c.push(expr.Coercion.implicit(.Integer, [.Numeric], .Int64)) }
+        rules.push(.Coercible(move c))
+    }
+    expr.Signature.one_of(move rules, .Immutable)
+}
+
+priv fn agg_top_k_signature() -> expr.Signature {
+    let values: Vec<expr.TypeClass> = [
+        .Native(.String), .Binary, .Native(.Boolean), .Integer, .Native(.Float32), .Native(.Float64), .Decimal
+        .Native(.Date), .Time, .Timestamp
+    ]
+    let rules: Vec<expr.TypeSignature> = []
+    for v in values { rules.push(.Coercible([expr.Coercion.exact(v.clone()), expr.Coercion.exact(.Integer)])) }
+    expr.Signature.one_of(move rules, .Immutable)
+}
+
+priv fn agg_top_k_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    let t: view col.DataType = args[0]
+    if !agg_top_k_supports(t) { return .Err(.Plan("approx_top_k does not support input type $t")) }
+    let fields: Vec<col.Field> = [col.Field.new("value", t.to_owned(), true), col.Field.new("count", .UInt64, false)]
+    .Ok(col.DataType.list_of(.Struct(move fields)))
+}
+
+/// An empty list.
+priv fn agg_top_k_empty(t: col.DataType) -> col.Scalar {
+    let items: col.Column = col.Column.new_null(agg_item_type(t), 0)
+    let data: col.ColumnData = .List(col.ListData { offsets: [0, 0], items: Box.new(items) })
+    col.Column.new(t.clone(), .None, move data).scalar(0)
+}

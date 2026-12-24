@@ -1,0 +1,242 @@
+/// `approx_distinct`: a HyperLogLog sketch per group, with DataFusion's hash, estimate and state format.
+///
+/// A group with up to `HLL_SPARSE` distinct hashes keeps the hashes themselves, in one table for all
+/// groups. Only bigger groups get registers. The estimate is the same either way.
+namespace func
+
+priv const HLL_REGISTERS: u64 = 16384
+/// `log2(HLL_REGISTERS)`.
+priv const HLL_BITS: u64 = 14
+priv const HLL_SPARSE: u64 = 256
+/// Ends the chain of a group's hashes.
+priv const HLL_END: u32 = 0xffff_ffff
+
+struct AggHll {
+    /// Open addressing: the number of an entry plus 1, or 0.
+    slots: Vec<u32> = Vec.filled(1024, 0)
+    /// The entries: a hash, its group, and the group's entry before it.
+    hashes: Vec<u64> = []
+    owners: Vec<u32> = []
+    links: Vec<u32> = []
+    /// Per group: its last entry, how many it has, and the number of its block of registers plus 1, or 0.
+    heads: Vec<u32> = []
+    counts: Vec<u32> = []
+    blocks: Vec<u32> = []
+    registers: Vec<u8> = []
+}
+
+priv fn agg_hll_resize(mut s: AggHll, n: u64) {
+    agg_grow(mut s.heads, n, HLL_END)
+    agg_grow(mut s.counts, n, 0u32)
+    agg_grow(mut s.blocks, n, 0u32)
+}
+
+/// One more than the number of zeros at the low end of the bits that do not select the register.
+@inline(always)
+@overflow(wrap)
+priv fn agg_hll_rank(hash: u64) -> u64 { ((hash >> HLL_BITS) | (1u64 << (64 - HLL_BITS))).trailing_zeros() + 1 }
+
+@inline(always)
+@overflow(wrap)
+priv fn agg_hll_register(mut s: AggHll, block: u64, hash: u64) {
+    let at: u64 = (block - 1) * HLL_REGISTERS + (hash & (HLL_REGISTERS - 1))
+    let rank: u8 = agg_hll_rank(hash).to_u8()
+    if rank > s.registers[at] { s.registers[at] = rank }
+}
+
+@overflow(wrap)
+priv fn agg_hll_add(mut s: AggHll, g: u64, hash: u64) {
+    if s.blocks[g] != 0 {
+        agg_hll_register(mut s, s.blocks[g].to_u64(), hash)
+        return
+    }
+    if (s.hashes.len() + 1) * 2 > s.slots.len() { agg_hll_rehash(mut s, s.slots.len() * 4) }
+    let mask: u64 = s.slots.len() - 1
+    let at: u64 = col.hash_mix(hash, g) & mask
+    while s.slots[at] != 0 {
+        let e: u64 = s.slots[at].to_u64() - 1
+        if s.hashes[e] == hash && s.owners[e].to_u64() == g { return }
+        at = (at + 1) & mask
+    }
+    s.slots[at] = s.hashes.len().to_u32() + 1
+    s.links.push(s.heads[g])
+    s.heads[g] = s.hashes.len().to_u32()
+    s.hashes.push(hash)
+    s.owners.push(g.to_u32())
+    s.counts[g] += 1
+    if s.counts[g].to_u64() > HLL_SPARSE { agg_hll_promote(mut s, g) }
+}
+
+/// Give a group registers. Its entries stay in the table, unused.
+priv fn agg_hll_promote(mut s: AggHll, g: u64) {
+    let hashes: Vec<u64> = agg_hll_hashes(s, g)
+    let zeros: Vec<u8> = Vec.filled(HLL_REGISTERS, 0)
+    col.append_slice(mut s.registers, zeros)
+    let block: u64 = s.registers.len() / HLL_REGISTERS
+    s.blocks[g] = block.to_u32()
+    for h in hashes { agg_hll_register(mut s, block, h) }
+}
+
+/// The hashes of a group without registers.
+priv fn agg_hll_hashes(s: AggHll, g: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let e: u32 = s.heads[g]
+    while e != HLL_END {
+        out.push(s.hashes[e.to_u64()])
+        e = s.links[e.to_u64()]
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn agg_hll_rehash(mut s: AggHll, size: u64) {
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    let mask: u64 = size - 1
+    for e in 0..s.hashes.len() {
+        let at: u64 = col.hash_mix(s.hashes[e], s.owners[e].to_u64()) & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = e.to_u32() + 1
+    }
+    s.slots = move slots
+}
+
+/// Add rows. `c` starts at the first of them.
+@overflow(wrap)
+priv fn agg_hll_update(mut s: AggHll, c: col.Column, from: u64, r: AggRows, n: u64) {
+    agg_hll_resize(mut s, n)
+    let hashes: Vec<u64> = if from == 0 && r.len == c.len { sketch_fresh(c) } else { sketch_fresh(c.slice(from, r.len)) }
+    agg_each(r) { i, g => agg_hll_add(mut s, g, hashes[i]) }
+}
+
+/// Add states. Returns false when one is malformed.
+@overflow(wrap)
+priv fn agg_hll_merge(mut s: AggHll, c: col.Column, r: AggRows, n: u64) -> bool {
+    agg_hll_resize(mut s, n)
+    let .Bytes(b) = c.data else { return false }
+    let ok: bool = true
+    agg_each(r) { i, g =>
+        let x: [u8] = b.bytes[b.offsets[i]..b.offsets[i + 1]]
+        if x.len() == HLL_REGISTERS {
+            if s.blocks[g] == 0 { agg_hll_promote(mut s, g) }
+            let base: u64 = (s.blocks[g].to_u64() - 1) * HLL_REGISTERS
+            for k in 0..HLL_REGISTERS { if x[k] > s.registers[base + k] { s.registers[base + k] = x[k] } }
+        } else if x.len() % 8 == 0 && x.len() <= HLL_SPARSE * 8 {
+            for k in 0..x.len() / 8 { agg_hll_add(mut s, g, std.bytes.load_u64_le(x, k * 8)) }
+        } else {
+            ok = false
+        }
+    }
+    ok
+}
+
+/// The estimates of groups `from..to`.
+@overflow(wrap)
+priv fn agg_hll_estimates(s: AggHll, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for g in from..to {
+        if g >= s.heads.len() || (s.heads[g] == HLL_END && s.blocks[g] == 0) {
+            out.push(0)
+            continue
+        }
+        let ranks: Vec<u32> = Vec.filled(66, 0)
+        if s.blocks[g] != 0 {
+            let base: u64 = (s.blocks[g].to_u64() - 1) * HLL_REGISTERS
+            for x in s.registers.view_of()[base..base + HLL_REGISTERS] { ranks[x.to_u64()] += 1 }
+        } else {
+            // The highest rank of each register is the last one after sorting.
+            let marks: Vec<u64> = [((h & (HLL_REGISTERS - 1)) << 8) | agg_hll_rank(h) for h in agg_hll_hashes(s, g)]
+            marks.sort_unstable()
+            let used: u32 = 0
+            for i in 0..marks.len() {
+                if i + 1 < marks.len() && marks[i + 1] >> 8 == marks[i] >> 8 { continue }
+                ranks[marks[i] & 0xff] += 1
+                used += 1
+            }
+            ranks[0] = HLL_REGISTERS.to_u32() - used
+        }
+        out.push(agg_hll_estimate(ranks))
+    }
+    out
+}
+
+/// Ertl's estimator, from how many registers have each rank.
+priv fn agg_hll_estimate(ranks: [u32]) -> u64 {
+    let two: f64 = 2.0
+    let q: u64 = 64 - HLL_BITS
+    let m: f64 = HLL_REGISTERS.to_f64()
+    let z: f64 = m * agg_hll_tau((m - ranks[q + 1].to_f64()) / m)
+    for k in 0..q {
+        z += ranks[q - k].to_f64()
+        z *= 0.5
+    }
+    z += m * agg_hll_sigma(ranks[0].to_f64() / m)
+    (0.5 / two.ln() * m * m / z).round().to_u64()
+}
+
+priv fn agg_hll_sigma(from: f64) -> f64 {
+    if from == 1.0 { return std.f64.INFINITY }
+    let x: f64 = from
+    let y: f64 = 1.0
+    let z: f64 = x
+    loop {
+        x *= x
+        let before: f64 = z
+        z += x * y
+        y += y
+        if before == z { return z }
+    }
+}
+
+priv fn agg_hll_tau(from: f64) -> f64 {
+    if from == 0.0 || from == 1.0 { return 0.0 }
+    let x: f64 = from
+    let y: f64 = 1.0
+    let z: f64 = 1.0 - x
+    loop {
+        x = x.sqrt()
+        let before: f64 = z
+        y *= 0.5
+        z -= (1.0 - x) * (1.0 - x) * y
+        if before == z { return z / 3.0 }
+    }
+}
+
+/// The states: registers, or sorted hashes.
+priv fn agg_hll_state(s: AggHll, from: u64, to: u64) -> col.Column {
+    let bytes: Vec<u8> = []
+    let offsets: Vec<u64> = [0]
+    for g in from..to {
+        if g < s.blocks.len() && s.blocks[g] != 0 {
+            let base: u64 = (s.blocks[g].to_u64() - 1) * HLL_REGISTERS
+            col.append_slice(mut bytes, s.registers.view_of()[base..base + HLL_REGISTERS])
+        } else if g < s.heads.len() {
+            let hashes: Vec<u64> = agg_hll_hashes(s, g)
+            hashes.sort_unstable()
+            for h in hashes { for k in 0u64..8 { bytes.push(((h >> (8 * k)) & 0xff).to_u8()) } }
+        }
+        offsets.push(bytes.len())
+    }
+    col.Column.new(.Binary, .None, .Bytes(col.BytesData { offsets, bytes }))
+}
+
+priv fn agg_hll_drop(mut s: AggHll, n: u64) {
+    let out: AggHll = AggHll {}
+    if n < s.heads.len() {
+        agg_hll_resize(mut out, s.heads.len() - n)
+        for g in n..s.heads.len() {
+            if s.blocks[g] == 0 { continue }
+            let base: u64 = (s.blocks[g].to_u64() - 1) * HLL_REGISTERS
+            col.append_slice(mut out.registers, s.registers.view_of()[base..base + HLL_REGISTERS])
+            out.blocks[g - n] = (out.registers.len() / HLL_REGISTERS).to_u32()
+        }
+        for e in 0..s.hashes.len() {
+            let g: u64 = s.owners[e].to_u64()
+            if g >= n && s.blocks[g] == 0 { agg_hll_add(mut out, g - n, s.hashes[e]) }
+        }
+    }
+    s = move out
+}
+
+priv fn agg_hll_size(s: AggHll) -> u64 {
+    s.slots.len() * 4 + s.hashes.cap() * 16 + s.heads.cap() * 12 + s.registers.cap()
+}

@@ -1,0 +1,263 @@
+/// Means and squared deviations, updated row by row by Welford's method: `var`, `stddev`, `covar`, `corr` and
+/// the `regr_*` functions. The order of the operations follows DataFusion, so that the last digits agree.
+namespace func
+
+/// The moments of one variable.
+@derive(Copy)
+struct AggVar { count: u64 = 0, mean: f64 = 0.0, m2: f64 = 0.0 }
+
+/// The moments of pairs. `x` is the first argument, but the second for `regr_*`, which take `(y, x)`.
+@derive(Copy)
+struct AggPair {
+    count: u64 = 0
+    mean_x: f64 = 0.0
+    mean_y: f64 = 0.0
+    m2_x: f64 = 0.0
+    m2_y: f64 = 0.0
+    /// The sum of the products of the deviations.
+    cxy: f64 = 0.0
+}
+
+@inline(always)
+priv fn agg_var_add(s: AggVar, x: f64) -> AggVar {
+    let n: u64 = s.count + 1
+    let d: f64 = x - s.mean
+    let mean: f64 = d / n.to_f64() + s.mean
+    AggVar { count: n, mean, m2: s.m2 + d * (x - mean) }
+}
+
+@inline(always)
+priv fn agg_var_remove(s: AggVar, x: f64) -> AggVar {
+    if s.count <= 1 { return AggVar {} }
+    let n: u64 = s.count - 1
+    let d: f64 = s.mean - x
+    let mean: f64 = d / n.to_f64() + s.mean
+    AggVar { count: n, mean, m2: s.m2 - d * (mean - x) }
+}
+
+priv fn agg_var_merge(a: AggVar, b: AggVar) -> AggVar {
+    if b.count == 0 { return a }
+    let n: u64 = a.count + b.count
+    let (p, q, t): (f64, f64, f64) = (a.count.to_f64(), b.count.to_f64(), n.to_f64())
+    let d: f64 = a.mean - b.mean
+    AggVar { count: n, mean: a.mean * p / t + b.mean * q / t, m2: a.m2 + b.m2 + d * d * p * q / t }
+}
+
+@inline(always)
+priv fn agg_pair_add(s: AggPair, x: f64, y: f64) -> AggPair {
+    let count: u64 = s.count + 1
+    let n: f64 = count.to_f64()
+    let dx: f64 = x - s.mean_x
+    let dy: f64 = y - s.mean_y
+    let mean_x: f64 = s.mean_x + dx / n
+    let mean_y: f64 = s.mean_y + dy / n
+    AggPair {
+        count, mean_x, mean_y
+        m2_x: s.m2_x + dx * (x - mean_x)
+        m2_y: s.m2_y + dy * (y - mean_y)
+        cxy: s.cxy + dx * (y - mean_y)
+    }
+}
+
+@inline(always)
+priv fn agg_pair_remove(s: AggPair, x: f64, y: f64) -> AggPair {
+    if s.count <= 1 { return AggPair {} }
+    let count: u64 = s.count - 1
+    let n: f64 = count.to_f64()
+    let dx: f64 = s.mean_x - x
+    let dy: f64 = s.mean_y - y
+    let mean_x: f64 = s.mean_x + dx / n
+    let mean_y: f64 = s.mean_y + dy / n
+    AggPair {
+        count, mean_x, mean_y
+        m2_x: s.m2_x - dx * (mean_x - x)
+        m2_y: s.m2_y - dy * (mean_y - y)
+        cxy: s.cxy - dx * (mean_y - y)
+    }
+}
+
+priv fn agg_pair_merge(a: AggPair, b: AggPair) -> AggPair {
+    if a.count == 0 { return b }
+    if b.count == 0 { return a }
+    let count: u64 = a.count + b.count
+    let w: f64 = b.count.to_f64() / count.to_f64()
+    let k: f64 = a.count.to_f64() * w
+    let dx: f64 = b.mean_x - a.mean_x
+    let dy: f64 = b.mean_y - a.mean_y
+    AggPair {
+        count
+        mean_x: a.mean_x + dx * w
+        mean_y: a.mean_y + dy * w
+        m2_x: a.m2_x + (b.m2_x + dx * (dx * k))
+        m2_y: a.m2_y + (b.m2_y + dy * (dy * k))
+        cxy: a.cxy + (b.cxy + dx * (dy * k))
+    }
+}
+
+/// Call `f(row, group)` for each row that counts.
+@inline(always)
+@overflow(wrap)
+priv fn agg_each(r: AggRows, f: (u64, u64) -> ()) {
+    for w in 0..(r.len + 63) >> 6 {
+        let m: u64 = match r.mask {
+            .None => if r.len - w * 64 >= 64 { std.u64.MAX } else { (1u64 << (r.len - w * 64)) - 1 }
+            .Some(ws) => agg_mask_word(ws, w, r.len)
+        }
+        while m != 0 {
+            let i: u64 = w * 64 + m.trailing_zeros()
+            m &= m - 1
+            f(i, if r.ids is .Some(ids) { ids[i].to_u64() } else { 0 })
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn agg_var_update(retract: bool, mut v: Vec<AggVar>, xs: [f64], r: AggRows, n: u64) {
+    agg_grow(mut v, n, AggVar {})
+    let st: [AggVar] = v.slice_mut(0, n)
+    if retract {
+        agg_each(r) { i, g => st[g] = agg_var_remove(st[g], xs[i]) }
+    } else {
+        agg_each(r) { i, g => st[g] = agg_var_add(st[g], xs[i]) }
+    }
+}
+
+@overflow(wrap)
+priv fn agg_pair_update(retract: bool, mut v: Vec<AggPair>, xs: [f64], ys: [f64], r: AggRows, n: u64) {
+    agg_grow(mut v, n, AggPair {})
+    let st: [AggPair] = v.slice_mut(0, n)
+    if retract {
+        agg_each(r) { i, g => st[g] = agg_pair_remove(st[g], xs[i], ys[i]) }
+    } else {
+        agg_each(r) { i, g => st[g] = agg_pair_add(st[g], xs[i], ys[i]) }
+    }
+}
+
+/// The columns of a partial result, as floats; the first is the count.
+priv struct AggMomentColumns { count: Vec<u64>, parts: Vec<Vec<f64>> }
+
+priv fn agg_moment_columns(states: [view col.Column]) -> Option<AggMomentColumns> {
+    let .U64(c) = states[0].data else { return .None }
+    let parts: Vec<Vec<f64>> = []
+    for k in 1..states.len() {
+        let .F64(v) = states[k].data else { return .None }
+        parts.push(col.copy_vec(v))
+    }
+    .Some(AggMomentColumns { count: col.copy_vec(c), parts })
+}
+
+@overflow(wrap)
+priv fn agg_var_merge_all(mut v: Vec<AggVar>, m: AggMomentColumns, r: AggRows, n: u64) {
+    agg_grow(mut v, n, AggVar {})
+    agg_each(r) { i, g => v[g] = agg_var_merge(v[g], AggVar { count: m.count[i], mean: m.parts[0][i], m2: m.parts[1][i] }) }
+}
+
+/// Which part of a pair each state column after the count holds, by function.
+priv fn agg_pair_layout(code: u32) -> Vec<u64> {
+    match code {
+        AGG_COVAR_SAMP | AGG_COVAR_POP => [0, 1, 4]
+        AGG_CORR => [0, 2, 1, 3, 4]
+        _ => [0, 1, 2, 3, 4]
+    }
+}
+
+@overflow(wrap)
+priv fn agg_pair_merge_all(mut v: Vec<AggPair>, code: u32, m: AggMomentColumns, r: AggRows, n: u64) {
+    agg_grow(mut v, n, AggPair {})
+    let at: Vec<u64> = agg_pair_layout(code)
+    let rows: u64 = r.len
+    let p: Vec<Vec<f64>> = [Vec.filled(rows, 0.0), Vec.filled(rows, 0.0), Vec.filled(rows, 0.0), Vec.filled(rows, 0.0), Vec.filled(rows, 0.0)]
+    for k in 0..at.len() { for i in 0..rows { p[at[k]][i] = m.parts[k][i] } }
+    agg_each(r) { i, g => v[g] = agg_pair_merge(v[g], AggPair {
+        count: m.count[i], mean_x: p[0][i], mean_y: p[1][i], m2_x: p[2][i], m2_y: p[3][i], cxy: p[4][i]
+    }) }
+}
+
+priv fn agg_float_column(move v: Vec<f64>) -> col.Column { col.Column.new(.Float64, .None, .F64(move v)) }
+
+priv fn agg_var_state(v: Vec<AggVar>, from: u64, to: u64) -> Vec<col.Column> {
+    let s: Vec<AggVar> = agg_range(v, from, to, AggVar {})
+    let out: Vec<col.Column> = []
+    out.push(col.Column.new(.UInt64, .None, .U64([x.count for x in s])))
+    out.push(agg_float_column([x.mean for x in s]))
+    out.push(agg_float_column([x.m2 for x in s]))
+    out
+}
+
+priv fn agg_pair_state(v: Vec<AggPair>, code: u32, from: u64, to: u64) -> Vec<col.Column> {
+    let s: Vec<AggPair> = agg_range(v, from, to, AggPair {})
+    let out: Vec<col.Column> = []
+    out.push(col.Column.new(.UInt64, .None, .U64([x.count for x in s])))
+    for k in agg_pair_layout(code) {
+        out.push(agg_float_column(match k {
+            0 => [x.mean_x for x in s]
+            1 => [x.mean_y for x in s]
+            2 => [x.m2_x for x in s]
+            3 => [x.m2_y for x in s]
+            _ => [x.cxy for x in s]
+        }))
+    }
+    out
+}
+
+/// A column of `f(state)`, null where that is `.None`.
+priv fn agg_optional_floats<S: std.Copy + std.Storable>(s: [S], f: S -> Option<f64>) -> col.Column {
+    let valid: Vec<bool> = Vec.filled(s.len(), false)
+    let v: Vec<f64> = Vec.filled(s.len(), 0.0)
+    for i in 0..s.len() {
+        if f(s[i]) is .Some(x) {
+            valid[i] = true
+            v[i] = x
+        }
+    }
+    col.Column.new(.Float64, col.Bits.from_bools(valid).into_nulls(), .F64(move v))
+}
+
+/// The results of `var` and `stddev`.
+priv fn agg_var_column(v: Vec<AggVar>, code: u32, from: u64, to: u64) -> col.Column {
+    let sample: bool = code == AGG_VAR_SAMP || code == AGG_STDDEV_SAMP
+    let root: bool = code == AGG_STDDEV_SAMP || code == AGG_STDDEV_POP
+    agg_optional_floats(agg_range(v, from, to, AggVar {})) { s =>
+        let n: u64 = if sample && s.count > 0 { s.count - 1 } else { s.count }
+        if n == 0 { .None } else if root { .Some((s.m2 / n.to_f64()).sqrt()) } else { .Some(s.m2 / n.to_f64()) }
+    }
+}
+
+/// The results of the functions of pairs.
+priv fn agg_pair_column(v: Vec<AggPair>, code: u32, from: u64, to: u64) -> col.Column {
+    let s: Vec<AggPair> = agg_range(v, from, to, AggPair {})
+    if code == AGG_REGR_COUNT { return col.Column.new(.UInt64, .None, .U64([x.count for x in s])) }
+    agg_optional_floats(s) { x => agg_pair_result(x, code) }
+}
+
+priv fn agg_pair_result(s: AggPair, code: u32) -> Option<f64> {
+    let n: f64 = s.count.to_f64()
+    match code {
+        AGG_COVAR_SAMP => if s.count > 1 { .Some(s.cxy / (n - 1.0)) } else { .None }
+        AGG_COVAR_POP => if s.count > 0 { .Some(s.cxy / n) } else { .None }
+        AGG_CORR => {
+            if s.mean_x.is_nan() && s.mean_y.is_nan() { return .Some(std.f64.NAN) }
+            if s.count < 2 || s.mean_x.is_nan() || s.mean_y.is_nan() { return .None }
+            let dev_x: f64 = (s.m2_x / n).sqrt()
+            let dev_y: f64 = (s.m2_y / n).sqrt()
+            if dev_x == 0.0 || dev_y == 0.0 { .None } else { .Some(s.cxy / n / dev_x / dev_y) }
+        }
+        AGG_REGR_AVGX => if s.count > 0 { .Some(s.mean_x) } else { .None }
+        AGG_REGR_AVGY => if s.count > 0 { .Some(s.mean_y) } else { .None }
+        AGG_REGR_SXX => if s.count > 0 { .Some(s.m2_x) } else { .None }
+        AGG_REGR_SYY => if s.count > 0 { .Some(s.m2_y) } else { .None }
+        AGG_REGR_SXY => if s.count > 0 { .Some(s.cxy) } else { .None }
+        _ => {
+            // The slope, the intercept and the coefficient of determination.
+            let cov: f64 = s.cxy / n
+            let var_x: f64 = s.m2_x / n
+            let var_y: f64 = s.m2_y / n
+            if s.count < 2 || var_x == 0.0 { return .None }
+            match code {
+                AGG_REGR_SLOPE => .Some(cov / var_x)
+                AGG_REGR_INTERCEPT => .Some(s.mean_y - cov / var_x * s.mean_x)
+                _ => if var_y == 0.0 { .None } else { .Some(cov * cov / (var_x * var_y)) }
+            }
+        }
+    }
+}
