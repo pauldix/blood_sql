@@ -3,6 +3,15 @@
 Pass counts of DataFusion's test files, without the sqlite corpus: `scripts/slt.sh --save NAME`.
 Newest first.
 
+## 2026-12-24: CREATE TABLE, CREATE EXTERNAL TABLE, INSERT and the other statements; string functions
+
+| Kind | Passed | Total | Loose |
+|---|---|---|---|
+| statement | 11561 | 14539 | 0 |
+| query | 10898 | 16040 | 0 |
+| error | 1296 | 1748 | 165 |
+| explain | 1629 | 2749 | 0 |
+
 ## 2026-12-24: SET, SHOW, EXPLAIN, DROP, EXECUTE, information_schema
 
 `CREATE TABLE` and `INSERT` still do not run.
