@@ -70,7 +70,19 @@ priv fn Lowering.inputs(mut l: Lowering, p: expr.LogicalPlan) -> Vec<PhysicalPla
     out
 }
 
+/// The plan of a node and all below it. This frame repeats for each level of a deep plan, so it has to stay small:
+/// what is needed for one node only is in `made`.
 fn Lowering.node(mut l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { expr.SqlError } {
+    // Statements fail without a look at their inputs.
+    if p.node is .Explain { .. } | .Analyze { .. } | .Statement(_) | .Dml(_) | .Ddl(_) | .Copy(_) | .Show(_) | .DistinctOn { .. } {
+        return l.made(p, [])?
+    }
+    let below = l.inputs(p)?
+    l.made(p, move below)?
+}
+
+/// The plan of one node over the plans of its inputs.
+priv fn Lowering.made(mut l: Lowering, p: expr.LogicalPlan, move inputs: Vec<PhysicalPlan>) -> PhysicalPlan fails { expr.SqlError } {
     let schema: col.Schema = p.schema().schema.clone()
     match p.node {
         .EmptyRelation { one_row } => PhysicalPlan.new(if one_row { .PlaceholderRow { partitions: 1 } } else { .Empty }, [], schema)
@@ -82,7 +94,7 @@ fn Lowering.node(mut l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { e
         }
         .TableScan(t) => l.table_scan(t, p.schema())?
         .Projection { exprs } => {
-            let input = l.node(p.inputs[0])?
+            let input = only(move inputs)
             let out = l.projection(exprs, p.inputs[0].schema(), input.schema)?
             let calls: Vec<PhysExpr> = [x.expr.clone() for x in out]
             let below = async_calls(mut calls, input, l.cx.registry)
@@ -90,7 +102,7 @@ fn Lowering.node(mut l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { e
             PhysicalPlan.new(.Projection { exprs: out }, [below], schema)
         }
         .Filter { predicate } => {
-            let input = l.node(p.inputs[0])?
+            let input = only(move inputs)
             let width = input.schema.fields.len()
             let calls: Vec<PhysExpr> = [l.expr(predicate, p.inputs[0].schema())?]
             let below = async_calls(mut calls, input, l.cx.registry)
@@ -102,12 +114,12 @@ fn Lowering.node(mut l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { e
             }, [below], schema)
         }
         .Sort { exprs, fetch } => {
-            let input = l.node(p.inputs[0])?
+            let input = only(move inputs)
             let keys: Vec<SortKey> = distinct_keys(l.sort_keys(exprs, p.inputs[0].schema())?)
             PhysicalPlan.over(.Sort(Sort { keys, fetch }), input)
         }
         .Limit { skip, fetch } => {
-            let input = l.node(p.inputs[0])?
+            let input = only(move inputs)
             let .Some(s) = expr.literal_skip(skip) else {
                 if negative_count(skip) is .Some(n) { fail expr.SqlError.Plan("OFFSET must be >=0, '$n' was provided") }
                 fail expr.SqlError.NotImplemented("Unsupported OFFSET expression: ${shown(skip)}")
@@ -119,40 +131,37 @@ fn Lowering.node(mut l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { e
             if f is .Some(n) && input.partitions() != 1 { input.put_above(.LocalLimit { fetch: n.saturating_add(s) }) }
             PhysicalPlan.over(.GlobalLimit { skip: s, fetch: f }, input)
         }
-        .Aggregate { group, aggr } => l.aggregate(p, group, aggr)?
+        .Aggregate { group, aggr } => l.aggregate(p, only(move inputs), group, aggr)?
         .Distinct => {
-            let input = l.node(p.inputs[0])?
+            let input = only(move inputs)
             two_phases(grouped_by_all(input.schema), [], input, l.cx)
         }
         .DistinctOn { .. } => { fail expr.SqlError.Internal("Unsupported logical plan: Distinct should be replaced to Aggregate") }
         .Join(j) => {
-            let inputs = l.inputs(p)?
             l.join(p, j, inputs)?
         }
         .AsOfJoin { on, match_left, match_op, match_right, .. } => {
-            let inputs = l.inputs(p)?
             let pairs: Vec<(PhysExpr, PhysExpr)> = []
             for i in 0..on.len() { pairs.push((l.expr(on[i].0, p.inputs[0].schema())?, l.expr(on[i].1, p.inputs[1].schema())?)) }
             let a = l.expr(match_left, p.inputs[0].schema())?
             let b = l.expr(match_right, p.inputs[1].schema())?
             PhysicalPlan.new(.AsOfJoin { on: pairs, match_left: a, match_op, match_right: b, projection: .None }, inputs, schema)
         }
-        .Union => union_of(l.inputs(p)?)
-        .Window { exprs } => l.window(p, exprs)?
+        .Union => union_of(inputs)
+        .Window { exprs } => l.window(p, only(move inputs), exprs)?
         // The names may differ, the columns do not.
-        .SubqueryAlias { .. } => l.node(p.inputs[0])?
+        .SubqueryAlias { .. } => only(move inputs)
         .Subquery { .. } => {
-            // A column of the enclosing query below fails first, with an error that names it.
-            let _ = l.node(p.inputs[0])?
+            // A column of the enclosing query below failed before this, with an error that names it.
             fail expr.SqlError.NotImplemented("Physical plan does not support undecorrelated Subquery")
         }
         .Repartition(how) => {
-            let input = l.node(p.inputs[0])?
+            let input = only(move inputs)
             let partitioning = l.partitioning(how, p.inputs[0].schema())?
             PhysicalPlan.over(.Repartition { partitioning, preserve_order: false }, input)
         }
         .Unnest(u) => {
-            let input = l.node(p.inputs[0])?
+            let input = only(move inputs)
             PhysicalPlan.new(.Unnest(Unnest {
                 lists: [(c.input_index, c.depth) for c in u.list_columns]
                 structs: u.struct_columns.clone()
@@ -160,7 +169,6 @@ fn Lowering.node(mut l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { e
             }), [input], schema)
         }
         .RecursiveQuery { name, distinct } => {
-            let inputs = l.inputs(p)?
             if work_tables(inputs[1], name) > 1 {
                 fail expr.SqlError.NotImplemented("Multiple recursive references to the same CTE are not supported")
             }
@@ -168,7 +176,6 @@ fn Lowering.node(mut l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { e
             PhysicalPlan.new(.RecursiveQuery { name: name.clone(), distinct }, inputs, schema)
         }
         .MaterializedCte { id, name } => {
-            let inputs = l.inputs(p)?
             if inputs[0].props.boundedness is .Unbounded { .. } {
                 // Without a scan nothing reads the endless rows.
                 if !inputs[1].any({ n => n.reads_cte(id) }) { return inputs[1].clone() }
@@ -186,6 +193,8 @@ fn Lowering.node(mut l: Lowering, p: expr.LogicalPlan) -> PhysicalPlan fails { e
             { fail expr.SqlError.NotImplemented("Unsupported logical plan: ${p.line()}") }
     }
 }
+
+priv fn only(move inputs: Vec<PhysicalPlan>) -> PhysicalPlan { inputs.pop() ?? PhysicalPlan.nothing() }
 
 priv fn PhysicalPlan.reads_cte(p: PhysicalPlan, cte: u64) -> bool {
     if p.node is .MaterializedCteScan { id, .. } { id == cte } else { false }
