@@ -1,0 +1,162 @@
+/// Tests of `push_down_filter`, from DataFusion's.
+namespace opt
+
+priv fn pushes(move p: expr.LogicalPlan, want: str) { check_text(after(.PushDownFilter, p, func.registry()), want) }
+
+priv fn source(name: str, how: expr.FilterPushdown) -> expr.LogicalPlan fails { expr.SqlError } {
+    let fields: Vec<col.Field> = [col.Field.new(n, .UInt32, false) for n in ["a", "b", "c"]]
+    let source = expr.TableSource { id: name.hash(), schema: col.Schema { fields }, filter_pushdown: how }
+    expr.new_table_scan(expr.TableScan { name: expr.TableRef.bare(name), source })?
+}
+
+/// A table that applies all filters itself.
+priv fn exact(name: str) -> expr.LogicalPlan fails { expr.SqlError } { source(name, .Exact)? }
+
+priv fn cols(move p: expr.LogicalPlan, names: [str]) -> expr.LogicalPlan fails { expr.SqlError } {
+    let es: Vec<expr.Expr> = [c(n) for n in names]
+    p.project(es, func.registry())?
+}
+
+priv fn as_name(from: str, to: str) -> expr.Expr { expr.Expr.alias(c(from), to) }
+
+priv fn more(name: str, n: i64) -> expr.Expr { bin(c(name), .Gt, int(n)) }
+
+priv fn at_most(name: str, n: i64) -> expr.Expr { bin(c(name), .LtEq, int(n)) }
+
+priv fn is_one(name: str) -> expr.Expr { bin(c(name), .Eq, int(1)) }
+
+priv fn where_(move p: expr.LogicalPlan, move e: expr.Expr) -> expr.LogicalPlan fails { expr.SqlError } { p.filter(e, func.registry())? }
+
+/// `test1` and `test2` joined on `a`, both behind projections of `names`.
+priv fn pair(t: expr.JoinType, filter: Option<expr.Expr>, names: [str]) -> expr.LogicalPlan fails { expr.SqlError } {
+    let l = cols(exact("test1")?, names)?
+    let r = cols(exact("test2")?, names)?
+    expr.new_join(expr.Join { on: [(c("test1.a"), c("test2.a"))], join_type: t, filter: filter.clone() }, l, r)?
+}
+
+test "filters go through projections" {
+    let reg = func.registry()
+    pushes(where_(cols(exact("test")?, ["a", "b"])?, is_one("a"))?, "Projection: test.a, test.b\n  TableScan: test, full_filters=[test.a = Int64(1)]")
+    pushes(where_(exact("test")?, bin(int(0), .Eq, int(1)))?, "TableScan: test, full_filters=[Int64(0) = Int64(1)]")
+    pushes(where_(exact("test")?.project([as_name("a", "b"), c("c")], reg)?, is_one("b"))?, "Projection: test.a AS b, test.c\n  TableScan: test, full_filters=[test.a = Int64(1)]")
+    let list = expr.Expr { kind: .InList { negated: false }, args: [c("b"), int(1), int(2)] }
+    pushes(
+        where_(exact("test")?.project([as_name("a", "b"), c("c")], reg)?.project([c("b"), c("c")], reg)?, list)?
+        "Projection: b, test.c\n  Projection: test.a AS b, test.c\n    TableScan: test, full_filters=[test.a IN ([Int64(1), Int64(2)])]"
+    )
+}
+
+test "filters stop at limits" {
+    pushes(where_(limited(cols(exact("test")?, ["a", "b"])?, 0, 10), is_one("a"))?, "Filter: test.a = Int64(1)\n  Limit: skip=0, fetch=10\n    Projection: test.a, test.b\n      TableScan: test")
+    let two = where_(where_(limited(exact("test")?, 0, 1), at_most("a", 1))?, bin(c("a"), .GtEq, int(1)))?
+    pushes(cols(two, ["a"])?, "Projection: test.a\n  Filter: test.a <= Int64(1) AND test.a >= Int64(1)\n    Limit: skip=0, fetch=1\n      TableScan: test")
+}
+
+test "filters and aggregations" {
+    let reg = func.registry()
+    let sum = agg(reg, "sum", [c("b")])?
+    pushes(
+        where_(exact("test")?.aggregate([c("a")], [expr.Expr.alias(sum.clone(), "total_salary")], false, reg)?, more("a", 10))?
+        "Aggregate: groupBy=[[test.a]], aggr=[[sum(test.b) AS total_salary]]\n  TableScan: test, full_filters=[test.a > Int64(10)]"
+    )
+    pushes(
+        where_(exact("test")?.aggregate([c("a")], [expr.Expr.alias(sum, "b")], false, reg)?, bin(expr.Expr.column(expr.Column.bare("b")), .Gt, int(10)))?
+        "Filter: b > Int64(10)\n  Aggregate: groupBy=[[test.a]], aggr=[[sum(test.b) AS b]]\n    TableScan: test"
+    )
+    let inner = exact("test")?.project([as_name("a", "b"), c("c")], reg)?.aggregate([c("b")], [agg(reg, "sum", [c("c")])?], false, reg)?
+    let total = expr.Expr.column(expr.Column.bare("sum(test.c)"))
+    let all = expr.Expr.and(bin(total.clone(), .Gt, int(10)), expr.Expr.and(more("b", 10), bin(total, .Lt, int(20))))
+    pushes(
+        where_(inner, all)?
+        "Filter: sum(test.c) > Int64(10) AND sum(test.c) < Int64(20)\n  Aggregate: groupBy=[[b]], aggr=[[sum(test.c)]]\n    Projection: test.a AS b, test.c\n      TableScan: test, full_filters=[test.a > Int64(10)]"
+    )
+    let keyed = exact("test")?.aggregate([bin(c("b"), .Plus, c("a"))], [], false, reg)?
+    pushes(
+        where_(keyed, bin(expr.Expr.column(expr.Column.bare("test.b + test.a")), .Gt, int(10)))?
+        "Aggregate: groupBy=[[test.b + test.a]], aggr=[[]]\n  TableScan: test, full_filters=[test.b + test.a > Int64(10)]"
+    )
+}
+
+test "filters and unions" {
+    let reg = func.registry()
+    let u = expr.new_union([exact("test")?, exact("test2")?], .Strict, reg)?
+    pushes(where_(u, is_one("a"))?, "Union\n  TableScan: test, full_filters=[test.a = Int64(1)]\n  TableScan: test2, full_filters=[test2.a = Int64(1)]")
+}
+
+test "filters and sorts" {
+    let reg = func.registry()
+    let order: Vec<expr.SortExpr> = [expr.SortExpr.new(c("a"), true, true)]
+    pushes(where_(exact("test")?.sort(order.clone(), .None, reg)?, more("a", 10))?, "Sort: test.a ASC NULLS FIRST\n  TableScan: test, full_filters=[test.a > Int64(10)]")
+    pushes(where_(exact("test")?.sort(order, .Some(5), reg)?, more("a", 10))?, "Filter: test.a > Int64(10)\n  Sort: test.a ASC NULLS FIRST, fetch=5\n    TableScan: test")
+}
+
+test "what the table can do with a filter" {
+    pushes(where_(source("test", .Inexact)?, is_one("a"))?, "Filter: test.a = Int64(1)\n  TableScan: test, partial_filters=[test.a = Int64(1)]")
+    pushes(where_(source("test", .Unsupported)?, is_one("a"))?, "Filter: test.a = Int64(1)\n  TableScan: test")
+    let twice = after(.PushDownFilter, where_(source("test", .Inexact)?, is_one("a"))?, func.registry())
+    check_text(twice, "Filter: test.a = Int64(1)\n  TableScan: test, partial_filters=[test.a = Int64(1)]")
+}
+
+test "filters above a cross join" {
+    let reg = func.registry()
+    let l = cols(exact("test")?, ["a", "b", "c"])?
+    let r = exact("test1")?.project([as_name("a", "d"), as_name("a", "e")], reg)?
+    let on: Vec<(expr.Expr, expr.Expr)> = []
+    let cross = expr.new_join(expr.Join { on, join_type: .Inner }, l, r)?
+    let either = expr.Expr.or(
+        expr.Expr.and(bin(c("a"), .Eq, c("d")), more("b", 1))
+        expr.Expr.and(bin(c("b"), .Eq, c("e")), bin(c("c"), .Lt, int(10)))
+    )
+    pushes(
+        where_(cross, either)?
+        "Inner Join:  Filter: test.a = d AND test.b > Int64(1) OR test.b = e AND test.c < Int64(10)\n  Projection: test.a, test.b, test.c\n    TableScan: test, full_filters=[test.b > Int64(1) OR test.c < Int64(10)]\n  Projection: test1.a AS d, test1.a AS e\n    TableScan: test1"
+    )
+}
+
+test "filters above joins" {
+    pushes(where_(pair(.Inner, .None, ["a"])?, at_most("test1.a", 1))?, "Inner Join: test1.a = test2.a\n  Projection: test1.a\n    TableScan: test1, full_filters=[test1.a <= Int64(1)]\n  Projection: test2.a\n    TableScan: test2, full_filters=[test2.a <= Int64(1)]")
+    pushes(where_(pair(.Inner, .None, ["a", "b"])?, bin(c("test1.b"), .LtEq, c("test2.b")))?, "Inner Join: test1.a = test2.a Filter: test1.b <= test2.b\n  Projection: test1.a, test1.b\n    TableScan: test1\n  Projection: test2.a, test2.b\n    TableScan: test2")
+    // The filter stays above, and what it says about the equal key goes to the side that keeps its rows.
+    pushes(where_(pair(.Left, .None, ["a"])?, at_most("test2.a", 1))?, "Filter: test2.a <= Int64(1)\n  Left Join: test1.a = test2.a\n    Projection: test1.a\n      TableScan: test1, full_filters=[test1.a <= Int64(1)]\n    Projection: test2.a\n      TableScan: test2")
+    pushes(where_(pair(.Right, .None, ["a"])?, at_most("test1.a", 1))?, "Filter: test1.a <= Int64(1)\n  Right Join: test1.a = test2.a\n    Projection: test1.a\n      TableScan: test1\n    Projection: test2.a\n      TableScan: test2, full_filters=[test2.a <= Int64(1)]")
+    pushes(where_(pair(.Left, .None, ["a"])?, at_most("test1.a", 1))?, "Left Join: test1.a = test2.a\n  Projection: test1.a\n    TableScan: test1, full_filters=[test1.a <= Int64(1)]\n  Projection: test2.a\n    TableScan: test2, full_filters=[test2.a <= Int64(1)]")
+}
+
+/// The two inputs of `pair`, with what follows each scan.
+priv fn scans(l: str, r: str) -> str { "\n  Projection: test1.a, test1.b, test1.c\n    TableScan: test1$l\n  Projection: test2.a, test2.b, test2.c\n    TableScan: test2$r" }
+
+test "conditions of joins" {
+    let names: Vec<str> = ["a", "b", "c"]
+    let on = expr.Expr.and(expr.Expr.and(more("test1.a", 1), bin(c("test1.b"), .Lt, c("test2.b"))), more("test2.c", 4))
+    pushes(pair(.Inner, .Some(on.clone()), names)?, "Inner Join: test1.a = test2.a Filter: test1.b < test2.b${scans(", full_filters=[test1.a > Int64(1)]", ", full_filters=[test2.a > Int64(1), test2.c > Int64(4)]")}")
+    pushes(pair(.Left, .Some(on.clone()), names)?, "Left Join: test1.a = test2.a Filter: test1.a > Int64(1) AND test1.b < test2.b${scans("", ", full_filters=[test2.a > Int64(1), test2.c > Int64(4)]")}")
+    pushes(pair(.Right, .Some(on.clone()), names)?, "Right Join: test1.a = test2.a Filter: test1.b < test2.b AND test2.c > Int64(4)${scans(", full_filters=[test1.a > Int64(1)]", "")}")
+    pushes(pair(.Full, .Some(on), names)?, "Full Join: test1.a = test2.a Filter: test1.a > Int64(1) AND test1.b < test2.b AND test2.c > Int64(4)${scans("", "")}")
+}
+
+test "conditions of semi and anti joins" {
+    let names: Vec<str> = ["a", "b"]
+    let on = expr.Expr.and(more("test1.b", 1), more("test2.b", 2))
+    let l = "\n  Projection: test1.a, test1.b\n    TableScan: test1"
+    let r = "\n  Projection: test2.a, test2.b\n    TableScan: test2"
+    let fl = ", full_filters=[test1.b > Int64(1)]"
+    let fr = ", full_filters=[test2.b > Int64(2)]"
+    pushes(pair(.LeftSemi, .Some(on.clone()), names)?, "LeftSemi Join: test1.a = test2.a$l$fl$r$fr")
+    pushes(pair(.RightSemi, .Some(on.clone()), names)?, "RightSemi Join: test1.a = test2.a$l$fl$r$fr")
+    pushes(pair(.LeftAnti, .Some(on.clone()), names)?, "LeftAnti Join: test1.a = test2.a Filter: test1.b > Int64(1)$l$r$fr")
+    pushes(pair(.RightAnti, .Some(on), names)?, "RightAnti Join: test1.a = test2.a Filter: test2.b > Int64(2)$l$fl$r")
+}
+
+test "volatile filters stay in place" {
+    let reg = func.registry()
+    let r = bin(call(reg, "random", [])?, .Gt, scalar(.Float64, .Float(0.1)))
+    pushes(
+        where_(cols(exact("test")?, ["a", "b"])?, expr.Expr.and(r, more("a", 5)))?
+        "Projection: test.a, test.b\n  Filter: random() > Float64(0.1)\n    TableScan: test, full_filters=[test.a > Int64(5)]"
+    )
+    let named = expr.Expr.alias(call(reg, "random", [])?, "r")
+    pushes(
+        where_(exact("test")?.project([c("a"), named], reg)?, expr.Expr.and(more("a", 5), bin(c("r"), .Gt, scalar(.Float64, .Float(0.8)))))?
+        "Filter: r > Float64(0.8)\n  Projection: test.a, random() AS r\n    TableScan: test, full_filters=[test.a > Int64(5)]"
+    )
+}

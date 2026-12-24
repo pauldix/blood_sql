@@ -1,0 +1,96 @@
+/// Tests of the rules for leaf expressions, from DataFusion's, with fields of a struct as the leaf expressions.
+namespace opt
+
+/// Columns `id` and `user`, a struct.
+priv fn users(name: str) -> expr.LogicalPlan fails { expr.SqlError } {
+    let inner: Vec<col.Field> = [col.Field.new(n, .Utf8, true) for n in ["name", "status", "role"]]
+    table(name, [("id", .UInt32), ("user", .Struct(inner))])?
+}
+
+priv fn field(of: str, name: str) -> expr.Expr fails { expr.SqlError } { call(func.registry(), "get_field", [c(of), text(name)])? }
+
+priv fn field_is(of: str, name: str, value: str) -> expr.Expr fails { expr.SqlError } { bin(field(of, name)?, .Eq, text(value)) }
+
+priv fn not_null(move e: expr.Expr) -> expr.Expr { expr.Expr.unary(.IsNotNull, e) }
+
+/// The plan's text after the rules in order, each with the names of the one before.
+priv fn after_all(rules: [Rule], move p: expr.LogicalPlan) -> str {
+    let reg = func.registry()
+    let config = expr.PlanConfig {}
+    let q: expr.LogicalPlan = p
+    let ids: u64 = 0
+    for r in rules { r.apply(mut q, Env { reg, config }, mut ids) catch { e => return "$e" } }
+    q.display_indent(false)
+}
+
+/// `pushed` is the plan after both rules, `pruned` the one after another round of `optimize_projections`. Empty: no change.
+priv fn leaves(move p: expr.LogicalPlan, pushed: str, pruned: str) {
+    let before = after_all([.OptimizeProjections], p.clone())
+    let first = after_all([.OptimizeProjections, .ExtractLeafExpressions, .PushDownLeafProjections], p.clone())
+    check_text(first, if pushed == "" { before } else { pushed })
+    let last = after_all([.OptimizeProjections, .ExtractLeafExpressions, .PushDownLeafProjections, .OptimizeProjections], p)
+    check_text(last, if pruned == "" { first } else { pruned })
+}
+
+test "leaves of a filter" {
+    let reg = func.registry()
+    leaves(
+        users("test")?.filter(field_is("user", "status", "active")?, reg)?.project([c("id")], reg)?
+        "Projection: test.id\n  Projection: test.id, test.user\n    Filter: __datafusion_extracted_1 = Utf8(\"active\")\n      Projection: get_field(test.user, Utf8(\"status\")) AS __datafusion_extracted_1, test.id, test.user\n        TableScan: test projection=[id, user]"
+        "Projection: test.id\n  Filter: __datafusion_extracted_1 = Utf8(\"active\")\n    Projection: get_field(test.user, Utf8(\"status\")) AS __datafusion_extracted_1, test.id\n      TableScan: test projection=[id, user]"
+    )
+    leaves(abc("test")?.filter(bin(c("a"), .Eq, int(1)), reg)?, "", "")
+    leaves(
+        users("test")?.filter(field_is("user", "status", "active")?, reg)?.filter(not_null(field("user", "name")?), reg)?
+        "Projection: test.id, test.user\n  Filter: __datafusion_extracted_1 IS NOT NULL\n    Projection: test.id, test.user, __datafusion_extracted_1\n      Filter: __datafusion_extracted_2 = Utf8(\"active\")\n        Projection: get_field(test.user, Utf8(\"status\")) AS __datafusion_extracted_2, test.id, test.user, get_field(test.user, Utf8(\"name\")) AS __datafusion_extracted_1\n          TableScan: test projection=[id, user]"
+        ""
+    )
+}
+
+test "leaves of a projection" {
+    let reg = func.registry()
+    leaves(users("test")?.project([field("user", "name")?], reg)?, "", "")
+    leaves(users("test")?.project([expr.Expr.alias(not_null(field("user", "name")?), "has_name")], reg)?, "", "")
+    leaves(
+        limited(users("test")?, 0, 10).project([field("user", "name")?], reg)?
+        "Projection: __datafusion_extracted_1 AS test.user[name]\n  Limit: skip=0, fetch=10\n    Projection: get_field(test.user, Utf8(\"name\")) AS __datafusion_extracted_1, test.user\n      TableScan: test projection=[user]"
+        "Projection: __datafusion_extracted_1 AS test.user[name]\n  Limit: skip=0, fetch=10\n    Projection: get_field(test.user, Utf8(\"name\")) AS __datafusion_extracted_1\n      TableScan: test projection=[user]"
+    )
+    leaves(
+        users("test")?.filter(field_is("user", "status", "active")?, reg)?.project([field("user", "name")?], reg)?
+        "Projection: __datafusion_extracted_2 AS test.user[name]\n  Projection: test.user, __datafusion_extracted_2\n    Filter: __datafusion_extracted_1 = Utf8(\"active\")\n      Projection: get_field(test.user, Utf8(\"status\")) AS __datafusion_extracted_1, test.user, get_field(test.user, Utf8(\"name\")) AS __datafusion_extracted_2\n        TableScan: test projection=[user]"
+        "Projection: __datafusion_extracted_2 AS test.user[name]\n  Filter: __datafusion_extracted_1 = Utf8(\"active\")\n    Projection: get_field(test.user, Utf8(\"status\")) AS __datafusion_extracted_1, get_field(test.user, Utf8(\"name\")) AS __datafusion_extracted_2\n      TableScan: test projection=[user]"
+    )
+}
+
+test "leaves of an aggregation" {
+    let reg = func.registry()
+    let n = agg(reg, "count", [c("id")])?
+    leaves(
+        users("test")?.aggregate([field("user", "status")?], [n], false, reg)?
+        "Projection: __datafusion_extracted_1 AS test.user[status], count(test.id)\n  Aggregate: groupBy=[[__datafusion_extracted_1]], aggr=[[count(test.id)]]\n    Projection: get_field(test.user, Utf8(\"status\")) AS __datafusion_extracted_1, test.id, test.user\n      TableScan: test projection=[id, user]"
+        "Projection: __datafusion_extracted_1 AS test.user[status], count(test.id)\n  Aggregate: groupBy=[[__datafusion_extracted_1]], aggr=[[count(test.id)]]\n    Projection: get_field(test.user, Utf8(\"status\")) AS __datafusion_extracted_1, test.id\n      TableScan: test projection=[id, user]"
+    )
+    let m = agg(reg, "count", [field("user", "name")?])?
+    leaves(
+        users("test")?.aggregate([c("user")], [m], false, reg)?
+        "Projection: test.user, count(__datafusion_extracted_1) AS count(test.user[name])\n  Aggregate: groupBy=[[test.user]], aggr=[[count(__datafusion_extracted_1)]]\n    Projection: get_field(test.user, Utf8(\"name\")) AS __datafusion_extracted_1, test.user\n      TableScan: test projection=[user]"
+        ""
+    )
+}
+
+test "leaves of joins" {
+    let reg = func.registry()
+    let j = expr.new_join(expr.Join { on: [(field("test.user", "name")?, field("right.user", "name")?)], join_type: .Inner }, users("test")?, users("right")?)?
+    leaves(
+        j
+        "Projection: test.id, test.user, right.id, right.user\n  Inner Join: __datafusion_extracted_1 = __datafusion_extracted_2\n    Projection: get_field(test.user, Utf8(\"name\")) AS __datafusion_extracted_1, test.id, test.user\n      TableScan: test projection=[id, user]\n    Projection: get_field(right.user, Utf8(\"name\")) AS __datafusion_extracted_2, right.id, right.user\n      TableScan: right projection=[id, user]"
+        ""
+    )
+    let above = expr.new_join(expr.Join { on: [(c("test.id"), c("right.id"))], join_type: .Inner }, users("test")?, users("right")?)?
+    leaves(
+        above.project([field("test.user", "status")?, field("right.user", "role")?], reg)?
+        "Projection: __datafusion_extracted_1 AS test.user[status], __datafusion_extracted_2 AS right.user[role]\n  Inner Join: test.id = right.id\n    Projection: get_field(test.user, Utf8(\"status\")) AS __datafusion_extracted_1, test.id, test.user\n      TableScan: test projection=[id, user]\n    Projection: get_field(right.user, Utf8(\"role\")) AS __datafusion_extracted_2, right.id, right.user\n      TableScan: right projection=[id, user]"
+        "Projection: __datafusion_extracted_1 AS test.user[status], __datafusion_extracted_2 AS right.user[role]\n  Inner Join: test.id = right.id\n    Projection: get_field(test.user, Utf8(\"status\")) AS __datafusion_extracted_1, test.id\n      TableScan: test projection=[id, user]\n    Projection: get_field(right.user, Utf8(\"role\")) AS __datafusion_extracted_2, right.id\n      TableScan: right projection=[id, user]"
+    )
+}
