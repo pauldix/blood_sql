@@ -363,6 +363,8 @@ class Gen(gen.Gen):
         r = self.r
         s, k = r.choice(scope)
         ids = [c for c, _ in scope if c.endswith(".id")]
+        if len(ids) < len({c.split(".")[0] for c, _ in scope}):
+            ids = []  # A subquery without its row numbers: the order of the values is open.
         forms = [("int", "count(*)"), ("int", "count(%s)" % s)]
         if ids:
             order = ", ".join(ids)
