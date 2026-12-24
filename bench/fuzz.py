@@ -21,6 +21,7 @@ one. Exit status 1 if there were any.
   --nested         only tables with structs, lists and maps, see fuzz_nested.py. Each query also runs over the same rows in
                    the memory of blood_sql, so that it is checked even where DataFusion refuses it
   --joins          only joins with many matches for a key, see fuzz_joins.py. Settings choose the kind of join and limit memory
+  --spill          only joins with less memory than they want, so that most write their rows to files. DataFusion has no limit
   --scans          only scans with filters, the kind of query that loses rows if a file is pruned wrongly
 """
 import argparse
@@ -28,6 +29,7 @@ import json
 import os
 import random
 import re
+import resource
 import select
 import shutil
 import subprocess
@@ -95,6 +97,19 @@ class Blood:
 
     def __init__(self, threads):
         self.threads = threads
+
+    def join_memory(self, setup, sql):
+        """How many bytes the largest join of the query holds."""
+        _, out, _, _, _, _ = engines.spawn([engines.CLI, "--format", "json", "-f", "/dev/stdin"], "".join(s + ";\n" for s in setup + ["EXPLAIN ANALYZE " + sql]).encode(),
+                                           {"BLOOD_THREADS": str(self.threads)}, MEMORY, 60)
+        size = lambda name, line: max([int(float(n) * 1024 ** ["B", "KB", "MB", "GB"].index(u))  # noqa: E731
+                                       for n, u in re.findall(name + r"=([\d.]+) (B|KB|MB|GB)\b", line)] or [0])
+        most, lines = 0, out.decode(errors="replace").split("\\n")
+        for i, line in enumerate(lines[:-1]):
+            if "JoinExec" in line:
+                # Merge joins and nested loops do not say it: take their first input.
+                most = max(most, size("(?:build|peak)_mem_used", line) or size("output_bytes", lines[i + 1]))
+        return most
 
     def run(self, setup, sqls, outs):
         answers = []
@@ -181,9 +196,35 @@ class Case:
             self.setup = self.ref_setup  # DataFusion's scans fail on many nested columns, which is not what is tested.
 
     def close(self):
+        if os.path.isdir(self.dir + "/spill"):
+            os.rmdir(self.dir + "/spill")
         for f in os.listdir(self.dir):
             os.unlink(os.path.join(self.dir, f))
         os.rmdir(self.dir)
+
+    def limited(self, sqls, outs):
+        """Our results with a memory limit for each query, which is a part of what its joins take without one."""
+        got, f, spill = [], self.fuzz, self.dir + "/spill"
+        os.makedirs(spill, exist_ok=True)
+        for sql, out in zip(sqls, outs):
+            wants = f.ours.join_memory(self.setup, sql)
+            limit = max(64, int(wants * self.layout["share"]) >> 10)
+            before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_oublock
+            got += f.ours.run(self.setup + ["SET datafusion.runtime.memory_limit = '%dK'" % limit, "SET datafusion.runtime.temp_directory = '%s'" % spill], [sql], [out])
+            # Its other output goes to a pipe.
+            wrote = resource.getrusage(resource.RUSAGE_CHILDREN).ru_oublock - before
+            left = os.listdir(spill)
+            for x in left:
+                os.unlink(spill + "/" + x)
+            if left and not (got[-1] or "").startswith("trap: "):
+                got[-1] = "trap: %d files stay in the temporary directory" % len(left)
+            f.limited += 1
+            refused = got[-1] and "Resources exhausted" in got[-1]
+            f.spilled += wrote > 0 and not refused
+            if refused:
+                with open(f.out + "/refused.txt", "a") as h:
+                    h.write("%d KB of %d KB: %s | %s | %s\n" % (limit, wants >> 10, got[-1].replace("\n", " ")[:400], sql, self.setup))
+        return got
 
     def differences(self, sqls):
         """For each query `None`, or (class of the difference, details). Counts errors of both engines."""
@@ -198,7 +239,8 @@ class Case:
             some = dict(zip(rest, self.differences([sqls[i] for i in rest]))) if rest else {}
             self.fuzz.unchecked += len(large)
             return [some.get(i) for i in range(len(sqls))]
-        got = self.fuzz.ours.run(self.setup, sqls, [o + ".ours" for o in outs])
+        ours = [o + ".ours" for o in outs]
+        got = self.limited(sqls, ours) if "share" in self.layout and isinstance(self.fuzz.ours, Blood) else self.fuzz.ours.run(self.setup, sqls, ours)
         mem = self.fuzz.ours.run(self.memory, sqls, [o + ".memory" for o in outs]) if self.memory else None
         found = []
         for i, (sql, a, b, o) in enumerate(zip(sqls, ref, got, outs)):
@@ -207,7 +249,7 @@ class Case:
                 if d:
                     found.append(d)
                     continue
-            if b and "Resources exhausted" in b and any("memory_limit" in s for s in self.setup):
+            if b and "Resources exhausted" in b and ("share" in self.layout or any("memory_limit" in s for s in self.setup)):
                 self.fuzz.exhausted += 1
                 found.append(None)
                 continue
@@ -273,7 +315,7 @@ class Fuzz:
         self.out = opts.out or engines.DATA + "/fuzz"
         self.temp = "%s/tmp_%d" % (self.out, os.getpid())
         os.makedirs(self.temp)
-        self.count = self.errors = self.unchecked = self.exhausted = 0
+        self.count = self.errors = self.unchecked = self.exhausted = self.limited = self.spilled = 0
         self.types = opts.types
         self.ref = Reference(1, 8192)
         self.ours = Mutant(opts.mutate) if opts.mutate else Blood(opts.threads or 4)
@@ -383,6 +425,11 @@ def random_case(opts, seed):
         layout["split"] = split
         g = nest.Gen(r, tables)
         return tables, layout, [g.nested_query()[0] for _ in range(opts.queries)]
+    if opts.spill:
+        tables, layout = fuzz_joins.large_tables(r), fuzz_joins.spill_layout(r)
+        layout["split"] = split
+        g = fuzz_joins.Gen(r, tables)
+        return tables, layout, [g.spill_query() for _ in range(opts.queries)]
     if opts.joins:
         tables, layout = fuzz_joins.random_tables(r), fuzz_joins.random_layout(r)
         layout["split"] = split
@@ -409,6 +456,7 @@ def main():
     ap.add_argument("--scans", action="store_true", help="only scans with filters, whose rows pruning may lose")
     ap.add_argument("--nested", action="store_true", help="only tables with nested columns")
     ap.add_argument("--joins", action="store_true", help="only joins with many matches for a key")
+    ap.add_argument("--spill", action="store_true", help="only joins with less memory than they want")
     ap.add_argument("--show", action="store_true", help="only print the queries of the seed")
     opts = ap.parse_args()
     if opts.show:
@@ -462,7 +510,7 @@ def main():
     finally:
         f.finish()
     print("%d queries, %d failed in both engines, %d only in the reference by an internal error, %s%d kinds of differences (%s); seeds %d to %d; %.0f s" % (
-        n, f.errors, f.unchecked, "%d refused for the memory limit, " % f.exhausted if opts.joins else "", len(seen), ", ".join("%s ×%d" % (k[0][0], c) for k, c in seen.items()) or "none", opts.seed, seed - 1, time.time() - start))
+        n, f.errors, f.unchecked, "%d refused for the memory limit, " % f.exhausted + "%d wrote files, " % f.spilled * opts.spill if opts.joins or opts.spill else "", len(seen), ", ".join("%s ×%d" % (k[0][0], c) for k, c in seen.items()) or "none", opts.seed, seed - 1, time.time() - start))
     return 1 if seen else 0
 
 

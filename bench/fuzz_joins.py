@@ -4,7 +4,12 @@ The tables take their values from the same few, so that a key can have thousands
 joins of every kind, with one to three keys and with filters over both sides that most pairs fail, `IN` and `EXISTS` and
 their opposites, also where they are only a part of a condition, and joins below a `LIMIT`. The settings choose between hash
 and merge joins, set the size of batches, divide the build side or not, and limit the memory.
+
+With `--spill`, the tables are larger and have a wide text, and one key can have a large part of the rows of a table. The
+`share` of the layout is how much of the memory that the joins of a query take without a limit they get.
 """
+import datetime
+
 import fuzz_gen as gen
 from fuzz_gen import E, Query
 
@@ -42,7 +47,92 @@ def random_layout(r):
     return layout
 
 
+def key_value(kind, i):
+    """Value `i` of a kind that has many."""
+    if kind == "text":
+        return "key %d" % i + " and a text that is longer than the others" * (i % 5 == 0)
+    if kind == "float":
+        return i / 4 - 1000
+    if kind == "dec":
+        return gen.D(i * 3 - 5000).scaleb(-2)
+    if kind == "date":
+        return gen.DAY0 + datetime.timedelta(i % 30000)
+    if kind == "ts":
+        return datetime.datetime(2020, 1, 1) + datetime.timedelta(seconds=i * 1800)
+    return i * 7919 - 10**6
+
+
+def large_tables(r):
+    """Tables like those of `random_tables` for joins that do not fit into memory. The column `p` is a wide text."""
+    kinds = [r.choice(["int", "int", "text", "text", "float", "dec", "date", "ts"]) for _ in range(r.choice([1, 1, 2]))]
+    n = r.choice([3000, 10000, 30000, 60000])
+    many = [max(2, n // r.choice([1, 1, 2, 10])) for _ in kinds]
+    out = {}
+    for t in range(2):
+        rows, width = max(100, int(n * r.choice([1, 1, 0.7, 0.2]))), r.choice([0, 10, 60, 200])
+        nulls = [r.choice([0, 0, 0.02, 0.3]) for _ in kinds]
+        hot = [r.choice([0, 0, 0.1, 0.4, 0.8]) for _ in kinds]
+        values = [[key_value(k, i) for i in range(m)] for k, m in zip(kinds, many)]
+        texts = [None, ""] + ["%d " % i + r.choice("abcdef") * r.randrange(2 * width + 1) for i in range(300)]
+        out["t%d" % t] = ([("id", "int")] + [("k%d" % i, k) for i, k in enumerate(kinds)] + [("p", "text")], [
+            [i] + [None if r.random() < p else v[0] if r.random() < h else r.choice(v) for p, h, v in zip(nulls, hot, values)] + [r.choice(texts)]
+            for i in range(rows)])
+    return out
+
+
+def spill_layout(r):
+    layout = gen.random_layout(r)
+    layout["group"], layout["page"] = r.choice([5000, 20000, 100000]), r.choice([1000, 20000])
+    s = ["SET datafusion.execution.target_partitions = %d" % r.choice([1, 3, 8])]
+    if r.random() < 0.45:
+        s.append("SET datafusion.optimizer.prefer_hash_join = false")
+    if r.random() < 0.2:
+        s.append("SET datafusion.execution.batch_size = %d" % r.choice([100, 1000]))
+    if r.random() < 0.5:
+        s += ["SET datafusion.optimizer.hash_join_single_partition_threshold%s = 0" % x for x in ("", "_rows")]
+    layout["settings"], layout["share"] = s, r.choice([0.34, 0.5, 0.66])
+    return layout
+
+
 class Gen(gen.Gen):
+    def spill_query(self):
+        """A join that carries the wide texts, and little above it that needs memory."""
+        r, q = self.r, Query()
+        keys = [c for c, _ in self.tables["t0"][0][1:-1]]
+        (a, t), (b, u) = r.choice([((self.alias(), "t0"), (self.alias(), "t1")), ((self.alias(), "t1"), (self.alias(), "t0"))])
+        q.source = (t, a)
+        for _ in range(20):
+            cond, on, nulls = self.conditions(a, b, keys)
+            pairs = self.pairs(t, u, on, nulls)
+            if pairs <= MOST:
+                break
+        else:
+            cond, pairs = [E("bool", "%s.id = %s.id" % (a, b))], len(self.tables[t][1])
+        kind = r.choice(JOINS + ["mark"])
+        if kind == "mark":
+            sides = [a]
+            c = E("bool", "(EXISTS (SELECT 1 FROM %s AS %s WHERE %s))" % (u, b, " AND ".join(x.sql() for x in cond)))
+            q.where = [E("bool", "(", c, " OR ", E("bool", "%s.id %% 5 = 0" % a), ")")]
+        else:
+            q.joins.append([kind, u, b, cond])
+            sides = [a] if kind.startswith("LEFT ") else [b] if kind.startswith("RIGHT ") else [a, b]
+        style = r.random()
+        if style < 0.12:
+            q.items, q.limit = [E("int", "1")], r.choice([1, 100, 40000])
+            outer = Query()
+            outer.source, outer.items = (q, self.alias()), [E("int", "count(*)")]
+            return outer
+        if style < 0.35 and pairs < 150000:
+            q.items = [E("int", "%s.id" % s) for s in sides] + [E("text", "%s.p" % s) for s in sides]
+            return q
+        q.items = [E("int", "count(*)")]
+        for s in sides:
+            q.items += [E("int", "sum(%s.id)" % s), E("int", "sum(length(%s.p))" % s), E("text", "max(%s.p)" % s), E("int", "count(%s.%s)" % (s, r.choice(keys)))]
+        if len(sides) == 2:
+            # Shows which rows were put together.
+            q.items.append(E("int", "sum((%s.id * 31 + %s.id) %% 1009)" % tuple(sides)))
+        return q
+
     def pairs(self, x, y, on, nulls):
         """How many pairs of rows of the tables `x` and `y` have equal values in the columns `on`, or nulls if `nulls`."""
         def counts(t):
