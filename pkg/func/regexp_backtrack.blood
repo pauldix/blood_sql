@@ -1,0 +1,320 @@
+/// A matcher for the usual patterns that finds groups much faster than the `regex` package: it tries the
+/// alternatives in order, as Perl does, which gives the match that Rust's `regex` crate prefers.
+///
+/// It knows ASCII characters and classes, `.`, groups, `|`, `?`, `*`, `+`, their lazy forms, `^` and `$`. For
+/// anything else `Backtrack.compile` gives nothing. Trying can take exponential time, so a match that takes too
+/// many steps is given up, and the caller asks the `regex` package.
+namespace func
+
+@derive(Copy, Eq)
+enum BackKind {
+    /// One character of class `a`.
+    Class
+    /// As many characters of class `a` as there are, at least `b`. Gives back one after the other.
+    Run
+    /// The same, where giving back cannot help.
+    RunAll
+    /// Try the way at distance `a`, then the one at `b`.
+    Split
+    /// Go on at distance `a`.
+    Jump
+    /// Note the position in slot `a`.
+    Save
+    /// The start, or the end, of the text.
+    Start
+    End
+    Match
+}
+
+@derive(Copy)
+struct BackOp { kind: BackKind, a: i64 = 0, b: i64 = 0 }
+
+/// A piece of a program, and whether it can match nothing.
+struct BackPart { ops: Vec<BackOp>, empty: bool }
+
+/// Where to go on after a failure: at `pc` with position `at`, which is taken back as far as `lo` for a run. With
+/// `slot` it is an old value of a slot.
+@derive(Copy)
+struct BackPoint { pc: u64, at: u64, lo: u64, slot: bool }
+
+struct Backtrack {
+    ops: Vec<BackOp>
+    /// 256 entries for each class.
+    tables: Vec<bool>
+    /// The classes `\d`, `\w` and `\s` have more members outside ASCII, so only ASCII text will do.
+    ascii: bool
+    stack: Vec<BackPoint>
+    /// Start and end of the match and of each group.
+    slots: Vec<u64>
+}
+
+const BACK_UNSET: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy, Eq)
+enum BackResult { Found, Nothing, GaveUp }
+
+struct BackParser { text: Vec<u8>, at: u64, tables: Vec<bool>, ascii: bool, groups: u64, depth: u64 }
+
+fn Backtrack.compile(pattern: str) -> Option<Backtrack> {
+    let bytes: [u8] = pattern
+    if !std.bytes.is_ascii(bytes) || bytes.len() > 1000 { return .None }
+    let p: BackParser = BackParser { text: bytes.to_vec(), at: 0, tables: [], ascii: false, groups: 0, depth: 0 }
+    let .Some(part) = p.choice() else { return .None }
+    if p.at < p.text.len() { return .None }
+    let ops: Vec<BackOp> = move part.ops
+    ops.push(BackOp { kind: .Match })
+    for i in 0..ops.len() {
+        if ops[i].kind == .Run && back_run_is_final(ops, p.tables, i) { ops[i] = BackOp { kind: .RunAll, a: ops[i].a, b: ops[i].b } }
+    }
+    let slots: Vec<u64> = Vec.filled(2 * (p.groups + 1), BACK_UNSET)
+    .Some(Backtrack { ops: move ops, tables: p.tables.clone(), ascii: p.ascii, stack: [], slots: move slots })
+}
+
+/// Whether what follows the run at `i` can only match after all of it.
+fn back_run_is_final(ops: [BackOp], tables: [bool], i: u64) -> bool {
+    let k: u64 = i + 1
+    while ops[k].kind == .Save { k += 1 }
+    let next: BackOp = ops[k]
+    if next.kind == .Match || next.kind == .End { return true }
+    if next.kind != .Class && !(next.kind == .Run && next.b > 0) { return false }
+    let (x, y): (u64, u64) = (ops[i].a.to_u64() * 256, next.a.to_u64() * 256)
+    for c in 0..256 { if tables[x + c] && tables[y + c] { return false } }
+    true
+}
+
+/// Alternatives up to `)` or the end.
+fn BackParser.choice(mut p: BackParser) -> Option<BackPart> {
+    p.depth += 1
+    if p.depth > 50 { return .None }
+    let left: BackPart = p.sequence()?
+    if p.at < p.text.len() && p.text[p.at] == '|' {
+        p.at += 1
+        let right: BackPart = p.choice()?
+        let (n, m): (i64, i64) = (left.ops.len().to_i64(), right.ops.len().to_i64())
+        let ops: Vec<BackOp> = [BackOp { kind: .Split, a: 1, b: n + 2 }]
+        for o in left.ops { ops.push(o) }
+        ops.push(BackOp { kind: .Jump, a: m + 1 })
+        for o in right.ops { ops.push(o) }
+        left = BackPart { ops: move ops, empty: left.empty || right.empty }
+    }
+    p.depth -= 1
+    .Some(left)
+}
+
+fn BackParser.sequence(mut p: BackParser) -> Option<BackPart> {
+    let ops: Vec<BackOp> = []
+    let empty: bool = true
+    while p.at < p.text.len() && p.text[p.at] != '|' && p.text[p.at] != ')' {
+        let atom: BackPart = p.atom()?
+        let part: BackPart = p.repeated(atom)?
+        for o in part.ops { ops.push(o) }
+        empty = empty && part.empty
+    }
+    .Some(BackPart { ops: move ops, empty })
+}
+
+/// The atom with the `?`, `*` or `+` that follows it.
+fn BackParser.repeated(mut p: BackParser, atom: BackPart) -> Option<BackPart> {
+    let whole: BackPart = BackPart { ops: atom.ops.clone(), empty: atom.empty }
+    if p.at == p.text.len() { return .Some(whole) }
+    let sign: u8 = p.text[p.at]
+    if sign == '{' { return .None }
+    if sign != '?' && sign != '*' && sign != '+' { return .Some(whole) }
+    // Rust has its own rules for repeating what can match nothing.
+    if atom.empty { return .None }
+    p.at += 1
+    let lazy: bool = p.at < p.text.len() && p.text[p.at] == '?'
+    if lazy { p.at += 1 }
+    if p.at < p.text.len() && (p.text[p.at] == '?' || p.text[p.at] == '*' || p.text[p.at] == '+' || p.text[p.at] == '{') { return .None }
+    let empty: bool = sign != '+'
+    if !lazy && sign != '?' && atom.ops.len() == 1 && atom.ops[0].kind == .Class {
+        return .Some(BackPart { ops: [BackOp { kind: .Run, a: atom.ops[0].a, b: if empty { 0 } else { 1 } }], empty })
+    }
+    let n: i64 = atom.ops.len().to_i64()
+    let ops: Vec<BackOp> = []
+    if sign != '+' {
+        let after: i64 = if sign == '*' { n + 2 } else { n + 1 }
+        ops.push(if lazy { BackOp { kind: .Split, a: after, b: 1 } } else { BackOp { kind: .Split, a: 1, b: after } })
+    }
+    for o in atom.ops { ops.push(o) }
+    if sign == '*' { ops.push(BackOp { kind: .Jump, a: -(n + 1) }) }
+    if sign == '+' { ops.push(if lazy { BackOp { kind: .Split, a: 1, b: -n } } else { BackOp { kind: .Split, a: -n, b: 1 } }) }
+    .Some(BackPart { ops: move ops, empty })
+}
+
+fn BackParser.atom(mut p: BackParser) -> Option<BackPart> {
+    let c: u8 = p.text[p.at]
+    p.at += 1
+    if c == '^' { return .Some(BackPart { ops: [BackOp { kind: .Start }], empty: true }) }
+    if c == '$' { return .Some(BackPart { ops: [BackOp { kind: .End }], empty: true }) }
+    if c == '*' || c == '+' || c == '?' || c == '{' || c == '}' || c == ']' { return .None }
+    if c == '(' {
+        let slot: i64 = 0
+        if p.at < p.text.len() && p.text[p.at] == '?' {
+            if p.at + 1 >= p.text.len() || p.text[p.at + 1] != ':' { return .None }
+            p.at += 2
+        } else {
+            p.groups += 1
+            slot = 2 * p.groups.to_i64()
+        }
+        let inner: BackPart = p.choice()?
+        if p.at >= p.text.len() || p.text[p.at] != ')' { return .None }
+        p.at += 1
+        if slot == 0 { return .Some(inner) }
+        let ops: Vec<BackOp> = [BackOp { kind: .Save, a: slot }]
+        for o in inner.ops { ops.push(o) }
+        ops.push(BackOp { kind: .Save, a: slot + 1 })
+        return .Some(BackPart { ops: move ops, empty: inner.empty })
+    }
+    let set: Vec<bool> = Vec.filled(256, false)
+    if c == '.' {
+        for i in 0..256 { set[i] = i != 10 }
+    } else if c == '[' {
+        if !p.bracket(mut set) { return .None }
+    } else if c == '\\' {
+        if !p.escape(mut set) { return .None }
+    } else { set[c.to_u64()] = true }
+    let class: i64 = (p.tables.len() / 256).to_i64()
+    for x in set { p.tables.push(x) }
+    .Some(BackPart { ops: [BackOp { kind: .Class, a: class }], empty: false })
+}
+
+/// Add what the escape stands for, whose `\` has been read. False if it is not known here.
+fn BackParser.escape(mut p: BackParser, mut set: Vec<bool>) -> bool {
+    if p.at >= p.text.len() { return false }
+    let c: u8 = p.text[p.at]
+    p.at += 1
+    if c == 'd' || c == 'w' || c == 's' {
+        p.ascii = true
+        for i in 0u64..128 {
+            let x: u8 = i.to_u8()
+            let digit: bool = x >= '0' && x <= '9'
+            let letter: bool = (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z')
+            if if c == 'd' { digit } else if c == 'w' { digit || letter || x == '_' } else { x == ' ' || (x >= 9 && x <= 13) } { set[i] = true }
+        }
+        return true
+    }
+    let code: u8 = if c == 'n' { 10 } else if c == 't' { 9 } else if c == 'r' { 13 } else { c }
+    if code == c && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '<' || c == '>' || c < 33) { return false }
+    set[code.to_u64()] = true
+    true
+}
+
+/// Add the members of a bracket class, whose `[` has been read. False if something in it is not known here.
+fn BackParser.bracket(mut p: BackParser, mut set: Vec<bool>) -> bool {
+    let not: bool = p.at < p.text.len() && p.text[p.at] == '^'
+    if not { p.at += 1 }
+    let first: bool = true
+    loop {
+        if p.at >= p.text.len() { return false }
+        let c: u8 = p.text[p.at]
+        p.at += 1
+        if c == ']' && !first { break }
+        // A leading `]`, nested classes, `[:alpha:]` and the operators `&&`, `--` and `~~` are left to the package.
+        if c == ']' || c == '[' || c == '&' || c == '~' { return false }
+        first = false
+        if c == '\\' {
+            if !p.escape(mut set) { return false }
+            if p.at < p.text.len() && p.text[p.at] == '-' { return false }
+            continue
+        }
+        let to: u8 = c
+        if c == '-' {
+            // Itself where it comes last.
+            if p.at >= p.text.len() || p.text[p.at] != ']' { return false }
+        } else if p.at + 1 < p.text.len() && p.text[p.at] == '-' && p.text[p.at + 1] != ']' {
+            to = p.text[p.at + 1]
+            if to == '\\' || to == '[' || to == '-' || to < c { return false }
+            p.at += 2
+        }
+        for i in c.to_u64()..to.to_u64() + 1 { set[i] = true }
+    }
+    if not { for i in 0..256 { set[i] = !set[i] } }
+    true
+}
+
+/// Where the character that ends before `at` starts.
+@inline
+@overflow(wrap)
+fn back_one(t: [u8], at: u64) -> u64 {
+    let k: u64 = at - 1
+    while k > 0 && t[k] & 0xc0 == 0x80 { k -= 1 }
+    k
+}
+
+/// Whether every match starts at the start of the text.
+fn Backtrack.is_anchored(m: Backtrack) -> bool { m.ops[0].kind == .Start }
+
+/// Match at `lo` and note the groups in `slots`. `steps` is how much may still be tried.
+@overflow(wrap)
+fn Backtrack.match_at(mut m: Backtrack, t: [u8], lo: u64, mut steps: u64) -> BackResult {
+    m.stack.clear()
+    for i in 0..m.slots.len() { m.slots[i] = BACK_UNSET }
+    let at: u64 = lo
+    let pc: u64 = 0
+    loop {
+        if steps == 0 { return .GaveUp }
+        steps -= 1
+        let op: BackOp = m.ops[pc]
+        let ok: bool = true
+        match op.kind {
+            .Class => {
+                if at < t.len() && m.tables[op.a.to_u64() * 256 + t[at].to_u64()] {
+                    let wide: bool = t[at] >= 128
+                    at += 1
+                    if wide { while at < t.len() && t[at] & 0xc0 == 0x80 { at += 1 } }
+                    pc += 1
+                } else { ok = false }
+            }
+            .Run | .RunAll => {
+                let from: u64 = at
+                let table: [bool] = m.tables[op.a.to_u64() * 256..op.a.to_u64() * 256 + 256]
+                while at < t.len() && table[t[at].to_u64()] { at += 1 }
+                pc += 1
+                if op.b > 0 && at == from { ok = false } else if op.kind == .Run {
+                    let least: u64 = if op.b > 0 { string_char_start(t, from, 1) } else { from }
+                    if at > least { m.stack.push(BackPoint { pc, at, lo: least, slot: false }) }
+                }
+            }
+            .Split => {
+                m.stack.push(BackPoint { pc: pc + op.b.to_u64(), at, lo: at, slot: false })
+                pc += op.a.to_u64()
+            }
+            .Jump => { pc += op.a.to_u64() }
+            .Save => {
+                let slot: u64 = op.a.to_u64()
+                if m.stack.len() > 0 { m.stack.push(BackPoint { pc: slot, at: m.slots[slot], lo: 0, slot: true }) }
+                m.slots[slot] = at
+                pc += 1
+            }
+            .Start => { if at == 0 { pc += 1 } else { ok = false } }
+            .End => { if at == t.len() { pc += 1 } else { ok = false } }
+            .Match => {
+                m.slots[0] = lo
+                m.slots[1] = at
+                return .Found
+            }
+        }
+        while !ok {
+            let n: u64 = m.stack.len()
+            if n == 0 { return .Nothing }
+            let b: BackPoint = m.stack[n - 1]
+            if b.slot {
+                m.slots[b.pc] = b.at
+                m.stack.truncate(n - 1)
+                continue
+            }
+            ok = true
+            pc = b.pc
+            at = b.at
+            if b.at > b.lo {
+                at = back_one(t, b.at)
+                if at > b.lo {
+                    m.stack[n - 1] = BackPoint { pc: b.pc, at, lo: b.lo, slot: false }
+                    continue
+                }
+            }
+            m.stack.truncate(n - 1)
+        }
+    }
+}

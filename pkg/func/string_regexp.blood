@@ -1,8 +1,8 @@
 /// The `regexp_*` functions.
 ///
 /// Matches are those of Rust's `regex` crate: of the matches that start first, the one that the pattern
-/// prefers, not the longest. The automaton of `regex.Matcher` finds where a match starts, and mostly one more
-/// pass over it the preferred end and the groups. `regex.Pike` does patterns that have no automaton.
+/// prefers, not the longest. The automaton of `regex.Matcher` finds where a match starts. `Backtrack` finds the
+/// preferred end and the groups of the usual patterns, and the `regex` package those of all others.
 namespace func
 
 /// A compiled pattern with what searching for matches needs.
@@ -13,6 +13,12 @@ struct Regexp {
     /// The longest match is the preferred one, so the automaton's answer is enough.
     simple: bool
     groups: u64
+    /// The names of the groups, empty for those without one.
+    names: Vec<str>
+    /// The faster matcher, if it knows the pattern.
+    back: Vec<Backtrack>
+    /// Start and end of the last match of `captures`, and of its groups.
+    slots: Vec<u64>
 }
 
 fn string_no_global(name: str) -> expr.SqlError { .Plan("$name() does not support the \"global\" option") }
@@ -22,8 +28,12 @@ fn Regexp.new(pattern: str) -> Regexp fails { expr.SqlError } {
     let parsed = regex.parse_runtime(pattern) catch { e => fail regex_refused(pattern, e) }
     let pike: regex.Pike = regex.pike_from_parsed(parsed) catch { e => fail regex_refused(pattern, e) }
     let work: regex.PikeWork = pike.work()
-    let groups: u64 = matcher.capture_names().len()
-    Regexp { matcher: move matcher, pike: move pike, work: move work, simple: longest_is_first(pattern), groups }
+    let names: Vec<str> = [n.clone() for n in matcher.capture_names()]
+    let groups: u64 = names.len()
+    let back: Vec<Backtrack> = []
+    if Backtrack.compile(pattern) is .Some(b) { if b.slots.len() == 2 * (groups + 1) { back.push(b) } }
+    let slots: Vec<u64> = Vec.filled(2 * (groups + 1), BACK_UNSET)
+    Regexp { matcher: move matcher, pike: move pike, work: move work, simple: longest_is_first(pattern), groups, names: move names, back: move back, slots: move slots }
 }
 
 /// Whether a pattern has no choice to make but how often to repeat one item, as often as possible.
@@ -40,13 +50,54 @@ fn longest_is_first(pattern: str) -> bool {
 /// The first match at or after `from`.
 fn Regexp.find(mut r: Regexp, t: str, from: u64) -> Option<regex.Span> {
     if r.simple { return r.matcher.find_bytes_at(t, from) }
-    let .Some(c) = r.captures(t, from) else { return .None }
-    c.get(0)
+    if r.captures(t, from) { r.group(0) } else { .None }
 }
 
-/// The first match at or after `from` with its groups.
-fn Regexp.captures(mut r: Regexp, t: str, from: u64) -> Option<regex.Captures> {
-    if r.matcher.uses_pike() { regex.captures_bytes(r.pike, mut r.work, t, from) } else { r.matcher.captures_at(t, from) }
+/// Find the first match at or after `from` and note its groups.
+fn Regexp.captures(mut r: Regexp, t: str, from: u64) -> bool {
+    if r.back.len() > 0 && (!r.back[0].ascii || std.bytes.is_ascii(t)) {
+        match r.backtrack(t, from) {
+            .Found => { return true }
+            .Nothing => { return false }
+            .GaveUp => {}
+        }
+    }
+    let found: Option<regex.Captures> = if r.matcher.uses_pike() { regex.captures_bytes(r.pike, mut r.work, t, from) } else { r.matcher.captures_at(t, from) }
+    let .Some(c) = found else { return false }
+    for g in 0..r.groups + 1 {
+        let (lo, hi): (u64, u64) = match c.get(g) {
+            .Some(x) => (x.lo, x.hi)
+            .None => (BACK_UNSET, BACK_UNSET)
+        }
+        r.slots[2 * g] = lo
+        r.slots[2 * g + 1] = hi
+    }
+    true
+}
+
+fn Regexp.backtrack(mut r: Regexp, t: str, from: u64) -> BackResult {
+    let steps: u64 = 1000 + 8 * t.len()
+    let result: BackResult = .Nothing
+    if r.back[0].is_anchored() { result = r.back[0].match_at(t, from, mut steps) } else if r.matcher.uses_pike() {
+        // There is no automaton to say where to start.
+        let lo: u64 = from
+        while lo <= t.len() {
+            result = r.back[0].match_at(t, lo, mut steps)
+            if result != .Nothing { break }
+            lo = if lo == t.len() { lo + 1 } else { string_char_start(t, lo, 1) }
+        }
+    } else {
+        let .Some(hit) = r.matcher.find_bytes_at(t, from) else { return .Nothing }
+        result = r.back[0].match_at(t, hit.lo, mut steps)
+    }
+    if result == .Found { for i in 0..r.slots.len() { r.slots[i] = r.back[0].slots[i] } }
+    result
+}
+
+/// Group `g` of the last match of `captures`, if it took part.
+fn Regexp.group(r: Regexp, g: u64) -> Option<regex.Span> {
+    if g > r.groups || r.slots[2 * g] == BACK_UNSET || r.slots[2 * g + 1] == BACK_UNSET { return .None }
+    .Some(regex.Span { lo: r.slots[2 * g], hi: r.slots[2 * g + 1] })
 }
 
 /// Goes through the matches in a string. An empty match directly after another match does not count.
@@ -72,11 +123,12 @@ fn RegexpWalk.next(mut w: RegexpWalk, mut r: Regexp, t: str) -> Option<regex.Spa
     .None
 }
 
-fn RegexpWalk.next_captures(mut w: RegexpWalk, mut r: Regexp, t: str) -> Option<regex.Captures> {
+/// The next match, whose groups are then in `r`.
+fn RegexpWalk.next_captures(mut w: RegexpWalk, mut r: Regexp, t: str) -> Option<regex.Span> {
     while w.at <= t.len() {
-        let .Some(c) = r.captures(t, w.at) else { return .None }
-        let .Some(m) = c.get(0) else { return .None }
-        if w.takes(m, t) { return .Some(c) }
+        if !r.captures(t, w.at) { return .None }
+        let .Some(m) = r.group(0) else { return .None }
+        if w.takes(m, t) { return .Some(m) }
     }
     .None
 }
@@ -212,8 +264,8 @@ fn regexp_nth(mut r: Regexp, t: str, n: i64, group: i64) -> Option<u64> {
         let .Some(m) = w.next(mut r, t) else { return .None }
         return .Some(m.lo)
     }
-    let .Some(c) = w.next_captures(mut r, t) else { return .None }
-    let .Some(g) = c.get(group.to_u64()) else { return .None }
+    if w.next_captures(mut r, t).is_none() { return .None }
+    let .Some(g) = r.group(group.to_u64()) else { return .None }
     .Some(g.lo)
 }
 
@@ -266,9 +318,9 @@ fn string_regexp_match(args: [ColArg], n: u64, nulls: Option<col.Bits>, t: col.D
 }
 
 fn regexp_push_groups(mut r: Regexp, t: str, mut bytes: std.bytes.Bytes, mut offsets: Vec<u64>) -> bool {
-    let .Some(c) = r.captures(t, 0) else { return false }
+    if !r.captures(t, 0) { return false }
     for g in (if r.groups > 0 { 1u64 } else { 0u64 })..r.groups + 1 {
-        if c.get(g) is .Some(x) {
+        if r.group(g) is .Some(x) {
             bytes.push_str(t[x.lo..x.hi])
             offsets.push(bytes.len())
         }
@@ -299,6 +351,52 @@ fn regexp_template(b: [u8]) -> str {
     col.text_of(out.view_of())
 }
 
+/// A part of a replacement: text, then a group if `group` is one.
+struct RegexpPiece { text: Vec<u8>, group: u64 }
+
+/// Take a template apart: `$1`, `${1}`, `$name`, `${name}` and `$$`. A name goes as far as it can.
+fn regexp_pieces(template: str, names: Vec<str>) -> Vec<RegexpPiece> {
+    let b: [u8] = template
+    let out: Vec<RegexpPiece> = []
+    let text: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] == '$' && at + 1 < b.len() {
+            if b[at + 1] == '$' {
+                text.push('$')
+                at += 2
+                continue
+            }
+            let braced: bool = b[at + 1] == '{'
+            let from: u64 = if braced { at + 2 } else { at + 1 }
+            let to: u64 = from
+            while to < b.len() && (if braced { b[to] != '}' } else { regexp_name_byte(b[to]) }) { to += 1 }
+            if to > from && (!braced || to < b.len()) {
+                out.push(RegexpPiece { text: text.clone(), group: regexp_group_named(template[from..to], names) })
+                text.clear()
+                at = if braced { to + 1 } else { to }
+                continue
+            }
+        }
+        text.push(b[at])
+        at += 1
+    }
+    out.push(RegexpPiece { text: move text, group: BACK_UNSET })
+    out
+}
+
+fn regexp_name_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+fn regexp_group_named(name: str, names: Vec<str>) -> u64 {
+    let b: [u8] = name
+    let n: u64 = 0
+    let number: bool = b.len() <= 9
+    for c in b { if c >= '0' && c <= '9' { if number { n = n * 10 + (c - '0').to_u64() } } else { number = false } }
+    if number { return n }
+    for i in 0..names.len() { if names[i] == name { return i + 1 } }
+    BACK_UNSET - 1
+}
+
 /// `regexp_replace(str, regexp, replacement[, flags])`. Flag `g` replaces every match and not only the first.
 fn string_regexp_replace(s: TextArg, args: [ColArg], n: u64, nulls: Option<col.Bits>) -> col.ColumnData fails { expr.SqlError } {
     let pattern: TextArg = text_arg(args[1])?
@@ -309,7 +407,7 @@ fn string_regexp_replace(s: TextArg, args: [ColArg], n: u64, nulls: Option<col.B
     let out = std.bytes.Bytes.with_capacity(s.total(n))
     let template: str = ""
     let fresh: bool = true
-    let plain: bool = true
+    let pieces: Vec<RegexpPiece> = []
     let flags_step: u64 = if args.len() > 3 { args[3].step } else { 0 }
     let k: u64 = 0
     let all: bool = false
@@ -319,8 +417,8 @@ fn string_regexp_replace(s: TextArg, args: [ColArg], n: u64, nulls: Option<col.B
         if bit_valid(nulls, i) {
             if fresh || new.step == 1 {
                 template = regexp_template(new.row(i))
-                plain = !template.contains("$")
             }
+            let changed: bool = fresh || new.step == 1 || pattern.step == 1 || flags_step == 1
             if fresh || pattern.step == 1 || flags_step == 1 {
                 let flags: Vec<u8> = []
                 all = false
@@ -330,11 +428,12 @@ fn string_regexp_replace(s: TextArg, args: [ColArg], n: u64, nulls: Option<col.B
                     if regexp_short(pattern.row(i), template) is .Some(r) { short.push(r) }
                 }
             }
+            if changed { pieces = regexp_pieces(template, cache.compiled[k].names) }
             fresh = false
             let t: str = rows.row(i)
             let done: bool = false
             if short.len() > 0 { done = regexp_extract(mut short[0], t, mut out) }
-            if !done { regexp_push_replaced(mut cache.compiled[k], t, template, plain, all, mut out) }
+            if !done { regexp_push_replaced(mut cache.compiled[k], t, pieces, all, mut out) }
         }
         offsets[i + 1] = out.len()
     }
@@ -356,30 +455,29 @@ fn regexp_short(pattern: [u8], template: str) -> Option<Regexp> {
 /// Append group 1 of a pattern from `regexp_short`, or the string if there is no match. False if the string
 /// has a line end after the match, where `.*$` might not match.
 fn regexp_extract(mut r: Regexp, t: str, mut out: std.bytes.Bytes) -> bool {
-    let .Some(c) = r.captures(t, 0) else {
+    if !r.captures(t, 0) {
         out.push_str(t)
         return true
     }
-    let .Some(all) = c.get(0) else { return false }
+    let .Some(all) = r.group(0) else { return false }
     if std.bytes.find_byte(t, all.hi, t.len(), '\n') < t.len() { return false }
-    if c.get(1) is .Some(g) { out.push_str(t[g.lo..g.hi]) }
+    if r.group(1) is .Some(g) { out.push_str(t[g.lo..g.hi]) }
     true
 }
 
-fn regexp_push_replaced(mut r: Regexp, t: str, template: str, plain: bool, all: bool, mut out: std.bytes.Bytes) {
+fn regexp_push_replaced(mut r: Regexp, t: str, pieces: [RegexpPiece], all: bool, mut out: std.bytes.Bytes) {
     let w: RegexpWalk = RegexpWalk {}
     let at: u64 = 0
+    // Without groups in the replacement only the match itself matters.
+    let plain: bool = pieces.len() == 1
     loop {
-        if plain {
-            let .Some(m) = w.next(mut r, t) else { break }
-            out.push_str(t[at..m.lo])
-            out.push_str(template)
-        } else {
-            let .Some(c) = w.next_captures(mut r, t) else { break }
-            if c.get(0) is .Some(m) { out.push_str(t[at..m.lo]) }
-            regex.expand_template_into(template, t, c, mut out)
+        let .Some(m) = (if plain { w.next(mut r, t) } else { w.next_captures(mut r, t) }) else { break }
+        out.push_str(t[at..m.lo])
+        for i in 0..pieces.len() {
+            out.push_bytes(pieces[i].text)
+            if !plain { if r.group(pieces[i].group) is .Some(g) { out.push_str(t[g.lo..g.hi]) } }
         }
-        at = w.last
+        at = m.hi
         if !all { break }
     }
     out.push_str(t[at..])
