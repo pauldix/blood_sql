@@ -16,8 +16,8 @@ import re
 import subprocess
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HEAVY = os.path.join(ROOT, "scripts", "heavy.sh")
+from sqlparse_corpus import build_tool
+
 CALL = re.compile(
     r"(?:\b(\w+)\s*(?:\([^()]*\))?\s*\.\s*)?\b(verified_stmt|verified_only_select|verified_query|verified_expr"
     r"|one_statement_parses_to|statements_parse_to|expr_parses_to|verified_only_select_with_canonical"
@@ -122,6 +122,9 @@ def cases(path):
         yield s.count("\n", 0, m.start()) + 1, dialects, helper, sql, expected
 
 
+POSITION = re.compile(r' at Line: \d+, Column: \d+"\)$')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--list", type=int, default=20, help="how many failures to show per file")
@@ -133,11 +136,7 @@ def main():
     for name in sorted(os.listdir(args.dir)):
         if name.endswith(".rs") and name not in SKIP and args.only in name:
             found += [(name, *c) for c in cases(os.path.join(args.dir, name))]
-    out = os.path.join(ROOT, "target", "sqlparse")
-    os.makedirs(out, exist_ok=True)
-    tool = os.path.join(out, "sqlparse_tool")
-    blood = os.path.expanduser("~/.blood/bin/blood")
-    subprocess.run([HEAVY, blood, "build", "sqlparse_tool.main", "-o", tool], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    tool, out = build_tool()
     data = os.path.join(out, "sqlparser_rs")
     with open(data, "w", encoding="utf-8") as f:
         inputs = ["\x1f".join((d, "50", "SELECT " + sql if "expr" in helper else sql))
@@ -151,6 +150,9 @@ def main():
         got = [next(texts) for _ in dialects]
         if "expr" in helper:
             expected = "SELECT " + expected
+        # The helpers of those tests parse tokens without their positions, so many messages have none.
+        if " at Line: " not in expected:
+            got = [POSITION.sub('")', text) for text in got]
         if expected in got:
             counts[name]["pass"] += 1
             continue

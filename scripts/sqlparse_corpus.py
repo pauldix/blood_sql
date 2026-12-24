@@ -37,12 +37,17 @@ def records(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         lines = f.read().split("\n")
     i = 0
+    other_engine = False
     while i < len(lines):
         head = lines[i].split()
         start = i
         i += 1
+        if head[:1] == ["onlyif"] and head[1:2] != ["datafusion"] or head[:2] == ["skipif", "datafusion"]:
+            other_engine = True
+            continue
         if not head or head[0] not in ("statement", "query"):
             continue
+        skipped, other_engine = other_engine, False
         sql = []
         while i < len(lines) and lines[i].strip() and lines[i] != "----":
             sql.append(lines[i])
@@ -62,7 +67,20 @@ def records(path):
         else:
             while i < len(lines) and lines[i].strip():
                 i += 1
-        yield start + 1, "\n".join(sql), error
+        if not skipped:
+            yield start + 1, "\n".join(sql), error
+
+
+def build_tool():
+    """Builds the parsing tool unless it is newer than its sources; returns its path and folder."""
+    out = os.path.join(ROOT, "target", "sqlparse")
+    os.makedirs(out, exist_ok=True)
+    tool = os.path.join(out, "sqlparse_tool")
+    sources = [os.path.join(ROOT, "pkg", p, n) for p in ("sqlparse", "sqlparse_tool") for n in os.listdir(os.path.join(ROOT, "pkg", p)) if not n.endswith("_tests.blood")]
+    if not os.path.exists(tool) or os.path.getmtime(tool) < max(map(os.path.getmtime, sources)):
+        blood = os.path.expanduser("~/.blood/bin/blood")
+        subprocess.run([HEAVY, blood, "build", "sqlparse_tool.main", "-o", tool], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    return tool, out
 
 
 def is_header(line):
@@ -107,11 +125,7 @@ def main():
                 elif name == "recursion_limit":
                     limit = m.group(2) or DEFAULT_LIMIT
 
-    out = os.path.join(ROOT, "target", "sqlparse")
-    os.makedirs(out, exist_ok=True)
-    tool = os.path.join(out, "sqlparse_tool")
-    blood = os.path.expanduser("~/.blood/bin/blood")
-    subprocess.run([HEAVY, blood, "build", "sqlparse_tool.main", "-o", tool], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    tool, out = build_tool()
     data = os.path.join(out, "corpus")
     with open(data, "w", encoding="utf-8") as f:
         f.write("\x1e".join("\x1f".join((c[4], c[5], c[2])) for c in cases))
