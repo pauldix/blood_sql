@@ -3,6 +3,52 @@ namespace exec
 
 test "aggregated right sides run first" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_right_first()? } }
 
+/// Each join with a small build side gives the same over a plan whose nodes have numbers, so that scans are found, and
+/// one whose nodes have none.
+test "keys filter scans below other nodes" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_aimed_joins()? } }
+
+priv fn check_aimed_joins() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/aims") catch { e => fail expr.SqlError.Io("$e") }
+    let path: str = "/aims/a.parquet"
+    write_file(path, 0, 9000)?
+    let registry = func.registry()
+    let keys: Vec<i64> = [i * 199 for i in 0..50i64]
+    let t = build_side(col.Column.new(.Int64, .None, .I64(keys)))
+    for below in [expr.JoinType.Inner, .Left, .LeftSemi, .LeftAnti, .Right, .RightSemi, .RightAnti, .Full] {
+        // The file joined with itself.
+        let left = counted_scan(path)
+        let both: bool = below is .Inner | .Left | .Right | .Full
+        let inner = joined(left, counted_scan(path), below, if both { ["v", "s", "v2", "s2"] } else { ["v", "s"] })
+        for i in 0..inner.schema.fields.len() { inner.schema.fields[i].data_type = if i % 2 == 0 { .Int64 } else { .Utf8View } }
+        for aggregated in [false, true] {
+            for jt in [expr.JoinType.Inner, .Left, .LeftSemi, .LeftAnti, .RightSemi, .RightAnti, .Right] {
+                let right = if aggregated { grouped(counted_keys(inner.clone()), registry) } else { inner.clone() }
+                let on: Vec<(phys.PhysExpr, phys.PhysExpr)> = [(phys.PhysExpr.col(t.schema, 0), phys.PhysExpr.col(right.schema, 0))]
+                let fields: Vec<col.Field> = []
+                if !(jt is .RightSemi | .RightAnti) { for f in t.schema.fields { fields.push(f.clone()) } }
+                if !(jt is .LeftSemi | .LeftAnti) { for f in right.schema.fields { fields.push(f.clone()) } }
+                let j = phys.HashJoin { on, join_type: jt, mode: .CollectLeft }
+                let plain = phys.PhysicalPlan.new(.HashJoin(j), [scan_of(t), right], col.Schema { fields })
+                let numbered = plain.clone()
+                let _ = numbered.number_nodes()
+                let want = run_test(plain, t)?
+                let got = run_test(numbered, t)?
+                assert got.len == want.len
+                for c in 0..want.columns.len() { assert values_of(got.columns[c]) == values_of(want.columns[c]) }
+            }
+        }
+    }
+}
+
+/// The key column twice: what is grouped by it can be summed.
+priv fn counted_keys(move p: phys.PhysicalPlan) -> phys.PhysicalPlan {
+    let k = phys.PhysExpr.col(p.schema, 0)
+    phys.PhysicalPlan.new(
+        .Projection { exprs: [phys.NamedExpr { expr: k.clone(), name: "k" }, phys.NamedExpr { expr: k, name: "v" }] }, [p],
+        schema_of(["k", "v"], .Int64),
+    )
+}
+
 /// `v` and `s` of the file, with its number of rows.
 priv fn counted_scan(path: str) -> phys.PhysicalPlan {
     let p = file_plan([path.clone()], [2, 0])

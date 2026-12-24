@@ -157,3 +157,91 @@ priv fn member_columns(conditions: [phys.PhysExpr], env: Env) -> Vec<(u64, Vec<u
     }
     out
 }
+
+// ---- filters that the plan does not ask for
+
+/// A scan that reads the keys of a join: the number of its node, and the output column of each key.
+pub struct Aim { node: u64, columns: Vec<u64> }
+
+/// Dynamic filters that the planner did not ask for have numbers from here on.
+const OWN_FILTERS: u64 = 1u64 << 62
+
+/// The scans of Parquet files that can leave out rows by a condition on output columns of a plan, such that only
+/// rows are lost for which the condition does not hold, or that are only ever joined with such rows. An equal key of a
+/// join carries it to the other side.
+priv fn find_scans(p: phys.PhysicalPlan, columns: [u64], mut out: Vec<Aim>) {
+    match p.node {
+        .Scan(s) => {
+            if s is .Files(f) && p.id > 0 && f.limit.is_none() && f.format is .Parquet(_) {
+                for c in columns { if f.projection[c].expr.as_column().is_none() { return } }
+                out.push(Aim { node: p.id, columns: columns.to_owned() })
+            }
+        }
+        .Filter { projection, fetch, .. } => if fetch.is_none() { find_scans(p.inputs[0], through(projection, columns), mut out) }
+        .Projection { exprs } => {
+            let below: Vec<u64> = []
+            for c in columns { if exprs[c].expr.as_column() is .Some(b) { below.push(b) } }
+            if below.len() == columns.len() { find_scans(p.inputs[0], below, mut out) }
+        }
+        .Repartition { .. } | .Buffer { .. } | .Cooperative => find_scans(p.inputs[0], columns, mut out)
+        .CoalescePartitions { fetch } | .SortPreservingMerge { fetch, .. } => if fetch.is_none() { find_scans(p.inputs[0], columns, mut out) }
+        .Aggregate(a) => {
+            // Whole groups go, and none if there are totals.
+            if a.limit.is_some() || a.group.sets.len() != 1 { return }
+            let below: Vec<u64> = []
+            for c in columns { if c < a.group.exprs.len() && a.group.exprs[c].expr.as_column() is .Some(b) { below.push(b) } }
+            if below.len() == columns.len() { find_scans(p.inputs[0], below, mut out) }
+        }
+        .HashJoin(j) => {
+            if j.fetch.is_some() || j.null_aware { return }
+            let width: u64 = p.inputs[0].schema.fields.len()
+            let lefts: Vec<u64> = []
+            let rights: Vec<u64> = []
+            for c in through(j.projection, columns) {
+                // The side that the column comes from, and its position there. A side whose rows can be made up of
+                // nulls does not count.
+                let (left, at): (bool, u64) = match j.join_type {
+                    .Inner => if c < width { (true, c) } else { (false, c - width) }
+                    .Left | .LeftSemi | .LeftAnti | .LeftMark => {
+                        if c >= width { return }
+                        (true, c)
+                    }
+                    .Right => {
+                        if c < width { return }
+                        (false, c - width)
+                    }
+                    .RightSemi | .RightAnti | .RightMark => {
+                        if c >= p.inputs[1].schema.fields.len() { return }
+                        (false, c)
+                    }
+                    _ => { return }
+                }
+                if left { lefts.push(at) } else { rights.push(at) }
+                for i in 0..j.on.len() {
+                    let .Some(l) = j.on[i].0.as_column() else { continue }
+                    let .Some(r) = j.on[i].1.as_column() else { continue }
+                    if left && l == at {
+                        rights.push(r)
+                        break
+                    }
+                    if !left && r == at {
+                        lefts.push(l)
+                        break
+                    }
+                }
+            }
+            if lefts.len() == columns.len() { find_scans(p.inputs[0], lefts, mut out) }
+            if rights.len() == columns.len() { find_scans(p.inputs[1], rights, mut out) }
+        }
+        .Union | .Interleave => for x in p.inputs { find_scans(x, columns, mut out) }
+        _ => {}
+    }
+}
+
+/// From the columns after a projection to those before it.
+priv fn through(projection: Option<Vec<u64>>, columns: [u64]) -> Vec<u64> {
+    match projection {
+        .Some(p) => [p[c] for c in columns]
+        .None => columns.to_owned()
+    }
+}
