@@ -1,0 +1,215 @@
+/// Tables that the program around the engine supplies: what it says about them, and what a scan asks of them.
+/// `docs/table-sources.md` has an example.
+namespace phys
+
+/// Whether a source can do something. `Inexact`: it uses what it is told to read less, but the plan does it again.
+@derive(Copy, Eq)
+pub enum Answer { No, Inexact, Exact }
+
+/// What a program says about a table that it supplies. Positions of columns are those in `schema`.
+pub struct SourceTable {
+    /// What plans print for a scan of it.
+    pub name: str
+    pub schema: col.Schema
+    pub partitions: u64
+    pub infinite: bool = false
+    /// Without columns if nothing is known.
+    pub statistics: Statistics = Statistics {}
+    /// Orders that the rows of every partition have unless another one is asked for. If that is not true, queries
+    /// give wrong results.
+    pub orderings: Vec<Vec<SortKey>> = []
+    /// How the rows are divided, if that is known.
+    pub partitioning: Option<Partitioning> = .None
+    /// It can give only some of the columns.
+    pub projects: bool = false
+    /// It can stop after some rows of each partition.
+    pub limit: Answer = .No
+    /// Orders that it can give the rows of each partition in, if asked.
+    pub orders: Vec<Vec<SortKey>> = []
+}
+
+/// What a scan wants of a source. The filters come first, then the order, then the limit.
+pub struct SourceScan {
+    /// These columns, in this order. All if none.
+    pub projection: Option<Vec<u64>> = .None
+    /// Those that the source said it can apply. Rows for which one of them is false or null are not wanted. They can
+    /// read columns that are not in the projection.
+    pub filters: Vec<PhysExpr> = []
+    /// So many rows of each partition are enough.
+    pub fetch: Option<u64> = .None
+    /// One of the source's `orders`, or empty.
+    pub order: Vec<SortKey> = []
+}
+
+/// The scan of a `SourceTable`.
+pub struct CustomScan {
+    pub table: u64
+    /// The rows of this scan, for the executor: a number that no table has, and no other scan of the plan.
+    pub rows: u64 = 0
+    pub source: SourceTable
+    pub projection: Vec<u64>
+    /// In terms of the source's schema.
+    pub filters: Vec<PhysExpr> = []
+    pub fetch: Option<u64> = .None
+    /// So many rows would be enough, but the plan does not count on it.
+    pub enough: Option<u64> = .None
+    /// In terms of the source's schema.
+    pub order: Vec<SortKey> = []
+}
+
+/// Numbers of scans begin here, above those of all tables.
+const FIRST_SCAN: u64 = 1 << 62
+
+/// What the planner needs to know about the table, which has this `id` in the catalog. `filter` says whether the
+/// source can leave out the rows for which a condition is not true.
+pub fn SourceTable.info(t: SourceTable, id: u64, filter: Option<fn(PhysExpr) -> Answer>) -> TableInfo {
+    let n = t.schema.fields.len()
+    TableInfo {
+        id, schema: t.schema.clone(), kind: .Custom { table: t.clone(), filter }
+        statistics: if t.statistics.columns.len() == n { t.statistics.clone() } else { Statistics.unknown(n) }
+        orderings: [o.clone() for o in t.orderings]
+    }
+}
+
+/// What the scan asks of its source.
+pub fn CustomScan.ask(c: CustomScan) -> SourceScan {
+    SourceScan {
+        projection: if c.reads_all() { .None } else { .Some(c.projection.clone()) }
+        filters: [f.clone() for f in c.filters]
+        fetch: if c.fetch.is_some() { c.fetch } else { c.enough }
+        order: [k.clone() for k in c.order]
+    }
+}
+
+priv fn CustomScan.reads_all(c: CustomScan) -> bool {
+    if c.projection.len() != c.source.schema.fields.len() { return false }
+    for i in 0..c.projection.len() { if c.projection[i] != i { return false } }
+    true
+}
+
+/// The scan of these columns. A source that cannot leave columns out gives all of them to a projection.
+fn custom_scan(t: SourceTable, id: u64, columns: [u64]) -> PhysicalPlan {
+    let all = columns_of(t.schema)
+    let read: [u64] = if t.projects { columns } else { all }
+    let scan = CustomScan { table: id, source: t.clone(), projection: read.to_vec() }
+    let plan = PhysicalPlan.new(.Scan(.Custom(scan)), [], chosen_schema(t.schema, read))
+    if !t.projects { plan.pick(columns) }
+    plan
+}
+
+priv fn columns_of(s: col.Schema) -> Vec<u64> { [i for i in 0..s.fields.len()] }
+
+/// The scan with only these of its columns.
+fn CustomScan.narrowed(c: CustomScan, columns: [u64]) -> Option<CustomScan> {
+    if !c.source.projects { return .None }
+    let out = c.clone()
+    out.projection = [c.projection[i] for i in columns]
+    .Some(out)
+}
+
+fn CustomScan.properties(c: CustomScan, schema: col.Schema) -> Properties {
+    let t: view SourceTable = c.source
+    let orders: Vec<Vec<SortKey>> = if c.order.is_empty() {
+        projected_orders(t.orderings, t.schema, c.projection, schema)
+    } else { projected_orders([c.order.clone()], t.schema, c.projection, schema) }
+    let moved: Partitioning = match t.partitioning {
+        .Some(p) => p.project(ProjectionMapping.of_columns(c.projection, t.schema), EqProperties.new(t.schema))
+        .None => .Unknown(t.partitions)
+    }
+    Properties {
+        eq: EqProperties.sorted(schema, orders)
+        partitioning: moved
+        boundedness: if t.infinite { .Unbounded { needs_infinite_memory: false } } else { .Bounded }
+    }
+}
+
+fn CustomScan.statistics(c: CustomScan, columns: u64) -> Statistics {
+    let t: view SourceTable = c.source
+    if t.statistics.columns.len() != t.schema.fields.len() { return Statistics.unknown(columns) }
+    let whole = t.statistics.clone()
+    if !c.filters.is_empty() { whole = whole.inexact() }
+    whole.project(.Some(c.projection.clone())).limited_each(c.fetch, t.partitions)
+}
+
+/// A source that applies conditions, by the id of its table.
+struct FilterSource { table: u64, can: fn(PhysExpr) -> Answer }
+
+/// The tables of the query that apply conditions.
+fn Tables.filter_sources(t: Tables) -> Vec<FilterSource> {
+    let out: Vec<FilterSource> = []
+    for i in t.items { if i.kind is .Custom { filter, .. } && filter is .Some(can) { out.push(FilterSource { table: i.id, can }) } }
+    out
+}
+
+/// Offer the source conditions on the output of the scan. The result says which ones it takes care of.
+fn CustomScan.take_filters(mut c: CustomScan, filters: [PhysExpr], can: fn(PhysExpr) -> Answer) -> Vec<bool> {
+    let taken: Vec<bool> = Vec.filled(filters.len(), false)
+    if c.fetch.is_some() || c.enough.is_some() { return taken }
+    for k in 0..filters.len() {
+        // The source could not find out their values.
+        if filters[k].any({ x => x.kind is .DynamicFilter { .. } | .ScalarSubquery { .. } }) { continue }
+        let columns: [u64] = c.projection
+        let schema: view col.Schema = c.source.schema
+        let .Some(e) = filters[k].with_columns({ i => .Some(PhysExpr.col(schema, columns[i])) }) else { continue }
+        let answer: Answer = can(e)
+        if answer is .No { continue }
+        taken[k] = answer is .Exact
+        c.filters.push(e)
+    }
+    taken
+}
+
+/// Ask the source for an order, given in terms of the output. False if it cannot give the rows like that.
+fn CustomScan.take_order(mut c: CustomScan, order: [SortKey]) -> bool {
+    if c.fetch.is_some() || c.enough.is_some() || order.len() == 0 { return false }
+    let wanted: Vec<SortKey> = []
+    for k in order {
+        let columns: [u64] = c.projection
+        let schema: view col.Schema = c.source.schema
+        let .Some(e) = k.expr.with_columns({ i => .Some(PhysExpr.col(schema, columns[i])) }) else { return false }
+        wanted.push(SortKey { expr: e, options: k.options })
+    }
+    let found: Option<Vec<SortKey>> = .None
+    for o in c.source.orders {
+        let eq = EqProperties.sorted(c.source.schema, [o.clone()])
+        if found.is_none() && eq.satisfies(wanted) { found = .Some(o.clone()) }
+    }
+    let .Some(o) = found else { return false }
+    c.order = o
+    true
+}
+
+/// What was handed over to the source, as the plan shows it.
+fn CustomScan.asked(c: CustomScan) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !c.reads_all() { out.push(("projection", "[${comma([c.source.schema.fields[i].name.clone() for i in c.projection])}]")) }
+    if !c.filters.is_empty() { out.push(("predicate", "${PhysExpr.join_and(c.filters.clone())}")) }
+    let enough: Option<u64> = if c.fetch.is_some() { c.fetch } else { c.enough }
+    if enough is .Some(n) { out.push(("fetch", "$n")) }
+    out
+}
+
+/// Tell a source that so many rows are enough, although the plan applies the limit itself.
+fn PhysicalPlan.hint_fetch(mut p: PhysicalPlan, fetch: Option<u64>) {
+    let .Scan(.Custom(c)) = p.node else { return }
+    if !(c.source.limit is .Inexact) { return }
+    let d = c.clone()
+    d.enough = least_fetch(d.enough, fetch)
+    p.set_node(.Scan(.Custom(d)))
+}
+
+/// Give each scan of a source its number.
+fn PhysicalPlan.number_scans(mut p: PhysicalPlan) {
+    let next: u64 = FIRST_SCAN
+    number_scans_from(mut p, mut next)
+}
+
+priv fn number_scans_from(mut p: PhysicalPlan, mut next: u64) {
+    if p.node is .Scan(.Custom(c)) {
+        let d = c.clone()
+        d.rows = next
+        next += 1
+        p.set_node(.Scan(.Custom(d)))
+    }
+    for x in mut p.inputs { number_scans_from(mut x, mut next) }
+}
