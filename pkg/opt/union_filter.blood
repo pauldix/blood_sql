@@ -1,0 +1,73 @@
+/// `unions_to_filter`: branches of a `UNION DISTINCT` that differ only in their filters become one branch.
+namespace opt
+
+/// One branch: `wraps`, outermost first, over a filter over `source`.
+priv struct Branch { source: expr.LogicalPlan, wraps: Vec<expr.LogicalPlan>, predicate: expr.Expr }
+
+fn union_to_filter(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
+    if !(p.node is .Distinct) || !(p.inputs[0].node is .Union) || p.inputs[0].inputs.len() < 2 { return }
+    let branches: Vec<Branch> = []
+    for q in p.inputs[0].inputs {
+        let .Some(b) = branch_of(q, env) else { return }
+        let same = index_of_same(branches, b)
+        if same is .Some(i) {
+            let first = branches[i].predicate.take()
+            branches[i].predicate = expr.Expr.or(first, b.predicate.clone())
+        } else {
+            branches.push(b)
+        }
+    }
+    if branches.len() == p.inputs[0].inputs.len() { return }
+    let schema = p.inputs[0].schema().to_owned()
+    let out: Vec<expr.LogicalPlan> = []
+    for b in branches { out.push(rebuilt(b, schema, env)?) }
+    // Aliases show the names of the union, which a single branch does not have by itself.
+    p.inputs[0] = if out.len() == 1 { out[0].clone() } else { expr.new_union(out, .Strict, env.reg)? }
+}
+
+priv fn index_of_same(bs: [Branch], b: Branch) -> Option<u64> {
+    for i in 0..bs.len() { if bs[i].source == b.source && bs[i].wraps == b.wraps { return .Some(i) } }
+    .None
+}
+
+/// None if joining the branch with another could change its rows: limits, volatile expressions and subqueries.
+priv fn branch_of(p: expr.LogicalPlan, env: Env) -> Option<Branch> {
+    let q = p.clone()
+    let wraps: Vec<expr.LogicalPlan> = []
+    while (q.node is .Projection { .. } | .SubqueryAlias { .. }) {
+        if !repeatable_node(q, env.reg) { return .None }
+        let below = q.take_input(0)
+        wraps.push(q)
+        q = below
+    }
+    let predicate = expr.Expr.bool(true)
+    if q.node is .Filter { predicate: f } {
+        if !is_repeatable(f, env.reg) { return .None }
+        predicate = f.clone()
+        let below = q.take_input(0)
+        q = below
+    } else if (q.node is .Limit { .. } | .Sort { .. }) {
+        return .None
+    }
+    if q.any({ x => !repeatable_node(x, env.reg) }) { return .None }
+    .Some(Branch { source: q, wraps, predicate })
+}
+
+priv fn repeatable_node(p: expr.LogicalPlan, reg: expr.Registry) -> bool {
+    for e in p.exprs() { if !is_repeatable(e, reg) { return false } }
+    true
+}
+
+priv fn rebuilt(b: Branch, schema: expr.DFSchema, env: Env) -> expr.LogicalPlan fails { expr.SqlError } {
+    let q = b.source.clone().filter(b.predicate.clone(), env.reg)?
+    for i in 0..b.wraps.len() {
+        let w = b.wraps[b.wraps.len() - 1 - i].clone()
+        w.inputs[0] = q
+        q = w
+    }
+    q = q.coerce_to(schema, env.reg)?
+    if q.schema() == schema { return q }
+    let cols: Vec<expr.Expr> = []
+    for i in 0..q.schema().len() { cols.push(expr.Expr.column(q.schema().column(i))) }
+    expr.plan1(.Projection { exprs: cols }, q, schema.clone())
+}
