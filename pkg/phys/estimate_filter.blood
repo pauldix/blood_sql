@@ -1,0 +1,407 @@
+/// How many rows a filter keeps, and what is known about their columns.
+namespace phys
+
+/// Statistics of the rows for which `predicate` holds. `default_percent`: the share to assume for conditions
+/// that tell nothing.
+pub fn filter_statistics(schema: col.Schema, input: Statistics, predicate: PhysExpr, default_percent: u8) -> Statistics {
+    let check = null_check(predicate)
+    if check is .Some(c) { if null_check_rows(input, c.0, c.1) is .Some(rows) { return after_null_check(input, c.0, c.1, rows) } }
+    let conjuncts = predicate.split_and()
+    let (equal, impossible) = equal_columns(conjuncts)
+    let default_share = default_percent.to_f64() / 100.0
+    let share: f64 = 0.0
+    let rows: Precision<u64> = .Exact(0)
+    let columns: Vec<ColumnStatistics> = []
+    if impossible {
+        for _ in input.columns { columns.push(ColumnStatistics.empty()) }
+    } else {
+        let non_null = null_rejecting(conjuncts)
+        let solvable: Vec<PhysExpr> = []
+        let rest: Vec<PhysExpr> = []
+        for c in conjuncts { if can_solve(c, true) && !decimal_equality(c) { solvable.push(c.clone()) } else { rest.push(c.clone()) } }
+        let before: Vec<Interval> = [column_range(input.columns[i], schema.fields[i].data_type) for i in 0..input.columns.len()]
+        let after: Vec<Interval> = before.clone()
+        let solved: Option<f64> = .None
+        let none_left = false
+        if solvable.len() > 0 {
+            let p = PhysExpr.join_and(solvable.clone())
+            match solve(p, before) {
+                .Always => solved = .Some(1.0)
+                .Never => {
+                    solved = .Some(0.0)
+                    none_left = true
+                }
+                .Ranges(rs) => {
+                    for r in rs { after[r.0] = r.1.clone() }
+                    let distinct: Vec<Precision<u64>> = [c.distinct_count.clone() for c in input.columns]
+                    solved = range_selectivity(before, after, distinct, p.columns())
+                }
+            }
+        }
+        share = match solved {
+            .Some(s) => s * other_selectivity(rest, input, default_share)
+            .None => other_selectivity(conjuncts, input, default_share)
+        }
+        rows = input.num_rows.scaled(share)
+        for i in 0..input.columns.len() {
+            let c: view ColumnStatistics = input.columns[i]
+            if none_left {
+                let nothing = ScalarBox { value: col.Scalar.null(schema.fields[i].data_type.clone()) }
+                columns.push(ColumnStatistics {
+                    null_count: .Exact(0), max_value: .Exact(nothing.clone()), min_value: .Exact(nothing.clone())
+                    sum_value: .Exact(nothing), distinct_count: .Exact(0), byte_size: .Exact(0)
+                })
+                continue
+            }
+            let nulls = if non_null.contains(i) { Precision.Exact(0u64) } else { capped(c.null_count, rows) }
+            let bytes = scaled_bytes(c.byte_size, share, rows)
+            if solvable.len() == 0 {
+                let x = c.inexact()
+                x.byte_size = bytes
+                x.null_count = nulls
+                x.distinct_count = if equal.contains(i) { one_value(rows) } else { capped(c.distinct_count, rows) }
+                columns.push(x)
+                continue
+            }
+            let r: view Interval = after[i]
+            let single = !r.lower.is_null() && !r.upper.is_null() && expr.scalar_eq(r.lower, r.upper)
+            columns.push(ColumnStatistics {
+                null_count: nulls
+                max_value: as_bound(r.upper, single)
+                min_value: as_bound(r.lower, single)
+                distinct_count: if single || equal.contains(i) { one_value(rows) } else { capped(c.distinct_count, rows) }
+                byte_size: bytes
+            })
+        }
+    }
+    if match_limit(conjuncts, input) is .Some(limit) { if rows.get() is .Some(n) { if n > limit { rows = .Inexact(limit) } } }
+    if check is .Some(c) { if c.1 && c.0 < columns.len() { make_all_null(mut columns[c.0], rows) } }
+    Statistics { num_rows: rows, total_byte_size: scaled_bytes(input.total_byte_size, share, rows), columns }
+}
+
+/// The range that the statistics of a column give.
+pub fn column_range(c: ColumnStatistics, t: col.DataType) -> Interval {
+    let lower = match c.min_value.get() { .Some(b) => b.value, .None => col.Scalar.null(t.clone()) }
+    let upper = match c.max_value.get() { .Some(b) => b.value, .None => col.Scalar.null(t.clone()) }
+    if lower.data_type != t || upper.data_type != t { return Interval.unbounded(t) }
+    Interval.checked(lower, upper) ?? Interval.unbounded(t)
+}
+
+priv fn as_bound(v: col.Scalar, exact: bool) -> Precision<ScalarBox> {
+    if v.is_null() { return .Absent }
+    known(ScalarBox { value: v.clone() }, exact)
+}
+
+priv fn capped(p: Precision<u64>, rows: Precision<u64>) -> Precision<u64> {
+    match rows {
+        .Absent => p.inexact()
+        .Exact(n) => if n == 0 { .Exact(0) } else { p.inexact().min(rows) }
+        .Inexact(_) => p.inexact().min(rows)
+    }
+}
+
+priv fn scaled_bytes(p: Precision<u64>, share: f64, rows: Precision<u64>) -> Precision<u64> {
+    if rows is .Exact(n) && n == 0 { return .Exact(0) }
+    p.scaled(share)
+}
+
+priv fn one_value(rows: Precision<u64>) -> Precision<u64> {
+    match rows {
+        .Exact(n) => .Exact(std.num.min(n, 1))
+        .Inexact(n) => .Inexact(std.num.min(n, 1))
+        .Absent => .Inexact(1)
+    }
+}
+
+// ---- `IS NULL` and `IS NOT NULL` of a column
+
+/// The column, and whether the predicate is that it is null.
+fn null_check(p: PhysExpr) -> Option<(u64, bool)> {
+    if !(p.kind is .IsNull | .IsNotNull) { return .None }
+    .Some((p.args[0].as_column()?, p.kind is .IsNull))
+}
+
+priv fn null_check_rows(input: Statistics, column: u64, is_null: bool) -> Option<Precision<u64>> {
+    if column >= input.columns.len() { return .None }
+    let nulls = input.columns[column].null_count.clone()
+    if !input.num_rows.is_exact() { nulls = nulls.inexact() }
+    if nulls.get() is .Some(n) { if input.num_rows.get() is .Some(rows) { if n > rows { nulls = input.num_rows.inexact() } } }
+    let out: Precision<u64> = if input.num_rows is .Exact(n) && n == 0 { .Exact(0) } else if is_null { nulls } else { input.num_rows.sub(nulls) }
+    if out is .Absent { .None } else { .Some(out) }
+}
+
+priv fn after_null_check(input: Statistics, column: u64, is_null: bool, rows: Precision<u64>) -> Statistics {
+    let out = input.inexact()
+    out.num_rows = rows.clone()
+    if rows is .Exact(n) && n == 0 {
+        out.total_byte_size = .Exact(0)
+        for i in 0..out.columns.len() { out.columns[i] = ColumnStatistics.empty() }
+        return out
+    }
+    let share: Option<f64> = .None
+    if rows.get() is .Some(n) {
+        if n == 0 { share = .Some(0.0) } else if input.num_rows.get() is .Some(all) { if all > 0 { share = .Some(n.to_f64() / all.to_f64()) } }
+    }
+    out.total_byte_size = match share { .Some(s) => out.total_byte_size.scaled(s), .None => .Absent }
+    for c in mut out.columns {
+        c.null_count = capped(c.null_count, rows)
+        c.distinct_count = capped(c.distinct_count, rows)
+        c.byte_size = match share { .Some(s) => c.byte_size.scaled(s), .None => .Absent }
+    }
+    if is_null { make_all_null(mut out.columns[column], rows) } else { out.columns[column].null_count = .Exact(0) }
+    out
+}
+
+priv fn make_all_null(mut c: ColumnStatistics, rows: Precision<u64>) {
+    c.null_count = rows.clone()
+    c.distinct_count = .Exact(0)
+    c.min_value = .Absent
+    c.max_value = .Absent
+    c.sum_value = .Absent
+}
+
+// ---- what single conditions say
+
+/// Column and constant of `column op constant`, in either order.
+priv fn column_and_value(e: PhysExpr) -> Option<(u64, col.Scalar)> {
+    if e.args.len() != 2 { return .None }
+    for i in 0..2u64 {
+        if e.args[i].as_column() is .Some(c) { if e.args[1 - i].as_literal() is .Some(v) { return .Some((c, v.to_owned())) } }
+    }
+    .None
+}
+
+priv fn is_op(e: PhysExpr, op: expr.Operator) -> bool { e.kind is .Binary { op: o, .. } && o == op }
+
+/// Columns that must equal a constant, and whether two of the constants contradict each other.
+priv fn equal_columns(conjuncts: [PhysExpr]) -> (Vec<u64>, bool) {
+    let found: Vec<(u64, col.Scalar)> = []
+    let columns: Vec<u64> = []
+    for e in conjuncts {
+        if !is_op(e, .Eq) { continue }
+        if column_and_value(e) is .Some(p) {
+            if p.1.is_null() { continue }
+            let known_column = false
+            for f in found {
+                if f.0 == p.0 {
+                    known_column = true
+                    if !expr.scalar_eq(f.1, p.1) { return (columns, true) }
+                }
+            }
+            if !known_column {
+                columns.push(p.0)
+                found.push(p.clone())
+            }
+        }
+    }
+    (columns, false)
+}
+
+/// Columns that cannot be null if the conditions hold.
+priv fn null_rejecting(conjuncts: [PhysExpr]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in conjuncts {
+        let n: u64 = match e.kind {
+            .Like { .. } => 2
+            .InList { .. } => if e.args.len() > 1 { 1 } else { 0 }
+            .IsNotNull => 1
+            .Binary { op, .. } => if op.returns_null_on_null() { 2 } else { 0 }
+            _ => 0
+        }
+        for a in e.args[0..n] { if a.as_column() is .Some(c) { if !out.contains(c) { out.push(c) } } }
+    }
+    out
+}
+
+priv fn decimal_equality(e: PhysExpr) -> bool {
+    e.any { x => is_op(x, .Eq) && (expr.is_decimal(x.args[0].data_type) || expr.is_decimal(x.args[1].data_type)) }
+}
+
+/// The column of an `IN` list of constants, its different values, and whether there is a null.
+priv fn constant_list(e: PhysExpr) -> Option<(u64, Vec<col.Scalar>, bool)> {
+    if !(e.kind is .InList { .. }) { return .None }
+    let column = e.args[0].as_column()?
+    let values: Vec<col.Scalar> = []
+    let has_null = false
+    for x in e.args[1..e.args.len()] {
+        let v = x.as_literal()?
+        if v.is_null() {
+            has_null = true
+            continue
+        }
+        let seen = false
+        for y in values { if expr.scalar_eq(y, v) { seen = true } }
+        if !seen { values.push(v.to_owned()) }
+    }
+    .Some((column, values, has_null))
+}
+
+/// The most rows that conditions like `unique_column = constant` allow.
+priv fn match_limit(conjuncts: [PhysExpr], input: Statistics) -> Option<u64> {
+    let limit: Option<u64> = .None
+    for e in conjuncts {
+        let found: Option<(u64, u64)> = .None
+        if e.kind is .InList { negated } {
+            if !negated { if constant_list(e) is .Some(l) { found = .Some((l.0, l.1.len())) } }
+        } else if is_op(e, .Eq) { if column_and_value(e) is .Some(p) { if !p.1.is_null() { found = .Some((p.0, 1)) } } }
+        let .Some(f) = found else { continue }
+        if f.0 >= input.columns.len() { continue }
+        let c: view ColumnStatistics = input.columns[f.0]
+        let (.Some(rows), .Some(distinct)) = (input.num_rows.get(), c.distinct_count.get()) else { continue }
+        let .Some(nulls) = c.null_count.get() else { continue }
+        if distinct.saturating_add(nulls) < rows { continue }
+        limit = .Some(match limit { .Some(l) => std.num.min(l, f.1), .None => f.1 })
+    }
+    limit
+}
+
+/// The share of rows left by conditions that do not narrow ranges.
+priv fn other_selectivity(conjuncts: [PhysExpr], input: Statistics, default_share: f64) -> f64 {
+    let by_column: Vec<(u64, f64)> = []
+    let share: f64 = 1.0
+    let unknown = false
+    for e in conjuncts {
+        let found = string_selectivity(e, input, default_share)
+        if found.is_none() { found = list_selectivity(e, input) }
+        if found is .Some(f) {
+            let seen = false
+            for c in mut by_column {
+                if c.0 == f.0 {
+                    c.1 = std.f64.min(c.1, f.1)
+                    seen = true
+                }
+            }
+            if !seen { by_column.push(f) }
+            continue
+        }
+        let distinct: u64 = 0
+        if is_op(e, .Eq) {
+            for a in e.args {
+                if a.as_column() is .Some(c) {
+                    if c < input.columns.len() { if input.columns[c].distinct_count.get() is .Some(n) { distinct = std.num.max(distinct, n) } }
+                }
+            }
+        }
+        if distinct > 0 { share *= 1.0 / distinct.to_f64() } else { unknown = true }
+    }
+    if unknown { share *= default_share }
+    by_column.sort_by { a, b => a.0.cmp(b.0) }
+    let product: f64 = 1.0
+    for c in by_column { product *= c.1 }
+    share * product
+}
+
+priv fn of_non_null(share: f64, rows: Precision<u64>, nulls: Precision<u64>) -> f64 {
+    let .Some(r) = rows.get() else { return share }
+    if r == 0 { return 0.0 }
+    match nulls.get() {
+        .Some(n) => r.saturating_sub(n).to_f64() * share / r.to_f64()
+        .None => share
+    }
+}
+
+/// `=`, `!=` and `LIKE` of a text column and a constant.
+priv fn string_selectivity(e: PhysExpr, input: Statistics, default_share: f64) -> Option<(u64, f64)> {
+    let (column, value, negated, like): (u64, col.Scalar, bool, bool) = match e.kind {
+        .Binary { op, .. } => {
+            if !(op is .Eq | .NotEq) { return .None }
+            let p = column_and_value(e)?
+            (p.0, p.1, op is .NotEq, false)
+        }
+        .Like { negated, .. } => (e.args[0].as_column()?, e.args[1].as_literal()?.to_owned(), negated, true)
+        _ => return .None
+    }
+    let t = if e.args[0].as_column().is_some() { e.args[0].data_type.clone() } else { e.args[1].data_type.clone() }
+    if !expr.is_string(t) || column >= input.columns.len() { return .None }
+    if !(expr.is_string(value.data_type) || value.data_type is .Dictionary { .. }) { return .None }
+    let .Str(text) = value.value else { return .Some((column, 0.0)) }
+    let c: view ColumnStatistics = input.columns[column]
+    let equal = match c.distinct_count.get() {
+        .Some(n) => if n > 0 { 1.0 / n.to_f64() } else { default_share }
+        .None => default_share
+    }
+    let share = if like { like_selectivity(text, e.kind is .Like { case_insensitive, .. } && case_insensitive, equal, default_share) } else { equal }
+    if negated { share = 1.0 - share }
+    .Some((column, of_non_null(share, input.num_rows, c.null_count)))
+}
+
+priv fn like_selectivity(pattern: str, fold: bool, equal: f64, default_share: f64) -> f64 {
+    let wildcard = false
+    let all = pattern.len() > 0
+    let i: u64 = 0
+    let last = false
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        last = c == '%'
+        if !last { all = false }
+        if c == '%' || c == '_' { wildcard = true }
+        i += if c == '\\' { 2 } else { 1 }
+    }
+    if all { return 1.0 }
+    if !wildcard { return if fold { default_share } else { equal } }
+    let start = if pattern.byte(0) == '%' { 1.0 } else { 0.5 }
+    let end = if last { 1.0 } else { 0.5 }
+    default_share * start * end
+}
+
+priv fn list_selectivity(e: PhysExpr, input: Statistics) -> Option<(u64, f64)> {
+    let (column, values, has_null) = constant_list(e)?
+    let negated = e.kind is .InList { negated: n } && n
+    if column >= input.columns.len() { return .None }
+    let c: view ColumnStatistics = input.columns[column]
+    if has_null && (negated || values.len() == 0) { return .Some((column, 0.0)) }
+    let distinct = estimated_distinct(c, input.num_rows)?
+    let listed: u64 = 0
+    for v in values { if may_hold(c, v) { listed += 1 } }
+    let matched = std.f64.min(listed.to_f64() / distinct.to_f64(), 1.0)
+    .Some((column, of_non_null(if negated { 1.0 - matched } else { matched }, input.num_rows, c.null_count)))
+}
+
+priv fn estimated_distinct(c: ColumnStatistics, rows: Precision<u64>) -> Option<u64> {
+    let n = c.distinct_count.get() ?? 0
+    if n == 0 {
+        let lo = c.min_value.get()?.value
+        let hi = c.max_value.get()?.value
+        if !(expr.is_integer(lo.data_type) || lo.data_type is .Date32) || lo.is_null() || hi.is_null() || !at_most(lo, hi) { return .None }
+        n = distance(hi, lo)?.saturating_add(1)
+    }
+    if rows.get() is .Some(r) {
+        let left = r.saturating_sub(c.null_count.get() ?? 0)
+        if left > 0 { return .Some(std.num.min(n, left)) }
+    }
+    .Some(n)
+}
+
+priv fn may_hold(c: ColumnStatistics, v: col.Scalar) -> bool {
+    if c.min_value.get() is .Some(lo) { if less(v, lo.value) { return false } }
+    if c.max_value.get() is .Some(hi) { if less(hi.value, v) { return false } }
+    true
+}
+
+/// Statistics of a filter that stops after `fetch` rows in each of `partitions`.
+pub fn filter_limited(s: Statistics, predicate: PhysExpr, fetch: Option<u64>, partitions: u64) -> Statistics {
+    let .Some(most) = fetch else { return s.clone() }
+    if s.num_rows.get() is .Some(n) { if n <= most { return s.clone() } }
+    let single = partitions <= 1
+    let base = if single { s.clone() } else { s.inexact() }
+    let out = base.limited(.Some(if single { most } else { most.saturating_mul(partitions) }), 0, 1)
+    if out.num_rows is .Exact(n) && n == 0 {
+        out.total_byte_size = .Exact(0)
+        for i in 0..out.columns.len() { out.columns[i] = ColumnStatistics.empty() }
+        return out
+    }
+    for i in 0..out.columns.len() {
+        let c: view ColumnStatistics = s.columns[i]
+        if c.null_count is .Exact(n) && n == 0 {
+            if most > 0 && c.is_single() {
+                out.columns[i].min_value = c.min_value.clone()
+                out.columns[i].max_value = c.max_value.clone()
+                if c.distinct_count is .Exact(d) && d == 1 { out.columns[i].distinct_count = .Exact(1) }
+            }
+            out.columns[i].null_count = .Exact(0)
+        } else { out.columns[i].null_count = capped(out.columns[i].null_count, out.num_rows) }
+        if c.distinct_count is .Exact(d) && d == 0 { out.columns[i].distinct_count = .Exact(0) }
+    }
+    if null_check(predicate) is .Some(c) { if c.1 { out.columns[c.0].null_count = out.num_rows.clone() } }
+    out
+}

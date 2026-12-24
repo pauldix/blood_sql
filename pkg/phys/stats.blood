@@ -40,3 +40,299 @@ pub fn Statistics.unknown(n: u64) -> Statistics {
     for _ in 0..n { cs.push(ColumnStatistics {}) }
     Statistics { columns: cs }
 }
+
+// ---- numbers that may be estimates
+
+pub fn Precision.get<T: std.Clone>(p: Precision<T>) -> Option<T> {
+    match p {
+        .Exact(v) | .Inexact(v) => .Some(v.clone())
+        .Absent => .None
+    }
+}
+
+pub fn Precision.is_exact<T>(p: Precision<T>) -> bool { p is .Exact(_) }
+
+/// The same as an estimate.
+pub fn Precision.inexact<T: std.Clone>(p: Precision<T>) -> Precision<T> {
+    match p {
+        .Exact(v) | .Inexact(v) => .Inexact(v.clone())
+        .Absent => .Absent
+    }
+}
+
+/// `v`, exact if `exact`.
+fn known<T>(move v: T, exact: bool) -> Precision<T> { if exact { .Exact(v) } else { .Inexact(v) } }
+
+pub fn Precision.add(a: Precision<u64>, b: Precision<u64>) -> Precision<u64> {
+    let (.Some(x), .Some(y)) = (a.get(), b.get()) else { return .Absent }
+    let fits = x <= std.u64.MAX - y
+    known(x.saturating_add(y), a.is_exact() && b.is_exact() && fits)
+}
+
+pub fn Precision.sub(a: Precision<u64>, b: Precision<u64>) -> Precision<u64> {
+    let (.Some(x), .Some(y)) = (a.get(), b.get()) else { return .Absent }
+    known(x.saturating_sub(y), a.is_exact() && b.is_exact() && y <= x)
+}
+
+pub fn Precision.multiply(a: Precision<u64>, b: Precision<u64>) -> Precision<u64> {
+    let (.Some(x), .Some(y)) = (a.get(), b.get()) else { return .Absent }
+    let fits = y == 0 || x <= std.u64.MAX / y
+    known(if fits { x * y } else { std.u64.MAX }, a.is_exact() && b.is_exact() && fits)
+}
+
+pub fn Precision.min(a: Precision<u64>, b: Precision<u64>) -> Precision<u64> {
+    let (.Some(x), .Some(y)) = (a.get(), b.get()) else { return .Absent }
+    known(std.num.min(x, y), a.is_exact() && b.is_exact())
+}
+
+pub fn Precision.max(a: Precision<u64>, b: Precision<u64>) -> Precision<u64> {
+    let (.Some(x), .Some(y)) = (a.get(), b.get()) else { return .Absent }
+    known(std.num.max(x, y), a.is_exact() && b.is_exact())
+}
+
+/// The number of rows left by a filter, rounded up.
+pub fn Precision.scaled(p: Precision<u64>, share: f64) -> Precision<u64> {
+    match p {
+        .Exact(v) => if v == 0 { .Exact(0) } else { .Inexact(whole_count((v.to_f64() * share).ceil())) }
+        .Inexact(v) => .Inexact(whole_count((v.to_f64() * share).ceil()))
+        .Absent => .Absent
+    }
+}
+
+/// A float as a count, cut off at both ends.
+pub fn whole_count(x: f64) -> u64 {
+    if !(x > 0.0) { return 0 }
+    if x >= 18446744073709551615.0 { return std.u64.MAX }
+    x.to_u64()
+}
+
+/// The lesser (`least`) or greater of two bounds.
+fn extreme(a: Precision<ScalarBox>, b: Precision<ScalarBox>, least: bool) -> Precision<ScalarBox> {
+    let (.Some(x), .Some(y)) = (a.get(), b.get()) else { return .Absent }
+    let first = if least { at_most(x.value, y.value) } else { at_most(y.value, x.value) }
+    known(if first { x } else { y }, a.is_exact() && b.is_exact())
+}
+
+/// The type that sums of a column have in statistics.
+priv fn sum_type(t: col.DataType) -> col.DataType {
+    match t {
+        .Int8 | .Int16 | .Int32 => .Int64
+        .UInt8 | .UInt16 | .UInt32 => .UInt64
+        _ => t.clone()
+    }
+}
+
+/// The value in the type of a sum.
+pub fn as_sum(p: Precision<ScalarBox>) -> Precision<ScalarBox> {
+    let .Some(v) = p.get() else { return .Absent }
+    let t = sum_type(v.value.data_type)
+    if t == v.value.data_type { return p.clone() }
+    match try func.cast_scalar(v.value, t, true) {
+        .Ok(x) => known(ScalarBox { value: x.clone() }, p.is_exact())
+        .Err(_) => .Absent
+    }
+}
+
+/// `a op b`, unknown if it overflows.
+pub fn scalar_arith(op: expr.Operator, a: col.Scalar, b: col.Scalar) -> Option<col.Scalar> {
+    let l = Interval.point(a)
+    let r = Interval.point(b)
+    let x = Interval.apply(op, l, r)?
+    match x.single() {
+        .Some(v) => if v.is_null() { .None } else { .Some(v.to_owned()) }
+        .None => .None
+    }
+}
+
+priv fn add_sums(a: Precision<ScalarBox>, b: Precision<ScalarBox>) -> Precision<ScalarBox> {
+    let l = as_sum(a)
+    let r = as_sum(b)
+    let (.Some(x), .Some(y)) = (l.get(), r.get()) else { return .Absent }
+    match scalar_arith(.Plus, x.value, y.value) {
+        .Some(v) => known(ScalarBox { value: v.clone() }, l.is_exact() && r.is_exact())
+        .None => .Absent
+    }
+}
+
+// ---- statistics of columns and tables
+
+pub fn ColumnStatistics.inexact(c: ColumnStatistics) -> ColumnStatistics {
+    ColumnStatistics {
+        null_count: c.null_count.inexact()
+        max_value: c.max_value.inexact()
+        min_value: c.min_value.inexact()
+        sum_value: c.sum_value.inexact()
+        distinct_count: c.distinct_count.inexact()
+        byte_size: c.byte_size.inexact()
+    }
+}
+
+/// Whether the column has a single known value, besides nulls.
+pub fn ColumnStatistics.is_single(c: ColumnStatistics) -> bool {
+    c.min_value is .Exact(a) && c.max_value is .Exact(b) && !a.value.is_null() && !b.value.is_null() && a == b
+}
+
+/// Of a column of a table without rows.
+pub fn ColumnStatistics.empty() -> ColumnStatistics {
+    ColumnStatistics { null_count: .Exact(0), distinct_count: .Exact(0), byte_size: .Exact(0) }
+}
+
+pub fn Statistics.inexact(s: Statistics) -> Statistics {
+    Statistics {
+        num_rows: s.num_rows.inexact()
+        total_byte_size: s.total_byte_size.inexact()
+        columns: [c.inexact() for c in s.columns]
+    }
+}
+
+/// Only the columns `ix`.
+pub fn Statistics.project(s: Statistics, ix: Option<Vec<u64>>) -> Statistics {
+    let .Some(p) = ix else { return s.clone() }
+    Statistics { num_rows: s.num_rows.clone(), total_byte_size: s.total_byte_size.clone(), columns: [s.columns[i].clone() for i in p] }
+}
+
+/// Bytes of a value of a type of fixed width.
+pub fn value_width(t: col.DataType) -> Option<u64> {
+    match t {
+        .Int8 | .UInt8 => .Some(1)
+        .Int16 | .UInt16 | .Float16 => .Some(2)
+        .Int32 | .UInt32 | .Float32 | .Date32 | .Time32 { .. } | .Decimal32 { .. } => .Some(4)
+        .Int64 | .UInt64 | .Float64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } | .Decimal64 { .. } => .Some(8)
+        .Decimal128 { .. } => .Some(16)
+        .Decimal256 { .. } => .Some(32)
+        .Interval(u) => .Some(match u { .YearMonth => 4, .DayTime => 8, .MonthDayNano => 16 })
+        _ => .None
+    }
+}
+
+/// Take the size from the number of rows if all columns have a fixed width.
+pub fn Statistics.size_from_rows(mut s: Statistics, schema: col.Schema) {
+    let width: u64 = 0
+    for f in schema.fields {
+        match value_width(f.data_type) {
+            .Some(w) => width += w
+            .None => {
+                s.total_byte_size = s.total_byte_size.inexact()
+                return
+            }
+        }
+    }
+    if s.num_rows is .Absent { s.total_byte_size = s.total_byte_size.inexact() } else { s.total_byte_size = s.num_rows.multiply(.Exact(width)) }
+}
+
+/// After a limit in each of `partitions`.
+pub fn Statistics.limited(s: Statistics, fetch: Option<u64>, skip: u64, partitions: u64) -> Statistics {
+    if fetch.is_none() && skip == 0 { return s.clone() }
+    let most = fetch ?? std.u64.MAX
+    let rows: Precision<u64> = match s.num_rows.get() {
+        .Some(n) => {
+            if n > skip && n <= most && skip == 0 { return s.clone() }
+            let left = if n <= skip { 0u64 } else { std.num.min(n - skip, most) }
+            known(left.saturating_mul(partitions), s.num_rows.is_exact())
+        }
+        .None => match fetch {
+            .Some(f) => .Inexact(f.saturating_mul(partitions))
+            .None => .Absent
+        }
+    }
+    let ratio: Option<f64> = .None
+    if s.num_rows.get() is .Some(before) {
+        if rows.get() is .Some(after) { ratio = .Some(if before == 0 { 0.0 } else { after.to_f64() / before.to_f64() }) }
+    }
+    let columns: Vec<ColumnStatistics> = []
+    let sum: Option<u64> = .Some(0)
+    for c in s.columns {
+        let x = c.inexact()
+        x.byte_size = shrunk(c.byte_size, ratio)
+        if rows.get() is .Some(n) { x.distinct_count = x.distinct_count.min(.Inexact(n)) }
+        sum = match sum {
+            .Some(a) => match x.byte_size.get() { .Some(b) => .Some(a + b), .None => .None }
+            .None => .None
+        }
+        columns.push(x)
+    }
+    let size: Precision<u64> = match sum {
+        .Some(b) => .Inexact(b)
+        .None => shrunk(s.total_byte_size, ratio)
+    }
+    Statistics { num_rows: rows, total_byte_size: size, columns }
+}
+
+priv fn shrunk(p: Precision<u64>, ratio: Option<f64>) -> Precision<u64> {
+    let (.Some(n), .Some(r)) = (p.get(), ratio) else { return .Absent }
+    .Inexact(whole_count(n.to_f64() * r))
+}
+
+priv fn all_null(c: ColumnStatistics, rows: Precision<u64>) -> bool {
+    match rows {
+        .Exact(n) => n == 0 || (c.null_count is .Exact(k) && k == n)
+        _ => false
+    }
+}
+
+/// The rows of all inputs together. `add_distinct`: whether inputs without known bounds are taken to have
+/// different values, as those of a `UNION ALL`.
+pub fn merge_statistics(all: [Statistics], schema: col.Schema, add_distinct: bool) -> Statistics {
+    if all.len() == 0 { return Statistics.unknown(schema.fields.len()) }
+    let acc = all[0].clone()
+    if all.len() == 1 { return acc }
+    for c in mut acc.columns { c.sum_value = as_sum(c.sum_value) }
+    for k in 1..all.len() {
+        let s: view Statistics = all[k]
+        let before = acc.num_rows
+        acc.num_rows = before.add(s.num_rows)
+        acc.total_byte_size = acc.total_byte_size.add(s.total_byte_size)
+        for i in 0..std.num.min(acc.columns.len(), s.columns.len()) {
+            let a = acc.columns[i].clone()
+            let b: view ColumnStatistics = s.columns[i]
+            let a_null = all_null(a, before)
+            let b_null = all_null(b, s.num_rows)
+            let zero: Precision<u64> = .Exact(0)
+            let nulls = (if before == zero { zero } else { a.null_count }).add(if s.num_rows == zero { zero } else { b.null_count })
+            let distinct: Precision<u64> = .Absent
+            if a.distinct_count.get() is .Some(l) {
+                if b.distinct_count.get() is .Some(r) {
+                    distinct = .Inexact(distinct_with_overlap(a, b, l, r) ?? (if add_distinct { l.saturating_add(r) } else { std.num.max(l, r) }))
+                }
+            }
+            let (low, high): (Precision<ScalarBox>, Precision<ScalarBox>) = if a_null && b_null { (.Absent, .Absent) } else if a_null { (b.min_value.clone(), b.max_value.clone()) } else if b_null { (a.min_value.clone(), a.max_value.clone()) } else { (extreme(a.min_value, b.min_value, true), extreme(a.max_value, b.max_value, false)) }
+            acc.columns[i] = ColumnStatistics {
+                null_count: nulls, max_value: high, min_value: low, sum_value: add_sums(a.sum_value, b.sum_value)
+                distinct_count: distinct, byte_size: a.byte_size.add(b.byte_size)
+            }
+        }
+    }
+    acc
+}
+
+/// The distance of two numbers, dates or times, rounded.
+pub fn distance(a: col.Scalar, b: col.Scalar) -> Option<u64> {
+    if a.data_type != b.data_type || a.data_type is .Decimal256 { .. } { return .None }
+    if a.value is .Float(x) && b.value is .Float(y) {
+        let d = (x - y).abs().round()
+        return if d.is_finite() && d < 18446744073709551615.0 { .Some(d.to_u64()) } else { .None }
+    }
+    let d = whole(a)?.wrapping_sub(whole(b)?)
+    if d.is_negative() { d = col.I256.ZERO.wrapping_sub(d) }
+    if d.w1 != 0 || d.w2 != 0 || d.w3 != 0 { .None } else { .Some(d.w0) }
+}
+
+/// How many different values two columns have together, assuming that values are spread evenly.
+pub fn distinct_with_overlap(a: ColumnStatistics, b: ColumnStatistics, na: u64, nb: u64) -> Option<u64> {
+    let (al, ah) = (a.min_value.get()?.value, a.max_value.get()?.value)
+    let (bl, bh) = (b.min_value.get()?.value, b.max_value.get()?.value)
+    let ra = distance(ah, al)?
+    let rb = distance(bh, bl)?
+    if ra == 0 || rb == 0 {
+        return .Some(if at_most(al, bh) && at_most(bl, ah) { std.num.max(na, nb) } else { na.saturating_add(nb) })
+    }
+    let lo = if at_most(bl, al) { al } else { bl }
+    let hi = if at_most(ah, bh) { ah } else { bh }
+    if !at_most(lo, hi) { return .Some(na.saturating_add(nb)) }
+    let both = distance(hi, lo)?.to_f64()
+    let sa = both / ra.to_f64()
+    let sb = both / rb.to_f64()
+    let (x, y) = (na.to_f64(), nb.to_f64())
+    let shared = std.f64.max(sa * x, sb * y)
+    .Some(whole_count((shared + (1.0 - sa) * x + (1.0 - sb) * y).round()))
+}

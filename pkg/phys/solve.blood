@@ -1,0 +1,202 @@
+/// What a predicate says about the ranges of the columns it reads.
+///
+/// The predicate becomes a graph in which equal expressions share a node. Ranges go up from the columns to the
+/// predicate, then down again from the fact that it is true.
+namespace phys
+
+priv struct RangeNode { expr: PhysExpr, kids: Vec<u64>, range: Interval }
+
+priv struct RangeGraph { nodes: Vec<RangeNode> }
+
+/// Add an expression, children first. Its position.
+priv fn RangeGraph.add(mut g: RangeGraph, e: PhysExpr) -> u64 {
+    let kids: Vec<u64> = []
+    for a in e.args { kids.push(g.add(a)) }
+    for i in 0..g.nodes.len() { if g.nodes[i].expr == e { return i } }
+    let range = match e.as_literal() {
+        .Some(v) => Interval.point(v)
+        .None => Interval.unbounded(e.data_type)
+    }
+    g.nodes.push(RangeNode { expr: e.clone(), kids, range })
+    g.nodes.len() - 1
+}
+
+pub enum Solution {
+    /// The predicate holds for all values in the ranges.
+    Always
+    /// It holds for none.
+    Never
+    /// Column positions and the ranges left of them.
+    Ranges(Vec<(u64, Interval)>)
+}
+
+/// Narrow the ranges of the columns of a predicate, given as one per input column, by assuming that it holds.
+pub fn solve(predicate: PhysExpr, columns: [Interval]) -> Solution {
+    let g = RangeGraph { nodes: [] }
+    let root = g.add(predicate)
+    for n in mut g.nodes {
+        if n.expr.kind is .Column { index, .. } { n.range = columns[index].clone() }
+    }
+    // Children come before parents.
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].kids.len() == 0 { continue }
+        let kids: Vec<Interval> = [g.nodes[k].range.clone() for k in g.nodes[i].kids]
+        if g.nodes[i].expr.range_from(kids) is .Some(r) { g.nodes[i].range = r.clone() }
+    }
+    let top: view Interval = g.nodes[root].range
+    if top.is_true() { return .Always }
+    if top.is_false() || !g.push_down(root) { return .Never }
+    let out: Vec<(u64, Interval)> = []
+    for n in g.nodes { if n.expr.kind is .Column { index, .. } { out.push((index, n.range.clone())) } }
+    .Ranges(out)
+}
+
+/// Whether the predicate can hold; the ranges are narrowed to where it does.
+priv fn RangeGraph.push_down(mut g: RangeGraph, root: u64) -> bool {
+    g.nodes[root].range = Interval.certainly(true)
+    let queue: Vec<u64> = [root]
+    let seen: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    seen[root] = true
+    let next: u64 = 0
+    while next < queue.len() {
+        let i = queue[next]
+        next += 1
+        let kids: Vec<u64> = g.nodes[i].kids.clone()
+        let k = kids.len()
+        while k > 0 {
+            k -= 1
+            if !seen[kids[k]] {
+                seen[kids[k]] = true
+                queue.push(kids[k])
+            }
+        }
+        if kids.len() == 0 { continue }
+        let ranges: Vec<Interval> = [g.nodes[x].range.clone() for x in kids]
+        let narrowed = g.nodes[i].expr.narrow(g.nodes[i].range, ranges)
+        let .Some(rs) = narrowed else { return false }
+        for j in 0..rs.len() { g.nodes[kids[j]].range = rs[j].clone() }
+    }
+    true
+}
+
+priv fn both(p: Option<(Interval, Interval)>) -> Option<Vec<Interval>> {
+    match p {
+        .Some(x) => .Some([x.0.clone(), x.1.clone()])
+        .None => .None
+    }
+}
+
+/// The ranges of the operands, given that of the result. Empty if nothing follows, `.None` if it is impossible.
+priv fn PhysExpr.narrow(e: PhysExpr, result: Interval, kids: [Interval]) -> Option<Vec<Interval>> {
+    match e.kind {
+        .Binary { op, fail_on_overflow } => {
+            let (l, r): (view Interval, view Interval) = (kids[0], kids[1])
+            if op is .And {
+                if !result.is_true() { return .Some([]) }
+                if l.is_false() || r.is_false() { return .None }
+                return .Some([Interval.certainly(true), Interval.certainly(true)])
+            }
+            if op is .Or { return .Some([]) }
+            if op.is_comparison() { return both(narrow_comparison(op, result, l, r)) }
+            if expr.is_integer(l.data_type()) && expr.is_integer(r.data_type()) {
+                let zero = zero_of(l.data_type())
+                if op is .Divide { return .Some([]) }
+                if op is .Multiply && result.has(zero_of(result.data_type())) && (l.has(zero) || r.has(zero_of(r.data_type()))) { return .Some([]) }
+                let made = binary_range(op, fail_on_overflow, l, r)
+                if !fail_on_overflow && !(made is .Some(x) && !x.is_unbounded()) { return .Some([]) }
+            }
+            both(narrow_arithmetic(op, result, l, r))
+        }
+        .Negative => match result.negate() {
+            .Some(n) => match kids[0].intersect(n) {
+                .Some(x) => .Some([x.clone()])
+                .None => .None
+            }
+            .None => .Some([])
+        }
+        .Cast => {
+            let from = kids[0].data_type()
+            if !can_narrow_cast(from, e.data_type) { return .Some([]) }
+            match result.cast(from) {
+                .Some(x) => .Some([x.clone()])
+                .None => .Some([])
+            }
+        }
+        _ => .Some([])
+    }
+}
+
+/// Digits and scale of an exact number.
+priv fn digits(t: col.DataType) -> Option<(i64, i64)> {
+    match t {
+        .Int8 | .UInt8 => .Some((3, 0))
+        .Int16 | .UInt16 => .Some((5, 0))
+        .Int32 | .UInt32 => .Some((10, 0))
+        .Int64 => .Some((19, 0))
+        .UInt64 => .Some((20, 0))
+        .Decimal32 { precision, scale } => .Some((precision.to_i64(), scale.to_i64()))
+        .Decimal64 { precision, scale } => .Some((precision.to_i64(), scale.to_i64()))
+        .Decimal128 { precision, scale } => .Some((precision.to_i64(), scale.to_i64()))
+        .Decimal256 { precision, scale } => .Some((precision.to_i64(), scale.to_i64()))
+        _ => .None
+    }
+}
+
+/// Whether every value fits in the decimal type.
+pub fn is_lossless_decimal_cast(from: col.DataType, to: col.DataType) -> bool {
+    if !expr.is_decimal(to) { return false }
+    if digits(from) is .Some(f) { if digits(to) is .Some(t) { return t.1 >= f.1 && t.0 - t.1 >= f.0 - f.1 } }
+    false
+}
+
+priv fn can_narrow_cast(from: col.DataType, to: col.DataType) -> bool {
+    is_wider(from, to) || (expr.is_integer(from) && expr.is_integer(to)) || (from is .Float32 && to is .Float64) || is_lossless_decimal_cast(from, to)
+}
+
+/// Whether ranges of this type are supported.
+pub fn has_ranges(t: col.DataType) -> bool {
+    expr.is_integer(t) || t is .Float64 | .Float32 | .Date32 | .Date64 | .Timestamp { .. }
+}
+
+/// Whether `solve` can handle the predicate. `for_statistics` also allows comparisons of decimals, and
+/// requires that casts can be followed backwards.
+pub fn can_solve(e: PhysExpr, for_statistics: bool) -> bool { supported(e, for_statistics, for_statistics) }
+
+priv fn supported(e: PhysExpr, decimals: bool, strict: bool) -> bool {
+    let type_ok = has_ranges(e.data_type) || (decimals && expr.is_decimal(e.data_type))
+    match e.kind {
+        .Binary { op, .. } => {
+            let d = decimals && !op.is_numerical()
+            op is .Plus | .Minus | .And | .Gt | .GtEq | .Lt | .LtEq | .Eq | .Multiply | .Divide && supported(e.args[0], d, strict) && supported(e.args[1], d, strict)
+        }
+        .Column { .. } | .Literal(_) => type_ok
+        .Cast => type_ok && (!strict || can_narrow_cast(e.args[0].data_type, e.data_type)) && supported(e.args[0], decimals, strict)
+        .Negative => supported(e.args[0], decimals, strict)
+        _ => false
+    }
+}
+
+/// The share of rows left when the ranges of columns shrink from `before` to `after`; `.None` if a column of
+/// the predicate has no countable range.
+fn range_selectivity(before: [Interval], after: [Interval], distinct: [Precision<u64>], read: Vec<u64>) -> Option<f64> {
+    let acc: f64 = 1.0
+    for i in 0..before.len() {
+        if distinct[i].get() is .Some(n) {
+            if n > 0 && !after[i].lower.is_null() && expr.scalar_eq(after[i].lower, after[i].upper) {
+                let same = expr.scalar_eq(before[i].lower, before[i].upper) && expr.scalar_eq(before[i].lower, after[i].lower)
+                if !same {
+                    acc *= 1.0 / n.to_f64()
+                    continue
+                }
+            }
+        }
+        let a = before[i].cardinality()
+        let b = after[i].cardinality()
+        if a is .Some(x) { if b is .Some(y) {
+            acc *= y.to_f64() / x.to_f64()
+            continue
+        } }
+        if read.contains(i) { return .None }
+    }
+    .Some(acc)
+}
