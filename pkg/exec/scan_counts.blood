@@ -1,0 +1,213 @@
+/// Counts of Parquet scans for `EXPLAIN ANALYZE`, under DataFusion's names.
+///
+/// They come from the same functions that a scan asks which row groups and pages to read, after the scan has run.
+/// Bytes and pages are those of the parts that were left to read, as if each page of them had been read whole.
+namespace exec
+
+/// What the scans of one node of a plan met. Each file is added to it.
+struct ScanCounts {
+    /// Files, or ranges of files, and row groups in them: all, those left by bounds, and of these the ones in which
+    /// every row passes.
+    files: u64 = 0
+    groups: u64 = 0
+    groups_left: u64 = 0
+    groups_full: u64 = 0
+    /// Row groups that bloom filters were asked about.
+    bloom: u64 = 0
+    bloom_left: u64 = 0
+    /// Row groups that a `LIMIT` made unnecessary.
+    limit_dropped: u64 = 0
+    /// Pages of the first column.
+    pages: u64 = 0
+    pages_left: u64 = 0
+    pages_full: u64 = 0
+    page_rows: u64 = 0
+    page_rows_left: u64 = 0
+    /// Bytes to read, and the size of the last file.
+    bytes: u64 = 0
+    size: u64 = 0
+    /// Bytes of all files.
+    all_bytes: u64 = 0
+    /// Rows to read.
+    rows: u64 = 0
+    /// Columns that conditions and the output both use.
+    shared_columns: u64 = 0
+    /// Whether conditions are applied to each row.
+    by_row: bool = false
+    /// Nanoseconds spent in footers.
+    footer_nanos: u64 = 0
+}
+
+/// What the scan of a file goes by.
+struct ScannedFile {
+    src: parquet_io.Source
+    part: view phys.FilePart
+    columns: [FileColumn]
+    options: view phys.ParquetScan
+    /// Conditions that are used to leave out row groups and pages.
+    hints: [phys.PhysExpr]
+    /// The limit, if the scan may take any rows.
+    limit: Option<u64>
+    /// The table's columns that are read.
+    read: [u64]
+}
+
+/// Add a file.
+fn ScanCounts.add_file(mut c: ScanCounts, f: ScannedFile) fails { expr.SqlError } {
+    let q: view parquet_io.ParquetFile = f.src.info
+    let n: u64 = q.meta.row_groups.len()
+    let here = groups_in_range(f.part, q)
+    let bounded = f.options.pruning && f.hints.len() > 0
+    let left = if bounded { here.and(group_filter(q, f.columns, f.hints)?) } else { here.clone() }
+    let full = if bounded { left.and(full_groups(q, f.columns, f.hints)?) } else { col.Bits.filled(n, false) }
+    c.files += 1
+    c.size = f.src.bytes.len()
+    c.all_bytes += c.size
+    c.groups += here.count()
+    c.groups_left += left.count()
+    c.groups_full += full.count()
+    if bounded && f.options.bloom_filter_on_read {
+        let asked = left.and(full.not()).and(with_blooms(f))
+        let kept = bloom_groups(f.src, f.columns, f.hints, left)?
+        c.bloom += asked.count()
+        c.bloom_left += asked.and(kept).count()
+        left = kept
+    }
+    if f.limit is .Some(k) && bounded && limit_groups(q, left, full, k) is .Some(some) {
+        c.limit_dropped += left.count() - some.count()
+        left = some
+    }
+    let by_page: Vec<phys.PhysExpr> = [e.clone() for e in f.hints if judged_by_page(e)]
+    let paged = f.options.pruning && f.options.enable_page_index && by_page.len() > 0 && has_page_index(q)
+    for g in 0..n {
+        if !left.get(g) { continue }
+        let rows: u64 = q.meta.row_groups[g].num_rows
+        let some: Option<col.Bits> = .None
+        if paged {
+            let first = match try f.src.page_rows(g, 0) { .Ok(.Some(p)) => p.first_row.clone(), _ => [] }
+            if full.get(g) {
+                c.pages_full += first.len()
+            } else {
+                some = cells_alive(f.src, g, f.columns, by_page, 1)?
+                let alive: u64 = if some is .Some(b) { b.count() } else { rows }
+                c.pages += first.len()
+                c.page_rows += rows
+                c.page_rows_left += alive
+                for i in 0..first.len() {
+                    let end: u64 = if i + 1 < first.len() { first[i + 1] } else { rows }
+                    if wanted_in(some, first[i], end) { c.pages_left += 1 }
+                }
+                if alive == 0 { continue }
+            }
+        }
+        c.rows += if some is .Some(b) { b.count() } else { rows }
+        for x in f.read {
+            let .Stored { at, .. } = f.columns[x] else { continue }
+            let node: view parquet_io.Node = q.schema.nodes[at]
+            for leaf in node.first_leaf..node.first_leaf + node.leaf_count { c.bytes += bytes_to_read(f.src, g, leaf, some) }
+        }
+    }
+}
+
+/// Whether one of the rows is wanted.
+priv fn wanted_in(some: Option<col.Bits>, from: u64, to: u64) -> bool {
+    let .Some(b) = some else { return true }
+    for i in from..to { if b.get(i) { return true } }
+    false
+}
+
+/// The stored size of the pages of a column chunk that have wanted rows, with the dictionary.
+priv fn bytes_to_read(src: parquet_io.Source, group: u64, leaf: u64, some: Option<col.Bits>) -> u64 {
+    let g: view parquet_io.RowGroupMeta = src.info.meta.row_groups[group]
+    let m: view parquet_io.ColumnChunkMeta = g.columns[leaf]
+    if some.is_none() { return m.total_compressed_size }
+    let pages = match try src.page_rows(group, leaf) { .Ok(.Some(p)) => p, _ => { return m.total_compressed_size } }
+    let sum: u64 = 0
+    let all: u64 = 0
+    for i in 0..pages.first_row.len() {
+        let end: u64 = if i + 1 < pages.first_row.len() { pages.first_row[i + 1] } else { g.num_rows }
+        all += pages.size[i]
+        if wanted_in(some, pages.first_row[i], end) { sum += pages.size[i] }
+    }
+    // What is no data page is the dictionary.
+    if sum == 0 { 0 } else { sum + m.total_compressed_size.saturating_sub(all) }
+}
+
+/// Whether all column chunks have both parts of the page index.
+priv fn has_page_index(f: parquet_io.ParquetFile) -> bool {
+    f.meta.row_groups.all({ g => g.columns.all({ c => c.offset_index.is_some() && c.column_index.is_some() }) })
+}
+
+/// Whether a condition can be judged by the bounds of the pages of one column.
+priv fn judged_by_page(e: phys.PhysExpr) -> bool { e.columns().len() == 1 && has_bounds(e) }
+
+priv fn has_bounds(e: phys.PhysExpr) -> bool {
+    match e.kind {
+        .Binary { op, .. } => {
+            if op is .And { return has_bounds(e.args[0]) || has_bounds(e.args[1]) }
+            if op is .Or { return has_bounds(e.args[0]) && has_bounds(e.args[1]) }
+            if !(op is .Eq | .Lt | .LtEq | .Gt | .GtEq) { return false }
+            (e.args[0].as_column().is_some() && e.args[1].as_literal().is_some())
+                || (e.args[1].as_column().is_some() && e.args[0].as_literal().is_some())
+        }
+        .IsNull | .IsNotNull => e.args[0].as_column().is_some()
+        .InList { negated } => !negated && e.args[0].as_column().is_some()
+        _ => false
+    }
+}
+
+/// The row groups that have a bloom filter for a column which some condition wants to be equal to constants.
+priv fn with_blooms(f: ScannedFile) -> col.Bits {
+    let leaves: Vec<u64> = []
+    for e in f.hints {
+        let equal = e.kind is .Binary { op, .. } && op is .Eq || e.kind is .InList { negated } && !negated
+        if !equal || !has_bounds(e) { continue }
+        for x in e.columns() {
+            if x < f.columns.len() && f.columns[x] is .Stored { at, .. } { leaves.push(f.src.info.schema.nodes[at].first_leaf) }
+        }
+    }
+    let ok: Vec<bool> = []
+    for g in f.src.info.meta.row_groups {
+        let any = false
+        for l in leaves { if g.columns[l].bloom_filter.is_some() { any = true } }
+        ok.push(any)
+    }
+    col.Bits.from_bools(ok)
+}
+
+/// The counts by name, in DataFusion's order. A pair of names that end in `.total` and `.matched` is one metric.
+/// `rows` came out of the scan.
+fn ScanCounts.named(c: ScanCounts, rows: u64) -> Vec<(str, u64)> {
+    let matched: u64 = if c.by_row { rows } else { 0 }
+    let out: Vec<(str, u64)> = [
+        ("files_ranges_pruned_statistics.total", c.files), ("files_ranges_pruned_statistics.matched", c.files)
+        ("row_groups_pruned_statistics.total", c.groups), ("row_groups_pruned_statistics.matched", c.groups_left)
+    ]
+    if c.groups_full > 0 { out.push(("row_groups_pruned_statistics.fully_matched", c.groups_full)) }
+    if c.bloom > 0 {
+        out.push(("row_groups_pruned_bloom_filter.total", c.bloom))
+        out.push(("row_groups_pruned_bloom_filter.matched", c.bloom_left))
+    }
+    out.push(("page_index_pages_pruned.total", c.pages))
+    out.push(("page_index_pages_pruned.matched", c.pages_left))
+    out.push(("page_index_rows_pruned.total", c.page_rows))
+    out.push(("page_index_rows_pruned.matched", c.page_rows_left))
+    if c.pages_full > 0 { out.push(("page_index_pages_skipped_by_fully_matched", c.pages_full)) }
+    out.push(("limit_pruned_row_groups.total", c.limit_dropped))
+    out.push(("limit_pruned_row_groups.matched", 0))
+    out.push(("batches_split", 0))
+    out.push(("bytes_processed", c.all_bytes))
+    out.push(("bytes_scanned", c.bytes))
+    // A scan that meets an error has no counts to show.
+    for x in ["file_open_errors", "file_scan_errors"] { out.push((x.clone(), 0)) }
+    for x in ["files_opened", "files_processed"] { out.push((x.clone(), c.files)) }
+    for x in ["num_predicate_creation_errors", "predicate_evaluation_errors"] { out.push((x.clone(), 0)) }
+    out.push(("pushdown_rows_matched", matched))
+    out.push(("pushdown_rows_pruned", if c.by_row { c.rows.saturating_sub(rows) } else { 0 }))
+    out.push(("predicate_cache_inner_records", if c.by_row { c.rows * c.shared_columns } else { 0 }))
+    out.push(("predicate_cache_records", matched * c.shared_columns))
+    out.push(("metadata_load_time", c.footer_nanos))
+    out.push(("scan_efficiency_ratio.part", c.bytes))
+    out.push(("scan_efficiency_ratio.total", c.size))
+    out
+}

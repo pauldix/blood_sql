@@ -204,6 +204,8 @@ priv fn scan_mapped(
         }
     }
 
+    // Whether a limit may take any rows. Plans rely on the order that a scan has, whether or not it is marked to keep it.
+    let any_rows = !s.preserve_order && !s.reverse_rows && s.reorder_by.is_none() && s.orderings.len() == 0
     let files: Vec<OpenFile> = []
     let contents: Vec<[u8]> = []
     let partition_values: Vec<[col.Scalar]> = []
@@ -223,6 +225,11 @@ priv fn scan_mapped(
                 let columns = match_columns(s.table_schema, s.n_partition_cols, f.schema.schema)
                 let alive = if o.pruning { group_filter(f, columns, hints)? } else { col.Bits.filled(f.meta.row_groups.len(), true) }
                 if o.pruning && o.bloom_filter_on_read { alive = bloom_groups(f.source(bytes), columns, hints, alive)? }
+                if any_rows && s.limit is .Some(k) && o.pruning && hints.len() > 0 {
+                    let here = alive.and(groups_in_range(parts[i], f))
+                    // Row groups in which every row passes may have enough.
+                    if limit_groups(f, here, full_groups(f, columns, hints)?, k) is .Some(some) { alive = some }
+                }
                 let mine: Vec<Piece> = []
                 for g in 0..f.meta.row_groups.len() {
                     if !alive.get(g) || !in_range(parts[i], f.meta.row_groups[g]) { continue }
@@ -281,6 +288,20 @@ priv fn scan_mapped(
     // A column may be put out twice.
     for i in 0..outputs.len() { if !takes[i] { for c in outputs[i].columns() { codes[c] = false } } }
     let by_page = s.format is .Parquet(o) && o.pruning && o.enable_page_index
+    if env.meter is .Some(m) && node > 0 && s.format is .Parquet(o) {
+        let own: Vec<phys.PhysExpr> = [h.clone() for h in hints if !(h.kind is .DynamicFilter { .. })]
+        let c = ScanCounts { by_row: filters.len() > 0 }
+        let used: Vec<u64> = []
+        for f in filters { f.push_columns(mut used) }
+        for x in 0..width { if used.contains(x) && output_columns.contains(x) { c.shared_columns += 1 } }
+        let limit: Option<u64> = if any_rows { s.limit } else { .None }
+        for i in 0..parts.len() {
+            if files[i].parquet is .Some(q) {
+                c.add_file(ScannedFile { src: q.source(contents[i]), part: parts[i], columns: files[i].columns, options: o, hints: own, limit, read: stored })?
+            }
+        }
+        m.scans.with { mut all => all.push((node, c)) }
+    }
     let source = FileSource {
         codes
         page_hints: if by_page { hints.view_of() } else { [] }, top: top_scan(outputs, ops, sink, width)
@@ -345,6 +366,12 @@ priv fn in_range(p: phys.FilePart, g: parquet_io.RowGroupMeta) -> bool {
     if g.columns.len() == 0 { return r.start == 0 }
     let at: u64 = g.columns[0].dictionary_page_offset ?? g.columns[0].data_page_offset
     at >= r.start && at < r.end
+}
+
+/// `in_range` for all row groups.
+fn groups_in_range(p: phys.FilePart, f: parquet_io.ParquetFile) -> col.Bits {
+    let ok: Vec<bool> = [in_range(p, g) for g in f.meta.row_groups]
+    col.Bits.from_bools(ok)
 }
 
 /// A column of a file as the table has it. Types whose bytes are the same, like `Utf8` and `Utf8View`, are

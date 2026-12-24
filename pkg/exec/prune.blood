@@ -10,6 +10,8 @@ struct Zones {
     /// Judge row groups by their bloom filters, and not by bounds: only those marked here.
     bloom: Option<(parquet_io.Source, col.Bits)> = .None
     n: u64
+    /// Rows in a cell.
+    cell: u64 = CELL_ROWS
 }
 
 /// The row groups in which all conditions may be true for some row.
@@ -75,6 +77,72 @@ fn may_hold(z: Zones, columns: [FileColumn], e: phys.PhysExpr) -> col.Bits fails
     }
 }
 
+/// The row groups in which a condition is true for every row, going by the bounds.
+fn always_holds(z: Zones, columns: [FileColumn], e: phys.PhysExpr) -> col.Bits fails { expr.SqlError } {
+    let never = col.Bits.filled(z.n, false)
+    match e.kind {
+        .Literal(v) => col.Bits.filled(z.n, v.value.value is .Bool(true))
+        .Binary { op, .. } => {
+            if op is .And { return always_holds(z, columns, e.args[0])?.and(always_holds(z, columns, e.args[1])?) }
+            if op is .Or { return always_holds(z, columns, e.args[0])?.or(always_holds(z, columns, e.args[1])?) }
+            if e.args[1].as_literal() is .Some(v) { return always_compares(z, columns, e.args[0], op, v)? }
+            if e.args[0].as_literal() is .Some(v) && flip(op) is .Some(o) { return always_compares(z, columns, e.args[1], o, v)? }
+            never
+        }
+        .IsNotNull => without_nulls(z, columns, e.args[0])?
+        _ => never
+    }
+}
+
+/// Where the opposite can be true for no row, and there are no nulls.
+priv fn always_compares(z: Zones, columns: [FileColumn], e: phys.PhysExpr, op: expr.Operator, v: col.Scalar) -> col.Bits
+    fails { expr.SqlError } {
+    let against: Vec<expr.Operator> = match op {
+        .Eq => [.Lt, .Gt]
+        .Lt => [.GtEq]
+        .LtEq => [.Gt]
+        .Gt => [.LtEq]
+        .GtEq => [.Lt]
+        _ => []
+    }
+    if against.len() == 0 || v.is_null() { return col.Bits.filled(z.n, false) }
+    let all = without_nulls(z, columns, e)?
+    for o in against { all = all.and(may_compare(z, columns, e, o, v)?.not()) }
+    all
+}
+
+/// The row groups that have no null in a column.
+priv fn without_nulls(z: Zones, columns: [FileColumn], e: phys.PhysExpr) -> col.Bits fails { expr.SqlError } {
+    let never = col.Bits.filled(z.n, false)
+    if z.bloom.is_some() { return never }
+    let .Some((_, leaf)) = plain_leaf(z, columns, e) else { return never }
+    let .Some(b) = z.bounds(leaf)? else { return never }
+    let ok: Vec<bool> = [b.null_count.is_valid(i) && b.null_count.value(i) is .UInt(0) for i in 0..b.rows.len()]
+    z.marks(col.Bits.from_bools(ok), b)
+}
+
+/// The row groups in which all conditions are true for every row.
+fn full_groups(f: parquet_io.ParquetFile, columns: [FileColumn], filters: [phys.PhysExpr]) -> col.Bits fails { expr.SqlError } {
+    let z = Zones { file: f, pages: .None, n: f.meta.row_groups.len() }
+    let all = col.Bits.filled(z.n, true)
+    for e in filters { all = all.and(always_holds(z, columns, e)?) }
+    all
+}
+
+/// Of the row groups `alive`, the first ones that have `limit` rows for certain, because every row in them passes.
+/// `.None` if all of those together have less.
+fn limit_groups(f: parquet_io.ParquetFile, alive: col.Bits, full: col.Bits, limit: u64) -> Option<col.Bits> {
+    let taken: Vec<bool> = Vec.filled(alive.len, false)
+    let rows: u64 = 0
+    for g in 0..alive.len {
+        if rows >= limit { break }
+        if !alive.get(g) || !full.get(g) { continue }
+        taken[g] = true
+        rows += f.meta.row_groups[g].num_rows
+    }
+    if rows < limit { .None } else { .Some(col.Bits.from_bools(taken)) }
+}
+
 /// The bounds of a leaf column in each row group, or in each page of one.
 priv fn Zones.bounds(z: Zones, leaf: u64) -> Option<parquet_io.Bounds> fails { expr.SqlError } {
     let .Some((src, group)) = z.pages else { return .Some(z.file.group_bounds(leaf) catch { e => fail parquet_error(e) }) }
@@ -83,7 +151,7 @@ priv fn Zones.bounds(z: Zones, leaf: u64) -> Option<parquet_io.Bounds> fails { e
 
 /// Marks of the containers that `bounds` describes as marks of the zones.
 priv fn Zones.marks(z: Zones, move ok: col.Bits, b: parquet_io.Bounds) -> col.Bits {
-    if z.pages.is_none() { ok } else { spread(ok, b.rows, z.n) }
+    if z.pages.is_none() { ok } else { spread(ok, b.rows, z.n, z.cell) }
 }
 
 /// The place in the file of a column that is stored in the table's type, and its leaf.
