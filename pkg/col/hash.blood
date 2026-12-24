@@ -69,17 +69,34 @@ pub fn Column.hash_into(c: Column, mut hashes: [u64]) {
     }
 }
 
+/// Goes by blocks of 64 rows, one word of the null mask, so that only blocks with nulls pay for them.
 @inline(always)
+@overflow(wrap)
 priv fn hash_each<T: std.Copy + std.Storable>(v: [T], nulls: Option<Bits>, mut hashes: [u64], digest: T -> u64) {
     let n: u64 = hashes.len()
     let xs: [T] = v[0..n]
-    // Without nulls, one word of ones serves every row.
-    let ones: [u64; 1] = [std.u64.MAX]
+    let none: [u64; 1] = [std.u64.MAX]
     let (words, keep): ([u64], u64) = match nulls {
-        .None => (ones[..], 0)
+        .None => (none[..], 0)
         .Some(b) => (b.words[..], std.u64.MAX)
     }
-    for i in 0..n { hashes[i] = hash_mix(hashes[i], or_null(digest(xs[i]), words[(i >> 6) & keep] >> (i & 63))) }
+    let block: [u64; 64] = [0u64; 64]
+    let at: u64 = 0
+    while at < n {
+        let m: u64 = std.num.min(64, n - at)
+        let from: [T] = xs[at..at + m]
+        for k in 0..m { block[k] = digest(from[k]) }
+        let valid: u64 = words[(at >> 6) & keep]
+        if valid != std.u64.MAX { for k in 0..m { block[k] = or_null(block[k], valid >> k) } }
+        mix_block(block[0..m], mut hashes[at..at + m])
+        at += 64
+    }
+}
+
+@inline
+priv fn mix_block(block: [u64], mut hashes: [u64]) {
+    let ds: [u64] = block[0..hashes.len()]
+    for k in 0..hashes.len() { hashes[k] = hash_mix(hashes[k], ds[k]) }
 }
 
 /// `d`, or `HASH_NULL` when the lowest bit of `valid` is 0.
@@ -195,4 +212,29 @@ pub fn Column.digests(c: Column) -> Vec<u64> {
     }
     if c.nulls is .Some(b) { for i in 0..c.len { if !b.get(i) { out[i] = HASH_NULL } } }
     out
+}
+
+test "every path mixes the digests of the columns in turn" {
+    let n: u64 = 150
+    let nulls: Bits = pack(n) { i => i % 7 != 3 && i / 64 != 1 }
+    let ints: Vec<i64> = [i.to_i64() * 77 - 900 for i in 0..n]
+    let datas: Vec<(DataType, ColumnData)> = [
+        (.Int64, .I64(ints.clone())), (.Int32, .I32([x.to_i32() for x in ints])), (.UInt64, .U64([i * i for i in 0..n]))
+        (.Float64, .F64([x.to_f64() / 4.0 for x in ints])), (.Decimal128 { precision: 20, scale: 0 }, .I128([I128.from_i64(x) for x in ints]))
+    ]
+    let columns: Vec<Column> = []
+    for d in datas {
+        columns.push(Column.new(d.0.clone(), .None, d.1.clone()))
+        columns.push(Column.new(d.0.clone(), .Some(nulls.clone()), d.1.clone()))
+    }
+    for i in 0..columns.len() {
+        for k in 0..columns.len() {
+            let a: view Column = columns[i]
+            let b: view Column = columns[k]
+            let got: Vec<u64> = Vec.filled(n, 0u64)
+            hash_columns([a, b], mut got)
+            let (x, y): (Vec<u64>, Vec<u64>) = (a.digests(), b.digests())
+            assert got == [hash_mix(hash_mix(HASH_SEED, x[r]), y[r]) for r in 0..n]
+        }
+    }
 }

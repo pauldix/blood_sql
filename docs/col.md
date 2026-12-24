@@ -65,7 +65,7 @@ The machine was busy with other builds, but the 95th percentile was within 5% of
 | `take`, i64 / with 10% nulls / text of 4 to 15 bytes | 0.61 / 1.75 / 4.3 |
 | `filter`, i64, keeping 10% / 50% / 98% | 0.18 / 0.82 / 1.30 |
 | `filter`, text, keeping 50% | 2.3 |
-| `hash_columns`, i64 / with nulls / text | 2.2 / 2.2 / 4.2 |
+| `hash_columns`, i64 / with nulls / text | 1.3 / 1.8 / 4.2 (each further i64 column: 1.1) |
 | `compare` with a constant, i64 `<` / f64 `<` / text `=` | 0.21 / 0.68 / 1.3 |
 | `compare` of two columns, i64 `<` | 0.28 |
 | `eq_pairs`, i64 / with nulls / text | 1.1 / 2.3 / 7.8 |

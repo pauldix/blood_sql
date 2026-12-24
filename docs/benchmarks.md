@@ -1,0 +1,58 @@
+# Measuring blood_sql
+
+`bench/` compares blood_sql with DataFusion on the same machine and files: time, CPU time, memory, and results.
+A fast wrong answer counts as a failure, so every query is also checked.
+
+## Setup
+
+```sh
+bench/setup.sh                                  # DataFusion, pyarrow, numpy (Python wheels) and DuckDB, pinned
+bench/data.sh                                   # 1.8 GB of data, outside the repo
+scripts/heavy.sh blood build pkg/cli -o target/bench_cli
+```
+
+The reference is DataFusion 56.0.0, the newest release, through its Python package.
+The `.slt` tests come from a checkout of 57.0.0-dev, so a difference in behaviour between the two is possible.
+
+## Comparing speed and results
+
+```sh
+bench/run.py tpch --save tpch                   # a suite: both engines, 1 and 8 threads
+bench/run.py micro/join clickbench/q1           # queries whose names start so
+bench/run.py tpch --check-only                  # only the results
+```
+
+| Suite | Data |
+|---|---|
+| `tpch` | TPC-H at SF 1, 22 queries |
+| `clickbench` | one of the 100 parts of `hits` (1 million rows), 43 queries |
+| `h2o_groupby`, `h2o_join` | the db-benchmark questions at 10 million rows |
+| `h2o_window` | DataFusion's window variant of them; the results are large, so name single queries |
+| `micro` | one operation a query on 10 million rows: filters, groups, LIKE, sorts, top-k, windows, joins |
+
+- An invocation stops starting queries after 55 seconds (`--seconds`) and lists those it did not run.
+  Time that is left goes to more rounds.
+- The engines take turns, query by query, and each number is the best of all runs, because the machine is shared.
+  The saved results contain the load average.
+- `ratio` is our time divided by DataFusion's, so below 1 we are faster.
+  `cpu ratio` is the same for CPU time, which suffers less from other work.
+- With N threads, DataFusion gets N partitions and N runtime threads, and at most 2 GB for its operators.
+- Either engine can be replaced by DuckDB with `--engines datafusion,duckdb`.
+
+Results are compared as bags of rows (`bench/results_cmp.py`), with a relative tolerance of 1e-9 for floats.
+The keys of the outermost `ORDER BY` must also agree row by row, as far as they are in the output.
+Where a `LIMIT` cuts through ties, the rows may differ but must come from the result without the limit.
+
+## Searching for wrong results
+
+```sh
+bench/fuzz.py --seed 1 --seconds 50
+bench/fuzz.py --replay CASE.json
+```
+
+The fuzzer runs random queries on random small tables in both engines, and makes every difference small, by query and
+by rows, until it is a few lines of SQL.
+It covers filters, joins, subqueries, aggregates, windows, set operations and sorts over integers, floats, decimals,
+text, booleans, dates and timestamps with NULLs.
+To test the fuzzer itself, `--mutate "LEFT JOIN=INNER JOIN"` puts a bug into DataFusion and compares that with the
+original; `--mutate X=X` must find nothing.
