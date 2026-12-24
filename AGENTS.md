@@ -20,12 +20,16 @@ Blood repo, plus `blood guide <topic>`. Blood is new: do not guess syntax, check
   anything that needs several GB. Never kill processes you did not start.
 - Work in your own clone. Commit small, `git pull --rebase`, and push to `main` at least every 30 to 45 minutes.
   Never force-push.
-- Before a push, `blood check` the packages you changed, and no more: do not check `pkg/engine` or build the CLI or
-  the runner only to push. A loop builds every new state of `main` and runs all test files. Its results are in
-  `~/blood_sql_bin`: `bsql` and `slt` are the newest builds that worked, `run.tsv` the full results, `ci.log` one
-  line per build and run. Look there after your push. If the build fails in your code, fixing it comes first.
-- To run your own unpushed changes you need one build, `blood build slt.main --dev`. It checks everything that it
-  reaches, so do not run `blood check` on `pkg/engine` or `pkg/slt` as well.
+- Never run `blood check` on `pkg/engine`, `pkg/slt` or `pkg/cli`: it costs more than 400 CPU seconds every time, even
+  when nothing changed. `blood build slt.main --dev` in the same clone checks the same code, and after the first
+  build it takes 5 to 20 CPU seconds for an edit inside function bodies. It costs minutes only after a change to a
+  widely used type, or in a new clone.
+- So work in one clone and keep its `.blood` directory. Do not make further clones to build in; if you must, copy
+  `.blood` along, because a cold build costs about 450 CPU seconds.
+- Before a push, build `slt.main --dev` as above, or `blood check` only the small packages you changed. A loop builds
+  every new state of `main` and runs all test files. Its results are in `~/blood_sql_bin`: `bsql` and `slt` are the
+  newest builds that worked, `run.tsv` the full results, `ci.log` one line per build and run. Look there after your
+  push. If the build fails in your code, fixing it comes first.
 - Never put a dollar sign followed by an opening brace, as in Blood's string interpolation, into a shell command, not
   even in a quoted heredoc or a `sed` script. The safety check cannot read such a command with certainty and asks a
   person to approve it. Nobody sees the question, and you hang for good. Write such text with the Edit and Write
