@@ -47,15 +47,16 @@ priv fn split_at(xs: [u64], n: u64) -> (Vec<u64>, Vec<u64>) {
 /// The rule, for the whole plan.
 fn optimize_projections(mut p: expr.LogicalPlan, env: Env) fails { expr.SqlError } {
     let need = all_of(p)
-    prune(mut p, need, env)?
+    prune(mut p, need, false, env)?
 }
 
-priv fn prune(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fails { expr.SqlError } {
+/// Keep the columns `need`. `small` is whether the parent gains from a projection below it.
+priv fn prune(mut p: expr.LogicalPlan, move need: Vec<u64>, small: bool, env: Env) fails { expr.SqlError } {
     let used: Vec<u64> = need
     match p.node {
         .Projection { .. } => prune_projection(mut p, used, env)?
         .Aggregate { .. } => prune_aggregate(mut p, used, env)?
-        .Window { .. } => prune_window(mut p, used, env)?
+        .Window { .. } => prune_window(mut p, used, small, env)?
         .TableScan(t) => {
             let s = t.clone()
             s.projection = .Some(if t.projection is .Some(cols) { [cols[i] for i in used] } else { used })
@@ -63,22 +64,22 @@ priv fn prune(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fails { ex
         }
         .MaterializedCteScan { .. } => project_cte_scan(mut p, used)?
         .MaterializedCte { .. } => {
-            prune(mut p.inputs[1], used, env)?
+            prune(mut p.inputs[1], used, small, env)?
             prune_cte_body(mut p, env)?
             let all = all_of(p.inputs[0])
-            prune(mut p.inputs[0], all, env)?
+            prune(mut p.inputs[0], all, false, env)?
             return
         }
         .EmptyRelation { .. } | .Values { .. } | .Show(_) => return
         .RecursiveQuery { .. } => {
             for i in 0..p.inputs.len() {
                 let all = all_of(p.inputs[i])
-                prune(mut p.inputs[i], all, env)?
+                prune(mut p.inputs[i], all, false, env)?
             }
             return
         }
         _ => {
-            prune_inputs(mut p, used, env)?
+            prune_inputs(mut p, used, small, env)?
             p.recompute_schema(env.reg)?
         }
     }
@@ -86,13 +87,13 @@ priv fn prune(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fails { ex
     for i in 0..qs.len() {
         if qs[i].outer_refs.len() > 0 { continue }
         let all = all_of(qs[i].plan)
-        prune(mut qs[i].plan, all, env)?
+        prune(mut qs[i].plan, all, false, env)?
     }
     p.put_subqueries(qs)
 }
 
 /// What each input has to give, and whether a projection is worth it where the input gives more.
-priv fn prune_inputs(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fails { expr.SqlError } {
+priv fn prune_inputs(mut p: expr.LogicalPlan, move need: Vec<u64>, small: bool, env: Env) fails { expr.SqlError } {
     let es = p.exprs()
     let needs: Vec<Vec<u64>> = []
     let project = true
@@ -100,7 +101,7 @@ priv fn prune_inputs(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fai
         .Sort { .. } | .Filter { .. } | .Repartition(_) | .Union | .SubqueryAlias { .. } | .DistinctOn { .. } =>
             for q in p.inputs { needs.push(reads_of(need.clone(), es, q.schema())) }
         .Limit { .. } => {
-            project = false
+            project = small
             needs.push(reads_of(need, es, p.inputs[0].schema()))
         }
         .Join(j) => {
@@ -139,7 +140,7 @@ priv fn prune_inputs(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fai
     }
     for i in 0..needs.len() {
         let columns = columns_at(p.inputs[i].schema(), needs[i])
-        prune(mut p.inputs[i], std.mem.take(mut needs[i]), env)?
+        prune(mut p.inputs[i], std.mem.take(mut needs[i]), project, env)?
         if project { project_if_smaller(mut p.inputs[i], columns, env.reg)? }
     }
 }
@@ -168,12 +169,12 @@ priv fn prune_aggregate(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) 
     let below = reads_of(reads_of([], new_group, input), new_aggr, input)
     let columns = columns_at(input, below)
     let q = p.take_input(0)
-    prune(mut q, below, env)?
+    prune(mut q, below, false, env)?
     project_if_smaller(mut q, columns, env.reg)?
     p = expr.new_aggregate(new_group, new_aggr, q, env.reg)?
 }
 
-priv fn prune_window(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fails { expr.SqlError } {
+priv fn prune_window(mut p: expr.LogicalPlan, move need: Vec<u64>, small: bool, env: Env) fails { expr.SqlError } {
     let .Window { exprs } = p.node else { return }
     let input = p.inputs[0].schema().to_owned()
     let (passed, made) = split_at(need, input.len())
@@ -181,7 +182,7 @@ priv fn prune_window(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env) fai
     let below = reads_of(passed, calls, input)
     let columns = columns_at(input, below)
     let q = p.take_input(0)
-    prune(mut q, below, env)?
+    prune(mut q, below, small, env)?
     if calls.len() == 0 {
         p = q
         return
@@ -196,7 +197,7 @@ priv fn prune_projection(mut p: expr.LogicalPlan, move need: Vec<u64>, env: Env)
     let used = pick(exprs, need)
     let below = reads_of([], used, p.inputs[0].schema())
     let q = p.take_input(0)
-    prune(mut q, below, env)?
+    prune(mut q, below, false, env)?
     p = if passes_all_on(used, q.schema()) { q } else { expr.new_projection(used, q, env.reg)? }
 }
 
