@@ -1,7 +1,8 @@
 /// Window functions.
 ///
 /// The input comes sorted by `PARTITION BY` and `ORDER BY`. It is cut between partitions into a range for each worker, and
-/// each range is evaluated as if it were the whole input. Without `PARTITION BY` there is only one range.
+/// each range is evaluated as if it were the whole input. Without `PARTITION BY` there is only one range, unless every
+/// frame is some rows before and after its own: then a worker gets those rows around its range as well.
 namespace exec
 
 /// Smaller inputs are evaluated as a whole.
@@ -22,6 +23,9 @@ fn window_node(plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], env: Env) -> V
     match partition_order(plan, exprs[0].partition_by, all, env)? {
         .None => {
             let ranges = window_ranges(exprs[0].partition_by, all, .None, env)?
+            if ranges.len() == 1 && env.workers > 1 && all.len >= PARALLEL_WINDOW_ROWS && reach(exprs) is .Some(near) {
+                return overlapping(exprs, specs, all, near, cx, env)?
+            }
             if ranges.len() == 1 {
                 let made = window_columns(exprs, specs, all, cx)?
                 for m in move made { all.columns.push(m) }
@@ -44,6 +48,67 @@ fn window_node(plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], env: Env) -> V
             [all]
         }
     }
+}
+
+/// How many rows before and after its own the calls look at, if the frames say so. None with `PARTITION BY`.
+priv fn reach(exprs: [phys.WindowExpr]) -> Option<(u64, u64)> {
+    let before: u64 = 0
+    let after: u64 = 0
+    for x in exprs {
+        if x.partition_by.len() > 0 || !(x.frame.units is .Rows) { return .None }
+        if x.call is .Function { func: f, .. } && !(f.name == "first_value" || f.name == "last_value" || f.name == "nth_value") { return .None }
+        match x.frame.start {
+            .Preceding(l) => {
+                let .Some(n) = near_rows(l) else { return .None }
+                before = std.num.max(before, n)
+            }
+            _ => {}
+        }
+        match x.frame.end {
+            .Following(l) => {
+                let .Some(n) = near_rows(l) else { return .None }
+                after = std.num.max(after, n)
+            }
+            _ => {}
+        }
+    }
+    .Some((before, after))
+}
+
+/// A frame offset, unless it is unbounded or so large that ranges would overlap too much.
+priv fn near_rows(l: expr.Literal) -> Option<u64> {
+    let n: u64 = match l.value.value {
+        .Int(x) => { if x < 0 { return .None } x.to_u64() }
+        .UInt(x) => x
+        _ => { return .None }
+    }
+    if n <= 4096 { .Some(n) } else { .None }
+}
+
+/// Evaluate ranges of the input that overlap by what the frames reach, and cut the results to size.
+priv fn overlapping(exprs: [phys.WindowExpr], specs: [func.WindowSpec], all: view col.Batch, near: (u64, u64), cx: EvalCx, env: Env)
+    -> Vec<col.Batch> needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let n: u64 = all.len
+    let parts: u64 = std.num.min(env.workers * WINDOW_RANGES, n / 8192)
+    let ranges: Vec<(u64, u64)> = [(n * i / parts, n * (i + 1) / parts) for i in 0..parts]
+    let done: Vec<Result<col.Batch, expr.SqlError>> = std.tasks.par_map_dynamic(ranges, 1, { r =>
+        overlapping_piece(exprs, specs, all, r.0, r.1, near, cx)
+    })
+    complete(move done)?
+}
+
+priv fn overlapping_piece(
+    exprs: [phys.WindowExpr], specs: [func.WindowSpec], all: view col.Batch, from: u64, to: u64, near: (u64, u64), cx: EvalCx,
+) -> Result<col.Batch, expr.SqlError> {
+    let low: u64 = from - std.num.min(from, near.0)
+    let high: u64 = std.num.min(to + near.1, all.len)
+    try {
+        let wide = all.slice(low, high - low)
+        let made = window_columns(exprs, specs, wide, cx)?
+        let out = all.slice(from, to - from)
+        for m in made { out.columns.push(m.slice(from - low, to - from)) }
+        .Ok(out)
+    } catch { e => .Err(e) }
 }
 
 /// All batches, or the first error.
@@ -72,8 +137,9 @@ priv fn window_ranges(partition_by: [phys.PhysExpr], all: view col.Batch, order:
     let c = Chunk.borrow(all)
     let cx = env.eval_cx()
     let st = EvalState.new()
-    let part: Vec<col.Column> = []
-    for e in partition_by { part.push(eval_column(e, c, cx, mut st)?) }
+    let values: Vec<col.Datum> = []
+    for e in partition_by { values.push(eval_plain(e, c, cx, mut st)?) }
+    let part = datum_views(c, values)
     let out: Vec<(u64, u64)> = []
     let from: u64 = 0
     let ranges: u64 = env.workers * WINDOW_RANGES
@@ -95,7 +161,7 @@ priv fn window_ranges(partition_by: [phys.PhysExpr], all: view col.Batch, order:
     out
 }
 
-priv fn same_partition(part: [col.Column], order: Option<[u32]>, a: u64, b: u64) -> bool {
+priv fn same_partition(part: [view col.Column], order: Option<[u32]>, a: u64, b: u64) -> bool {
     let (x, y): (u64, u64) = match order {
         .Some(o) => (o[a].to_u64(), o[b].to_u64())
         .None => (a, b)
@@ -128,12 +194,12 @@ priv fn window_columns(exprs: [phys.WindowExpr], specs: [func.WindowSpec], all: 
     let w: view phys.WindowExpr = exprs[0]
     let c = Chunk.borrow(all)
     let st = EvalState.new()
-    let part: Vec<col.Column> = []
-    for e in w.partition_by { part.push(eval_column(e, c, cx, mut st)?) }
-    let order: Vec<col.Column> = []
-    for k in w.order_by { order.push(eval_column(k.expr, c, cx, mut st)?) }
+    let part: Vec<col.Datum> = []
+    for e in w.partition_by { part.push(eval_plain(e, c, cx, mut st)?) }
+    let order: Vec<col.Datum> = []
+    for k in w.order_by { order.push(eval_plain(k.expr, c, cx, mut st)?) }
     let options: Vec<col.SortOptions> = [sort_options(k.options) for k in w.order_by]
-    let layout = func.WindowLayout.new(column_refs(part), column_refs(order), options, all.len)
+    let layout = func.WindowLayout.new(datum_views(c, part), datum_views(c, order), options, all.len)
     let out: Vec<col.Column> = []
     for i in 0..exprs.len() { out.push(window_call(exprs[i], specs[i], c, layout, cx, mut st)?) }
     out

@@ -228,7 +228,9 @@ With a memory limit that is left out, as the texts could not be written to disk.
 
 The input of a window node is sorted by `PARTITION BY` and `ORDER BY`.
 It is cut between partitions into ranges, which the workers evaluate on their own (`windows.blood`).
-Without `PARTITION BY` one thread does it all.
+Without `PARTITION BY` that works only if every frame is a number of rows before and after its own, up to 4096: each range
+then comes with those rows around it.
+Otherwise one thread does it all.
 
 ### Not done yet
 
