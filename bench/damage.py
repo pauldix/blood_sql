@@ -191,8 +191,9 @@ def damage_encrypted(b, rng, others):
         with open(rng.choice(others), "rb") as f:
             x = f.read()
         # Both files begin alike: earlier it would be all of the other one.
-        at = rng.randrange(64, min(len(b), len(x)))
-        return b[:at] + x[at:]
+        if min(len(b), len(x)) > 64:
+            at = rng.randrange(64, min(len(b), len(x)))
+            return b[:at] + x[at:]
     return damage_bytes(b, rng)
 
 

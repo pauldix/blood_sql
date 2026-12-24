@@ -290,7 +290,7 @@ result; the first two runs did not count those.
 ## Damaged files and hostile statements
 
 ```sh
-bench/damage.py --seed 1 --cases 2000               # parquet, arrow, csv, json, avro and sql
+bench/damage.py --seed 1 --cases 2000               # parquet, encrypted, arrow, csv, json, avro and sql
 bench/damage.py parquet --check --errors
 bench/damage.py --replay FINDING.sql...
 ```
@@ -300,6 +300,10 @@ Each has to end in an SQL error or a result within 10 seconds and 3 GB.
 A trap, a signal, a hang or more memory is a finding, and its file is kept.
 `sql` makes statements that are nested deeply, have very long lists, or are cut off.
 A damaged recursive query can really have no end, such as `n + 1` that became `n * + 1`.
-With `--check`, results that differ from those of the intact file are compared with pyarrow's.
+With `--check`, results that differ from those of the intact file are compared with pyarrow's, those of CSV, JSON
+and Avro files with DataFusion's.
 Most of what that lists is no error: a flipped bit in a value of a file without checksums cannot be noticed, and pyarrow
 also refuses values that do not fit their type.
+DataFusion refuses a CSV file with an open quote or a last escape character, but only if it infers the schema and comes to
+that place; with the columns declared it reads such files as we do.
+For `encrypted`, any difference from the intact file is a finding, because the encryption protects every byte.
