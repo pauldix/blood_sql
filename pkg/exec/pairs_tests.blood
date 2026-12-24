@@ -1,0 +1,211 @@
+/// Joins in which a row has more matches than one piece of pairs holds, compared with a loop over both sides.
+namespace exec
+
+test "many matches in each join type" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { assert said_by(try check_many(false)) == "" } }
+test "many matches in a build side of several parts" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { assert said_by(try check_many(true)) == "" } }
+test "many matches for NOT IN" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { assert said_by(try check_null_joins()) == "" } }
+test "many matches within a memory limit" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { assert said_by(try check_many_filed()) == "" } }
+
+priv fn said_by<T>(r: Result<T, expr.SqlError>) -> str { match r { .Ok(_) => "", .Err(e) => e.message() } }
+
+/// The rows of one side: a key, a number that grows, and a second key.
+priv struct JoinRows {
+    k: Vec<Option<i64>>
+    v: Vec<i64>
+    s: Vec<i64>
+}
+
+priv fn JoinRows.table(r: JoinRows, batch: u64) -> MemTable {
+    let batches: Vec<col.Batch> = []
+    let at: u64 = 0
+    while at < r.k.len() {
+        let to: u64 = std.num.min(at + batch, r.k.len())
+        let ok: Vec<bool> = [r.k[i].is_some() for i in at..to]
+        let k: Vec<i64> = [r.k[i] ?? 0 for i in at..to]
+        let nulls: Option<col.Bits> = col.Bits.from_bools(ok).into_nulls()
+        let columns: Vec<col.Column> = [
+            col.Column.new(.Int64, nulls, .I64(k)), col.Column.new(.Int64, .None, .I64([r.v[i] for i in at..to]))
+            col.Column.new(.Int64, .None, .I64([r.s[i] for i in at..to]))
+        ]
+        batches.push(col.Batch { columns, len: to - at })
+        at = to
+    }
+    MemTable { schema: schema_of(["k", "v", "s"], .Int64), partitions: [batches] }
+}
+
+/// What a test joins, and how.
+priv struct ManyCase {
+    kind: expr.JoinType
+    /// Only pairs whose left number is larger.
+    filtered: bool
+    not_in: bool = false
+    /// The second key counts.
+    scoped: bool = false
+}
+
+/// Two numbers of a row, either of which can be missing, as one.
+priv fn row_code(a: Option<i64>, b: Option<i64>) -> i64 { ((a ?? -1) + 1) * 10000000 + (b ?? -1) + 1 }
+
+/// The rows of the join, by definition.
+priv fn looped(l: JoinRows, r: JoinRows, c: ManyCase) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let n: u64 = l.k.len()
+    let matched: Vec<bool> = Vec.filled(n, false)
+    let open: Vec<bool> = Vec.filled(n, false)
+    for j in 0..r.k.len() {
+        let (any, maybe) = (false, false)
+        for i in 0..n {
+            if c.filtered && l.v[i] <= r.v[j] || c.scoped && l.s[i] != r.s[j] { continue }
+            if l.k[i].is_none() || r.k[j].is_none() {
+                maybe = true
+                open[i] = true
+                continue
+            }
+            if (l.k[i] ?? 0) != (r.k[j] ?? 0) { continue }
+            any = true
+            matched[i] = true
+            if c.kind is .Inner | .Left | .Right | .Full { out.push(row_code(.Some(l.v[i]), .Some(r.v[j]))) }
+        }
+        let put: bool = match c.kind {
+            .RightSemi => any
+            .RightAnti => !any && !(c.not_in && maybe)
+            _ => false
+        }
+        if put { out.push(row_code(.Some(r.v[j]), .None)) }
+        if c.kind is .RightMark { out.push(row_code(.Some(r.v[j]), .Some(if any { 1 } else { 0 }))) }
+        if c.kind is .Right | .Full && !any { out.push(row_code(.None, .Some(r.v[j]))) }
+    }
+    for i in 0..n {
+        let put: bool = match c.kind {
+            .Left | .Full => !matched[i]
+            .LeftSemi => matched[i]
+            .LeftAnti => !matched[i] && !(c.not_in && open[i])
+            _ => false
+        }
+        if put { out.push(row_code(.Some(l.v[i]), .None)) }
+        if c.kind is .LeftMark {
+            let mark: Option<i64> = if matched[i] { .Some(1) } else if c.not_in && open[i] { .None } else { .Some(0) }
+            out.push(row_code(.Some(l.v[i]), mark))
+        }
+    }
+    out
+}
+
+priv fn numbers_or_flags(c: col.Column) -> Vec<Option<i64>> {
+    if c.data is .Bool(b) { return [if c.is_null(i) { .None } else if b.get(i) { .Some(1) } else { .Some(0) } for i in 0..c.len] }
+    values_of(c)
+}
+
+/// The rows of the join as the executor finds them.
+priv fn joined_rows(l: MemTable, r: MemTable, c: ManyCase, fetch: Option<u64>, limit: Option<u64>, workers: u64) -> Vec<i64>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let two = schema_of(["a", "b"], .Int64)
+    let e = phys.PhysExpr.predicate(phys.PhysExpr.col(two, 0), .Gt, phys.PhysExpr.col(two, 1))
+    let filter: Option<phys.JoinFilter> = if c.filtered {
+        .Some(phys.JoinFilter { expr: e, columns: [(.Left, 1), (.Right, 1)], schema: two.clone() })
+    } else { .None }
+    let on: Vec<(phys.PhysExpr, phys.PhysExpr)> = [(phys.PhysExpr.col(l.schema, 0), phys.PhysExpr.col(r.schema, 0))]
+    if c.scoped { on.push((phys.PhysExpr.col(l.schema, 2), phys.PhysExpr.col(r.schema, 2))) }
+    let columns: Vec<u64> = match c.kind {
+        .Inner | .Left | .Right | .Full => [1, 4]
+        .LeftMark | .RightMark => [1, 3]
+        _ => [1]
+    }
+    let schema = if columns.len() == 2 { two.clone() } else { schema_of(["a"], .Int64) }
+    if c.kind is .LeftMark | .RightMark { schema.fields[1].data_type = .Boolean }
+    let j = phys.HashJoin {
+        on, join_type: c.kind, mode: .CollectLeft, filter, projection: .Some(columns), null_aware: c.not_in, null_aware_value_keys: 1
+    }
+    let p = phys.PhysicalPlan.new(.HashJoin(j), [scan_table(l, 1), scan_table(r, 2)], schema.clone())
+    if fetch.is_some() { p = phys.PhysicalPlan.new(.GlobalLimit { skip: 0, fetch }, [p], schema) }
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions { memory_limit: limit, temp_directory: .Some("/spill") }
+    let cx = ExecContext {
+        registry, config, options, tables: [TableRef { id: 1, table: l }, TableRef { id: 2, table: r }], workers: .Some(workers)
+    }
+    let out: Vec<i64> = []
+    for b in collect(p, cx)? {
+        let x = numbers_or_flags(b.columns[0])
+        let y: Vec<Option<i64>> = if b.columns.len() > 1 { numbers_or_flags(b.columns[1]) } else { Vec.filled(b.len, .None) }
+        for i in 0..b.len { out.push(row_code(x[i], y[i])) }
+    }
+    out
+}
+
+const ALL_KINDS: [expr.JoinType; 10] = [.Inner, .Left, .Right, .Full, .LeftSemi, .LeftAnti, .LeftMark, .RightSemi, .RightAnti, .RightMark]
+
+/// Two keys have thousands of rows on the left, a few have one. The filter takes no, some or all matches of a row, and
+/// often only those at the end, which are in a later piece.
+priv fn check_many(large: bool) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let n: u64 = if large { 120000 } else { 9000 }
+    let m: u64 = if large { 12 } else { 60 }
+    let near: i64 = if large { 1000003 } else { 1 }
+    let l = JoinRows {
+        k: [if i % 100 == 7 { .None } else if i % 9 < 5 { .Some(0) } else if i % 9 < 8 { .Some(near) } else { .Some(i.to_i64() * near) } for i in 0..n]
+        v: [i.to_i64() for i in 0..n], s: [0 for _ in 0..n]
+    }
+    let r = JoinRows {
+        k: [if i % 11 == 3 { .None } else if i % 7 == 2 { .Some(i.to_i64() * 9 * near + 8 * near) } else { .Some((i % 2).to_i64() * near) } for i in 0..m]
+        v: [(i * n / m * 21 / 20).to_i64() for i in 0..m], s: [0 for _ in 0..m]
+    }
+    let (left, right) = (l.table(5000), r.table(25))
+    for kind in ALL_KINDS {
+        for filtered in [false, true] {
+            let c = ManyCase { kind, filtered }
+            let want = looped(l, r, c)
+            for workers in [1u64, 3] {
+                let got = joined_rows(left, right, c, .None, .None, workers)?
+                assert "$kind $filtered ${got.len()} ${got == want}" == "$kind $filtered ${want.len()} true"
+            }
+            // The limit ends inside a piece, and inside the matches of a row.
+            if want.len() > 40000 {
+                let got = joined_rows(left, right, c, .Some(40000), .None, 2)?
+                assert "$kind $filtered ${got == want.view_of()[0..40000].to_vec()}" == "$kind $filtered true"
+            }
+        }
+    }
+}
+
+priv fn check_null_joins() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let (n, m): (u64, u64) = (6000, 60)
+    // Nulls on neither side, on each, and on both. Many of the right side have the same null.
+    for (left_nulls, right_nulls) in [(false, false), (true, false), (false, true), (true, true)] {
+        let l = JoinRows {
+            k: [if left_nulls && i % 10 == 3 { .None } else { .Some((i % 50).to_i64()) } for i in 0..n]
+            v: [i.to_i64() for i in 0..n], s: [(i % 4).to_i64() for i in 0..n]
+        }
+        let r = JoinRows {
+            k: [if right_nulls && i % 3 == 1 { .None } else { .Some((i % 40).to_i64()) } for i in 0..m]
+            v: [(i * 105).to_i64() for i in 0..m], s: [(i % 3).to_i64() for i in 0..m]
+        }
+        let (left, right) = (l.table(5000), r.table(25))
+        for kind in [expr.JoinType.LeftAnti, .LeftMark, .RightAnti] {
+            for (filtered, scoped) in [(false, false), (true, false), (false, true), (true, true)] {
+                let c = ManyCase { kind, filtered, not_in: true, scoped }
+                let want = looped(l, r, c)
+                let got = joined_rows(left, right, c, .None, .None, 2)?
+                assert "$kind $filtered $scoped ${got.len()} ${got == want}" == "$kind $filtered $scoped ${want.len()} true"
+            }
+        }
+    }
+}
+
+/// Both sides go to files, and each part has rows with many matches.
+priv fn check_many_filed() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    let (n, m): (u64, u64) = (20000, 1000)
+    let l = JoinRows { k: [.Some((i % 100).to_i64() * 1000003) for i in 0..n], v: [i.to_i64() for i in 0..n], s: [0 for _ in 0..n] }
+    let r = JoinRows { k: [.Some((i % 110).to_i64() * 1000003) for i in 0..m], v: [(i * 21).to_i64() for i in 0..m], s: [0 for _ in 0..m] }
+    let (left, right) = (l.table(2000), r.table(300))
+    for kind in ALL_KINDS {
+        for filtered in [false, true] {
+            let c = ManyCase { kind, filtered }
+            let want = looped(l, r, c)
+            let got = joined_rows(left, right, c, .None, .Some(600000), 2)?
+            want.sort_unstable()
+            got.sort_unstable()
+            assert "$kind $filtered ${got.len()} ${got == want}" == "$kind $filtered ${want.len()} true"
+        }
+    }
+}

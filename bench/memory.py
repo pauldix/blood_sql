@@ -5,7 +5,8 @@
     scripts/heavy.sh python3 bench/memory.py --check [--shell PATH]
 
 `--check` needs no benchmark data: it makes a file, runs all queries under 50 MB with four threads, and fails if one takes
-more than twice the limit and 20 MB for each thread, or gives another result than without a limit.
+more than twice the limit and 20 MB for each thread, or gives another result than without a limit. Joins with many matches
+must stay within that without a limit as well.
 
 Memory is the peak of RssAnon in /proc/PID/status, sampled: what the process allocated itself, without mapped files, which
 the system can drop at any time. For DataFusion, which runs inside Python, the memory before the query is subtracted.
@@ -47,6 +48,17 @@ QUERIES = {
         ["SET datafusion.sql_parser.dialect = 'PostgreSQL'"],
         "WITH c AS MATERIALIZED (SELECT id3, v2 FROM large) SELECT count(*), sum(a.v2) FROM "
         "(SELECT v2 FROM c WHERE id3 % 2 = 0 UNION ALL SELECT v2 FROM c WHERE id3 % 3 = 0) a"),
+}
+# Joins whose rows have thousands of matches, about 200 million pairs. `--check` runs them without a limit too, and they may
+# take no more memory then, as nobody has to keep the pairs.
+SIDE = "(SELECT id2 % 2 AS k, id3 AS v FROM large WHERE id3 < 20000)"
+MANY = {
+    "join with many matches": ([], f"SELECT count(*), sum(a.v + b.v) FROM {SIDE} a JOIN {SIDE} b ON a.k = b.k"),
+    "full join with a filter": (
+        [], f"SELECT count(*), sum(a.v), sum(b.v) FROM {SIDE} a FULL JOIN {SIDE} b ON a.k = b.k AND a.v + b.v < 9000"),
+    "semi join": ([], f"SELECT count(*), sum(v) FROM {SIDE} a WHERE EXISTS (SELECT 1 FROM {SIDE} b WHERE a.k = b.k)"),
+    "anti join with a filter": (
+        [], f"SELECT count(*), sum(v) FROM {SIDE} a WHERE NOT EXISTS (SELECT 1 FROM {SIDE} b WHERE a.k = b.k AND a.v + b.v < 9)"),
 }
 WORKER = """
 import sys, time
@@ -140,10 +152,10 @@ def check(shell, scratch):
     TABLES[:] = tables(path, path)
     allowed = 2 * CHECK_LIMIT + PER_THREAD * CHECK_THREADS
     bad = 0
-    for name, (setup, sql) in QUERIES.items():
+    for name, (setup, sql) in (QUERIES | MANY).items():
         ok, _, free, want = ours(shell, CHECK_THREADS, "none", setup, sql, scratch)
         fits, _, most, got = ours(shell, CHECK_THREADS, f"{CHECK_LIMIT}M", setup, sql, scratch)
-        fine = ok and most <= allowed and fits and same(got, want)
+        fine = ok and most <= allowed and fits and same(got, want) and (name in QUERIES or free <= allowed)
         bad += not fine
         print(f"{'ok  ' if fine else 'FAIL'} {name}: {most:.0f} MB of {allowed} MB, without a limit {free:.0f} MB"
               + ("" if fine else f": {got} instead of {want}"), flush=True)

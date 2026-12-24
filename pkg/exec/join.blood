@@ -239,153 +239,6 @@ priv fn build_part(
     BuildPart { table, starts, rows: sorted }
 }
 
-/// Which probe rows meet which build rows.
-struct Pairs {
-    build: Vec<u32> = []
-    probe: Vec<u32> = []
-}
-
-priv fn all_found(groups: [u32]) -> bool {
-    let missing: u32 = 0
-    for g in groups { missing |= if g == NO_GROUP { 1 } else { 0 } }
-    missing == 0
-}
-
-/// Add the pairs of one part. `rows` are the probe rows that `groups` is about, if not all.
-@overflow(wrap)
-priv fn add_pairs(p: BuildPart, groups: [u32], rows: Option<[u32]>, mut out: Pairs) {
-    let unique = p.starts.len() == 0
-    if unique && rows.is_none() && out.build.len() == 0 {
-        let n: u64 = groups.len()
-        if all_found(groups) {
-            out.build = groups.to_vec()
-            out.probe = col.identity(n)
-            return
-        }
-        // At most one pair for each row: write all, and step only over matches.
-        let build: Vec<u32> = Vec.filled(n, 0u32)
-        let probe: Vec<u32> = Vec.filled(n, 0u32)
-        let k: u64 = 0
-        for i in 0..n {
-            build[k] = groups[i]
-            probe[k] = i.to_u32()
-            k += if groups[i] != NO_GROUP { 1 } else { 0 }
-        }
-        build.truncate(k)
-        probe.truncate(k)
-        out.build = move build
-        out.probe = move probe
-        return
-    }
-    for i in 0..groups.len() {
-        if groups[i] == NO_GROUP { continue }
-        let r: u32 = match rows {
-            .Some(rs) => rs[i]
-            .None => i.to_u32()
-        }
-        if unique {
-            out.build.push(groups[i])
-            out.probe.push(r)
-        } else {
-            let g: u64 = groups[i].to_u64()
-            for k in p.starts[g].to_u64()..p.starts[g + 1].to_u64() {
-                out.build.push(p.rows[k])
-                out.probe.push(r)
-            }
-        }
-    }
-}
-
-/// All pairs with equal keys, by probe row and then by build row.
-priv fn find_pairs(b: JoinBuild, keys: [view col.Column], n: u64, null_equals_null: bool, mut l: Local) -> Pairs
-    fails { expr.SqlError } {
-    let out = Pairs {}
-    let valid: Option<col.Bits> = if null_equals_null { .None } else { valid_keys(keys) }
-    let groups: Vec<u32> = Vec.filled(n, NO_GROUP)
-    if b.parts.len() == 1 {
-        if b.dense is .Some(d) {
-            d.find(keys[0], mut groups)
-            // The build side has no nulls then, so a null matches nothing even where nulls equal each other.
-            if null_equals_null && valid_keys(keys) is .Some(v) { for i in 0..n { if !v.get(i) { groups[i] = NO_GROUP } } }
-        } else {
-            b.parts[0].table.lookup(keys, mut l.lookup, mut groups)?
-        }
-        if valid is .Some(v) { for i in 0..n { if !v.get(i) { groups[i] = NO_GROUP } } }
-        out.build.reserve(n)
-        out.probe.reserve(n)
-        add_pairs(b.parts[0], groups, .None, mut out)
-        return out
-    }
-    let tables: Vec<view GroupTable> = []
-    for i in 0..b.parts.len() { let t: view GroupTable = b.parts[i].table; tables.push(t) }
-    let part_of: Vec<u32> = Vec.filled(n, 0u32)
-    if lookup_packed_parts(tables, b.shift, keys, mut l.lookup, mut groups, mut part_of) {
-        if valid is .Some(v) { for i in 0..n { if !v.get(i) { groups[i] = NO_GROUP } } }
-        let unique = true
-        for p in b.parts { if p.starts.len() > 0 { unique = false } }
-        if unique {
-            add_pairs(b.parts[0], groups, .None, mut out)
-        } else { add_part_pairs(b.parts, groups, part_of, mut out) }
-        return out
-    }
-    let hashes = part_hashes(b.parts[0].table, keys, n)
-    let lists: Vec<Vec<u32>> = []
-    for _ in 0..b.parts.len() { lists.push([]) }
-    for i in 0..n {
-        if valid is .Some(v) && !v.get(i) { continue }
-        lists[hashes[i] >> b.shift].push(i.to_u32())
-    }
-    // Look each part up, then go through the probe rows in order again.
-    for p in 0..b.parts.len() {
-        if lists[p].len() == 0 { continue }
-        let mine: Vec<col.Column> = [k.take(lists[p]) for k in keys]
-        let got: Vec<u32> = Vec.filled(lists[p].len(), 0u32)
-        b.parts[p].table.lookup(column_refs(mine), mut l.lookup, mut got)?
-        for i in 0..got.len() {
-            groups[lists[p][i].to_u64()] = got[i]
-            part_of[lists[p][i].to_u64()] = p.to_u32()
-        }
-    }
-    add_part_pairs(b.parts, groups, part_of, mut out)
-    out
-}
-
-/// Add the pairs of rows whose keys are in different parts.
-priv fn add_part_pairs(parts: [BuildPart], groups: [u32], part_of: [u32], mut out: Pairs) {
-    for i in 0..groups.len() {
-        if groups[i] == NO_GROUP { continue }
-        let p: view BuildPart = parts[part_of[i].to_u64()]
-        if p.starts.len() == 0 {
-            out.build.push(groups[i])
-            out.probe.push(i.to_u32())
-            continue
-        }
-        let g: u64 = groups[i].to_u64()
-        for k in p.starts[g].to_u64()..p.starts[g + 1].to_u64() {
-            out.build.push(p.rows[k])
-            out.probe.push(i.to_u32())
-        }
-    }
-}
-
-/// Keep the pairs for which the join filter is true.
-priv fn filter_pairs(f: phys.JoinFilter, build: col.Batch, c: Chunk, move ps: Pairs, cx: EvalCx, mut l: Local) -> Pairs
-    fails { expr.SqlError } {
-    if ps.build.len() == 0 { return ps }
-    let columns: Vec<col.Column> = []
-    for (side, i) in f.columns {
-        columns.push(match side {
-            .Left => build.columns[i].take(ps.build)
-            .Right => c.col(i).take(ps.probe)
-        })
-    }
-    let both = Chunk.own(move columns, ps.build.len())
-    let keep = eval_filter(f.expr, both, cx, mut l.eval)?
-    if keep.all() { return ps }
-    let some = keep.indices()
-    Pairs { build: [ps.build[i.to_u64()] for i in some], probe: [ps.probe[i.to_u64()] for i in some] }
-}
-
 /// Probe one chunk and push what comes out.
 pub fn probe_push(
     at: u64, move c: Chunk, j: JoinSpec, b: JoinBuild, slot: u64, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local,
@@ -406,93 +259,100 @@ pub fn probe_push(
             }
         }
     }
-    let ps = find_pairs(b, keys, c.len, j.null_equals_null, mut l)?
-    if j.node > 0 { l.marks[slot].count(ps.probe) }
-    if j.filter is .Some(f) { ps = filter_pairs(f, b.batch, c, move ps, cx, mut l)? }
-    if b.nulls is .Some(x) {
-        if j.join_type is .RightAnti {
-            // The probe rows are the outer ones: drop those that match or might.
-            let drop = col.Bits.filled(c.len, false)
-            for r in ps.probe { drop.set(r.to_u64(), true) }
-            if x.simple {
-                if x.null_keys.is_some() { return }
-                if b.batch.len > 0 { for i in 0..c.len { if keys[0].is_null(i) { drop.set(i, true) } } }
-            } else {
-                let maybe = unknown_pairs(x, j, b.batch, keys, c, cx, mut l)?
-                for r in maybe.probe { drop.set(r.to_u64(), true) }
+    let m = find_matches(b, keys, c.len, j.null_equals_null, mut l)?
+    if j.node > 0 { l.marks[slot].count(m, b.parts) }
+    match j.join_type {
+        .RightSemi | .RightAnti | .RightMark => {
+            let hit = probe_hits(m, b, j, c, cx, mut l)?
+            if j.join_type is .RightAnti && b.nulls is .Some(x) {
+                // The probe rows are the outer ones: drop those that match or might.
+                if x.simple {
+                    if x.null_keys.is_some() { return }
+                    if b.batch.len > 0 { for i in 0..c.len { if keys[0].is_null(i) { hit.set(i, true) } } }
+                } else { hit = unknown_rows(x, j, b.batch, keys, c, false, move hit, cx, mut l)? }
             }
-            let rows = drop.not().indices()
-            if rows.len() > 0 { push(at, c.take(rows, j.projection), ops, sink, cx, mut l)? }
+            push_hits(at, move c, j, move hit, ops, sink, cx, mut l)?
             return
         }
-        l.marks[slot].any_row = true
-        if x.simple {
-            if keys[0].null_count() > 0 { l.marks[slot].any_null = true }
-        } else {
-            let maybe = unknown_pairs(x, j, b.batch, keys, c, cx, mut l)?
-            for r in maybe.build { l.marks[slot].unknown.set(r.to_u64(), true) }
+        .LeftSemi | .LeftAnti | .LeftMark => {
+            if j.filter is .Some(f) { mark_filtered(m, f, b, c, slot, cx, mut l)? } else { mark_groups(m, b, mut l.marks[slot].matched) }
+        }
+        _ => {
+            stream_pairs(at, mut c, j, b, mut m, slot, ops, sink, cx, mut l)?
+            return
         }
     }
-    emit_pairs(at, mut c, j, b.batch, move ps, slot, ops, sink, cx, mut l)?
+    let .Some(x) = b.nulls else { return }
+    l.marks[slot].any_row = true
+    if x.simple {
+        if keys[0].null_count() > 0 { l.marks[slot].any_null = true }
+    } else {
+        let known = std.mem.replace(mut l.marks[slot].unknown, col.Bits.filled(0, false))
+        l.marks[slot].unknown = unknown_rows(x, j, b.batch, keys, c, true, move known, cx, mut l)?
+    }
 }
 
-/// The pairs that a `NOT IN` compares with a null result: the other keys are equal, the filter is true, no
-/// pair of values differs and some value is null.
-priv fn unknown_pairs(
-    x: NullIndex, j: JoinSpec, build: col.Batch, keys: [view col.Column], c: Chunk, cx: EvalCx, mut l: Local,
-) -> Pairs fails { expr.SqlError } {
-    let ps = Pairs {}
-    let probe_null: Vec<bool> = Vec.filled(c.len, false)
-    for k in 0..x.values.len() { for i in 0..c.len { if keys[k].is_null(i) { probe_null[i] = true } } }
-    let build_null: Vec<bool> = Vec.filled(build.len, false)
-    for v in x.values { if v.nulls is .Some(ok) { for i in 0..build.len { if !ok.get(i) { build_null[i] = true } } } }
-    let with_null: Vec<u32> = [i.to_u32() for i in 0..build.len if build_null[i]]
-    match x.scope {
-        .None => for i in 0..c.len {
-            if probe_null[i] {
-                for r in 0..build.len {
-                    ps.build.push(r.to_u32())
-                    ps.probe.push(i.to_u32())
-                }
-            } else {
-                for r in with_null {
-                    ps.build.push(r)
-                    ps.probe.push(i.to_u32())
-                }
-            }
+/// Put out the pairs of a chunk, one piece after the other, for the joins that put out rows of both sides.
+priv fn stream_pairs(
+    at: u64, mut c: Chunk, j: JoinSpec, b: JoinBuild, mut m: Matches, slot: u64, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local,
+) needs { std.sys.Fs } fails { expr.SqlError } {
+    let marks = marks_build(j.join_type)
+    if marks && j.filter.is_none() { mark_groups(m, b, mut l.marks[slot].matched) }
+    if m.unique && j.filter.is_none() && j.join_type is .Right | .Full {
+        // Every probe row comes once, with its build row or without one.
+        let build = std.mem.replace(mut m.groups, [])
+        for g in mut build { g = if g == NO_GROUP { col.NULL_ROW } else { g } }
+        push_pairs(at, mut c, j, b.batch, build, col.identity(c.len), true, ops, sink, cx, mut l)?
+        return
+    }
+    // Whether an earlier piece had a pair of the probe row that this one begins with.
+    let met = false
+    loop {
+        let from: u64 = m.at
+        let ps = m.next(b.parts)
+        let last = m.at == c.len
+        if j.filter is .Some(f) {
+            ps = filter_pairs(f, b.batch, c, move ps, cx, mut l)?
+            if marks { for r in ps.build { l.marks[slot].matched.set(r.to_u64(), true) } }
         }
-        .Some(p) => {
-            let rest: Vec<view col.Column> = []
-            for i in x.values.len()..keys.len() { let k: view col.Column = keys[i]; rest.push(k) }
-            let groups: Vec<u32> = Vec.filled(c.len, NO_GROUP)
-            p.table.lookup(rest, mut l.lookup, mut groups)?
-            if valid_keys(rest) is .Some(ok) { for i in 0..c.len { if !ok.get(i) { groups[i] = NO_GROUP } } }
-            let all = Pairs {}
-            add_pairs(p, groups, .None, mut all)
-            for i in 0..all.build.len() {
-                if probe_null[all.probe[i].to_u64()] || build_null[all.build[i].to_u64()] {
-                    ps.build.push(all.build[i])
-                    ps.probe.push(all.probe[i])
-                }
-            }
+        if j.join_type is .Right | .Full {
+            let again = ps.probe.len() > 0 && ps.probe[ps.probe.len() - 1].to_u64() == m.at
+            let next = again || met && m.at == from
+            ps = with_unmatched(ps, from, m.at, met)
+            met = next
+        }
+        push_pairs(at, mut c, j, b.batch, ps.build, ps.probe, last, ops, sink, cx, mut l)?
+        if last || has_enough(sink, l) { return }
+    }
+}
+
+/// Whether the rows that a limit wants are there.
+priv fn has_enough(sink: Sink, l: Local) -> bool { sink is .Collect { need } && need is .Some(n) && l.morsel_rows >= n }
+
+/// The pairs, and the probe rows `from..to` that are in none of them, where their matches would have been. All pairs of
+/// these rows are there, except for those of row `from` in earlier pieces: `met` says whether there were any.
+priv fn with_unmatched(ps: Pairs, from: u64, to: u64, met: bool) -> Pairs {
+    let n: u64 = ps.probe.len()
+    let out = Pairs { build: Vec.with_capacity(n + to - from), probe: Vec.with_capacity(n + to - from) }
+    let k: u64 = 0
+    for i in from..to {
+        if k == n || ps.probe[k].to_u64() != i {
+            if i == from && met { continue }
+            out.build.push(col.NULL_ROW)
+            out.probe.push(i.to_u32())
+            continue
+        }
+        while k < n && ps.probe[k].to_u64() == i {
+            out.build.push(ps.build[k])
+            out.probe.push(ps.probe[k])
+            k += 1
         }
     }
-    // A pair of values that are both known and differ settles it.
-    let out = Pairs {}
-    for i in 0..ps.build.len() {
-        let a: u64 = ps.build[i].to_u64()
-        let b: u64 = ps.probe[i].to_u64()
-        let open = true
-        for k in 0..x.values.len() {
-            let v: view col.Column = x.values[k]
-            if !v.is_null(a) && !keys[k].is_null(b) && !v.eq_rows(a, keys[k], b) { open = false }
-        }
-        if open {
-            out.build.push(ps.build[i])
-            out.probe.push(ps.probe[i])
-        }
+    // Pairs of the row that goes on in the next piece.
+    for q in k..n {
+        out.build.push(ps.build[q])
+        out.probe.push(ps.probe[q])
     }
-    if j.filter is .Some(f) { return filter_pairs(f, build, c, move out, cx, mut l)? }
     out
 }
 
@@ -510,52 +370,21 @@ pub fn JoinBuild.settle_nulls(b: JoinBuild, j: JoinSpec, mut m: Marks) {
 /// Rows in one output chunk of a join, about.
 const JOIN_CHUNK: u64 = 32768
 
-/// Put out what the join type wants of a chunk's pairs, which are in the order of the probe rows.
-priv fn emit_pairs(
-    at: u64, mut c: Chunk, j: JoinSpec, build: col.Batch, move ps: Pairs, slot: u64, ops: [Op], sink: Sink, cx: EvalCx,
-    mut l: Local,
+/// Put out what a join that only asks for matches wants of the probe rows, of which `hit` have one.
+priv fn push_hits(
+    at: u64, move c: Chunk, j: JoinSpec, move hit: col.Bits, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local,
 ) needs { std.sys.Fs } fails { expr.SqlError } {
-    if marks_build(j.join_type) { for r in ps.build { l.marks[slot].matched.set(r.to_u64(), true) } }
-    match j.join_type {
-        .LeftSemi | .LeftAnti | .LeftMark => {}
-        .RightSemi | .RightAnti => {
-            let hit = col.Bits.filled(c.len, false)
-            for r in ps.probe { hit.set(r.to_u64(), true) }
-            let rows = if j.join_type is .RightSemi { hit.indices() } else { hit.not().indices() }
-            if rows.len() == 0 { return }
-            push(at, c.take(rows, j.projection), ops, sink, cx, mut l)?
-        }
-        .RightMark => {
-            let hit = col.Bits.filled(c.len, false)
-            for r in ps.probe { hit.set(r.to_u64(), true) }
-            let columns: Vec<col.Column> = []
-            for i in 0..c.width() { columns.push(c.col(i).to_owned()) }
-            columns.push(col.Column { data_type: .Boolean, len: c.len, nulls: .None, data: .Bool(hit) })
-            let out = Chunk.own(move columns, c.len)
-            if j.projection is .Some(p) { out.select(p) }
-            push(at, move out, ops, sink, cx, mut l)?
-        }
-        .Inner | .Left => push_pairs(at, mut c, j, build, ps.build, ps.probe, true, ops, sink, cx, mut l)?
-        .Right | .Full => {
-            // Probe rows without a match go where their matches would have been.
-            let bs: Vec<u32> = Vec.with_capacity(ps.build.len() + c.len)
-            let rs: Vec<u32> = Vec.with_capacity(ps.build.len() + c.len)
-            let k: u64 = 0
-            for i in 0..c.len {
-                if k < ps.probe.len() && ps.probe[k].to_u64() == i {
-                    while k < ps.probe.len() && ps.probe[k].to_u64() == i {
-                        bs.push(ps.build[k])
-                        rs.push(ps.probe[k])
-                        k += 1
-                    }
-                } else {
-                    bs.push(col.NULL_ROW)
-                    rs.push(i.to_u32())
-                }
-            }
-            push_pairs(at, mut c, j, build, bs, rs, true, ops, sink, cx, mut l)?
-        }
+    if j.join_type is .RightMark {
+        let columns: Vec<col.Column> = []
+        for i in 0..c.width() { columns.push(c.col(i).to_owned()) }
+        columns.push(col.Column { data_type: .Boolean, len: c.len, nulls: .None, data: .Bool(hit) })
+        let out = Chunk.own(move columns, c.len)
+        if j.projection is .Some(p) { out.select(p) }
+        push(at, move out, ops, sink, cx, mut l)?
+        return
     }
+    let rows = if j.join_type is .RightSemi { hit.indices() } else { hit.not().indices() }
+    if rows.len() > 0 { push(at, c.take(rows, j.projection), ops, sink, cx, mut l)? }
 }
 
 /// Join types whose result depends on which build rows had a match.
@@ -704,19 +533,17 @@ pub fn nested_push(
         if !streams { for r in ps.probe { hit.set(r.to_u64(), true) } }
         if j.join_type is .Inner | .Left | .Right | .Full {
             push_pairs(at, mut c, j, build, ps.build, ps.probe, false, ops, sink, cx, mut l)?
-        }
+            if has_enough(sink, l) { return }
+        } else if !streams && hit.all() { break }
         b = end
     }
     if streams { return }
-    // The probe rows that are left.
-    let ps = match j.join_type {
-        .Right | .Full => {
-            let rows = hit.not().indices()
-            let none: Vec<u32> = Vec.filled(rows.len(), col.NULL_ROW)
-            push_pairs(at, mut c, j, build, none, rows, true, ops, sink, cx, mut l)?
-            return
-        }
-        _ => Pairs { build: [], probe: hit.indices() }
+    if j.join_type is .Right | .Full {
+        // The probe rows that are left.
+        let rows = hit.not().indices()
+        let none: Vec<u32> = Vec.filled(rows.len(), col.NULL_ROW)
+        push_pairs(at, mut c, j, build, none, rows, true, ops, sink, cx, mut l)?
+        return
     }
-    emit_pairs(at, mut c, j, build, move ps, slot, ops, sink, cx, mut l)?
+    push_hits(at, move c, j, move hit, ops, sink, cx, mut l)?
 }

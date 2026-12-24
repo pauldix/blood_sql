@@ -117,6 +117,13 @@ least key is a position in an array (`dense.blood`).
 Otherwise there is a hash table, and above 100,000 rows 16 of them by hash, built in parallel. Keys that fit into
 64 bits are looked up in all 16 in one loop, others by first dividing the probe rows.
 Rows with equal keys are a range in one array; with unique keys the array is left out.
+A probe row can match any number of build rows, so pairs are never made all at once (`pairs.blood`).
+A worker keeps for each row of a probe chunk which group of build rows it meets, makes at most 32,768 pairs, sends the
+joined rows on, and continues where it stopped, also in the middle of the matches of one row.
+A limit above can stop it after any piece.
+Semi, anti and mark joins make no pairs.
+If they have a filter, those that ask about probe rows try the first match of each row, and then more and more for the
+rows where none has passed; those that ask about build rows leave out the ones already marked.
 An inner join puts out a text key that is a column on both sides once for both, taken from the probe side.
 Matches of build rows are marked in a bitmap per worker, and the rows that depend on them come after the last probe
 row. A sort-merge join runs as a hash join that probes with the side whose order it keeps.
@@ -284,6 +291,7 @@ DataFusion does not count the memory of windows, and its aggregations take much 
 
 `bench/memory.py --check` makes its own data, runs these queries under 50 MB with four threads, and fails if one takes
 more than twice the limit and 20 MB for each thread.
+Joins with 200 million pairs must stay within that without a limit too.
 It also fails if a repeated query needs new pages instead of the memory that the query before it freed.
 
 Without a limit nothing is counted.
