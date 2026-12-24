@@ -1,0 +1,58 @@
+/// Calls that have the same value for all rows.
+namespace exec
+
+test "a frame of all rows gives what it gives for one batch" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_constant_columns()? } }
+
+priv fn check_constant_columns() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let schema = col.Schema.new([col.Field.new("x", .Float64, true), col.Field.new("s", .Utf8, true), col.Field.new("k", .Int64, true)])
+    let batches: Vec<col.Batch> = []
+    let from: u64 = 0
+    // The sum of these floats depends on the order and on the pieces in which they are added.
+    for size in [1000u64, 0, 7, 20001, 65, 12000] {
+        let x: Vec<f64> = [(i * i + 1).to_f64() / 7.0 for i in from..from + size]
+        let k: Vec<i64> = [(i % 100).to_i64() for i in from..from + size]
+        let some: Vec<bool> = [i % 11 != 3 for i in from..from + size]
+        let s = col.Builder.new(.Utf8, size)
+        for i in from..from + size { s.push_str("text ${i % 5000}") catch { e => fail col_error(e) } }
+        batches.push(col.Batch {
+            columns: [
+                col.Column.new(.Float64, .Some(col.Bits.from_bools(some)), .F64(x)), s.finish(), col.Column.new(.Int64, .None, .I64(k))
+            ]
+            len: size
+        })
+        from += size
+    }
+    let all_rows = frame_of(.Rows, .Preceding(rows_away(.None)), .Following(rows_away(.None)))
+    let up_to_peers = frame_of(.Range, .Preceding(rows_away(.None)), .CurrentRow)
+    let low = phys.PhysExpr.predicate(phys.PhysExpr.col(schema, 2), .Lt, int(40))
+    let exprs: Vec<phys.WindowExpr> = []
+    for (name, c, filtered) in [("sum", 0u64, false), ("sum", 0, true), ("max", 1, false), ("count", 0, true), ("min", 2, false), ("sum", 2, true)] {
+        let arg = phys.PhysExpr.col(schema, c)
+        let t: col.DataType = if name == "count" { .Int64 } else { schema.fields[c].data_type.clone() }
+        exprs.push(phys.WindowExpr {
+            call: .Aggregate(phys.AggExpr {
+                func: registry.aggregate(name) ?? expr.FuncRef { id: 0, name: "" }
+                arg_fields: [phys.arg_field(arg)], args: [arg], return_field: col.Field.new(name, t.clone(), true), name: name.clone()
+                filter: if filtered { .Some(low.clone()) } else { .None }
+            })
+            name: name.clone(), field: col.Field.new(name, t, true), partition_by: [], order_by: []
+            frame: if filtered { up_to_peers.clone() } else { all_rows.clone() }
+        })
+    }
+    let plan = scan_of(MemTable { schema, partitions: [[]] })
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let cx = ExecContext { registry, config, options, tables: [] }
+    let one = concat_all(batches.clone())?
+    for workers in [1u64, 3] {
+        let env = Env { cx, workers, subqueries: [] }
+        let want = concat_all(window_rows(plan, exprs, [one.clone()], env)?)?
+        let got = window_rows(plan, exprs, batches.clone(), env)?
+        // The rows stay in their batches.
+        assert got.len() == batches.len()
+        let got = concat_all(move got)?
+        assert got.len == from && want.len == from && got.columns.len() == 3 + exprs.len()
+        for i in 0..got.columns.len() { assert got.columns[i].same_rows(want.columns[i]) }
+    }
+}

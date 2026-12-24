@@ -365,7 +365,10 @@ With a memory limit that is left out, as the texts could not be written to disk.
 
 The input of a window node is sorted by `PARTITION BY` and `ORDER BY`.
 It is cut between partitions into ranges, which the workers evaluate on their own (`windows.blood`).
-Without `PARTITION BY` the workers share a call only if its results in one range follow from little else:
+If there is no `PARTITION BY` and every call is an aggregate over all rows, as in `sum(x) OVER ()`, the rows stay in their
+batches, and each batch gets a column with the one value.
+Only the columns that the calls read are put together, so that a sum of floats is rounded as it is for one batch.
+Otherwise the workers share a call without `PARTITION BY` only if its results in one range follow from little else:
 
 - Frames of some rows before and after their own, up to 4096: each range comes with those rows around it.
 - `row_number`, `rank`, `dense_rank`, `count` and sums of whole numbers from the first row on: what came before a range is

@@ -21,9 +21,12 @@ fn window_node(plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], env: Env) -> V
 fn window_rows(plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], move rows: Vec<col.Batch>, env: Env) -> Vec<col.Batch>
     needs { std.tasks.Tasks } fails { expr.SqlError } {
     if rows.len() == 0 || exprs.len() == 0 { return rows }
-    let all = concat_shared(move rows, env)?
     // Workers cannot look functions up.
     let specs: Vec<func.WindowSpec> = [window_spec(x, env) for x in exprs]
+    if exprs[0].partition_by.len() == 0 && rows.len() > 1 && specs.all({ s => s.is_constant(exprs[0].order_by.len() > 0) }) {
+        return constant_columns(exprs, specs, move rows, env)?
+    }
+    let all = concat_shared(move rows, env)?
     let cx = env.eval_cx()
     match partition_order(plan, exprs[0].partition_by, all, env)? {
         .None => {
@@ -56,6 +59,54 @@ fn window_rows(plan: phys.PhysicalPlan, exprs: [phys.WindowExpr], move rows: Vec
             [all]
         }
     }
+}
+
+/// The rows with a column for each call, if each has the same value for all rows. The rows stay where they are, and only the
+/// columns that the calls read are put together: in pieces, sums of floats would round in another way.
+priv fn constant_columns(exprs: [phys.WindowExpr], specs: [func.WindowSpec], move rows: Vec<col.Batch>, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let read: Vec<u64> = []
+    for x in exprs {
+        if x.call is .Aggregate(a) {
+            for e in a.args { e.push_columns(mut read) }
+            for k in a.order_by { k.expr.push_columns(mut read) }
+            if a.filter is .Some(f) { f.push_columns(mut read) }
+        }
+    }
+    read.sort()
+    read.dedup()
+    let n: u64 = 0
+    for b in rows { n += b.len }
+    let made: Vec<Result<col.Column, expr.SqlError>> = std.tasks.par_map_dynamic(read, 1, { k => concat_column(rows, k) })
+    let columns: Vec<col.Column> = []
+    for m in move made { match move m { .Ok(c) => columns.push(c), .Err(e) => { fail e } } }
+    // The other columns have no place in the chunk, as nobody asks for them.
+    let c = Chunk.own(move columns, n)
+    let cols: Vec<ColRef> = Vec.filled(rows[0].columns.len(), ColRef { own: true, at: std.u32.MAX })
+    for i in 0..read.len() { cols[read[i]] = ColRef { own: true, at: i.to_u32() } }
+    c.cols = move cols
+    let cx = env.eval_cx()
+    let values: Vec<col.Column> = []
+    for i in 0..exprs.len() { values.push(constant_value(exprs[i], specs[i], c, cx)?) }
+    std.tasks.par_for_chunks_mut(mut rows, 1, { _, mut part =>
+        for b in mut part {
+            let zeros: Vec<u32> = Vec.filled(b.len, 0u32)
+            for v in values { b.columns.push(v.take(zeros)) }
+        }
+    })
+    rows
+}
+
+/// The value of the call for all rows of the chunk, as one row.
+priv fn constant_value(x: phys.WindowExpr, spec: func.WindowSpec, c: Chunk, cx: EvalCx) -> col.Column fails { expr.SqlError } {
+    let st = EvalState.new()
+    let vals: Vec<col.Datum> = []
+    let filter = call_values(x, c, cx, mut st, mut vals)?
+    let args: Vec<col.Arg> = [c.arg(v) for v in vals]
+    func.eval_partition(spec, c.len, func.WindowInput { args, filter: match filter {
+        .Some(b) => .Some(b)
+        .None => .None
+    } })?
 }
 
 /// How a call over one partition is evaluated for a range of it.
@@ -429,6 +480,17 @@ priv fn window_call(
     x: phys.WindowExpr, spec: func.WindowSpec, c: Chunk, layout: func.WindowLayout, cx: EvalCx, mut st: EvalState,
 ) -> col.Column fails { expr.SqlError } {
     let vals: Vec<col.Datum> = []
+    let filter = call_values(x, c, cx, mut st, mut vals)?
+    let args: Vec<col.Arg> = [c.arg(v) for v in vals]
+    func.eval_window(spec, layout, func.WindowInput { args, filter: match filter {
+        .Some(b) => .Some(b)
+        .None => .None
+    } })?
+}
+
+/// Add the values of a call's arguments, and return which rows its filter lets pass.
+priv fn call_values(x: phys.WindowExpr, c: Chunk, cx: EvalCx, mut st: EvalState, mut vals: Vec<col.Datum>) -> Option<col.Bits>
+    fails { expr.SqlError } {
     let filter: Option<col.Bits> = .None
     match x.call {
         .Aggregate(a) => {
@@ -438,9 +500,5 @@ priv fn window_call(
         }
         .Function { args, .. } => { for e in args { vals.push(eval(e, c, cx, mut st)?) } }
     }
-    let args: Vec<col.Arg> = [c.arg(v) for v in vals]
-    func.eval_window(spec, layout, func.WindowInput { args, filter: match filter {
-        .Some(b) => .Some(b)
-        .None => .None
-    } })?
+    filter
 }
