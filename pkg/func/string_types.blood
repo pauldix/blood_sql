@@ -1,0 +1,283 @@
+/// What the string functions tell the planner: result types, coercion and rewrites.
+namespace func
+
+fn string_first_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(args[0].clone()) }
+
+fn string_utf8(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.Utf8) }
+
+fn string_int64(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.Int64) }
+
+fn string_boolean(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(.Boolean) }
+
+fn string_boolean_or_null(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(if args[0] is .Null { .Null } else { .Boolean }) }
+
+/// The plain string type for the result of a function of this argument.
+fn string_plain_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { string_result_type(args[0], "function") }
+
+fn string_result_type(t: col.DataType, name: str) -> Result<col.DataType, expr.SqlError> {
+    match t {
+        .LargeUtf8 | .LargeBinary => .Ok(.LargeUtf8)
+        .Utf8 | .Binary | .Utf8View | .BinaryView | .FixedSizeBinary { .. } => .Ok(.Utf8)
+        .Null => .Ok(.Null)
+        .Dictionary { value, .. } => string_result_type(value.view(), name)
+        _ => .Err(.Execution("The ${std.text.upper(name)} function can only accept strings, but got $t."))
+    }
+}
+
+fn string_view_or_plain_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if args[0] is .Utf8View { .Ok(.Utf8View) } else { string_plain_type(args) }
+}
+
+/// Map the value type inside a dictionary.
+fn string_map_type(t: col.DataType, f: fn(col.DataType) -> col.DataType) -> col.DataType {
+    match t {
+        .Dictionary { key, value } => {
+            let k: view col.DataType = key.view()
+            col.DataType.dict_of(k.to_owned(), string_map_type(value.view(), f))
+        }
+        _ => f(t)
+    }
+}
+
+fn string_int32(t: col.DataType) -> col.DataType { .Int32 }
+
+fn string_length_leaf(t: col.DataType) -> col.DataType {
+    match t {
+        .LargeUtf8 | .LargeBinary => .Int64
+        .Null => .Null
+        _ => .Int32
+    }
+}
+
+fn string_ascii_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(string_map_type(args[0], string_int32)) }
+
+fn string_length_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> { .Ok(string_map_type(args[0], string_length_leaf)) }
+
+fn string_pair_length_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    match expr.string_type(args[0], args[1]) {
+        .Some(t) => .Ok(string_length_leaf(t))
+        .None => .Err(.Execution("Unsupported data types for levenshtein. Expected Utf8, LargeUtf8 or Utf8View"))
+    }
+}
+
+fn string_replace_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    match expr.string_type(args[0], args[1]) {
+        .Some(t) => string_result_type(t, "replace")
+        .None => .Err(.Execution("Unsupported data types for replace. Expected Utf8, LargeUtf8 or Utf8View"))
+    }
+}
+
+fn string_strpos_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let nullable: bool = false
+    for f in a.fields { if f.nullable { nullable = true } }
+    .Ok(col.Field.new("strpos", string_length_leaf(a.fields[0].data_type), nullable))
+}
+
+fn string_lower_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> { .Ok(col.Field.new("lower", a.fields[0].data_type.clone(), a.fields[0].nullable)) }
+
+fn string_upper_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> { .Ok(col.Field.new("upper", a.fields[0].data_type.clone(), a.fields[0].nullable)) }
+
+/// Substrings of a dictionary with small keys could need more keys than there are.
+fn string_substr_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    if args[0] is .Dictionary { key, value } {
+        if !(key.view() is .Int32 | .UInt32 | .Int64 | .UInt64) {
+            let v: view col.DataType = value.view()
+            return .Ok(v.to_owned())
+        }
+    }
+    .Ok(args[0].clone())
+}
+
+/// The widest type of strings, or of binaries if there are no strings.
+fn string_concat_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    let order: Vec<col.DataType> = [.BinaryView, .LargeBinary, .Binary, .Utf8View, .LargeUtf8]
+    for t in order { for a in args { if a == t { return .Ok(t.clone()) } } }
+    .Ok(.Utf8)
+}
+
+fn string_concat_types(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    if args.len() == 0 { return .Err(.Plan("concat does not support zero arguments")) }
+    .Ok(string_concat_common(args))
+}
+
+fn string_concat_ws_types(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    if args.len() < 2 { return .Err(.Plan("concat_ws expects at least 2 arguments, got ${args.len()}")) }
+    .Ok(string_concat_common(args))
+}
+
+/// Every argument as the widest string type, or the widest binary type if all strings are missing.
+fn string_concat_common(args: [col.DataType]) -> Vec<col.DataType> {
+    let text: bool = false
+    let binary: bool = false
+    let viewed: bool = false
+    let large: bool = false
+    for a in args {
+        let t: col.DataType = dictionary_value_type(a)
+        if is_binary(t) { binary = true } else if !(t is .Null) { text = true }
+        if t is .Utf8View | .BinaryView { viewed = true }
+        if t is .LargeUtf8 | .LargeBinary { large = true }
+    }
+    let common: col.DataType = if binary && !text {
+        if viewed { .BinaryView } else if large { .LargeBinary } else { .Binary }
+    } else if viewed { .Utf8View } else if large { .LargeUtf8 } else { .Utf8 }
+    [common.clone() for _a in args]
+}
+
+/// The text of a constant, which may be null. `.None` if this is not a string constant.
+fn string_constant(e: expr.Expr) -> Option<Option<str>> {
+    let .Some(s) = e.as_literal() else { return .None }
+    if !s.data_type.is_text() { return .None }
+    match s.value {
+        .Str(t) => .Some(.Some(t.clone()))
+        .Null => .Some(.None)
+        _ => .None
+    }
+}
+
+fn string_literal(t: col.DataType, s: str) -> expr.Expr { expr.Expr.literal(col.Scalar.new(t.clone(), .Str(s.clone()))) }
+
+fn string_call(name: str, args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    let .Some(f) = info.registry.scalar(name) else { return .Err(.Internal("no function $name")) }
+    .Ok(.Expr(expr.Expr.call(f, args.clone())))
+}
+
+/// Join neighbouring constants and drop nulls.
+fn string_concat_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    let types: Vec<col.DataType> = []
+    for a in args {
+        if a.as_literal() is .Some(s) {
+            if is_binary(s.data_type) { return .Ok(.Original(args.clone())) }
+            if !s.data_type.is_text() { return .Err(.Internal("The scalar ${expr.scalar_text(s)} should be casted to string type during the type coercion.")) }
+            types.push(s.data_type.clone())
+        }
+    }
+    let t: col.DataType = string_concat_type(types)?
+    let out: Vec<expr.Expr> = []
+    let pending: str = ""
+    let changed: bool = false
+    for a in args {
+        if string_constant(a) is .Some(text) {
+            if text is .Some(s) { pending.push(s) }
+            changed = true
+        } else {
+            if pending.len() > 0 { out.push(string_literal(t, pending)) }
+            pending = ""
+            out.push(a.clone())
+        }
+    }
+    if pending.len() > 0 { out.push(string_literal(t, pending)) }
+    if !changed || out == args { return .Ok(.Original(args.clone())) }
+    string_call("concat", out, info)
+}
+
+fn string_concat_ws_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    let kept: Vec<expr.Expr> = [args[0].clone()]
+    for i in 1..args.len() {
+        let null: bool = false
+        if args[i].as_literal() is .Some(s) { null = s.is_null() }
+        if !null { kept.push(args[i].clone()) }
+    }
+    let .Some(delimiter) = string_constant(args[0]) else { return .Ok(.Original(move kept)) }
+    let t: col.DataType = .Utf8
+    if args[0].as_literal() is .Some(s) { t = s.data_type.clone() }
+    let .Some(sep) = delimiter else { return .Ok(.Expr(expr.Expr.literal(col.Scalar.null(t)))) }
+    if sep.len() == 0 {
+        let rest: Vec<expr.Expr> = [args[i].clone() for i in 1..args.len()]
+        return match string_concat_simplify(rest.clone(), info)? {
+            .Original(_) => string_call("concat", rest, info)
+            .Expr(e) => .Ok(.Expr(e))
+        }
+    }
+    let out: Vec<expr.Expr> = [args[0].clone()]
+    let pending: Option<str> = .None
+    for i in 1..kept.len() {
+        if string_constant(kept[i]) is .Some(.Some(s)) {
+            pending = .Some(match pending { .None => s.clone(), .Some(p) => "$p$sep$s" })
+        } else {
+            if pending is .Some(p) { out.push(string_literal(t, p)) }
+            pending = .None
+            out.push(kept[i].clone())
+        }
+    }
+    if pending is .Some(p) { out.push(string_literal(t, p)) }
+    if out == args { return .Ok(.Original(args.clone())) }
+    string_call("concat_ws", out, info)
+}
+
+/// `starts_with(x, 'ab')` is `x LIKE 'ab%'`.
+fn string_starts_with_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    let .Some(.Some(prefix)) = string_constant(args[1]) else { return .Ok(.Original(args.clone())) }
+    let pattern: str = ""
+    for c in prefix.chars() {
+        if c == '\\' || c == '%' || c == '_' { pattern.push("\\") }
+        pattern.push(std.text.from_scalar(c))
+    }
+    pattern.push("%")
+    let from: col.DataType = (try args[0].data_type(info.schema, info.registry))?
+    let .Some(t) = expr.string_type(from, .Utf8) else { return .Ok(.Original(args.clone())) }
+    let l: expr.Expr = if from == t { args[0].clone() } else { expr.Expr.cast(args[0].clone(), t.clone()) }
+    let r: expr.Expr = if t is .Utf8 { string_literal(.Utf8, pattern) } else { expr.Expr.cast(string_literal(.Utf8, pattern), t.clone()) }
+    .Ok(.Expr(expr.Expr { kind: .Like { negated: false, case_insensitive: false, escape: "" }, args: [move l, move r] }))
+}
+
+fn string_regexp_match_type(args: [col.DataType]) -> Result<col.DataType, expr.SqlError> {
+    .Ok(if args[0] is .Null { .Null } else { col.DataType.list_of(args[0].clone()) })
+}
+
+fn string_regexp_leaf(t: col.DataType) -> Result<col.DataType, expr.SqlError> {
+    match t {
+        .LargeUtf8 | .LargeBinary => .Ok(.LargeUtf8)
+        .Utf8 | .Binary => .Ok(.Utf8)
+        .Utf8View | .BinaryView => .Ok(.Utf8View)
+        .Null => .Ok(.Null)
+        _ => .Err(.Plan("the regexp_replace can only accept strings but got $t"))
+    }
+}
+
+fn string_regexp_replace_types(args: [col.DataType]) -> Result<Vec<col.DataType>, expr.SqlError> {
+    if args.len() < 3 || args.len() > 4 { return .Err(.Plan("regexp_replace expects 3 or 4 arguments, got ${args.len()}")) }
+    let leaf: col.DataType = dictionary_value_type(args[0])
+    let plain: bool = leaf is .Utf8 | .LargeUtf8 | .Utf8View | .Binary | .LargeBinary | .BinaryView
+    let t: col.DataType = if plain { string_regexp_leaf(leaf)? } else { .Utf8View }
+    let out: Vec<col.DataType> = [t.clone() for _a in args]
+    if args[0] is .Dictionary { key, .. } {
+        let k: view col.DataType = key.view()
+        if plain { out[0] = col.DataType.dict_of(k.to_owned(), t.clone()) }
+    }
+    .Ok(out)
+}
+
+fn string_regexp_replace_field(a: expr.ReturnArgs) -> Result<col.Field, expr.SqlError> {
+    let constant: bool = true
+    for i in 1..a.scalars.len() { if a.scalars[i].is_none() { constant = false } }
+    let from: view col.DataType = a.fields[0].data_type
+    let t: col.DataType = match from {
+        .Dictionary { key, value } => {
+            let leaf: col.DataType = string_regexp_leaf(value.view())?
+            let k: view col.DataType = key.view()
+            if constant { col.DataType.dict_of(k.to_owned(), move leaf) } else { move leaf }
+        }
+        _ => string_regexp_leaf(from)?
+    }
+    .Ok(col.Field.new("regexp_replace", move t, true))
+}
+
+/// `regexp_like(s, r)` is `s ~ r`, and with flag `i`, `s ~* r`.
+fn string_regexp_like_simplify(args: Vec<expr.Expr>, info: expr.SimplifyInfo) -> Result<expr.Simplified, expr.SqlError> {
+    let op: expr.Operator = .RegexMatch
+    if args.len() == 3 {
+        let .Some(f) = args[2].as_literal() else { return .Ok(.Original(args.clone())) }
+        if !(f.data_type is .Utf8) { return .Ok(.Original(args.clone())) }
+        match f.value {
+            .Str(s) => if s == "i" { op = .RegexIMatch } else if s != "" { return .Ok(.Original(args.clone())) }
+            _ => return .Ok(.Original(args.clone()))
+        }
+    }
+    let l: col.DataType = (try args[0].data_type(info.schema, info.registry))?
+    let r: col.DataType = (try args[1].data_type(info.schema, info.registry))?
+    let types = try expr.binary_types(l, op, r)
+    let .Ok(t) = types else { return .Ok(.Original(args.clone())) }
+    let left: expr.Expr = if l == t.left { args[0].clone() } else { expr.Expr.cast(args[0].clone(), t.left.clone()) }
+    let right: expr.Expr = if r == t.right { args[1].clone() } else { expr.Expr.cast(args[1].clone(), t.right.clone()) }
+    .Ok(.Expr(expr.Expr.binary(move left, op, move right)))
+}

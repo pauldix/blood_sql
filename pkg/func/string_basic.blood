@@ -1,0 +1,259 @@
+/// Lengths, trimming, joining, and other kernels that treat a string as a whole.
+namespace func
+
+fn string_ascii(s: TextArg, n: u64, nulls: Option<col.Bits>) -> col.ColumnData {
+    let v: Vec<i32> = Vec.filled(n, 0)
+    for i in 0..n {
+        let b: [u8] = s.row(i)
+        if b.len() == 0 || !bit_valid(nulls, i) { continue }
+        let code: u32 = char_at(b, 0).0
+        v[i] = code.to_i32()
+    }
+    .I32(move v)
+}
+
+@overflow(wrap)
+fn string_byte_lengths(s: TextArg, n: u64, unit: u64, t: col.DataType) -> col.ColumnData {
+    let from: [u64] = s.offsets
+    let v: Vec<i64> = Vec.filled(n, 0)
+    let out: [i64] = v.slice_mut(0, n)
+    if s.step == 0 { for i in 0..n { out[i] = ((from[1] - from[0]) * unit).to_i64() } } else {
+        let hi: [u64] = from[1..n + 1]
+        let lo: [u64] = from[0..n]
+        for i in 0..n { out[i] = ((hi[i] - lo[i]) * unit).to_i64() }
+    }
+    string_int_data(move v, t)
+}
+
+fn string_char_lengths(s: TextArg, n: u64, t: col.DataType) -> col.ColumnData {
+    if std.bytes.is_ascii(s.all(n)) { return string_byte_lengths(s, n, 1, t) }
+    let v: Vec<i64> = [string_char_count(s.row(i)).to_i64() for i in 0..n]
+    string_int_data(move v, t)
+}
+
+/// The set of characters that a trim function removes.
+struct TrimSet { ascii: Vec<bool>, others: Vec<u32> }
+
+fn TrimSet.new(b: [u8]) -> TrimSet {
+    let ascii: Vec<bool> = Vec.filled(256, false)
+    let others: Vec<u32> = []
+    for c in string_chars(b) { if c < 128 { ascii[c.to_u64()] = true } else { others.push(c) } }
+    TrimSet { ascii: move ascii, others: move others }
+}
+
+/// The part of `b` that is left without the characters of the set at its ends.
+@inline
+fn TrimSet.range(set: TrimSet, b: [u8], left: bool, right: bool) -> (u64, u64) {
+    let from: u64 = 0
+    let to: u64 = b.len()
+    if left {
+        while from < to {
+            if b[from] < 128 {
+                if !set.ascii[b[from].to_u64()] { break }
+                from += 1
+            } else {
+                let (c, len) = char_at(b, from)
+                if !set.has_other(c) { break }
+                from += len
+            }
+        }
+    }
+    if right {
+        while to > from {
+            if b[to - 1] < 128 {
+                if !set.ascii[b[to - 1].to_u64()] { break }
+                to -= 1
+            } else {
+                let start: u64 = string_char_start_from_end(b[0..to], 1)
+                if !set.has_other(char_at(b, start).0) { break }
+                to = start
+            }
+        }
+    }
+    (from, to)
+}
+
+fn TrimSet.has_other(set: TrimSet, c: u32) -> bool {
+    for x in set.others { if x == c { return true } }
+    false
+}
+
+fn string_trim(s: TextArg, args: [ColArg], n: u64, nulls: Option<col.Bits>, left: bool, right: bool) -> col.ColumnData fails { expr.SqlError } {
+    let room: u64 = s.total(n)
+    if args.len() == 1 || args[1].step == 0 {
+        let space: Vec<u8> = [' ']
+        let set: TrimSet = if args.len() == 1 { TrimSet.new(space) } else { TrimSet.new(text_arg(args[1])?.row(0)) }
+        return string_rows(n, nulls, room) { i, out =>
+            let b: [u8] = s.row(i)
+            let (from, to) = set.range(b, left, right)
+            out.push_bytes(b[from..to])
+        }
+    }
+    let chars: TextArg = text_arg(args[1])?
+    string_rows(n, nulls, room) { i, out =>
+        let b: [u8] = s.row(i)
+        let (from, to) = TrimSet.new(chars.row(i)).range(b, left, right)
+        out.push_bytes(b[from..to])
+    }
+}
+
+fn string_chr(v: [i64], n: u64, nulls: Option<col.Bits>) -> col.ColumnData fails { expr.SqlError } {
+    let offsets: Vec<u64> = Vec.filled(n + 1, 0)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        if bit_valid(nulls, i) {
+            let c: i64 = v[i]
+            if c < 0 || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { fail expr.SqlError.Execution("invalid Unicode scalar value: $c") }
+            string_push_code_point(mut out, c.to_u32())
+        }
+        offsets[i + 1] = out.len()
+    }
+    string_data(move offsets, move out)
+}
+
+/// Append row `i` of each argument, skipping nulls.
+fn string_concat(args: [ColArg], n: u64) -> col.ColumnData fails { expr.SqlError } {
+    let texts: Vec<TextArg> = []
+    let nullable: Vec<bool> = []
+    let room: u64 = 0
+    // A loop over the arguments themselves would lend from its own variable.
+    for k in 0..args.len() {
+        if args[k].col.data is .Null || (args[k].step == 0 && args[k].col.is_null(0)) { continue }
+        let t: TextArg = text_arg(args[k])?
+        room += t.total(n)
+        texts.push(t)
+        nullable.push(args[k].step == 1 && args[k].col.nulls.is_some())
+    }
+    let some_null: bool = false
+    for x in nullable { if x { some_null = true } }
+    if some_null { return string_concat_nullable(args, n, room) }
+    // Every byte is known to fit, and rows are written in ascending order.
+    let offsets: Vec<u64> = Vec.filled(n + 1, 0)
+    let bytes: Vec<u8> = Vec.filled(room + 16, 0)
+    let out: [u8] = bytes.slice_mut(0, room + 16)
+    let at: u64 = 0
+    for i in 0..n {
+        for t in texts {
+            let k: u64 = i * t.step
+            let from: u64 = t.offsets[k]
+            let len: u64 = t.offsets[k + 1] - from
+            col.copy_bytes_loose(mut out, at, t.bytes, from, len)
+            at += len
+        }
+        offsets[i + 1] = at
+    }
+    bytes.truncate(room)
+    .Bytes(col.BytesData { offsets: move offsets, bytes: move bytes })
+}
+
+fn string_concat_nullable(args: [ColArg], n: u64, room: u64) -> col.ColumnData {
+    let none: Option<col.Bits> = .None
+    string_rows(n, none, room) { i, out =>
+        for a in args {
+            if !a.is_null(i) {
+                if as_bytes(a.col.data) is .Some(b) { out.push_bytes(b.row(i * a.step)) }
+            }
+        }
+    }
+}
+
+fn string_concat_ws(args: [ColArg], n: u64, t: col.DataType) -> col.Column fails { expr.SqlError } {
+    let sep: TextArg = text_arg(args[0])?
+    let nulls: Option<col.Bits> = if args[0].step == 0 { .None } else { args[0].col.nulls.clone() }
+    let room: u64 = sep.total(n) * args.len()
+    for i in 1..args.len() { if as_bytes(args[i].col.data) is .Some(b) { room += b.bytes.len() } }
+    let data: col.ColumnData = string_rows(n, nulls, room) { i, out =>
+        let first: bool = true
+        for k in 1..args.len() {
+            if !args[k].is_null(i) {
+                if as_bytes(args[k].col.data) is .Some(b) {
+                    if !first { out.push_bytes(sep.row(i)) }
+                    out.push_bytes(b.row(i * args[k].step))
+                    first = false
+                }
+            }
+        }
+    }
+    col.Column.new(t.clone(), nulls.clone(), move data)
+}
+
+/// How many bytes `repeat` may make in one string.
+fn string_limit(large: bool) -> u64 { if large { 4294967295 } else { 2147483647 } }
+
+fn string_repeat(s: TextArg, count: ColArg, n: u64, nulls: Option<col.Bits>, large: bool) -> col.ColumnData fails { expr.SqlError } {
+    let v: [i64] = int_arg(count)?
+    let limit: u64 = string_limit(large)
+    let room: u64 = 0
+    for i in 0..n {
+        if !bit_valid(nulls, i) { continue }
+        let times: u64 = std.num.max(v[i * count.step], 0).to_u64()
+        let len: u64 = s.row(i).len().saturating_mul(times)
+        if len > limit { fail expr.SqlError.Execution("string size overflow on repeat, max size is $limit, but got $len") }
+        room += len
+    }
+    string_rows(n, nulls, room) { i, out =>
+        let b: [u8] = s.row(i)
+        for _k in 0..std.num.max(v[i * count.step], 0) { out.push_bytes(b) }
+    }
+}
+
+/// Lower-case hexadecimal digits of the two's complement of integers.
+fn string_to_hex(c: col.Column, n: u64) -> col.ColumnData fails { expr.SqlError } {
+    let v: Vec<u64> = match c.data {
+        .I8(v) => [x.to_u8().to_u64() for x in v]
+        .I16(v) => [x.to_u16().to_u64() for x in v]
+        .I32(v) => [x.to_u32().to_u64() for x in v]
+        .I64(v) => [x.to_u64() for x in v]
+        .U8(v) => [x.to_u64() for x in v]
+        .U16(v) => [x.to_u64() for x in v]
+        .U32(v) => [x.to_u64() for x in v]
+        .U64(v) => v.clone()
+        _ => fail expr.SqlError.Internal("to_hex of ${c.data_type}")
+    }
+    let nulls: Option<col.Bits> = c.nulls.clone()
+    let spread: bool = v.len() < n
+    string_rows(n, nulls, n * 8) { i, out =>
+        let x: u64 = v[if spread { 0 } else { i }]
+        out.push_hex(x, 0, .Lower)
+    }
+}
+
+fn string_reverse(s: TextArg, n: u64, nulls: Option<col.Bits>) -> col.ColumnData {
+    string_rows(n, nulls, s.total(n)) { i, out =>
+        let b: [u8] = s.row(i)
+        let end: u64 = b.len()
+        while end > 0 {
+            let start: u64 = end - 1
+            while start > 0 && b[start] & 0xc0 == 0x80 { start -= 1 }
+            if end - start == 1 { out.push_byte(b[start]) } else { out.push_bytes(b[start..end]) }
+            end = start
+        }
+    }
+}
+
+/// A seed for random numbers, different for each call. `now` is the start time of the query.
+fn random_seed(config: expr.PlanConfig) -> u64 {
+    std.rand.splitmix_mix(config.now_nanos.to_u64()) ^ std.rand.splitmix_mix(std.sync.next_unique_id())
+}
+
+/// Random UUIDs, version 4.
+fn string_uuid(n: u64, config: expr.PlanConfig) -> col.Column {
+    let rng: std.rand.Rng = std.rand.seeded(random_seed(config))
+    let none: Option<col.Bits> = .None
+    let offsets: Vec<u64> = [i * 36 for i in 0..n + 1]
+    let out = std.bytes.Bytes.with_capacity(n * 36)
+    for _i in 0..n {
+        let a: u64 = rng.next()
+        let b: u64 = rng.next()
+        out.push_hex(a >> 32, 8, .Lower)
+        out.push_byte('-')
+        out.push_hex(a >> 16 & 0xffff, 4, .Lower)
+        out.push_byte('-')
+        out.push_hex(a & 0xfff | 0x4000, 4, .Lower)
+        out.push_byte('-')
+        out.push_hex(b >> 48 & 0x3fff | 0x8000, 4, .Lower)
+        out.push_byte('-')
+        out.push_hex(b & 0xffff_ffff_ffff, 12, .Lower)
+    }
+    col.Column.new(.Utf8, move none, string_data(move offsets, move out))
+}

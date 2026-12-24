@@ -1,0 +1,149 @@
+/// What the string kernels share: text arguments, loops that write one text per row, and characters in UTF-8.
+namespace func
+
+/// A text argument. Row `i` is at `i * step`, so that a constant has `step` 0.
+@derive(Copy)
+struct TextArg {
+    pub bytes: [u8]
+    pub offsets: [u64]
+    pub step: u64
+}
+
+/// Read an argument as text.
+fn text_arg(a: ColArg) -> TextArg fails { expr.SqlError } {
+    let b: view col.BytesData = bytes_arg(a)?
+    TextArg { bytes: b.bytes, offsets: b.offsets, step: a.step }
+}
+
+@inline(always)
+fn TextArg.row(a: TextArg, i: u64) -> [u8] {
+    let k: u64 = i * a.step
+    a.bytes[a.offsets[k]..a.offsets[k + 1]]
+}
+
+/// Bytes in `n` rows of the argument.
+fn TextArg.total(a: TextArg, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    if a.step == 0 { (a.offsets[1] - a.offsets[0]) * n } else { a.offsets[n] - a.offsets[0] }
+}
+
+/// The bytes of `n` rows as one slice.
+fn TextArg.all(a: TextArg, n: u64) -> [u8] { a.bytes[a.offsets[0]..a.offsets[if a.step == 0 { 1 } else { n }]] }
+
+/// The column that holds `out` cut at `offsets`.
+fn string_data(move offsets: Vec<u64>, move out: std.bytes.Bytes) -> col.ColumnData {
+    .Bytes(col.BytesData { offsets: move offsets, bytes: std.bytes.Bytes.into_vec(move out) })
+}
+
+/// One text per valid row, appended by `f`. `room` is how many bytes to expect.
+@inline(always)
+fn string_rows(n: u64, nulls: Option<col.Bits>, room: u64, f: (u64, mut std.bytes.Bytes) -> ()) -> col.ColumnData {
+    let offsets: Vec<u64> = Vec.filled(n + 1, 0)
+    let out = std.bytes.Bytes.with_capacity(room)
+    for i in 0..n {
+        if bit_valid(nulls, i) { f(i, mut out) }
+        offsets[i + 1] = out.len()
+    }
+    string_data(move offsets, move out)
+}
+
+/// Numbers as `Int32` or `Int64` data.
+fn string_int_data(move v: Vec<i64>, t: col.DataType) -> col.ColumnData {
+    if t is .Int64 { return .I64(move v) }
+    .I32(map1(v, 0i32) { x => x.to_i32() })
+}
+
+/// One number per valid row.
+@inline(always)
+fn string_ints(n: u64, nulls: Option<col.Bits>, t: col.DataType, f: u64 -> i64) -> col.ColumnData {
+    let v: Vec<i64> = Vec.filled(n, 0)
+    let out: [i64] = v.slice_mut(0, n)
+    for i in 0..n { if bit_valid(nulls, i) { out[i] = f(i) } }
+    string_int_data(move v, t)
+}
+
+/// How many characters valid UTF-8 has.
+@inline
+@overflow(wrap)
+fn string_char_count(b: [u8]) -> u64 {
+    let n: u64 = 0
+    if b.len() >= 64 {
+        let i: u64 = 0
+        while i < b.len() {
+            let end: u64 = std.num.min(i + 128, b.len())
+            let part: u8 = 0
+            for c in b[i..end] { part += if c & 0xc0 != 0x80 { 1u8 } else { 0u8 } }
+            n += part.to_u64()
+            i = end
+        }
+        return n
+    }
+    for c in b { n += if c & 0xc0 != 0x80 { 1u64 } else { 0u64 } }
+    n
+}
+
+/// Where character `k` starts, or the length if there are not that many.
+@inline
+fn string_char_start(b: [u8], from: u64, k: u64) -> u64 {
+    let at: u64 = from
+    let left: u64 = k
+    while left > 0 && at < b.len() {
+        at += 1
+        while at < b.len() && b[at] & 0xc0 == 0x80 { at += 1 }
+        left -= 1
+    }
+    at
+}
+
+/// Where the last `k` characters start, or 0 if there are not that many.
+@inline
+fn string_char_start_from_end(b: [u8], k: u64) -> u64 {
+    let at: u64 = b.len()
+    let left: u64 = k
+    while left > 0 && at > 0 {
+        at -= 1
+        while at > 0 && b[at] & 0xc0 == 0x80 { at -= 1 }
+        left -= 1
+    }
+    at
+}
+
+/// The characters of valid UTF-8.
+fn string_chars(b: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(b.len())
+    string_push_chars(b, mut out)
+    out
+}
+
+fn string_push_chars(b: [u8], mut out: Vec<u32>) {
+    let at: u64 = 0
+    while at < b.len() {
+        let (c, len) = char_at(b, at)
+        let code: u32 = c
+        out.push(code)
+        at += len
+    }
+}
+
+/// Where `needle` first is in `b` at or after `from`.
+@inline
+fn string_find(b: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if from + needle.len() > b.len() { return .None }
+    if needle.len() == 0 { return .Some(from) }
+    let at: u64 = if needle.len() == 1 { std.bytes.find_byte(b, from, b.len(), needle[0]) } else { std.bytes.find(b, from, b.len(), needle) }
+    if at == b.len() { .None } else { .Some(at) }
+}
+
+/// Append a character as UTF-8.
+@inline
+fn string_push_code_point(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { return out.push_byte(c.to_u8()) }
+    if c < 0x800 { out.push_byte((0xc0 | c >> 6).to_u8()) } else {
+        if c < 0x10000 { out.push_byte((0xe0 | c >> 12).to_u8()) } else {
+            out.push_byte((0xf0 | c >> 18).to_u8())
+            out.push_byte((0x80 | (c >> 12 & 0x3f)).to_u8())
+        }
+        out.push_byte((0x80 | (c >> 6 & 0x3f)).to_u8())
+    }
+    out.push_byte((0x80 | (c & 0x3f)).to_u8())
+}

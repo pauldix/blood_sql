@@ -1,0 +1,341 @@
+/// The `regexp_*` functions.
+///
+/// Matches are those of Rust's `regex` crate: of the matches that start first, the one that the pattern
+/// prefers, not the longest. The automaton of `regex.Matcher` finds where a match starts and `regex.Pike`
+/// where the preferred one ends.
+namespace func
+
+/// A compiled pattern with what searching for matches needs.
+struct Regexp {
+    matcher: regex.Matcher
+    pike: regex.Pike
+    work: regex.PikeWork
+    /// The longest match is the preferred one, so the automaton's answer is enough.
+    simple: bool
+    groups: u64
+}
+
+fn string_no_global(name: str) -> expr.SqlError { .Plan("$name() does not support the \"global\" option") }
+
+fn Regexp.new(pattern: str) -> Regexp fails { expr.SqlError } {
+    let matcher: regex.Matcher = compile_regex(pattern)?
+    let parsed = regex.parse_runtime(pattern) catch { e => fail expr.SqlError.Execution("Regular expression did not compile: ${regex_error(pattern, e)}") }
+    let pike: regex.Pike = regex.pike_from_parsed(parsed) catch { e => fail expr.SqlError.Execution("Regular expression did not compile: ${regex_error(pattern, e)}") }
+    let work: regex.PikeWork = pike.work()
+    let groups: u64 = matcher.capture_names().len()
+    Regexp { matcher: move matcher, pike: move pike, work: move work, simple: longest_is_first(pattern), groups }
+}
+
+/// Whether a pattern has no choice to make but how often to repeat one item, as often as possible.
+fn longest_is_first(pattern: str) -> bool {
+    let repeats: u64 = 0
+    let b: [u8] = pattern
+    for c in b {
+        if c == '|' || c == '?' || c == '{' { return false }
+        if c == '*' || c == '+' { repeats += 1 }
+    }
+    repeats <= 1
+}
+
+/// The first match at or after `from`.
+fn Regexp.find(mut r: Regexp, b: [u8], from: u64) -> Option<regex.Span> {
+    let .Some(hit) = r.matcher.find_bytes_at(b, from) else { return .None }
+    if r.simple { return .Some(hit) }
+    regex.find_first_bytes(r.pike, mut r.work, b, hit.lo)
+}
+
+/// Goes through the matches in a string. An empty match directly after another match does not count.
+struct RegexpWalk { at: u64 = 0, last: u64 = 0xffff_ffff_ffff_ffff }
+
+fn RegexpWalk.next(mut w: RegexpWalk, mut r: Regexp, b: [u8]) -> Option<regex.Span> {
+    if w.at > b.len() { return .None }
+    let .Some(m) = r.find(b, w.at) else { return .None }
+    if m.lo == m.hi && m.hi == w.last {
+        if w.at == b.len() { return .None }
+        w.at = string_char_start(b, w.at, 1)
+        let .Some(n) = r.find(b, w.at) else { return .None }
+        m = n
+    }
+    w.at = m.hi
+    w.last = m.hi
+    .Some(m)
+}
+
+/// Patterns by row: a new one is compiled only where it changes to one not seen before.
+struct RegexpCache { found: Map<str, u64>, compiled: Vec<Regexp>, last: Vec<u8>, last_flags: Vec<u8>, at: u64 }
+
+fn RegexpCache.new() -> RegexpCache { RegexpCache { found: Map.new(), compiled: [], last: [], last_flags: [], at: 0 } }
+
+/// The position in `compiled` of a pattern with flags.
+fn RegexpCache.get(mut c: RegexpCache, pattern: [u8], flags: [u8]) -> u64 fails { expr.SqlError } {
+    if c.compiled.len() > 0 && std.bytes.eq(c.last, pattern) && std.bytes.eq(c.last_flags, flags) { return c.at }
+    let text: str = regexp_with_flags(pattern, flags)
+    let at: u64 = c.compiled.len()
+    match c.found.index_of_str_opt(text) {
+        .Some(i) => { at = i }
+        .None => {
+            c.compiled.push(Regexp.new(text)?)
+            c.found.insert(move text, at)
+        }
+    }
+    c.at = at
+    c.last = pattern.to_vec()
+    c.last_flags = flags.to_vec()
+    at
+}
+
+fn regexp_with_flags(pattern: [u8], flags: [u8]) -> str {
+    let p: str = col.text_of(pattern)
+    if flags.len() == 0 { return p }
+    let f: str = col.text_of(flags)
+    "(?$f)$p"
+}
+
+/// The integer argument `k`, or `missing` for every row.
+struct RegexpNumber { v: Vec<i64>, step: u64 }
+
+fn regexp_number(args: [ColArg], k: u64, missing: i64) -> RegexpNumber fails { expr.SqlError } {
+    if k >= args.len() { return RegexpNumber { v: [missing], step: 0 } }
+    RegexpNumber { v: int_arg(args[k])?.to_vec(), step: args[k].step }
+}
+
+fn RegexpNumber.get(x: RegexpNumber, i: u64) -> i64 { x.v[i * x.step] }
+
+/// The flags of row `i`, empty if there is no such argument or if it is null.
+fn regexp_flags(args: [ColArg], k: u64, i: u64) -> [u8] from { args } {
+    if k < args.len() && !args[k].is_null(i) { if as_bytes(args[k].col.data) is .Some(b) { return b.row(i * args[k].step) } }
+    if as_bytes(args[0].col.data) is .Some(b) { return b.bytes[0..0] }
+    []
+}
+
+fn regexp_flags_checked(args: [ColArg], k: u64, i: u64, name: str) -> [u8] from { args } fails { expr.SqlError } {
+    let f: [u8] = regexp_flags(args, k, i)
+    for c in f { if c == 'g' { fail string_no_global(name) } }
+    f
+}
+
+/// `regexp_count(str, regexp[, start, flags])`
+fn string_regexp_count(s: TextArg, args: [ColArg], n: u64, nulls: Option<col.Bits>) -> col.ColumnData fails { expr.SqlError } {
+    let pattern: TextArg = text_arg(args[1])?
+    let start: RegexpNumber = regexp_number(args, 2, 1)?
+    let cache: RegexpCache = RegexpCache.new()
+    let out: Vec<i64> = Vec.filled(n, 0)
+    for i in 0..n {
+        if !bit_valid(nulls, i) { continue }
+        let k: u64 = cache.get(pattern.row(i), regexp_flags_checked(args, 3, i, "regexp_count")?)?
+        let from: i64 = start.get(i)
+        if from < 1 { fail expr.SqlError.Execution("regexp_count() requires start to be 1 based") }
+        let b: [u8] = s.row(i)
+        let .Some(at) = regexp_offset(b, from) else { continue }
+        let w: RegexpWalk = RegexpWalk {}
+        while w.next(mut cache.compiled[k], b[at..]).is_some() { out[i] += 1 }
+    }
+    .I64(move out)
+}
+
+/// Where character `start`, from 1, is. One past the last character is allowed.
+fn regexp_offset(b: [u8], start: i64) -> Option<u64> {
+    if start == 1 { return .Some(0) }
+    let k: u64 = (start - 1).to_u64()
+    if k > b.len() { return .None }
+    let at: u64 = string_char_start(b, 0, k)
+    if at == b.len() && string_char_count(b) < k { .None } else { .Some(at) }
+}
+
+/// `regexp_instr(str, regexp[, start, n, flags, group])`: the position of the `n`th match, or of a group in it.
+fn string_regexp_instr(s: TextArg, args: [ColArg], n: u64, nulls: Option<col.Bits>) -> col.ColumnData fails { expr.SqlError } {
+    let pattern: TextArg = text_arg(args[1])?
+    let start: RegexpNumber = regexp_number(args, 2, 1)?
+    let nth: RegexpNumber = regexp_number(args, 3, 1)?
+    let group: RegexpNumber = regexp_number(args, 5, 0)?
+    let cache: RegexpCache = RegexpCache.new()
+    let out: Vec<i64> = Vec.filled(n, 0)
+    for i in 0..n {
+        if !bit_valid(nulls, i) { continue }
+        let k: u64 = cache.get(pattern.row(i), regexp_flags_checked(args, 4, i, "regexp_instr")?)?
+        if start.get(i) < 1 { fail expr.SqlError.Execution("regexp_instr() requires start to be 1-based") }
+        if nth.get(i) < 1 { fail expr.SqlError.Execution("N must be 1 or greater") }
+        let b: [u8] = s.row(i)
+        let .Some(at) = regexp_offset(b, start.get(i)) else { continue }
+        let hit: Option<u64> = regexp_nth(mut cache.compiled[k], b[at..], nth.get(i), group.get(i))
+        if hit is .Some(p) { out[i] = string_char_count(b[0..at + p]).to_i64() + 1 }
+    }
+    .I64(move out)
+}
+
+/// Where the `n`th match starts, or group `group` in it.
+fn regexp_nth(mut r: Regexp, b: [u8], n: i64, group: i64) -> Option<u64> {
+    let w: RegexpWalk = RegexpWalk {}
+    for k in 1..n + 1 {
+        let .Some(m) = w.next(mut r, b) else { return .None }
+        if k < n { continue }
+        if group <= 0 { return .Some(m.lo) }
+        let .Some(c) = regex.captures_bytes(r.pike, mut r.work, b, m.lo) else { return .None }
+        if group.to_u64() >= c.len() { return .None }
+        let .Some(g) = c.get(group.to_u64()) else { return .None }
+        return .Some(g.lo)
+    }
+    .None
+}
+
+/// `regexp_like(str, regexp[, flags])`
+fn string_regexp_like(s: TextArg, args: [ColArg], n: u64, nulls: Option<col.Bits>) -> col.Bits fails { expr.SqlError } {
+    let pattern: TextArg = text_arg(args[1])?
+    let cache: OpCache = OpCache.new()
+    let out: col.Bits = col.Bits.filled(n, false)
+    let same: bool = pattern.step == 0 && (args.len() < 3 || args[2].step == 0)
+    let at: u64 = 0
+    while at < n {
+        let end: u64 = if same { n } else { at + 1 }
+        if bit_valid(nulls, at) || end > at + 1 {
+            let text: str = regexp_with_flags(pattern.row(at), regexp_flags_checked(args, 2, at, "regexp_like")?)
+            if text.len() == 0 {
+                for i in at..end { out.set(i, true) }
+            } else {
+                let slot: u64 = op_matcher(mut cache, text)?
+                let m: view regex.Matcher = cache.matchers.values_view()[slot]
+                let scratch: regex.Scratch = m.scratch()
+                for i in at..end { if bit_valid(nulls, i) && m.is_match_bytes_at_scratch(s.row(i), 0, mut scratch) { out.set(i, true) } }
+            }
+        }
+        at = end
+    }
+    out
+}
+
+/// `regexp_match(str, regexp[, flags])`: the groups of the first match, or all of it if there are no groups.
+fn string_regexp_match(args: [ColArg], n: u64, nulls: Option<col.Bits>, t: col.DataType) -> col.Column fails { expr.SqlError } {
+    let s: TextArg = text_arg(args[0])?
+    let pattern: TextArg = text_arg(args[1])?
+    let cache: RegexpCache = RegexpCache.new()
+    let valid: col.Bits = col.Bits.filled(n, false)
+    let lists: Vec<u64> = Vec.filled(n + 1, 0)
+    let offsets: Vec<u64> = [0]
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..n {
+        if bit_valid(nulls, i) {
+            let k: u64 = cache.get(pattern.row(i), regexp_flags_checked(args, 2, i, "regexp_match")?)?
+            if regexp_push_groups(mut cache.compiled[k], s.row(i), mut bytes, mut offsets) { valid.set(i, true) }
+        }
+        lists[i + 1] = offsets.len() - 1
+    }
+    let .Some(item) = t.item() else { fail expr.SqlError.Internal("regexp_match gives $t") }
+    let f: view col.Field = item.view()
+    let items: col.Column = col.Column.new(f.data_type.clone(), .None, string_data(move offsets, move bytes))
+    col.Column.new(t.clone(), .Some(move valid), .List(col.ListData { offsets: move lists, items: Box.new(move items) }))
+}
+
+fn regexp_push_groups(mut r: Regexp, b: [u8], mut bytes: std.bytes.Bytes, mut offsets: Vec<u64>) -> bool {
+    let .Some(hit) = r.matcher.find_bytes_at(b, 0) else { return false }
+    let .Some(c) = regex.captures_bytes(r.pike, mut r.work, b, hit.lo) else { return false }
+    for g in (if r.groups > 0 { 1u64 } else { 0u64 })..r.groups + 1 {
+        if c.get(g) is .Some(x) {
+            bytes.push_bytes(b[x.lo..x.hi])
+            offsets.push(bytes.len())
+        }
+    }
+    true
+}
+
+/// A replacement as a template of the regex package: `\1` becomes `${1}`.
+fn regexp_template(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] == '\\' {
+            let digits: u64 = if at + 1 < b.len() && b[at + 1] == '\\' { at + 2 } else { at + 1 }
+            let end: u64 = digits
+            while end < b.len() && b[end] >= '0' && b[end] <= '9' { end += 1 }
+            if end > digits {
+                out.push_str("$${")
+                out.push_bytes(b[digits..end])
+                out.push_byte('}')
+                at = end
+                continue
+            }
+        }
+        out.push_byte(b[at])
+        at += 1
+    }
+    col.text_of(out.view_of())
+}
+
+/// `regexp_replace(str, regexp, replacement[, flags])`. Flag `g` replaces every match and not only the first.
+fn string_regexp_replace(s: TextArg, args: [ColArg], n: u64, nulls: Option<col.Bits>) -> col.ColumnData fails { expr.SqlError } {
+    let pattern: TextArg = text_arg(args[1])?
+    let new: TextArg = text_arg(args[2])?
+    let cache: RegexpCache = RegexpCache.new()
+    let offsets: Vec<u64> = Vec.filled(n + 1, 0)
+    let out = std.bytes.Bytes.with_capacity(s.total(n))
+    let template: str = ""
+    let fresh: bool = true
+    let plain: bool = true
+    let flags_step: u64 = if args.len() > 3 { args[3].step } else { 0 }
+    let k: u64 = 0
+    let all: bool = false
+    // The pattern without its final `.*$`, for the common way to extract a part of a string.
+    let short: Vec<Regexp> = []
+    for i in 0..n {
+        if bit_valid(nulls, i) {
+            if fresh || new.step == 1 {
+                template = regexp_template(new.row(i))
+                plain = !template.contains("$")
+            }
+            if fresh || pattern.step == 1 || flags_step == 1 {
+                let flags: Vec<u8> = []
+                all = false
+                for c in regexp_flags(args, 3, i) { if c == 'g' { all = true } else { flags.push(c) } }
+                k = cache.get(pattern.row(i), flags)?
+                if pattern.step == 0 && flags_step == 0 && new.step == 0 && flags.len() == 0 && !all {
+                    if regexp_short(pattern.row(i), template) is .Some(r) { short.push(r) }
+                }
+            }
+            fresh = false
+            let b: [u8] = s.row(i)
+            let done: bool = false
+            if short.len() > 0 { done = regexp_extract(mut short[0], b, mut out) }
+            if !done { regexp_push_replaced(mut cache.compiled[k], b, template, plain, all, mut out) }
+        }
+        offsets[i + 1] = out.len()
+    }
+    string_data(move offsets, move out)
+}
+
+/// For a pattern `^..(..)...*$` replaced with its one group: the pattern without `.*$`, whose match gives the
+/// group without reading the rest of the string.
+fn regexp_short(pattern: [u8], template: str) -> Option<Regexp> {
+    let p: str = col.text_of(pattern)
+    if template != "$${1}" || !p.starts_with("^") || !p.ends_with(".*$") { return .None }
+    let r = try Regexp.new(p[0..p.len() - 3])
+    match move r {
+        .Ok(x) => if x.groups == 1 { .Some(x) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// Append group 1 of a pattern from `regexp_short`, or the string if there is no match. False if the string
+/// has a line end after the match, where `.*$` might not match.
+fn regexp_extract(mut r: Regexp, b: [u8], mut out: std.bytes.Bytes) -> bool {
+    let .Some(c) = regex.captures_bytes(r.pike, mut r.work, b, 0) else {
+        out.push_bytes(b)
+        return true
+    }
+    let .Some(all) = c.get(0) else { return false }
+    if std.bytes.find_byte(b, all.hi, b.len(), '\n') < b.len() { return false }
+    if c.get(1) is .Some(g) { out.push_bytes(b[g.lo..g.hi]) }
+    true
+}
+
+fn regexp_push_replaced(mut r: Regexp, b: [u8], template: str, plain: bool, all: bool, mut out: std.bytes.Bytes) {
+    let w: RegexpWalk = RegexpWalk {}
+    let at: u64 = 0
+    while w.next(mut r, b) is .Some(m) {
+        out.push_bytes(b[at..m.lo])
+        if plain { out.push_str(template) } else {
+            if regex.captures_bytes(r.pike, mut r.work, b, m.lo) is .Some(c) { regex.expand_template_into(template, b, c, mut out) }
+        }
+        at = m.hi
+        if !all { break }
+    }
+    out.push_bytes(b[at..])
+}

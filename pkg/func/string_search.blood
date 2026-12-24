@@ -1,0 +1,215 @@
+/// Finding one string in another, and replacing what was found.
+namespace func
+
+fn string_contains(s: TextArg, needle: TextArg, c: col.Column, n: u64) -> col.Bits {
+    if needle.step == 0 && s.step == 1 {
+        if as_bytes(c.data) is .Some(b) { return rows_containing(b, needle.row(0), n) }
+    }
+    col.pack(n) { i => string_find(s.row(i), 0, needle.row(i)).is_some() }
+}
+
+fn string_starts(s: TextArg, prefix: TextArg, n: u64) -> col.Bits {
+    col.pack(n) { i =>
+        let b: [u8] = s.row(i)
+        let p: [u8] = prefix.row(i)
+        p.len() <= b.len() && col.same_bytes(b, 0, p, 0, p.len())
+    }
+}
+
+fn string_ends(s: TextArg, suffix: TextArg, n: u64) -> col.Bits {
+    col.pack(n) { i =>
+        let b: [u8] = s.row(i)
+        let p: [u8] = suffix.row(i)
+        p.len() <= b.len() && col.same_bytes(b, b.len() - p.len(), p, 0, p.len())
+    }
+}
+
+/// The position of the first occurrence in characters from 1, or 0.
+fn string_strpos(s: TextArg, needle: TextArg, n: u64, nulls: Option<col.Bits>, t: col.DataType) -> col.ColumnData {
+    let ascii: bool = std.bytes.is_ascii(s.all(n))
+    string_ints(n, nulls, t) { i =>
+        let b: [u8] = s.row(i)
+        match string_find(b, 0, needle.row(i)) {
+            .None => 0
+            .Some(at) => if ascii { at.to_i64() + 1 } else { string_char_count(b[0..at]).to_i64() + 1 }
+        }
+    }
+}
+
+/// The position of `x` in the comma-separated list, or 0.
+fn string_find_in_set(s: TextArg, list: TextArg, n: u64, nulls: Option<col.Bits>, t: col.DataType) -> col.ColumnData {
+    string_ints(n, nulls, t) { i => position_in_set(s.row(i), list.row(i)) }
+}
+
+fn position_in_set(x: [u8], list: [u8]) -> i64 {
+    let at: u64 = 0
+    let k: i64 = 1
+    if list.len() == 0 { return if x.len() == 0 { 1 } else { 0 } }
+    loop {
+        let end: u64 = std.bytes.find_byte(list, at, list.len(), ',')
+        if std.bytes.eq(list[at..end], x) { return k }
+        if end == list.len() { return 0 }
+        at = end + 1
+        k += 1
+    }
+}
+
+fn string_replace(s: TextArg, from: TextArg, to: TextArg, n: u64, nulls: Option<col.Bits>) -> col.ColumnData {
+    if from.step == 0 && to.step == 0 && s.step == 1 {
+        let (f, t): ([u8], [u8]) = (from.row(0), to.row(0))
+        if f.len() == 1 && t.len() == 1 && f[0] < 128 && t[0] < 128 {
+            let (x, y): (u8, u8) = (f[0], t[0])
+            let bytes: Vec<u8> = map1(s.all(n), 0u8) { c => if c == x { y } else { c } }
+            return .Bytes(col.BytesData { offsets: string_offsets_from(s, n), bytes: move bytes })
+        }
+    }
+    string_rows(n, nulls, s.total(n) + 16) { i, out => push_replaced(mut out, s.row(i), from.row(i), to.row(i)) }
+}
+
+fn push_replaced(mut out: std.bytes.Bytes, b: [u8], from: [u8], to: [u8]) {
+    let at: u64 = 0
+    if from.len() > 0 {
+        while string_find(b, at, from) is .Some(hit) {
+            out.push_bytes(b[at..hit])
+            out.push_bytes(to)
+            at = hit + from.len()
+        }
+    }
+    out.push_bytes(b[at..])
+}
+
+/// What `translate` does with each character: `keep`, drop, or another character.
+struct Translation {
+    /// For ASCII characters: the new character, `DROPPED`, or itself.
+    ascii: Vec<u32>
+    from: Vec<u32>
+    to: Vec<u32>
+    /// Every character that changes is ASCII and so is its replacement, and none is dropped.
+    bytewise: bool
+}
+
+const DROPPED: u32 = 0xffff_ffff
+
+fn Translation.new(from: [u8], to: [u8]) -> Translation {
+    let f: Vec<u32> = string_chars(from)
+    let t: Vec<u32> = string_chars(to)
+    let r: Translation = Translation { ascii: [i.to_u32() for i in 0..128], from: [], to: [], bytewise: true }
+    let seen: Vec<bool> = Vec.filled(128, false)
+    for i in 0..f.len() {
+        let x: u32 = if i < t.len() { t[i] } else { DROPPED }
+        if x >= 128 { r.bytewise = false }
+        if f[i] < 128 {
+            if !seen[f[i].to_u64()] {
+                seen[f[i].to_u64()] = true
+                r.ascii[f[i].to_u64()] = x
+            }
+        } else {
+            r.bytewise = false
+            r.from.push(f[i])
+            r.to.push(x)
+        }
+    }
+    r
+}
+
+fn Translation.push(r: Translation, mut out: std.bytes.Bytes, b: [u8]) {
+    let at: u64 = 0
+    // Where the text not yet copied starts.
+    let from: u64 = 0
+    while at < b.len() {
+        let (c, len): (u32, u64) = if b[at] < 128 { (b[at].to_u32(), 1) } else {
+            let (x, l) = char_at(b, at)
+            let code: u32 = x
+            (code, l)
+        }
+        let to: u32 = c
+        if c < 128 { to = r.ascii[c.to_u64()] } else {
+            for k in 0..r.from.len() {
+                if r.from[k] == c {
+                    to = r.to[k]
+                    break
+                }
+            }
+        }
+        if to != c {
+            out.push_bytes(b[from..at])
+            from = at + len
+            if to != DROPPED { string_push_code_point(mut out, to) }
+        }
+        at += len
+    }
+    out.push_bytes(b[from..])
+}
+
+fn string_translate(s: TextArg, from: TextArg, to: TextArg, n: u64, nulls: Option<col.Bits>) -> col.ColumnData {
+    let room: u64 = s.total(n)
+    if from.step == 0 && to.step == 0 {
+        let r: Translation = Translation.new(from.row(0), to.row(0))
+        if r.bytewise && s.step == 1 {
+            let table: Vec<u8> = [if i < 128 { r.ascii[i].to_u8() } else { i.to_u8() } for i in 0..256]
+            let bytes: Vec<u8> = map1(s.all(n), 0u8) { c => table[c.to_u64()] }
+            return .Bytes(col.BytesData { offsets: string_offsets_from(s, n), bytes: move bytes })
+        }
+        return string_rows(n, nulls, room) { i, out => r.push(mut out, s.row(i)) }
+    }
+    string_rows(n, nulls, room) { i, out => Translation.new(from.row(i), to.row(i)).push(mut out, s.row(i)) }
+}
+
+/// How many single-character edits turn one string into the other.
+fn string_levenshtein(s: TextArg, t: TextArg, n: u64, nulls: Option<col.Bits>, to: col.DataType) -> col.ColumnData {
+    let work: EditWork = EditWork { a: [], b: [], peq: Vec.filled(128, 0), row: [] }
+    let v: Vec<i64> = Vec.filled(n, 0)
+    for i in 0..n { if bit_valid(nulls, i) { v[i] = work.distance(s.row(i), t.row(i)).to_i64() } }
+    string_int_data(move v, to)
+}
+
+struct EditWork { a: Vec<u32>, b: Vec<u32>, peq: Vec<u64>, row: Vec<u64> }
+
+@overflow(wrap)
+fn EditWork.distance(mut w: EditWork, x: [u8], y: [u8]) -> u64 {
+    if std.bytes.eq(x, y) { return 0 }
+    w.a.clear()
+    w.b.clear()
+    string_push_chars(x, mut w.a)
+    string_push_chars(y, mut w.b)
+    if w.a.len() == 0 { return w.b.len() }
+    if w.b.len() == 0 { return w.a.len() }
+    let m: u64 = w.a.len()
+    if m <= 64 && std.bytes.is_ascii(x) {
+        // Myers' algorithm: a column of the table as bits.
+        for c in w.a { w.peq[c.to_u64()] = 0 }
+        for k in 0..m { w.peq[w.a[k].to_u64()] |= 1u64 << k }
+        let pv: u64 = std.u64.MAX
+        let mv: u64 = 0
+        let score: u64 = m
+        let last: u64 = 1u64 << (m - 1)
+        for c in w.b {
+            let eq: u64 = if c < 128 { w.peq[c.to_u64()] } else { 0 }
+            let xv: u64 = eq | mv
+            let xh: u64 = (((eq & pv) + pv) ^ pv) | eq
+            let ph: u64 = mv | ~(xh | pv)
+            let mh: u64 = pv & xh
+            if ph & last != 0 { score += 1 }
+            if mh & last != 0 { score -= 1 }
+            ph = ph << 1 | 1
+            mh = mh << 1
+            pv = mh | ~(xv | ph)
+            mv = ph & xv
+        }
+        for c in w.a { w.peq[c.to_u64()] = 0 }
+        return score
+    }
+    w.row.clear()
+    for j in 0..w.b.len() + 1 { w.row.push(j) }
+    for i in 0..m {
+        let diagonal: u64 = i
+        w.row[0] = i + 1
+        for j in 0..w.b.len() {
+            let up: u64 = w.row[j + 1]
+            let cost: u64 = if w.a[i] == w.b[j] { 0 } else { 1 }
+            w.row[j + 1] = std.num.min(std.num.min(up, w.row[j]) + 1, diagonal + cost)
+            diagonal = up
+        }
+    }
+    w.row[w.b.len()]
+}
