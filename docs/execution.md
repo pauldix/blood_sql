@@ -290,12 +290,11 @@ Others show how DataFusion reads Parquet files. We count what our scan does, whi
   For the same reason `1112` leaves out a row that DataFusion passes on.
 - `push_down_filter_parquet.slt:385` expects bloom filters to rule out a row group that our list of a join's keys has
   ruled out by its bounds, so that we read less.
-- `push_down_filter_parquet.slt:197`: several workers begin at the same time, before the top-k knows its limit.
-- `push_down_filter_parquet.slt:1069` and `dynamic_row_group_pruning.slt:324`: we decode a column once and keep it, so
-  our `predicate_cache` counts are the rows that were decoded and those of them that were put out.
+- `push_down_filter_parquet.slt:197` and `1069`, and `dynamic_row_group_pruning.slt:324`: we decode a column once and keep
+  it, so our `predicate_cache` counts are all rows that were decoded, and those of them that were put out.
 - `push_down_filter_parquet.slt:735`, `870` and `883` also count batches: ours do not end where a partition ends.
 
-In `explain_analyze.slt` (`132`, `154`, `318`, `339`, `361`, `379`, `400`, `437`, `451`, `476`, `538`, `550`),
+In `explain_analyze.slt` (`132`, `318`, `339`, `361`, `379`, `400`, `437`, `451`, `476`, `538`, `550`),
 `output_bytes` and the memory of joins are what DataFusion's buffers have room for. Ours is what the rows take.
 
 `statistics_registry.slt:82`, `105` and `125` need a source of statistics that DataFusion's test runner registers.
