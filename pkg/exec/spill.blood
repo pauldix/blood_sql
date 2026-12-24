@@ -209,12 +209,71 @@ priv fn read_part(
     }
 }
 
-/// Merge all partitions one after the other, each within the limit.
-fn merge_spilled(p: AggPlan, m: MemoryPool, files: [SpillFile]) -> Vec<col.Batch> needs { std.sys.Fs } fails { expr.SqlError } {
+/// Groups in files whose partitions are still to be merged, see `merge_some`.
+struct SpilledGroups { files: Vec<SpillFile>, maps: Vec<std.ReadMap>, readers: Vec<ipc_io.IpcReader> }
+
+fn SpilledGroups.open(move files: Vec<SpillFile>) -> SpilledGroups needs { std.sys.Fs } fails { expr.SqlError } {
     let maps: Vec<std.ReadMap> = []
-    // The maps must be closed whatever happens.
-    let done = try merge_mapped(p, m, files, mut maps)
+    let done = try open_files(files, mut maps)
+    match move done {
+        .Ok(readers) => SpilledGroups { files, maps, readers }
+        .Err(e) => {
+            for x in move maps { let _ = try x.close() }
+            fail e
+        }
+    }
+}
+
+/// The maps must be closed whatever happens.
+fn SpilledGroups.close(move g: SpilledGroups) needs { std.sys.Fs } {
+    let SpilledGroups { maps, .. } = move g
     for x in move maps { let _ = try x.close() }
+}
+
+/// The results of partition `from` and those after it, one for each worker. Partitions that do not fit into memory
+/// together are merged one after the other.
+fn SpilledGroups.merge_some(g: SpilledGroups, from: u64, p: AggPlan, m: MemoryPool, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let numbers: Vec<u64> = [q for q in from..std.num.min(PARTITIONS, from + env.workers)]
+    let maps: [std.ReadMap] = g.maps
+    let files: [SpillFile] = g.files
+    let readers: [ipc_io.IpcReader] = g.readers
+    let done: Vec<Result<Option<col.Batch>, expr.SqlError>> = if numbers.len() == 1 {
+        [try merge_filed(p, m, files, readers, maps, numbers[0])]
+    } else {
+        std.tasks.par_map_dynamic(numbers, 1, { q => try merge_filed(p, m, files, readers, maps, q) })
+    }
+    let out: Vec<col.Batch> = []
+    let q: u64 = from
+    for d in move done {
+        match move d {
+            .Ok(.Some(b)) => out.push(b)
+            .Ok(.None) => {}
+            // It may fit when nothing else is in memory. The order of the partitions stays.
+            .Err(.ResourcesExhausted(_)) if numbers.len() > 1 => {
+                if merge_filed(p, m, files, readers, maps, q)? is .Some(b) { out.push(b) }
+            }
+            .Err(e) => { fail e }
+        }
+        q += 1
+    }
+    out
+}
+
+/// Merge all partitions.
+fn merge_spilled(p: AggPlan, m: MemoryPool, move files: Vec<SpillFile>, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let g = SpilledGroups.open(move files)?
+    let done = try {
+        let out: Vec<col.Batch> = []
+        let q: u64 = 0
+        while q < PARTITIONS {
+            for b in move g.merge_some(q, p, m, env)? { out.push(b) }
+            q += env.workers
+        }
+        out
+    }
+    g.close()
     done?
 }
 
@@ -230,16 +289,15 @@ fn open_files(files: [SpillFile], mut maps: Vec<std.ReadMap>) -> Vec<ipc_io.IpcR
     readers
 }
 
-priv fn merge_mapped(p: AggPlan, m: MemoryPool, files: [SpillFile], mut maps: Vec<std.ReadMap>) -> Vec<col.Batch>
-    needs { std.sys.Fs } fails { expr.SqlError } {
-    let readers = open_files(files, mut maps)?
-    let out: Vec<col.Batch> = []
-    for q in 0..PARTITIONS {
+/// Merge the pieces of partition `q` within the limit.
+priv fn merge_filed(p: AggPlan, m: MemoryPool, files: [SpillFile], readers: [ipc_io.IpcReader], maps: [std.ReadMap], q: u64)
+    -> Option<col.Batch> fails { expr.SqlError } {
+    let held: u64 = 0
+    let done = try {
         // The keys of a partition lie far apart, which would make arrays by key large.
         let table = GroupTable.new(p.key_types, p.key_nullable)
         let accs = new_accs(p.specs)?
         let first: Vec<u64> = []
-        let held: u64 = 0
         for i in 0..files.len() {
             let pieces: Vec<AggPart> = []
             read_part(readers[i], maps[i].view_of(), files[i].parts, p, q, mut pieces)?
@@ -253,13 +311,13 @@ priv fn merge_mapped(p: AggPlan, m: MemoryPool, files: [SpillFile], mut maps: Ve
             }
         }
         let n: u64 = table.len
-        if n > 0 {
-            let done = AggDone { keys: table.take_keys(), accs, first, len: n }
-            out.push(agg_output(p, move done, p.keep_order)?)
+        if n == 0 { Option<col.Batch>.None } else {
+            let all = AggDone { keys: table.take_keys(), accs, first, len: n }
+            Option<col.Batch>.Some(agg_output(p, move all, p.keep_order)?)
         }
-        m.shrink(held)
     }
-    out
+    m.shrink(held)
+    done?
 }
 
 /// Bytes that a table and the states of its groups take, about.

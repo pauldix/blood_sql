@@ -48,7 +48,9 @@ priv fn node_rows(plan: phys.PhysicalPlan, env: Env, need: Option<u64>) -> Vec<c
         // Breakers whose result needs no pass through a sink.
         .Sort(s) => { return env.counted(plan, limit_batches(sort_node(plan, s.keys, min_fetch(s.fetch, need), env)?, 0, need)) }
         .Aggregate(a) => {
-            let made = aggregate_node(plan, a, env, need)?
+            let none: Sink = .Count
+            let unused = Run.new(env, none)?
+            let made = aggregate_node(plan, a, env, need, false, [], none, mut unused)?
             if env.meter.is_some() && a.mode is .Partial && a.group.exprs.len() == 0 { for b in made { env.learn(plan.id, b.clone()) } }
             return env.counted(plan, limit_batches(move made, 0, need))
         }
@@ -140,6 +142,15 @@ priv fn drive_node(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut
         .Sort(s) if s.fetch is .None && s.keys.len() > 0 && env.pool.is_some() && !collects_all(ops, sink) => {
             let .Some(m) = env.pool else { return }
             sort_onward(plan, s.keys, m, env, ops, sink, mut run)?
+        }
+        .Aggregate(a) if env.pool.is_some() && !collects_all(ops, sink) => {
+            let before: u64 = if env.meter.is_some() { env.turn_to(plan.id) } else { 0 }
+            let made = aggregate_node(plan, a, env, passed_need(ops, sink, env), true, ops, sink, mut run)?
+            if env.meter.is_some() {
+                let _ = env.turn_to(before)
+                if a.mode is .Partial && a.group.exprs.len() == 0 { for b in made { env.learn(plan.id, b.clone()) } }
+            }
+            send(env.counted(plan, move made), env, ops, sink, mut run)?
         }
         .Sort(_) | .Aggregate(_) | .GlobalLimit { .. } => send(rows_of(plan, env, passed_need(ops, sink, env))?, env, ops, sink, mut run)?
         .PartialSort { keys, fetch, .. } => send(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
@@ -545,14 +556,17 @@ priv fn partial_below(p: view phys.PhysicalPlan) -> Option<view phys.PhysicalPla
     }
 }
 
-priv fn aggregate_node(plan: phys.PhysicalPlan, a: phys.Aggregate, env: Env, need: Option<u64>) -> Vec<col.Batch>
-    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+/// Run an aggregation. With `onward`, results that did not fit into memory go through the steps into the sink, and are not
+/// in the answer.
+priv fn aggregate_node(
+    plan: phys.PhysicalPlan, a: phys.Aggregate, env: Env, need: Option<u64>, onward: bool, ops: [Op], sink: Sink, mut run: Run,
+) -> Vec<col.Batch> needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let is_final = a.mode is .Final | .FinalPartitioned
     let ordered = !(a.order_mode is .Linear)
     if is_final && env.meter.is_none() {
         if partial_below(plan.inputs[0]) is .Some(below) && below.node is .Aggregate(part) {
             let p = agg_plan(part, below.inputs[0], false, false, ordered, need, plan.schema, env, [])?
-            return run_aggregate(p, below.inputs[0], env.meter_of(plan), env)?
+            return run_aggregate(p, below.inputs[0], plan, env, onward, ops, sink, mut run)?
         }
     }
     let from_state = is_final || a.mode is .PartialReduce
@@ -560,23 +574,24 @@ priv fn aggregate_node(plan: phys.PhysicalPlan, a: phys.Aggregate, env: Env, nee
     match env.meter_of(plan) {
         .Some(at) => {
             let p = agg_plan(a, plan.inputs[0], from_state, to_state, ordered, need, plan.schema, env, at.exprs)?
-            run_aggregate(p, plan.inputs[0], .Some(at), env)?
+            run_aggregate(p, plan.inputs[0], plan, env, onward, ops, sink, mut run)?
         }
         .None => {
             let p = agg_plan(a, plan.inputs[0], from_state, to_state, ordered, need, plan.schema, env, [])?
-            run_aggregate(p, plan.inputs[0], .None, env)?
+            run_aggregate(p, plan.inputs[0], plan, env, onward, ops, sink, mut run)?
         }
     }
 }
 
-/// `meter` has the counters of the aggregation's node.
-priv fn run_aggregate(p: AggPlan, input: phys.PhysicalPlan, meter: Option<view NodeMeter>, env: Env) -> Vec<col.Batch>
-    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
-    let sink: Sink = .Aggregate { spec: p }
-    let run = Run.new(env, sink)?
-    let ran = try drive(input, env, [], sink, mut run)
+/// `plan` is the aggregation's node, for its counters.
+priv fn run_aggregate(
+    p: AggPlan, input: phys.PhysicalPlan, plan: phys.PhysicalPlan, env: Env, onward: bool, ops: [Op], sink: Sink, mut run: Run,
+) -> Vec<col.Batch> needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let inner: Sink = .Aggregate { spec: p }
+    let own = Run.new(env, inner)?
+    let ran = try drive(input, env, [], inner, mut own)
     let locals: Vec<AggLocal> = []
-    for l in mut run.locals { if l.agg.try_pop() is .Some(x) { locals.push(x) } }
+    for l in mut own.locals { if l.agg.try_pop() is .Some(x) { locals.push(x) } }
     // Files that are there must go, also after an error.
     let paths: Vec<str> = []
     let counts = SpillCounts {}
@@ -585,10 +600,31 @@ priv fn run_aggregate(p: AggPlan, input: phys.PhysicalPlan, meter: Option<view N
         remove_files(paths)
         fail e.clone()
     }
-    let done = try finish_agg(p, move locals, env, mut paths, mut counts)
+    let later: Option<Vec<SpillFile>> = if onward { .Some([]) } else { .None }
+    let done = try {
+        let made = finish_agg(p, move locals, env, mut paths, mut counts, mut later)?
+        if later is .Some(files) && files.len() > 0 && env.pool is .Some(m) {
+            let g = SpilledGroups.open([f.clone() for f in files])?
+            let sent = try send_groups(g, p, m, plan, env, ops, sink, mut run)
+            g.close()
+            sent?
+        }
+        made
+    }
     remove_files(paths)
-    if meter is .Some(m) { m.spilled(counts) }
+    if env.meter_of(plan) is .Some(m) { m.spilled(counts) }
     done?
+}
+
+/// Merge spilled groups and send their results through the steps into the sink.
+priv fn send_groups(
+    g: SpilledGroups, p: AggPlan, m: MemoryPool, plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let q: u64 = 0
+    while q < PARTITIONS && !run.finished {
+        send(env.counted(plan, g.merge_some(q, p, m, env)?), env, ops, sink, mut run)?
+        q += env.workers
+    }
 }
 
 /// Bytes for each worker below which an aggregation of partly ordered rows is better done by one.
