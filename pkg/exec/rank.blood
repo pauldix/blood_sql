@@ -1,0 +1,87 @@
+/// `PartitionedTopK`: the rows with the first ranks of each partition, for `row_number() <= n` and the like.
+///
+/// All rows are sorted by the partition keys and then the others, and ranks are counted along the way. Rows come out in
+/// that order, as the window function above expects.
+namespace exec
+
+/// The rows whose rank is at most `fetch`, with the rank in one more column if the plan wants it.
+pub fn partitioned_topk(plan: phys.PhysicalPlan, t: phys.PartitionedTopK, env: Env) -> Vec<col.Batch>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let rows = rows_of(plan.inputs[0], env, .None)?
+    if rows.len() == 0 { return [] }
+    let all = concat_all(move rows)?
+    if all.len == 0 { return [] }
+    let picked: Vec<u32> = []
+    let ranks: Vec<u64> = []
+    {
+        let c = Chunk.borrow(all)
+        let cx = env.eval_cx()
+        let st = EvalState.new()
+        let k = SortKeys.eval(t.keys, c, cx, mut st)?
+        let order = sort_rows(k, all.len, env)
+        let number: u64 = 0
+        let rank: u64 = 0
+        let dense: u64 = 0
+        for i in 0..order.len() {
+            let differs: u64 = if i == 0 { 0 } else { first_difference(k.columns, order[i - 1], order[i]) }
+            if i == 0 || differs < t.partition_len {
+                number = 1
+                rank = 1
+                dense = 1
+            } else {
+                number += 1
+                if differs < k.columns.len() {
+                    rank = number
+                    dense += 1
+                }
+            }
+            let mine: u64 = match t.kind {
+                .RowNumber => number
+                .Rank => rank
+                .DenseRank => dense
+            }
+            if mine <= t.fetch {
+                picked.push(order[i])
+                ranks.push(mine)
+            }
+        }
+    }
+    if picked.len() == 0 { return [] }
+    let out = all.take(picked)
+    if t.rank_field.is_some() { out.columns.push(col.Column.new(.UInt64, .None, .U64(ranks))) }
+    [out]
+}
+
+/// The first key in which two rows differ, or the number of keys. Nulls are equal.
+priv fn first_difference(keys: [col.Column], a: u32, b: u32) -> u64 {
+    for i in 0..keys.len() { if !keys[i].eq_rows(a.to_u64(), keys[i], b.to_u64()) { return i } }
+    keys.len()
+}
+
+/// Evaluate an expression over one row, for the planner (`phys.PlanContext.evaluate`). `row` has the values of the
+/// input columns; it may be empty for an expression without any.
+pub fn eval_row(e: phys.PhysExpr, row: [col.Scalar], config: expr.PlanConfig) -> Result<col.Scalar, expr.SqlError> {
+    try { .Ok(eval_one(e, row, config)?) } catch { x => .Err(x) }
+}
+
+priv fn eval_one(e: phys.PhysExpr, row: [col.Scalar], config: expr.PlanConfig) -> col.Scalar fails { expr.SqlError } {
+    if !is_plain(e, row.len()) { fail expr.SqlError.Internal("the expression needs more than one row of values") }
+    let columns: Vec<col.Column> = []
+    for v in row { columns.push(v.to_column(1) catch { x => fail col_error(x) }) }
+    let c = Chunk.own(move columns, 1)
+    let cx = EvalCx { config, subqueries: [] }
+    let st = EvalState.new()
+    match move eval(e, c, cx, mut st)? {
+        .Scalar(s) => s
+        .Column(x) => x.scalar(0)
+        .Input(i) => c.col(i).scalar(0)
+    }
+}
+
+/// Whether the expression reads only the first `width` columns and no subquery.
+priv fn is_plain(e: phys.PhysExpr, width: u64) -> bool {
+    if e.kind is .ScalarSubquery { .. } { return false }
+    if e.kind is .Column { index, .. } && index >= width { return false }
+    for a in e.args { if !is_plain(a, width) { return false } }
+    true
+}

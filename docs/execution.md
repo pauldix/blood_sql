@@ -32,11 +32,10 @@ The contract between `phys` and `exec`. Keep it current: ask before planning a n
 
 | Node | State |
 |---|---|
-| `Scan` of `Memory`, `Values` and `Files` (Parquet, CSV, JSON, Arrow), `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with modes `Single`, `Partial` and `Final`, `PlaceholderRow`, `CrossJoin`, `Union`, `RecursiveQuery`, `WorkTable`, `AsOfJoin`, `Aggregate` with grouping sets | runs, tested |
+| `Scan` of `Memory`, `Values` and `Files` (Parquet, CSV, JSON, Arrow), `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with modes `Single`, `Partial` and `Final`, `PlaceholderRow`, `CrossJoin`, `Union`, `RecursiveQuery`, `WorkTable`, `AsOfJoin`, `PartitionedTopK`, `Aggregate` with grouping sets | runs, tested |
 | `HashJoin`, `NestedLoopJoin`, `SortMergeJoin` | run; tested for all join types (mark joins only as `HashJoin`); `null_aware` tested for `HashJoin` with one key |
 | `Empty`, `Scan` of `Streaming`, `CoalescePartitions`, `SortPreservingMerge`, `Repartition`, `LocalLimit`, `OutputRequirement`, `Buffer`, `Cooperative`, `PartialSort`, `SymmetricHashJoin`, `PiecewiseMergeJoin`, `Interleave`, `Unnest`, `MaterializedCte`, `MaterializedCteScan`, `ScalarSubquery`, `AsyncFunc`, `Explain`, `WindowAgg`, `BoundedWindowAgg` | written, no test yet |
 | `Scan` of `Function` | integers only, no test yet |
-| `PartitionedTopK` | not implemented |
 | `DataSink`, `MemDelete`, `MemUpdate`, `Analyze` | the engine's |
 
 Things that a planner should know:

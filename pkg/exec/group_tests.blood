@@ -120,3 +120,60 @@ priv fn check_marks() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlErro
         }
     }
 }
+
+test "the first ranks of each partition" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_ranks()? } }
+
+priv fn check_ranks() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let n: u64 = 100000
+    let t = numbers(n, 7, 5000)
+    // Partition by k (null is a partition too), order by v % 100, so that there are many ties.
+    let o = phys.PhysExpr.predicate(phys.PhysExpr.col(t.schema, 1), .Modulo, int(100))
+    o.data_type = .Int64
+    let up = phys.SortOptions { descending: false, nulls_first: false }
+    for kind in [phys.RankKind.RowNumber, .Rank, .DenseRank] {
+        let top = phys.PartitionedTopK {
+            kind, partition_len: 1, fetch: 3, rank_field: .Some(col.Field.new("r", .UInt64, false))
+            keys: [phys.SortKey { expr: phys.PhysExpr.col(t.schema, 0), options: up }, phys.SortKey { expr: o.clone(), options: up }]
+        }
+        let schema = schema_of(["k", "v", "r"], .Int64)
+        schema.fields[2] = col.Field.new("r", .UInt64, false)
+        let b = run_test(phys.PhysicalPlan.new(.PartitionedTopK(top), [scan_of(t)], schema), t)?
+        let k = values_of(b.columns[0])
+        let v = values_of(b.columns[1])
+        // By a plain count over all rows of the same partition.
+        let at: u64 = 0
+        for g in 0..8u64 {
+            let below: Vec<u64> = Vec.filled(100, 0u64)
+            for i in 0..n { if (if i % 10 == 9 { 7 } else { i % 7 }) == g { below[i % 100] += 1 } }
+            let number: u64 = 0
+            let dense: u64 = 0
+            for x in 0..100u64 {
+                if below[x] == 0 { continue }
+                dense += 1
+                let rank: u64 = number + 1
+                for _ in 0..below[x] {
+                    number += 1
+                    let mine: u64 = match kind { .RowNumber => number, .Rank => rank, .DenseRank => dense }
+                    if mine > 3 { continue }
+                    assert k[at] == (if g == 7 { .None } else { .Some(g.to_i64()) })
+                    assert (v[at] ?? 0) % 100 == x.to_i64()
+                    assert b.columns[2].value(at) is .UInt(r) && r == mine
+                    at += 1
+                }
+            }
+        }
+        assert at == b.len
+    }
+}
+
+test "expressions over one row" {
+    let config = expr.PlanConfig {}
+    let s = schema_of(["a", "b"], .Int64)
+    let sum = phys.PhysExpr.predicate(phys.PhysExpr.col(s, 0), .Lt, phys.PhysExpr.col(s, 1))
+    let row: Vec<col.Scalar> = [col.Scalar.new(.Int64, .Int(1)), col.Scalar.new(.Int64, .Int(2))]
+    assert eval_row(sum, row, config) is .Ok(x) && x.value is .Bool(true)
+    assert eval_row(phys.PhysExpr.col(s, 1), row, config) is .Ok(x) && x.value is .Int(2)
+    assert eval_row(int(5), [], config) is .Ok(x) && x.value is .Int(5)
+    // A column that the row does not have is an error, not a trap.
+    assert eval_row(sum, [], config) is .Err(_)
+}
