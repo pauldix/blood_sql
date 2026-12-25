@@ -309,8 +309,8 @@ Measured at c38102f on a machine without other work, a Graviton3 with much free 
 No later run was more than 0.4 % slower.
 Queries that need less than 50 MB took up to 29 MB more.
 
-**On a machine whose memory is in small pieces, the same settings make first runs several times slower.**
-A server gets there after some weeks.
+**On a machine whose memory is in small pieces, the same settings can make first runs several times slower.**
+Memory can get into that state when a machine runs for long; the one measured here had much of it in pieces of less than 2 MB.
 The kernel then moves other pages around to make room for each large one, and mostly fails: on the machine of this table in
 98 % of its attempts.
 Milliseconds of first runs on eight threads, the median of nine and the slowest:
