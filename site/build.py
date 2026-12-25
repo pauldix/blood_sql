@@ -81,10 +81,11 @@ def main():
     a = ap.parse_args()
     with open(os.path.join(a.results, "meta.json")) as f:
         meta = json.load(f)
-    suites, engines = [], []
+    suites, engines, missing = [], [], []
     for name in ORDER:
         path = os.path.join(a.results, name + ".tsv")
         if not os.path.exists(path):
+            missing.append(TITLES[name][0])
             continue
         found, rows = load(path)
         engines += [e for e in found if e not in engines]
@@ -96,6 +97,7 @@ def main():
         page = f.read()
     with open(os.path.join(HERE, "facts.json")) as f:
         meta = dict(json.load(f), **describe(meta, [s["id"] for s in suites]))
+    meta["pending"] = "Still being measured: %s." % "; ".join(missing) if missing else ""
     for key in re.findall(r"\{\{(\w+)\}\}", page):
         if key != "DATA":
             page = page.replace("{{%s}}" % key, html.escape(str(meta[key])))
