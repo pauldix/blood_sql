@@ -1,18 +1,29 @@
-/// The last step of an aggregation with few groups that counts distinct values: all workers do it together.
+/// The last step of an aggregation with few groups that keep many values: all workers do it together.
 namespace exec
 
-/// Bytes in the sets of all workers above which that is worth it.
+/// How the states of an aggregate are merged.
+@derive(Copy)
+enum MergeWay {
+    /// One worker's partial results after another's.
+    States
+    /// It counts what is in sets. Each worker merges a share of the values.
+    Counted
+    /// It keeps the values themselves. They are put together as they are, and the workers share the evaluation.
+    Whole
+}
+
+/// Bytes in the sets and buffers of all workers above which that is worth it.
 priv const SHARED_SETS: u64 = 1048576
 
-/// More groups than this, counted in every worker, are divided as groups, for here one worker merges everything but the sets.
+/// More groups than this, counted in every worker, are divided as groups, for here one worker merges everything else.
 /// Unless one group is so large that it would keep a worker busy when all others are done.
 priv const SHARED_GROUPS: u64 = 65536
 priv const SHARED_WITH_LARGE: u64 = 1048576
 
-/// The aggregates that count what is in sets, if the sets are large and everything else is small.
-fn counted_sets(p: AggPlan, locals: [AggLocal], workers: u64) -> Vec<bool> {
-    let counted: Vec<bool> = Vec.filled(p.specs.len(), true)
+/// The ways to merge, if some aggregate has large sets or buffers and everything else is small. Otherwise nothing.
+fn merge_ways(p: AggPlan, locals: [AggLocal], workers: u64) -> Vec<MergeWay> {
     if workers == 1 || p.to_state || p.pool.is_some() { return [] }
+    let ways: Vec<MergeWay> = Vec.filled(p.specs.len(), .States)
     let groups: u64 = 0
     let used: u64 = 0
     for l in locals {
@@ -20,27 +31,31 @@ fn counted_sets(p: AggPlan, locals: [AggLocal], workers: u64) -> Vec<bool> {
         if l.groups() == 0 { continue }
         groups += l.groups()
         used += 1
-        for k in 0..counted.len() { if !l.accs[k].counts_pairs() { counted[k] = false } }
+        for k in 0..ways.len() {
+            let way: MergeWay = if l.accs[k].counts_pairs() { .Counted } else if l.accs[k].takes_whole() { .Whole } else { .States }
+            // All workers have to agree.
+            ways[k] = if used == 1 || (ways[k] is .Counted) == (way is .Counted) && (ways[k] is .Whole) == (way is .Whole) { way } else { .States }
+        }
     }
-    if used < 2 || groups > SHARED_WITH_LARGE || !counted.any({ c => c }) { return [] }
-    let sets: u64 = 0
+    if used < 2 || groups > SHARED_WITH_LARGE || ways.all({ w => w is .States }) { return [] }
+    let large: u64 = 0
     let others: u64 = 0
     for l in locals {
-        for k in 0..counted.len() { if counted[k] { sets += l.accs[k].size() } else { others += l.accs[k].size() } }
+        for k in 0..ways.len() { if ways[k] is .States { others += l.accs[k].size() } else { large += l.accs[k].size() } }
     }
-    // Each part has a count of 4 bytes for each group.
-    if sets < SHARED_SETS + groups * 128 || others >= HEAVY_STATE + groups * 64 { return [] }
-    if groups <= SHARED_GROUPS || locals.any({ l => l.has_large_set(counted) }) { return counted }
+    // Each part of the sets has a count of 4 bytes for each group.
+    if large < SHARED_SETS + groups * 128 || others >= HEAVY_STATE + groups * 64 { return [] }
+    if groups <= SHARED_GROUPS || locals.any({ l => l.has_large_group(ways) }) { return ways }
     []
 }
 
-priv fn AggLocal.has_large_set(l: AggLocal, counted: [bool]) -> bool {
-    for k in 0..counted.len() { if counted[k] && l.accs[k].has_large_group() { return true } }
+priv fn AggLocal.has_large_group(l: AggLocal, ways: [MergeWay]) -> bool {
+    for k in 0..ways.len() { if !(ways[k] is .States) && l.accs[k].has_large_group() { return true } }
     false
 }
 
-/// `merge_small` where all workers merge the sets of the aggregates in `counted`. `h` has the first row.
-fn merge_sets(p: AggPlan, move h: AggLocal, move rest: Vec<AggLocal>, counted: [bool]) -> AggDone
+/// `merge_small` in the given ways. `h` has the first row.
+fn merge_shared(p: AggPlan, move h: AggLocal, move rest: Vec<AggLocal>, ways: [MergeWay]) -> AggDone
     needs { std.tasks.Tasks } fails { expr.SqlError } {
     let AggLocal { table, accs, first, .. } = move h
     // For each worker: its groups' numbers in `table`.
@@ -51,7 +66,7 @@ fn merge_sets(p: AggPlan, move h: AggLocal, move rest: Vec<AggLocal>, counted: [
         let keys = l.take_keys()
         let states: Vec<Vec<col.Column>> = []
         for k in 0..l.accs.len() {
-            if counted[k] {
+            if !(ways[k] is .States) {
                 states.push([])
                 continue
             }
@@ -61,19 +76,49 @@ fn merge_sets(p: AggPlan, move h: AggLocal, move rest: Vec<AggLocal>, counted: [
         ids.push(add_states(mut table, mut accs, mut first, keys, states, l.first, hashes, n)?)
     }
     let n: u64 = table.len
-    for k in 0..counted.len() {
-        if !counted[k] { continue }
-        let sets: Vec<view func.Accumulator> = []
-        let own: view func.Accumulator = accs[k]
-        sets.push(own)
-        for i in 0..rest.len() { let a: view func.Accumulator = rest[i].accs[k]; sets.push(a) }
-        let pairs: Vec<func.PairShares> = [func.PairShares {} for _ in 0..sets.len()]
-        std.tasks.par_for_chunks_mut(mut pairs, 1) { i, mut one => one[0] = sets[i].share_pairs(ids[i]) }
-        let made: Vec<Vec<u32>> = [[] for _ in 0..func.SET_SHARES]
-        std.tasks.par_for_chunks_mut(mut made, 1) { q, mut one => one[0] = func.count_pairs(pairs, q, n) }
-        let counts: Vec<i64> = Vec.filled(n, 0i64)
-        for m in made { for g in 0..n { counts[g] += m[g].to_i64() } }
-        accs[k].set_counts(move counts)
+    let made: Vec<Option<col.Column>> = [.None for _ in 0..ways.len()]
+    for k in 0..ways.len() {
+        match ways[k] {
+            .States => {}
+            .Counted => {
+                let sets: Vec<view func.Accumulator> = []
+                let own: view func.Accumulator = accs[k]
+                sets.push(own)
+                for i in 0..rest.len() { let a: view func.Accumulator = rest[i].accs[k]; sets.push(a) }
+                let counts = count_shared(sets, ids, n)
+                accs[k].set_counts(move counts)
+            }
+            .Whole => {
+                for i in 0..rest.len() { accs[k].take_whole(mut rest[i].accs[k], ids[i + 1], n) }
+                made[k] = .Some(evaluate_shared(mut accs[k], n)?)
+            }
+        }
     }
-    AggDone { keys: table.take_keys(), accs, first, len: n }
+    AggDone { keys: table.take_keys(), accs, first, len: n, made }
+}
+
+/// How many different values each group has in all sets together.
+priv fn count_shared(sets: [view func.Accumulator], ids: [Vec<u32>], n: u64) -> Vec<i64> needs { std.tasks.Tasks } {
+    let pairs: Vec<func.PairShares> = [func.PairShares {} for _ in 0..sets.len()]
+    std.tasks.par_for_chunks_mut(mut pairs, 1) { i, mut one => one[0] = sets[i].share_pairs(ids[i]) }
+    let made: Vec<Vec<u32>> = [[] for _ in 0..func.SET_SHARES]
+    std.tasks.par_for_chunks_mut(mut made, 1) { q, mut one => one[0] = func.count_pairs(pairs, q, n) }
+    let counts: Vec<i64> = Vec.filled(n, 0i64)
+    for m in made { for g in 0..n { counts[g] += m[g].to_i64() } }
+    counts
+}
+
+/// The results of `n` groups, in pieces with about as many values each.
+priv fn evaluate_shared(mut a: func.Accumulator, n: u64) -> col.Column needs { std.tasks.Tasks } fails { expr.SqlError } {
+    a.resize(n)
+    a.seal()?
+    let cuts = a.cut_groups(32)
+    if cuts.len() == 2 { return a.evaluate(0, n)? }
+    let pieces: Vec<u64> = [i for i in 0..cuts.len() - 1]
+    let done: Vec<Result<col.Column, expr.SqlError>> = std.tasks.par_map_dynamic(pieces, 1, { i => try a.evaluate(cuts[i], cuts[i + 1]) })
+    let columns: Vec<col.Column> = []
+    for d in move done { match move d { .Ok(c) => columns.push(c), .Err(e) => { fail e } } }
+    let parts: Vec<view col.Column> = []
+    for i in 0..columns.len() { let c: view col.Column = columns[i]; parts.push(c) }
+    col.concat(columns[0].data_type, parts) catch { e => fail col_error(e) }
 }
