@@ -1,0 +1,116 @@
+namespace exec
+
+/// 500 rows of one type with few different values, among them the least and the greatest. With `holes`, every seventh row or so
+/// is null, with something else in its place each time.
+priv fn pair_column(t: col.DataType, seed: u64, holes: bool) -> col.Column {
+    let r: u64 = seed * 7919 + 1
+    let xs: Vec<i64> = []
+    let valid = col.Bits.filled(500, true)
+    for i in 0u64..500 {
+        r = r.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f)
+        let x: i64 = match (r >> 40) % 12 {
+            0 => std.i64.MIN
+            1 => std.i64.MAX
+            2 => -1
+            k => k.to_i64() * 0x1_2345_6789
+        }
+        if holes && (r >> 50) % 7 == 0 { valid.set(i, false) }
+        xs.push(x)
+    }
+    let nulls: Option<col.Bits> = if holes { .Some(valid) } else { .None }
+    let data: col.ColumnData = match t.layout() {
+        .Bool => {
+            let b = col.Bits.filled(500, false)
+            for i in 0u64..500 { b.set(i, xs[i] & 1 == 1) }
+            .Bool(b)
+        }
+        .I16 => .I16([(x >> 48).to_i16() for x in xs])
+        .I32 => .I32([(x >> 32).to_i32() for x in xs])
+        .U32 => .U32([((x >> 32) & 0xffff_ffff).to_u32() for x in xs])
+        .U64 => .U64([x.to_u64() for x in xs])
+        _ => .I64(xs)
+    }
+    col.Column.new(t.clone(), nulls, data)
+}
+
+/// Give both tables four batches of 500 rows, with nulls in the columns `holes` from the batch `late` on.
+priv fn check_pair(types: [col.DataType], holes: [u64], late: u64, paired: [bool], tight: bool) fails { expr.SqlError } {
+    let t = GroupTable.for_groups(types, Vec.filled(types.len(), true))
+    // This one keeps such keys in columns.
+    let u = GroupTable.new(types, Vec.filled(types.len(), true))
+    for turn in 0u64..2 {
+        for b in 0u64..4 {
+            let keys: Vec<col.Column> = [pair_column(types[k], b * 10 + k + turn, b >= late && among(holes, k)) for k in 0..types.len()]
+            let got: Vec<u32> = Vec.filled(500, 0u32)
+            let want: Vec<u32> = Vec.filled(500, 0u32)
+            t.assign(column_refs(keys), mut got)?
+            u.assign(column_refs(keys), mut want)?
+            assert got == want && t.len == u.len
+            assert t.is_paired() == (if turn == 1 || b >= late { paired[1] } else { paired[0] })
+            if t.is_paired() && b < late && turn == 0 { assert t.pairs.tight == tight }
+        }
+        let a = t.take_keys()
+        let c = u.take_keys()
+        for k in 0..types.len() {
+            assert a[k].len == c[k].len
+            for i in 0..a[k].len { assert a[k].eq_rows(i, c[k], i) }
+        }
+        // Then once more: an emptied table is as good as a new one.
+        assert t.len == 0
+    }
+}
+
+test "keys of up to 128 bits get the same groups as keys in columns" {
+    // 96 bits, and no null: slots of 16 bytes.
+    check_pair([.Int64, .Int32], [], 9, [true, true], true)?
+    check_pair([.Int32, .UInt64, .Int16, .Boolean], [], 9, [true, true], false)?
+    check_pair([.Int64, .UInt64], [], 9, [true, true], false)?
+    check_pair([.UInt32, .Int32, .UInt32], [], 9, [true, true], true)?
+    // The first null comes with the third batch: then there is a mark, for which 96 bits need the larger slots.
+    check_pair([.Int64, .Int32], [0], 2, [true, true], true)?
+    check_pair([.Int32, .Int64, .Int16], [0, 1, 2], 2, [true, true], false)?
+    check_pair([.UInt32, .Int32, .UInt32], [2], 1, [true, true], true)?
+    // Or the marks no longer fit.
+    check_pair([.Int64, .UInt64], [1], 2, [true, false], false)?
+    // More than 128 bits.
+    check_pair([.Int64, .UInt64, .Boolean], [], 9, [false, false], false)?
+}
+
+/// 60,000 rows of two columns with keys that number their rows as `ids` says.
+priv fn two_column_keys(ids: [u64]) -> Vec<col.Column> {
+    let a: Vec<i64> = [i.to_i64() * -0x1_0000_0001 for i in ids]
+    let b: Vec<i32> = [i.to_i32() - 7 for i in ids]
+    [col.Column.new(.Int64, .None, .I64(a)), col.Column.new(.Int32, .None, .I32(b))]
+}
+
+test "keys in two words while the table grows, with room made before and without" {
+    let want: Vec<u64> = [(i / 2) % 25_000 for i in 0u64..60_000]
+    let keys = two_column_keys(want)
+    for room in [0u64, 1000, 80_000] {
+        let t = GroupTable.for_groups([.Int64, .Int32], [false, false])
+        t.expect(room)
+        for from in [0u64, 30_000] {
+            let part: Vec<col.Column> = [k.slice(from, 30_000) for k in keys]
+            let ids: Vec<u32> = Vec.filled(30_000, 0u32)
+            t.assign(column_refs(part), mut ids)?
+            for i in 0u64..30_000 { assert ids[i].to_u64() == want[from + i] }
+            if from == 0 { t.make_room(room) }
+        }
+        assert t.len == 25_000 && t.is_paired() && t.pairs.tight && t.memory() >= 25_000 * 3 * 16 && t.take_hashes().len() == 0
+    }
+}
+
+test "groups keep their numbers when their keys move to columns" {
+    let want: Vec<u64> = [(i / 2) % 25_000 for i in 0u64..60_000]
+    let keys = two_column_keys(want)
+    let t = GroupTable.for_groups([.Int64, .Int32], [false, false])
+    for from in [0u64, 30_000] {
+        let part: Vec<col.Column> = [k.slice(from, 30_000) for k in keys]
+        let ids: Vec<u32> = Vec.filled(30_000, 0u32)
+        t.assign(column_refs(part), mut ids)?
+        for i in 0u64..30_000 { assert ids[i].to_u64() == want[from + i] }
+        assert t.is_paired() == (from == 0)
+        t.leave_pairs()?
+    }
+    assert t.len == 25_000 && t.take_hashes().len() == 25_000
+}
