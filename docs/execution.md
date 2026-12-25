@@ -91,6 +91,9 @@ Keys that lie close together only in places get a page of the array for each blo
 Columns of 64 bits that do not fit together get fewer bits each, because whole numbers are rarely large.
 A join measures its build side for that, and probe rows with larger values match nothing.
 Grouping guesses equal shares, and goes over to unpacked keys at the first value that does not fit.
+Then keys of up to 96 bits still sit in their slot, 16 bytes with the number of the group (`pair_keys.blood`).
+That lasts until a null comes, or until a worker with 8,192 groups expects more than a third as many groups as rows: large
+slots pay only if keys repeat.
 Other keys have a 32-bit hash tag and the group number in the slot, and are compared a column at a time, only
 where the tags agree.
 New groups get their numbers in the order of the rows, always, and joins, aggregations and recursive queries rely on it.
