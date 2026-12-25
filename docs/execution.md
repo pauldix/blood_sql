@@ -125,11 +125,9 @@ The pairs of group and value in all sets are divided by hash, and the parts are 
 With more groups that only happens if one of them has so many of the values that it would keep a worker busy to the end.
 Partitions by a single whole number go by the hash of its block, so that a partition's keys stay close together.
 A worker that finds hardly any repeated keys stops looking them up and only partitions.
-A lone worker with a text among the keys does not if the plan expects fewer than 262,144 rows: it would copy the texts, and
-one table that fits the cache costs up to a third less than that.
-If the estimate is far too low, the table grows as large as it must: 2.6 million groups expected to be 236,000 take 453 MB
-instead of 159, and 190 ms instead of 137.
-A memory limit holds there as well; the table is then divided and written to files.
+A lone worker does so only if it expects more than 524,288 groups, since one table for fewer costs up to 45 % less.
+It knows what part of its source is read (`Local.part`): 32,768 groups after a quarter of the file will be about 131,000.
+It gives the table the size for so many at once, and looks again with each chunk, so that a wrong guess ends where it shows.
 A sample of the keys, chosen by their hashes, shows it when they repeat later on, and then it starts again
 (`key_sample.blood`).
 The sample also tells how many groups a partition will have, so that its table has the right size from the start.
@@ -138,7 +136,8 @@ copied once on the way (`scatter.blood`).
 If most rows of a partition came that way, a bitmap of their hashes tells which of them are surely alone, for equal keys have
 equal hashes.
 Those are results as they are, and only the others go through a hash table (`single_rows.blood`).
-A lone worker does not partition as long as its table needs no hashing, nor if a key is text, unless hardly any key repeats.
+A lone worker does not partition as long as its table needs no hashing, nor if a key is text, unless hardly any key repeats
+and there are many.
 `count(DISTINCT x)` of all rows counts the groups of an aggregation by `x`.
 For whole numbers and without a memory limit, workers then only collect the numbers (`count_keys.blood`): close ones in a
 bitmap, others in a table of keys alone, or, if hardly any repeat, only in the partitions.
@@ -630,13 +629,9 @@ Among them are sums and averages of floats, which carry rounding errors along th
 
 `DISTINCT ON` needs no operator: the optimizer turns it into `first_value` with an order.
 
-A worker decides after 32,768 groups whether it goes on looking up keys, without knowing how many rows are still to come.
-If they are few, one table would have been cheaper than dividing the rest.
-ClickBench q31 groups 131,600 rows by two numbers, nearly all different, and has lost by that since 4853fc7: 28.8 to 33.2 ms on
-one thread, and 16.6 to 17.6 ms on eight, where the cause has not been looked for.
-The estimate of the plan does not help, as it expects 800,000 rows after the filter.
-Not tried yet: at that moment the scan knows how much of its input is done, and a quarter of the file read means about 131,000
-groups in the end.
+ClickBench q31 on eight threads takes 17.6 ms since 4853fc7, and took 16.6 before; the cause is not known.
+No worker has as many groups there as it needs to stop looking up keys.
+Tried without effect: that the calling thread, and not the merging one, frees the parts that other workers made.
 
 The time of a large self join on eight threads scatters, and the cause is open.
 The query is TPC-H `lineitem` at SF 1 joined with itself on `l_orderkey` and `l_suppkey`, where the line number of one side is

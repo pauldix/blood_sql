@@ -106,6 +106,11 @@ pub struct Local {
     /// Its number, which says from which map it reads, see `WorkerMaps`.
     worker: u64 = 0
     pub seq: u64 = 0
+    /// What part of the source comes before the current piece, what part of it the piece is, and what part of the piece
+    /// is read.
+    before: f64 = 0.0
+    span: f64 = 0.0
+    pub part: f64 = 1.0
     /// Rows collected from the current morsel.
     pub morsel_rows: u64 = 0
     pub rows: u64 = 0
@@ -357,6 +362,8 @@ priv fn work(
     shared: Shared, progress: std.sync.Mutex<Progress>, turn: Option<(u64, u64)>,
 ) needs { std.tasks.Tasks, std.sys.Fs } {
     let round: u64 = 0
+    // Only a lone worker that groups asks for its progress.
+    let starts: Vec<u64> = if sink is .Aggregate { spec } && spec.alone { size_starts(source, morsels) } else { [] }
     loop {
         let i: u64 = if turn is .Some(t) { t.0 + round * t.1 } else { shared.next.fetch_add(1, .Relaxed) }
         round += 1
@@ -367,6 +374,12 @@ priv fn work(
         }
         l.seq = base + i
         l.morsel_rows = 0
+        if starts.len() > 0 {
+            let all: f64 = starts[morsels.len()].to_f64()
+            l.before = starts[i].to_f64() / all
+            l.span = (starts[i + 1] - starts[i]).to_f64() / all
+        }
+        l.part = 1.0
         finish_morsel(mut l, source, morsels[i], ops, sink, cx) catch {
             e => {
                 if l.error.is_none() || l.seq < l.error_seq {
@@ -383,6 +396,29 @@ priv fn work(
             if enough is .Some(k) { stop_at(shared, k) }
         }
     }
+}
+
+/// The rows of a morsel before any condition, or the bytes of a text file.
+priv fn size_of(source: Source, m: Morsel) -> u64 {
+    match source {
+        .Files(f) => {
+            let all: u64 = 0
+            for i in m.from..m.to { all += f.piece_size(i) }
+            all
+        }
+        _ => m.to - m.from
+    }
+}
+
+/// How much comes before each morsel, and at last how much there is.
+priv fn size_starts(source: Source, morsels: [Morsel]) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let all: u64 = 0
+    for m in morsels {
+        all += size_of(source, m)
+        out.push(all)
+    }
+    out
 }
 
 /// Run a morsel, and start the clock before.
@@ -441,9 +477,17 @@ priv fn run_morsel(mut l: Local, source: Source, m: Morsel, ops: [Op], sink: Sin
         .Rows { .. } => {
             push(ops.len(), Chunk { base: .None, own: [], cols: [], len: m.to - m.from }, ops, sink, cx, mut l)?
         }
-        .Files(f) => for i in m.from..m.to {
-            if i > m.from && sink is .Collect { need } && need is .Some(n) && l.morsel_rows >= n { break }
-            read_piece(f, i, ops, sink, cx, mut l)?
+        .Files(f) => {
+            // Small row groups come together.
+            let whole: f64 = l.span
+            let size: u64 = if whole > 0.0 { size_of(source, m) } else { 1 }
+            for i in m.from..m.to {
+                if i > m.from && sink is .Collect { need } && need is .Some(n) && l.morsel_rows >= n { break }
+                if whole > 0.0 { l.span = whole * f.piece_size(i).to_f64() / size.to_f64() }
+                read_piece(f, i, ops, sink, cx, mut l)?
+                l.before += l.span
+                l.part = 1.0
+            }
         }
         .Batches { batches, columns } => {
             let b: view col.Batch = batches[m.batch]
@@ -570,6 +614,7 @@ priv fn sink_push(sink: Sink, move c: Chunk, cx: EvalCx, mut l: Local) needs { s
             l.batches.push(Tagged { seq: l.seq, batch: c.into_batch() })
         }
         .Aggregate { spec } => {
+            l.agg[0].progress = l.before + l.span * l.part
             l.morsel_rows += l.agg[0].push(spec, c, l.seq, cx, mut l.eval)?
             if spec.pool is .Some(m) { l.agg[0].settle(spec, m)? }
         }

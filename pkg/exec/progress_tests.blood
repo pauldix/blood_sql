@@ -1,0 +1,93 @@
+/// How much of its input a worker knows to be read.
+namespace exec
+
+test "a worker knows what part of the input is read" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_progress()? }
+}
+
+/// What part of the source was read when the aggregation got its last rows.
+priv fn last_progress(plan: phys.PhysicalPlan, t: MemTable) -> f64 needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let cx = ExecContext { registry, config, options, tables: [TableRef { id: 1, table: t }], workers: .Some(1) }
+    let env = Env { cx, workers: 1, subqueries: [] }
+    let .Aggregate(a) = plan.node else { return -1.0 }
+    let p = agg_plan(a, plan.inputs[0], false, false, false, .None, plan.schema, env, [])?
+    let sink: Sink = .Aggregate { spec: p }
+    let run = Run.new(env, sink)?
+    drive(plan.inputs[0], env, [], sink, mut run)?
+    assert run.locals[0].agg[0].rows > 0
+    run.locals[0].agg[0].progress
+}
+
+/// `c % 1000000000 < n`, which no statistics can decide: row groups that are left out do not count as input.
+priv fn less_than(p: phys.PhysicalPlan, c: u64, n: i64) -> phys.PhysExpr {
+    let v = phys.PhysExpr.col(p.schema, c)
+    let rest = phys.PhysExpr { kind: .Binary { op: .Modulo, fail_on_overflow: false }, args: [v, int(1000000000)], data_type: .Int64, nullable: false }
+    phys.PhysExpr.predicate(rest, .Lt, int(n))
+}
+
+priv fn check_progress() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/progress") catch { e => fail expr.SqlError.Io("$e") }
+    let registry = func.registry()
+    let none = MemTable { schema: schema_of([], .Int64), partitions: [] }
+    let n: u64 = 400000
+    // Row groups that come together, some for each morsel, and one of several pieces. The first file is much smaller.
+    for group in [3000u64, 30000, n] {
+        write_text("/progress/a.parquet", 0, n / 20, group)?
+        write_text("/progress/b.parquet", n / 20, n, group)?
+        for part in [1u64, 3, 5] {
+            let t = text_table()
+            let files: Vec<phys.FilePart> = [phys.FilePart { location: p.clone(), path: p.clone(), size: 0, partition_values: [] } for p in ["/progress/a.parquet", "/progress/b.parquet"]]
+            let columns: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(t, c), name: t.fields[c].name.clone() } for c in 0..5u64]
+            let scan = phys.PhysicalPlan.new(.Scan(.Files(phys.FileScan {
+                table: 2, format: .Parquet(phys.ParquetScan {}), groups: [files], table_schema: t.clone(), n_partition_cols: 0
+                projection: columns, statistics: phys.Statistics.unknown(5)
+            })), [], t)
+            let some = less_than(scan, 3, (n * part / 8).to_i64())
+            let got: f64 = last_progress(grouped_by(filtered(scan, some), registry, [3], [[false]]), none)?
+            assert got >= part.to_f64() / 8.0 - 0.03 && got <= part.to_f64() / 8.0 + 0.03
+        }
+    }
+    // Lines are counted by the piece of 4 MB.
+    let csv: Vec<u8> = []
+    csv.push_str("v,s\n")
+    for i in 0..n { csv.push_str("${100000000 + i},some text to make the line a bit longer and more so $i\n") }
+    std.sys.Fs.write("/progress/a.csv", csv) catch { e => fail expr.SqlError.Io("$e") }
+    let scan = text_plan("/progress/a.csv", .Csv(phys.CsvScan {}), [0, 2])
+    let half = less_than(scan, 0, 100200000)
+    let got: f64 = last_progress(grouped(filtered(scan, half), registry), none)?
+    assert got >= 0.499 && got <= 0.7
+    let t = numbers(n, n, 3000)
+    let scan = scan_of(t)
+    let half = less_than(scan, 1, 200000)
+    let got: f64 = last_progress(grouped(filtered(scan, half), registry), t)?
+    assert got >= 0.499 && got <= 0.51
+}
+
+test "a table takes the size for all expected groups at once" {
+    for wide in [false, true] {
+        let types: Vec<col.DataType> = if wide { [.Int64, .Int64, .Int64] } else { [.Int64] }
+        let nullable: Vec<bool> = Vec.filled(types.len(), false)
+        let t = GroupTable.for_groups(types, nullable)
+        let twin = GroupTable.for_groups(types, nullable)
+        for from in [0u64, 40000, 45000, 90000] {
+            let columns: Vec<col.Column> = [col.Column.new(.Int64, .None, .I64([(i * 1000003 * (k + 1)).to_i64() for i in from..from + 40000])) for k in 0..types.len()]
+            let (a, b): (Vec<u32>, Vec<u32>) = (Vec.filled(40000, 0u32), Vec.filled(40000, 0u32))
+            t.assign(column_refs(columns), mut a)?
+            twin.assign(column_refs(columns), mut b)?
+            assert a == b && t.len == twin.len
+            if from == 0 {
+                t.make_room(130000)
+                let slots: u64 = std.num.max(t.slots.len(), t.int_slots.len())
+                assert slots == 262144
+                // Less than there is changes nothing.
+                t.make_room(5)
+                t.make_room(130000)
+                assert std.num.max(t.slots.len(), t.int_slots.len()) == slots
+            }
+        }
+        assert std.num.max(t.slots.len(), t.int_slots.len()) == 262144 && t.len == 125000
+    }
+}

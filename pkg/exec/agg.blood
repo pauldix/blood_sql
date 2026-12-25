@@ -39,8 +39,6 @@ pub struct AggPlan {
     pub local_groups: u64
     /// Whether there is only one worker.
     pub alone: bool
-    /// A lone worker expects fewer rows than its table may have groups, and would have to copy texts to divide them.
-    pub keeps_table: bool
     /// Divide the input into so many parts, always in the same way: some result depends on the split.
     pub split: Option<u64>
     /// Where memory is counted, if the query has a limit.
@@ -85,6 +83,9 @@ fn few_again(keys: u64, rows: u64, most: u64) -> bool {
     again * 10 < rows && again.to_f64() * most.to_f64() < 0.2 * rows.to_f64() * rows.to_f64()
 }
 
+/// A lone worker keeps one table if it expects at most so many groups: to divide them does not pay.
+const KEPT_GROUPS: u64 = 524288
+
 /// Rows that one of several workers divides at once if keys are not looked up and there is a memory limit. For each
 /// partition a part of them is picked, which is slow if they do not fit into the cache of a core. A lone worker gains
 /// nothing from smaller blocks. Without a limit, `scatter` does better.
@@ -101,12 +102,16 @@ pub struct AggLocal {
     first: Vec<u64> = []
     /// Rows seen since the table was last empty.
     rows: u64 = 0
+    /// What part of the source is read, or 0 if that is not known.
+    pub progress: f64 = 0.0
     /// Do not look keys up: every row is a group of its own.
     skip: bool = false
     /// Whether keys repeat meanwhile, which ends it.
     sample: KeySample = KeySample {}
     /// `skip` was decided after `TRIAL_GROUPS`. That happens once.
     tried: bool = false
+    /// The table has room for all groups that are expected.
+    roomy: bool = false
     /// The keys of those rows, with a memory limit. Without one, `open` has them.
     raw: Vec<col.Column> = []
     raw_len: u64 = 0
@@ -332,12 +337,17 @@ priv fn AggLocal.add(
     l.ids = move ids
     // A lone worker has nobody to merge with, close keys come fast from one large array as well, and to divide texts
     // means to copy them.
-    let one_table = p.alone && !l.skip && (l.table.is_direct() || p.has_text_key())
+    let few = p.alone && l.expects_few(after)
+    let one_table = p.alone && !l.skip && (l.table.is_direct() || p.has_text_key() || few)
     // If few keys came twice so far, a worker need not see so many rows before it stops looking them up: with keys at
     // random their share grows like the number of rows. Keys may still come again later, for example in turns, and this
     // holds only until the sample shows it. Looking up close keys costs too little for that.
-    let clear = !p.keeps_table && !l.tried && !l.skip && after >= TRIAL_GROUPS && !l.table.is_direct()
-        && few_again(after, l.rows, p.local_groups)
+    let trial = !l.tried && !l.skip && after >= TRIAL_GROUPS && !l.table.is_direct() && few_again(after, l.rows, p.local_groups)
+    let clear = trial && !few
+    if trial && few && !l.roomy && p.pool.is_none() {
+        l.table.make_room((after.to_f64() / l.progress).to_u64())
+        l.roomy = true
+    }
     let most: u64 = if l.skip && !p.alone { std.num.min(p.local_groups, SKIP_ROWS) } else { p.local_groups }
     if p.key_types.len() > 0 && (clear || (after >= most && !one_table)) {
         // Barely fewer groups than rows: looking them up here is a waste.
@@ -355,6 +365,10 @@ priv fn AggLocal.add(
         l.skip = false
     }
 }
+
+/// Whether there will be at most `KEPT_GROUPS`, if the rest of the source gives new groups like the part that is read.
+/// Keys that repeat give fewer.
+priv fn AggLocal.expects_few(l: AggLocal, groups: u64) -> bool { groups.to_f64() <= KEPT_GROUPS.to_f64() * l.progress }
 
 /// Go on without numbers for texts: the file has no codes for them any more, so each row would be looked up twice.
 priv fn AggLocal.stop_numbers(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
