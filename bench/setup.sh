@@ -3,7 +3,8 @@
 #
 #   bench/setup.sh [DIR]    (default: $HOME/blood_sql_ref)
 #
-# DIR/df_site then holds DataFusion, pyarrow and numpy as Python packages, and DIR/duckdb_cli/duckdb is DuckDB.
+# DIR/df_site then holds DataFusion, pyarrow and numpy as Python packages, DIR/duckdb_cli/duckdb is DuckDB, and
+# DIR/clickhouse/clickhouse is ClickHouse, whose `clickhouse local` needs no server.
 # Wheels are for Python 3.10 on Linux aarch64; change the table below for others.
 set -eu
 dir=${1:-$HOME/blood_sql_ref}
@@ -36,8 +37,16 @@ if [ ! -x "$dir/duckdb_cli/duckdb" ]; then
         84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7 "$dir/duckdb_cli/duckdb.tgz"
     tar xzf "$dir/duckdb_cli/duckdb.tgz" -C "$dir/duckdb_cli" duckdb
 fi
+if [ ! -x "$dir/clickhouse/clickhouse" ]; then
+    mkdir -p "$dir/clickhouse"
+    fetch https://github.com/ClickHouse/ClickHouse/releases/download/v26.12.6.9-stable/clickhouse-common-static-26.12.6.9-arm64.tgz \
+        9d708ab25c2aadf6af5cafbe5c85f6eee3abc69ed384964463bfd3964ca006dc "$dir/clickhouse/clickhouse.tgz"
+    tar xzf "$dir/clickhouse/clickhouse.tgz" -C "$dir/clickhouse" --strip-components=3 --no-same-owner clickhouse-common-static-26.12.6.9/usr/bin/clickhouse
+    rm "$dir/clickhouse/clickhouse.tgz"
+fi
 python3 -I -c "
 import sys; sys.path.insert(0, '$site')
 import datafusion, pyarrow, numpy
 print('DataFusion', datafusion.__version__, '| pyarrow', pyarrow.__version__, '| numpy', numpy.__version__)"
 "$dir/duckdb_cli/duckdb" -version 2>/dev/null
+"$dir/clickhouse/clickhouse" local --version

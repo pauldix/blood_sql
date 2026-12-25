@@ -6,7 +6,7 @@
 A query is given by the start of its name. Suites: tpch clickbench h2o_groupby h2o_join h2o_window micro.
 
   --threads 1,8      thread counts
-  --engines A,B      the reference first (default datafusion,blood); duckdb can take either place
+  --engines A,B      the reference first (default datafusion,blood); duckdb and clickhouse can take either place
   --seconds N        stop starting new pairs after this time (default 55) and say what is left
   --repeat N         runs in one process (default 3)
   --no-check         do not compare results
@@ -57,23 +57,24 @@ def queries(wanted):
 
 def check(pair, suite, name, opts):
     """Compares the results of two engines: (state, details)."""
-    setup, sql = engines.load(suite, name)
+    _, sql = engines.load(suite, name)
     files = {}
 
-    def result(engine, sql, tag):
-        path = "%s/%d_%s_%s.%s" % (engines.TEMP, os.getpid(), engine, tag, "parquet" if engine == "duckdb" else "arrow")
+    def result(engine, bare, tag):
+        setup, own = engines.load(suite, name, engine)
+        path = "%s/%d_%s_%s.%s" % (engines.TEMP, os.getpid(), engine, tag, "parquet" if engine in ("duckdb", "clickhouse") else "arrow")
         files[path] = 1
-        r = engines.run(engine, setup, sql, max(opts.threads), 1, path, opts.limit, pool_mb=opts.pool)
+        r = engines.run(engine, setup, bare or own, max(opts.threads), 1, path, opts.limit, pool_mb=opts.pool)
         return r, (results_cmp.Result(path) if not r.error else None)
 
     try:
-        ref, a = result(pair[0], sql, "a")
+        ref, a = result(pair[0], None, "a")
         if ref.error:
             return "no reference", ref.error
-        got, b = result(pair[1], sql, "b")
+        got, b = result(pair[1], None, "b")
         if got.error:
             return "error", got.error
-        wrong, note = results_cmp.compare(b, a, sql, lambda bare: result(pair[0], bare, "all")[1], "duckdb" in pair)
+        wrong, note = results_cmp.compare(b, a, sql, lambda bare: result(pair[0], bare, "all")[1], bool({"duckdb", "clickhouse"} & set(pair)))
         return ("WRONG", wrong) if wrong else ("ok", note)
     finally:
         for f in files:
@@ -106,13 +107,12 @@ def main():
     checks, errors = {}, {}
 
     def measure(q):
-        setup, sql = engines.load(*q)
         name = "/".join(q)
         for t in opts.threads:
             before = len(old.pairs.get((name, t), []))
             p = {"query": name, "threads": t, "load": round(os.getloadavg()[0], 1), "ms": [None, None], "cpu_ms": [None, None], "mb": [None, None]}
             for i in (0, 1) if before % 2 == 0 else (1, 0):
-                r = engines.run(both[i], setup, sql, t, opts.repeat, None, opts.limit, pool_mb=opts.pool)
+                r = engines.run(both[i], *engines.load(*q, both[i]), t, opts.repeat, None, opts.limit, pool_mb=opts.pool)
                 if r.error:
                     errors[name, both[i]] = r.error
                     continue

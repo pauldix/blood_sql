@@ -3,8 +3,11 @@
 #
 #   bench/data.sh [SUITE...]    (default: tpch clickbench h2o micro)
 #
+# hits_10, which is not among them, fetches ten parts of ClickBench, about 10 million rows, for the suite clickbench_10;
+# SF=10 bench/data.sh tpch makes the data of tpch_sf10.
+#
 # BENCH_DATA is the target (default $HOME/blood_sql_ref/bench_data), SF the TPC-H scale factor (default 1),
-# THREADS what DuckDB may use (default 2). About 2.5 GB altogether. All of it is deterministic.
+# THREADS and MEMORY what DuckDB may use (default 2 and 2GB). About 2.5 GB altogether. All of it is deterministic.
 set -eu
 # One of the heavy jobs of this machine: waits for its turn, and for memory.
 [ -n "${BENCH_IN_SLOT:-}" ] || BENCH_IN_SLOT=1 exec "$(dirname "$0")/../scripts/heavy.sh" "$0" "$@"
@@ -14,7 +17,7 @@ sf=${SF:-1}
 n=10000000
 mkdir -p "$data"
 
-duck() { AI_AGENT= nice -n 10 "$ref/duckdb_cli/duckdb" -batch -bail -c "set threads=${THREADS:-2}; set memory_limit='2GB'; set temp_directory='$data/tmp'" -c "$1" > /dev/null; }
+duck() { AI_AGENT= nice -n 10 "$ref/duckdb_cli/duckdb" -batch -bail -c "set threads=${THREADS:-2}; set memory_limit='${MEMORY:-2GB}'; set temp_directory='$data/tmp'" -c "$1" > /dev/null; }
 
 # parquet FILE QUERY: written under another name first, so that an interrupted run leaves no broken file.
 parquet() {
@@ -46,6 +49,15 @@ clickbench() {
     curl -sfL -o "$data/hits.parquet.part" \
         "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_${HITS_PART:-1}.parquet"
     mv "$data/hits.parquet.part" "$data/hits.parquet"
+}
+
+hits_10() {
+    mkdir -p "$data/hits_10"
+    for i in 0 1 2 3 4 5 6 7 8 9; do
+        [ -f "$data/hits_10/hits_$i.parquet" ] && continue
+        curl -sfL -o "$data/hits_10/part" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet"
+        mv "$data/hits_10/part" "$data/hits_10/hits_$i.parquet"
+    done
 }
 
 # The db-benchmark tables with 1e7 rows, K = 100, no nulls and no order. The join keys overlap by 90%.

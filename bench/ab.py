@@ -8,7 +8,7 @@ the benchmark data. Each round runs a process of A and one of B right after each
 process runs its query 3 to 20 times, the short ones more often. A time is the least of all rounds, a ratio the median of the
 rounds: B divided by A, so below 1 B is faster. "spread" is the least and the largest ratio of a round: a difference that is
 smaller than that means nothing. CPU time leaves out the start of the process and the first run.
-Queries that do not fit into --seconds are named at the end. Results are not compared; bench/run.py does that.
+A process gets as many cores as threads. Queries that do not fit into --seconds are named at the end. Results are not compared; bench/run.py does that.
 """
 import argparse
 import math
@@ -51,6 +51,7 @@ def main():
     ap.add_argument("--seconds", type=float, default=570)
     ap.add_argument("--limit", type=int, default=4000)
     o = ap.parse_args()
+    engines.pin = True
     end, left, ratios = time.time() + o.seconds, [], {}
     who = [("blood", o.a), ("blood", o.b)] + ([(o.rival, None)] if o.rival else [])
     for _, path in who[:2]:
@@ -59,8 +60,8 @@ def main():
 
     def once(i, name, setup, sql, threads, repeat):
         engine, engines.CLI = who[i][0], who[i][1] or engines.CLI
-        if name and engine != "blood" and hasattr(engines, "load_for"):
-            setup, sql = engines.load_for(engine, *name)
+        if name and engine != "blood":
+            setup, sql = engines.load(*name, engine)
         r = engines.run(engine, setup, sql, threads, repeat, None, o.limit, pool_mb=0)
         return r.error or (min(r.ms), r.cpu_ms)
 
