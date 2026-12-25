@@ -1,0 +1,307 @@
+/// Build rows whose columns lie next to each other.
+///
+/// Matches of a large build side are all over it, so that every column of every output row waits for memory, and texts
+/// wait twice: for the offset and for the bytes. If a join puts out many rows with texts, the build columns that it puts
+/// out are therefore copied row by row first: numbers of up to 8 bytes in a word, and texts in one word of up to 7 bytes,
+/// or in two of up to 15, with the length in the last byte. Then a match waits once. Numbers alone gain nothing by it.
+namespace exec
+
+pub struct PackedRows {
+    words: Vec<u64>
+    /// Words in each row.
+    stride: u64
+    /// By column of the build side.
+    places: Vec<Option<PackedAt>>
+}
+
+/// Where a column is in a row, and what else there is to know about it.
+struct PackedAt { at: u64, words: u64, kind: PackedKind, data_type: col.DataType, nulls: Option<col.Bits> }
+
+@derive(Copy, Eq)
+enum PackedKind { I32, I64, U64, F64, I128, Text }
+
+priv fn PackedKind.of(d: col.ColumnData) -> Option<PackedKind> {
+    match d {
+        .I32(_) => .Some(.I32)
+        .I64(_) => .Some(.I64)
+        .U64(_) => .Some(.U64)
+        .F64(_) => .Some(.F64)
+        .I128(_) => .Some(.I128)
+        .Bytes(_) => .Some(.Text)
+        _ => .None
+    }
+}
+
+/// The size of a copy in bytes from which it pays: more than a processor's own cache holds.
+const LEAST_PACKED: u64 = 0x40_0000
+
+/// The most words in a row: a line of the cache.
+const MOST_WORDS: u64 = 8
+
+/// The build columns to copy for a join of this plan. The keys and what the filter reads stay columns.
+priv fn columns_to_pack(spec: JoinSpec, left_keys: [view phys.PhysExpr], left: u64) -> Vec<u64> {
+    let stay: Vec<u64> = [t.build for t in spec.twins]
+    for k in left_keys { k.push_columns(mut stay) }
+    if spec.filter is .Some(f) { for c in f.columns { if c.0 is .Left { stay.push(c.1) } } }
+    let out: Vec<u64> = []
+    let all: Vec<u64> = if spec.projection is .Some(p) { p.to_vec() } else { [i for i in 0..left] }
+    for i in all { if i < left && !stay.contains(i) && !out.contains(i) { out.push(i) } }
+    out
+}
+
+/// Take columns out of the build rows if a copy of them next to each other pays: if the copy would not fit into the cache and
+/// the join should put out at least half as many rows as there are.
+fn pack_build(mut rows: Vec<col.Batch>, spec: JoinSpec, left_keys: [view phys.PhysExpr], env: Env) -> Option<PackedRows>
+    needs { std.tasks.Tasks } {
+    let n: u64 = 0
+    for b in rows { n += b.len }
+    // With a memory limit, build sides may have to be divided or written to files.
+    if n * MOST_WORDS * 8 < LEAST_PACKED || env.pool.is_some() || !(spec.join_type is .Inner | .Left) { return .None }
+    let .Some(p) = spec.plan else { return .None }
+    let pays = match p.statistics().num_rows {
+        .Exact(m) | .Inexact(m) => m >= n / 2
+        _ => false
+    }
+    if !pays || far_fewer_probed(p.inputs[1], n, env) { return .None }
+    PackedRows.new(mut rows, columns_to_pack(spec, left_keys, rows[0].columns.len()), LEAST_PACKED)
+}
+
+/// Whether an enclosing join with far fewer build rows than `n` leaves out probe rows of this plan. The estimate does not
+/// know of that.
+priv fn far_fewer_probed(probe: phys.PhysicalPlan, n: u64, env: Env) -> bool {
+    for i in 0..env.learned.len() {
+        let l: Learned = env.learned[i]
+        if l.build is .Some(b) && b.batch.len < n / 16 && is_aimed_at(probe, l) { return true }
+    }
+    false
+}
+
+/// Whether a scan of the plan has the filter that a join has learned.
+priv fn is_aimed_at(p: phys.PhysicalPlan, l: Learned) -> bool {
+    if p.node is .Scan(s) {
+        for a in l.aims { if a.node == p.id { return true } }
+        if s is .Files(f) && f.predicate is .Some(e) {
+            let parts: Vec<phys.PhysExpr> = []
+            e.push_conjuncts(mut parts)
+            for x in parts { if x.kind is .DynamicFilter { id } && id == l.id { return true } }
+        }
+    }
+    for i in p.inputs { if is_aimed_at(i, l) { return true } }
+    false
+}
+
+/// Copy the columns `wanted` and leave null columns in their place. Not if no text is among them that can be
+/// copied, or if the copy has less than `least` bytes.
+fn PackedRows.new(mut rows: Vec<col.Batch>, wanted: [u64], least: u64) -> Option<PackedRows> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = []
+    let n: u64 = 0
+    for b in rows {
+        starts.push(n)
+        n += b.len
+    }
+    if n == 0 { return .None }
+    let out = PackedRows { words: [], stride: 0, places: [.None for _ in 0..rows[0].columns.len()] }
+    let texts: u64 = 0
+    for i in wanted {
+        let sizes: Vec<u64> = std.tasks.par_map_dynamic(rows, 8, { b => words_of(b.columns[i]) })
+        let words: u64 = 0
+        for x in sizes { words = std.num.max(words, x) }
+        let .Some(kind) = PackedKind.of(rows[0].columns[i].data) else { continue }
+        if out.stride + words > MOST_WORDS { continue }
+        // Other batches could have the values in another form.
+        let same = true
+        for b in rows { if !(PackedKind.of(b.columns[i].data) is .Some(k) && k == kind) { same = false } }
+        if !same { continue }
+        out.places[i] = .Some(PackedAt { at: out.stride, words, kind, data_type: rows[0].columns[i].data_type.clone(), nulls: nulls_of(rows, i, n) })
+        out.stride += words
+        if kind == .Text { texts += 1 }
+    }
+    // Rows that begin at a multiple of the size of a cache line, or of half of one.
+    if out.stride > 4 { out.stride = 8 } else if out.stride == 3 { out.stride = 4 }
+    if texts == 0 || n * out.stride * 8 < least { return .None }
+    let words: Vec<u64> = Vec.filled(n * out.stride, 0u64)
+    let stride: u64 = out.stride
+    let places: [Option<PackedAt>] = out.places
+    std.tasks.par_for_chunks_mut(mut words, PACK_ROWS * stride, { k, mut part => pack_rows(rows, starts, places, k * PACK_ROWS, stride, mut part) })
+    out.words = move words
+    for b in mut rows { for i in 0..places.len() { if places[i].is_some() { b.columns[i] = col.Column.new_null(.Null, b.len) } } }
+    .Some(out)
+}
+
+/// Rows that are copied at a time.
+const PACK_ROWS: u64 = 8192
+
+/// Which rows of column `i` are not null, or nothing if all are.
+priv fn nulls_of(rows: [col.Batch], i: u64, n: u64) -> Option<col.Bits> {
+    if !rows.any({ b => b.columns[i].nulls.is_some() }) { return .None }
+    let out = col.Bits.filled(0, false)
+    for b in rows {
+        match b.columns[i].nulls {
+            .Some(x) => out.append(x, 0, b.len)
+            .None => out.append_filled(true, b.len)
+        }
+    }
+    .Some(out)
+}
+
+/// Copy the rows from `first` on to `part`. They can be from several batches.
+priv fn pack_rows(rows: [col.Batch], starts: [u64], places: [Option<PackedAt>], first: u64, stride: u64, mut part: [u64]) {
+    let n: u64 = part.len() / stride
+    // The last batch that begins at or before the first row.
+    let lo: u64 = 0
+    let hi: u64 = starts.len()
+    while lo + 1 < hi {
+        let mid: u64 = (lo + hi) / 2
+        if starts[mid] <= first { lo = mid } else { hi = mid }
+    }
+    let done: u64 = 0
+    while done < n {
+        let b: view col.Batch = rows[lo]
+        let from: u64 = first + done - starts[lo]
+        let count: u64 = std.num.min(b.len - from, n - done)
+        if count > 0 {
+            for i in 0..places.len() {
+                if places[i] is .Some(p) { pack_column(b.columns[i], from, stride, p, mut part[done * stride..(done + count) * stride]) }
+            }
+        }
+        done += count
+        lo += 1
+    }
+}
+
+/// The most words that a value of this column needs, or more than a row has.
+priv fn words_of(c: col.Column) -> u64 {
+    match c.data {
+        .I128(_) => 2
+        .Bytes(b) => {
+            let most: u64 = longest_text(b.offsets)
+            if most <= 7 { 1 } else if most <= SHORT_BYTES { 2 } else { MOST_WORDS + 1 }
+        }
+        _ => 1
+    }
+}
+
+@overflow(wrap)
+priv fn longest_text(offsets: [u64]) -> u64 {
+    let most: u64 = 0
+    for i in 1..offsets.len() { most = std.num.max(most, offsets[i] - offsets[i - 1]) }
+    most
+}
+
+/// Copy the rows from `first` on to `part`.
+@overflow(wrap)
+priv fn pack_column(c: col.Column, first: u64, stride: u64, p: PackedAt, mut part: [u64]) {
+    let n: u64 = part.len() / stride
+    match c.data {
+        .I32(v) => for i in 0..n { part[i * stride + p.at] = v[first + i].to_i64().to_u64() }
+        .I64(v) => for i in 0..n { part[i * stride + p.at] = v[first + i].to_u64() }
+        .U64(v) => for i in 0..n { part[i * stride + p.at] = v[first + i] }
+        .F64(v) => for i in 0..n { part[i * stride + p.at] = v[first + i].to_bits() }
+        .I128(v) => for i in 0..n {
+            part[i * stride + p.at] = v[first + i].lo
+            part[i * stride + p.at + 1] = v[first + i].hi.to_u64()
+        }
+        .Bytes(b) => for i in 0..n {
+            let t = short_text(b.bytes, b.offsets[first + i], b.offsets[first + i + 1])
+            // The length moves down if the text has one word.
+            if p.words == 1 { part[i * stride + p.at] = t.a | (t.b >> 56 << 56) } else {
+                part[i * stride + p.at] = t.a
+                part[i * stride + p.at + 1] = t.b
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether column `i` was copied.
+fn PackedRows.has(p: PackedRows, i: u64) -> bool { p.places[i].is_some() }
+
+fn PackedRows.memory(p: PackedRows) -> u64 {
+    let n: u64 = p.words.len() * 8
+    for x in p.places { if x is .Some(at) && at.nulls is .Some(b) { n += b.words.len() * 8 } }
+    n
+}
+
+/// The rows `rows` of column `i` of the build side, if it was copied.
+fn PackedRows.take(p: PackedRows, i: u64, rows: [u32]) -> Option<col.Column> {
+    let .Some(place) = p.places[i] else { return .None }
+    let words: [u64] = p.words
+    let data: col.ColumnData = match place.kind {
+        .I32 => .I32(taken_i32(words, p.stride, place.at, rows))
+        .I64 => .I64(taken_i64(words, p.stride, place.at, rows))
+        .U64 => .U64(taken_words(words, p.stride, place.at, rows))
+        .F64 => .F64(taken_f64(words, p.stride, place.at, rows))
+        .I128 => .I128(taken_i128(words, p.stride, place.at, rows))
+        .Text => .Bytes(taken_texts(words, p.stride, place, rows))
+    }
+    // One bit for a row fits into the cache.
+    let nulls: Option<col.Bits> = match place.nulls {
+        .None => .None
+        .Some(b) => b.take(rows).into_nulls()
+    }
+    .Some(col.Column { data_type: place.data_type.clone(), len: rows.len(), nulls, data })
+}
+
+@overflow(wrap)
+priv fn taken_words(words: [u64], stride: u64, at: u64, rows: [u32]) -> Vec<u64> {
+    let v: Vec<u64> = Vec.filled(rows.len(), 0)
+    for i in 0..rows.len() { v[i] = words[rows[i].to_u64() * stride + at] }
+    v
+}
+
+@overflow(wrap)
+priv fn taken_i64(words: [u64], stride: u64, at: u64, rows: [u32]) -> Vec<i64> {
+    let v: Vec<i64> = Vec.filled(rows.len(), 0)
+    for i in 0..rows.len() { v[i] = words[rows[i].to_u64() * stride + at].to_i64() }
+    v
+}
+
+@overflow(wrap)
+priv fn taken_i32(words: [u64], stride: u64, at: u64, rows: [u32]) -> Vec<i32> {
+    let v: Vec<i32> = Vec.filled(rows.len(), 0)
+    for i in 0..rows.len() { v[i] = words[rows[i].to_u64() * stride + at].to_i64().to_i32() }
+    v
+}
+
+@overflow(wrap)
+priv fn taken_f64(words: [u64], stride: u64, at: u64, rows: [u32]) -> Vec<f64> {
+    let v: Vec<f64> = Vec.filled(rows.len(), 0.0)
+    for i in 0..rows.len() { v[i] = std.f64.from_bits(words[rows[i].to_u64() * stride + at]) }
+    v
+}
+
+@overflow(wrap)
+priv fn taken_i128(words: [u64], stride: u64, at: u64, rows: [u32]) -> Vec<col.I128> {
+    let v: Vec<col.I128> = Vec.filled(rows.len(), col.I128.ZERO)
+    for i in 0..rows.len() {
+        let r: u64 = rows[i].to_u64() * stride + at
+        v[i] = col.I128 { lo: words[r], hi: words[r + 1].to_i64() }
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn taken_texts(words: [u64], stride: u64, p: PackedAt, rows: [u32]) -> col.BytesData {
+    let n: u64 = rows.len()
+    let offsets: Vec<u64> = Vec.filled(n + 1, 0)
+    let total: u64 = 0
+    let last: u64 = p.at + p.words - 1
+    for i in 0..n {
+        total += words[rows[i].to_u64() * stride + last] >> 56
+        offsets[i + 1] = total
+    }
+    // Every text is written as one or two whole words.
+    let bytes: Vec<u8> = Vec.filled(total + 16, 0)
+    let out: [u8] = bytes.slice_mut(0, total + 16)
+    if p.words == 1 {
+        for i in 0..n { std.bytes.store_u64_le_slice(mut out, offsets[i], words[rows[i].to_u64() * stride + p.at]) }
+    } else {
+        for i in 0..n {
+            let r: u64 = rows[i].to_u64() * stride + p.at
+            std.bytes.store_u64_le_slice(mut out, offsets[i], words[r])
+            std.bytes.store_u64_le_slice(mut out, offsets[i] + 8, words[r + 1])
+        }
+    }
+    bytes.truncate(total)
+    col.BytesData { offsets, bytes }
+}

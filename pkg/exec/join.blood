@@ -38,6 +38,8 @@ pub struct JoinSpec {
     pub twins: Vec<Twin> = []
     /// The first build row's number among the rows of `late`.
     pub late_base: u64 = 0
+    /// The join in the plan, if its build side may be copied into `PackedRows`.
+    pub plan: Option<view phys.PhysicalPlan> = .None
 }
 
 /// Column `build` of the build side and `probe` of the probe side are equal in all rows that a join puts out.
@@ -52,14 +54,14 @@ fn twin_keys(left_keys: [view phys.PhysExpr], spec: JoinSpec) -> Vec<Twin> {
     for k in 0..left_keys.len() {
         let .Some(build) = left_keys[k].as_column() else { continue }
         let .Some(probe) = spec.right_keys[k].as_column() else { continue }
-        if left_keys[k].data_type.is_text() && left_keys[k].data_type == spec.right_keys[k].data_type { out.push(Twin { build, probe }) }
+        if (left_keys[k].data_type.is_text() || is_whole(left_keys[k].data_type.layout())) && left_keys[k].data_type == spec.right_keys[k].data_type { out.push(Twin { build, probe }) }
     }
     out
 }
 
 /// The probe column to put out for column `i` of the output, or `i`. Codes are only for those who asked for them.
 priv fn JoinSpec.better_column(j: JoinSpec, i: u64, left: u64, c: Chunk) -> u64 {
-    for t in j.twins { if t.build == i && c.col(t.probe).data is .Bytes(_) { return left + t.probe } }
+    for t in j.twins { if t.build == i && !(c.col(t.probe).data is .Dict(_) | .Run(_)) { return left + t.probe } }
     i
 }
 
@@ -81,6 +83,8 @@ pub struct JoinBuild {
     null_matches: bool = false
     facts: Vec<Option<KeyFacts>>
     key_types: Vec<col.DataType>
+    /// Columns that the join puts out, copied so that they are close together. The batch has null columns in their place.
+    packed: Option<PackedRows> = .None
 }
 
 /// What a `NOT IN` join knows about nulls on its build side.
@@ -181,7 +185,7 @@ priv fn stream_pairs(
         // Every probe row comes once, with its build row or without one.
         let build = std.mem.replace(mut m.groups, [])
         for g in mut build { g = if g == NO_GROUP { col.NULL_ROW } else { g } }
-        push_pairs(at, mut c, j, b.batch, build, col.identity(c.len), true, ops, sink, cx, mut l)?
+        push_pairs(at, mut c, j, b.batch, b.packed, build, col.identity(c.len), true, ops, sink, cx, mut l)?
         return
     }
     // Whether an earlier piece had a pair of the probe row that this one begins with.
@@ -200,7 +204,7 @@ priv fn stream_pairs(
             ps = with_unmatched(ps, from, m.at, met)
             met = next
         }
-        push_pairs(at, mut c, j, b.batch, ps.build, ps.probe, last, ops, sink, cx, mut l)?
+        push_pairs(at, mut c, j, b.batch, b.packed, ps.build, ps.probe, last, ops, sink, cx, mut l)?
         if last || has_enough(sink, l) { return }
     }
 }
@@ -276,7 +280,7 @@ pub fn marks_build(t: expr.JoinType) -> bool { t is .Left | .Full | .LeftSemi | 
 
 /// Put out joined rows, in pieces. If `last`, nobody needs the chunk any more, and its columns may be moved out.
 priv fn push_pairs(
-    at: u64, mut c: Chunk, j: JoinSpec, build: col.Batch, bs: [u32], rs: [u32], last: bool, ops: [Op], sink: Sink, cx: EvalCx,
+    at: u64, mut c: Chunk, j: JoinSpec, build: col.Batch, packed: Option<PackedRows>, bs: [u32], rs: [u32], last: bool, ops: [Op], sink: Sink, cx: EvalCx,
     mut l: Local,
 ) needs { std.sys.Fs } fails { expr.SqlError } {
     let nulls = j.join_type is .Right | .Full
@@ -314,7 +318,8 @@ priv fn push_pairs(
                 refs.push(ColRef { own: true, at: placed[q] })
             } else if i < left {
                 refs.push(ColRef { own: true, at: columns.len().to_u32() })
-                columns.push(if nulls { build.columns[i].take_or_null(b) } else { build.columns[i].take(b) })
+                let near: Option<col.Column> = if packed is .Some(p) { p.take(i, b) } else { .None }
+                columns.push(if move near is .Some(x) { move x } else if nulls { build.columns[i].take_or_null(b) } else { build.columns[i].take(b) })
             } else if same && !c.cols[i - left].own {
                 refs.push(c.cols[i - left])
             } else if same && last {
@@ -350,7 +355,7 @@ priv fn is_identity(rows: [u32], n: u64) -> bool {
 }
 
 /// The rows that a join puts out after the last probe row, in terms of its output.
-pub fn join_tail(j: JoinSpec, build: col.Batch, m: Marks) -> Option<col.Batch> fails { expr.SqlError } {
+pub fn join_tail(j: JoinSpec, build: col.Batch, packed: Option<PackedRows>, m: Marks) -> Option<col.Batch> fails { expr.SqlError } {
     let rows: Vec<u32> = match j.join_type {
         .Left | .Full => m.matched.not().indices()
         .LeftAnti => (if j.null_aware { m.matched.or(m.unknown).not() } else { m.matched.not() }).indices()
@@ -377,7 +382,8 @@ pub fn join_tail(j: JoinSpec, build: col.Batch, m: Marks) -> Option<col.Batch> f
         if i < left && j.late is .Some(x) && x.position(i) is .Some(q) {
             columns.push(fetched[q].clone())
         } else if i < left {
-            columns.push(build.columns[i].take(rows))
+            let near: Option<col.Column> = if packed is .Some(p) { p.take(i, rows) } else { .None }
+            columns.push(if move near is .Some(x) { move x } else { build.columns[i].take(rows) })
         } else if j.join_type is .LeftMark {
             let nulls: Option<col.Bits> = if j.null_aware { m.matched.or(m.unknown.not()).into_nulls() } else { .None }
             columns.push(col.Column { data_type: .Boolean, len: build.len, nulls, data: .Bool(m.matched.clone()) })
@@ -416,7 +422,7 @@ pub fn nested_push(
         if marks_build(j.join_type) { for r in ps.build { l.marks[slot].matched.set(r.to_u64(), true) } }
         if !streams { for r in ps.probe { hit.set(r.to_u64(), true) } }
         if j.join_type is .Inner | .Left | .Right | .Full {
-            push_pairs(at, mut c, j, build, ps.build, ps.probe, false, ops, sink, cx, mut l)?
+            push_pairs(at, mut c, j, build, .None, ps.build, ps.probe, false, ops, sink, cx, mut l)?
             if has_enough(sink, l) { return }
         } else if !streams && hit.all() { break }
         b = end
@@ -426,7 +432,7 @@ pub fn nested_push(
         // The probe rows that are left.
         let rows = hit.not().indices()
         let none: Vec<u32> = Vec.filled(rows.len(), col.NULL_ROW)
-        push_pairs(at, mut c, j, build, none, rows, true, ops, sink, cx, mut l)?
+        push_pairs(at, mut c, j, build, .None, none, rows, true, ops, sink, cx, mut l)?
         return
     }
     push_hits(at, move c, j, move hit, ops, sink, cx, mut l)?

@@ -169,7 +169,19 @@ A limit above can stop it after any piece.
 Semi, anti and mark joins make no pairs.
 If they have a filter, those that ask about probe rows try the first match of each row, and then more and more for the
 rows where none has passed; those that ask about build rows leave out the ones already marked.
-An inner join puts out a text key that is a column on both sides once for both, taken from the probe side.
+An inner join puts out a text or whole-number key that is a column on both sides once for both, taken from the probe side.
+
+The matches of a large build side are all over it, so that every column of every output row waits for memory, and a text
+waits twice, for its offset and for its bytes.
+So the build columns that an inner or left join puts out can lie side by side instead (`packed.blood`): one word for a number,
+one or two for a text of up to 15 bytes, at most 64 bytes for a row. Then a match waits once.
+This is done if at least one text column can be copied, the copy has at least 4 MB, and the plan expects at least half as many
+output rows as build rows.
+The copy is made straight from the batches of the build side and takes the place of the columns, so it needs no more memory.
+Keys, columns that the join's filter reads, and columns with a longer text stay as they are, and with a memory limit all do.
+On h2o_join q05, with 10 million rows on both sides, that saves a third of the time on one thread and half on eight.
+Numbers alone gain nothing: two or three of them took 0 to 12 % longer at almost every size from 100,000 to 9 million rows.
+
 Matches of build rows are marked in a bitmap per worker, and the rows that depend on them come after the last probe
 row. A sort-merge join runs as a hash join that probes with the side whose order it keeps.
 
@@ -406,6 +418,15 @@ At the end the workers share these prefixes and drop more, and only the rows tha
 `files.blood` maps each file and cuts it into pieces: 131,072 to 262,143 rows of a Parquet row group (or all of a smaller one), or 4 MB of
 whole lines of text, or an Arrow record batch.
 A worker keeps its column readers and decoded dictionaries for the next piece of the same row group.
+
+A scan closes its maps at its end, which takes one thread 3 to 5 ms for the 195 MB of `lineitem`, because the kernel has to
+forget every page that was touched. Four ways around that were measured and dropped:
+
+- Reading pages with `pread` instead: 1 to 3 % less time on eight threads, 2 % more on one.
+- A map for each piece, closed by the worker that read it: 3 to 19 % more on eight threads.
+- A map for each worker, closed by all at the same time: no gain, in a C program.
+- Closing them when the result is there, while the next query runs: 41 runs of a query in one process took 4 to 7 % less time,
+  but a single query ends no sooner, and as files stay mapped until its end, its resident memory grew by up to 84 %.
 
 A filter directly above a Parquet scan runs inside it, from the cheapest means to the dearest:
 
