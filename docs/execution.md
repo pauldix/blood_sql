@@ -34,7 +34,8 @@ The contract between `phys` and `exec`. Keep it current: ask before planning a n
 |---|---|
 | `Scan` of `Memory`, `Values` and `Files` (Parquet, CSV, JSON, Arrow), `Projection`, `Filter`, `Sort` (also with `fetch`), `GlobalLimit`, `Aggregate` with modes `Single`, `Partial` and `Final`, `PlaceholderRow`, `CrossJoin`, `Union`, `RecursiveQuery`, `WorkTable`, `AsOfJoin`, `PartitionedTopK`, `MaterializedCte`, `MaterializedCteScan`, `ScalarSubquery`, `SortPreservingMerge`, `Aggregate` with grouping sets | runs, tested |
 | `HashJoin`, `NestedLoopJoin`, `SortMergeJoin` | run; tested for all join types (mark joins only as `HashJoin`); `null_aware` tested for `HashJoin` with one key |
-| `Empty`, `Scan` of `Streaming`, `CoalescePartitions`, `Repartition`, `LocalLimit`, `OutputRequirement`, `Buffer`, `Cooperative`, `PartialSort`, `SymmetricHashJoin`, `PiecewiseMergeJoin`, `Interleave`, `Unnest`, `AsyncFunc`, `Explain`, `WindowAgg`, `BoundedWindowAgg` | written, no test yet |
+| `Empty`, `Scan` of `Streaming`, `CoalescePartitions`, `Repartition`, `LocalLimit`, `OutputRequirement`, `Buffer`, `Cooperative`, `PartialSort`, `SymmetricHashJoin`, `PiecewiseMergeJoin`, `Interleave`, `AsyncFunc`, `Explain` | written, no test yet |
+| `WindowAgg`, `BoundedWindowAgg`, `Unnest` | run, tested |
 | `Scan` of `Function` | integers only, no test yet |
 | `DataSink`, `MemDelete`, `MemUpdate`, `Analyze` | the engine's |
 
@@ -87,7 +88,8 @@ Grouping guesses equal shares, and goes over to unpacked keys at the first value
 Other keys have a 32-bit hash tag and the group number in the slot, and are compared a column at a time, only
 where the tags agree.
 New groups get their numbers in the order of the rows, always, and joins, aggregations and recursive queries rely on it.
-That was once wrong for a key with the tag of another one, which takes some 10,000 keys to happen by chance.
+That was once wrong for a key with the tag of another one. By chance that happens in 1 of 100 tables with 10,000 keys, and
+in most tables with more than 100,000.
 
 **Weak tags.** Code that takes keys with equal hashes for equal, or that relies on how rarely that happens, is found by
 builds that keep few bits of each hash:
@@ -132,7 +134,8 @@ worker: then one worker does it all in the order of the input, and all groups ar
 The left input is the build side.
 A single key of whole numbers whose range is at most 16 times the number of rows needs no hash table: the key minus the
 least key is a position in an array (`dense.blood`).
-Otherwise there is a hash table, and above 100,000 rows 16 of them by hash, built in parallel. Keys that fit into
+Otherwise there is a hash table, and above 100,000 rows 16 of them by hash: one thread divides the rows, then the tables
+are built in parallel. Keys that fit into
 64 bits are looked up in all 16 in one loop, others by first dividing the probe rows.
 Rows with equal keys are a range in one array; with unique keys the array is left out.
 A probe row can match any number of build rows, so pairs are never made all at once (`pairs.blood`).
@@ -360,7 +363,7 @@ At the end the workers share these prefixes and drop more, and only the rows tha
 
 ### Files
 
-`files.blood` maps each file and cuts it into pieces: at most about 131,072 rows of a Parquet row group, or 4 MB of
+`files.blood` maps each file and cuts it into pieces: 131,072 to 262,143 rows of a Parquet row group (or all of a smaller one), or 4 MB of
 whole lines of text, or an Arrow record batch.
 A worker keeps its column readers and decoded dictionaries for the next piece of the same row group.
 

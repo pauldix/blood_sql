@@ -1,7 +1,7 @@
 # Architecture
 
 blood_sql is a SQL parser and vectorized query engine in Blood.
-It reads Parquet, Arrow, CSV and JSON, and returns Arrow record batches.
+It reads Parquet, Arrow, CSV, JSON and Avro, and returns Arrow record batches.
 Its SQL behaviour follows Apache DataFusion, because DataFusion's sqllogictest suite is our acceptance test.
 Its API does not.
 
@@ -11,8 +11,8 @@ Its API does not.
 
 `EXPLAIN` tests compare plan text, so logical plan nodes, optimizer rules, physical operator names and
 their one-line displays mirror DataFusion's. The physical plan is a real plan: the executor lowers that
-same tree into pipelines. Exchange-style nodes (`RepartitionExec`, `CoalescePartitionsExec`) tell the
-lowering where parallelism and ordering change; they need not become operators of their own.
+same tree into pipelines. Exchange-style nodes (`RepartitionExec`, `CoalescePartitionsExec`) are in the plan because
+the tests compare its text; the executor skips them, since it divides the work among threads itself.
 
 ## Packages (workspace members under `pkg/`)
 
@@ -61,7 +61,8 @@ from the source and push batches through the chain; each has its own local state
 Operators are enum variants, not closures. Output keeps morsel order wherever SQL or a test can observe it.
 Default batch size is 8192 rows.
 
-Decimals with precision up to 18 should compute in `i64` where the result fits; wider ones use `I128`/`I256`.
+Decimals of up to 38 digits are stored in 128 bits, wider ones in 256. When both sides have at most 18 digits, common
+operations compute in `i64`.
 
 ## Errors
 
