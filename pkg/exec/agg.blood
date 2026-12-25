@@ -107,6 +107,12 @@ pub struct AggLocal {
     rows: u64 = 0
     /// What part of the source is read, or 0 if that is not known.
     pub progress: f64 = 0.0
+    /// Whether `counts` is decided.
+    settled: bool = false
+    /// Count rows in the slots of the table, see `GroupTable.count_rows`.
+    counts: bool = false
+    /// The counts are there, and not in the accumulator.
+    counting: bool = false
     /// How the number of groups in the table has grown.
     growth: GroupGrowth = GroupGrowth {}
     /// Do not look keys up: every row is a group of its own.
@@ -317,6 +323,7 @@ priv fn AggLocal.add(
     let clock: u64 = p.start()
     let before: u64 = l.groups()
     let scatters = l.skip && p.pool.is_none()
+    let counted = false
     if scatters {
         l.raw_len += n
     } else if l.skip {
@@ -327,14 +334,20 @@ priv fn AggLocal.add(
     } else if is_lone_code(keys, p.key_types) {
         l.code_groups.assign(mut l.table, p.key_types, keys[0], l.rows == 0, mut ids)?
     } else if !assign_codes(mut l.table, p.key_types, keys, mut l.codes, mut ids)? {
-        l.table.assign(keys, mut ids)?
+        if l.counts && counts_all(args, filters, c) {
+            if !l.counting && before > p.one_merges() { l.start_counts()? }
+            counted = l.counting && l.table.count_rows(keys, n)
+        }
+        // The other way needs the counts in the accumulator.
+        if !counted { l.settle_counts()? }
+        if !counted { l.table.assign(keys, mut ids)? }
     }
     let _ = p.lap(TIME_IDS, clock)
     if l.skip { p.note(SKIPPED_ROWS, n) }
     let after: u64 = l.groups()
     // Rows are in order, so a new group's first row is the first one with its number.
     let at: u64 = (seq << 40) | l.row_base
-    if scatters { l.scatter(p, keys, args, filters, c, at)? } else {
+    if scatters { l.scatter(p, keys, args, filters, c, at)? } else if !counted {
         if p.keep_order || after <= p.one_merges() { note_first(mut l.first, ids, after, at) }
         add_rows(p, mut l.accs, ids, after, args, filters, c)?
     }
@@ -344,6 +357,11 @@ priv fn AggLocal.add(
     // means to copy them.
     if p.alone && !l.skip { l.growth.note(l.rows, after) }
     if !l.skip && after >= SETTLED_GROUPS && l.table.unsettled() && l.mostly_groups(after) { l.table.leave_pairs()? }
+    if !l.settled && !l.skip && after >= SETTLED_GROUPS {
+        l.settled = true
+        l.counts = p.pool.is_none() && !p.keep_order && !p.from_state && l.accs.len() == 1 && l.accs[0].counts_rows()
+            && !l.mostly_groups(after)
+    }
     let few = p.alone && after >= std.num.min(TRIAL_GROUPS, p.local_groups) && l.expects_few(after)
     let one_table = p.alone && !l.skip && (l.table.is_direct() || p.has_text_key() || few)
     // If few keys came twice so far, a worker need not see so many rows before it stops looking them up: with keys at
@@ -373,6 +391,36 @@ priv fn AggLocal.add(
     }
 }
 
+/// Whether a count of these arguments counts every row.
+priv fn counts_all(args: [Vec<col.Datum>], filters: [Option<col.Bits>], c: Chunk) -> bool {
+    if filters[0].is_some() { return false }
+    !args[0].any({ d => match c.arg(d) {
+        .Scalar(s) => s.is_null()
+        .Column(x) => x.nulls.is_some() || x.data_type is .Null
+    } })
+}
+
+/// Move the counts from the accumulator to the table.
+priv fn AggLocal.start_counts(mut l: AggLocal) fails { expr.SqlError } {
+    let n: u64 = l.table.len
+    l.accs[0].resize(n)
+    let state = l.accs[0].state(0, n)?
+    if state[0].data is .I64(v) { l.counting = l.table.start_counts(v) }
+    l.counts = l.counting
+}
+
+/// Add what was counted in the table to the accumulator. To be called before anyone reads it, or the table is emptied.
+fn AggLocal.settle_counts(mut l: AggLocal) fails { expr.SqlError } {
+    if !l.counting { return }
+    l.counting = false
+    l.counts = false
+    let counts = l.table.take_counts()
+    let n: u64 = counts.len()
+    l.accs[0].clear()
+    let all = col.Column { data_type: .Int64, len: n, nulls: .None, data: .I64(counts) }
+    l.accs[0].merge([all], .Ids(col.identity(n)), l.table.len)?
+}
+
 /// Whether there will be more than a third as many groups as rows, as far as that can be told.
 priv fn AggLocal.mostly_groups(l: AggLocal, groups: u64) -> bool {
     if l.progress <= 0.0 { return groups * 3 > l.rows }
@@ -387,6 +435,7 @@ priv fn AggLocal.expects_few(l: AggLocal, groups: u64) -> bool {
 
 /// Go on without numbers for texts: the file has no codes for them any more, so each row would be looked up twice.
 priv fn AggLocal.stop_numbers(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
+    l.settle_counts()?
     let n: u64 = l.table.len
     let keys = l.take_keys()
     l.numbers = KeyNumbers {}
@@ -466,6 +515,7 @@ priv fn note_first(mut first: Vec<u64>, ids: [u32], groups: u64, at: u64) {
 
 /// Move all groups to partitions.
 fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
+    l.settle_counts()?
     let n: u64 = l.groups()
     if n == 0 { return }
     if l.skip && p.pool.is_none() {
@@ -648,7 +698,10 @@ priv fn merge_locals(
         if p.keep_order && !with_first { return order_batches(p, move out)? }
         return out
     }
-    for l in mut locals { l.close_parts() }
+    for l in mut locals {
+        l.settle_counts()?
+        l.close_parts()
+    }
     let divided = false
     let total: u64 = 0
     for l in locals {

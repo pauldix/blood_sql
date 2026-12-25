@@ -22,10 +22,12 @@ pub const NO_GROUP: u32 = 0xffff_ffff
 priv struct IntSlot {
     key: u64
     /// The group number plus one; 0 for an empty slot.
-    group: u64
+    group: u32
+    /// Rows that `count_rows` counted here.
+    rows: u32
 }
 
-const EMPTY_INT: IntSlot = IntSlot { key: 0, group: 0 }
+const EMPTY_INT: IntSlot = IntSlot { key: 0, group: 0, rows: 0 }
 
 pub struct GroupTable {
     priv mask: u64
@@ -45,6 +47,10 @@ pub struct GroupTable {
     priv block: i64 = 0
     priv hashed: bool = true
     priv null_group: u32
+    /// Rows of the null group that `count_rows` counted.
+    priv null_rows: i64 = 0
+    /// Rows that are counted in the slots. Fewer than 2^32.
+    priv in_slots: u64 = 0
     // Keys of up to 96 bits, if `packing` is empty.
     priv pairs: PairKeys = PairKeys {}
     // Other keys.
@@ -418,7 +424,7 @@ pub fn GroupTable.hash_packed(t: GroupTable, keys: [view col.Column], mut hashes
 /// Let `lookup` give `rows[g]` instead of `g`. False if the table cannot do that, as it needs the numbers itself.
 pub fn GroupTable.renumber(mut t: GroupTable, rows: [u32]) -> bool {
     if t.packing.len() == 0 { return false }
-    for s in mut t.int_slots { if s.group != 0 { s.group = rows[s.group - 1].to_u64() + 1 } }
+    for s in mut t.int_slots { if s.group != 0 { s.group = rows[s.group.to_u64() - 1] + 1 } }
     if t.null_group != NO_GROUP { t.null_group = rows[t.null_group.to_u64()] }
     true
 }
@@ -448,7 +454,7 @@ pub fn lookup_packed_parts(
         loop {
             let e: IntSlot = t.int_slots[s]
             if e.key == key || e.group == 0 {
-                groups[i] = (e.group - 1).to_u32()
+                groups[i] = e.group - 1
                 break
             }
             s = (s + 1) & t.mask
@@ -733,7 +739,7 @@ priv fn refill_ints(mut slots: [IntSlot], mask: u64, keys: [u64], skip: u32) {
         if g == skip.to_u64() { continue }
         let s: u64 = col.hash_mix(col.HASH_SEED, keys[g]) & mask
         while slots[s].group != 0 { s = (s + 1) & mask }
-        slots[s] = IntSlot { key: keys[g], group: g + 1 }
+        slots[s] = IntSlot { key: keys[g], group: (g + 1).to_u32(), rows: 0 }
     }
 }
 
@@ -753,7 +759,7 @@ priv fn FirstSlots.load(mut f: FirstSlots, slots: [IntSlot], mask: u64, keys: [u
         let e: IntSlot = slots[s]
         f.at[k] = s
         f.key[k] = e.key
-        f.group[k] = e.group
+        f.group[k] = e.group.to_u64()
     }
 }
 
@@ -765,15 +771,20 @@ priv fn assign_int(mut slots: [IntSlot], mask: u64, mut keys: Vec<u64>, key: u64
 
 @inline(always) @overflow(wrap)
 priv fn assign_int_at(mut slots: [IntSlot], mask: u64, mut keys: Vec<u64>, key: u64, from: u64) -> u32 {
+    slots[slot_of_int(mut slots, mask, mut keys, key, from)].group - 1
+}
+
+/// The slot of one key, which has a group afterwards.
+@inline(always) @overflow(wrap)
+priv fn slot_of_int(mut slots: [IntSlot], mask: u64, mut keys: Vec<u64>, key: u64, from: u64) -> u64 {
     let s: u64 = from
     loop {
         let e: IntSlot = slots[s]
-        if e.key == key && e.group != 0 { return (e.group - 1).to_u32() }
+        if e.key == key && e.group != 0 { return s }
         if e.group == 0 {
             keys.push(key)
-            let len: u64 = keys.len()
-            slots[s] = IntSlot { key, group: len }
-            return (len - 1).to_u32()
+            slots[s] = IntSlot { key, group: keys.len().to_u32(), rows: 0 }
+            return s
         }
         s = (s + 1) & mask
     }
@@ -800,6 +811,108 @@ priv fn GroupTable.assign_ints(mut t: GroupTable, words: [u64], mut groups: [u32
         at += m
     }
     t.len = t.int_keys.len()
+}
+
+/// Count the rows of each key in its slot, where `assign` would number them. For a large table this saves a second look into
+/// memory for each row. False, with nothing done, if the keys are not in such slots. `take_counts` gives the numbers.
+fn GroupTable.count_rows(mut t: GroupTable, keys: [view col.Column], rows: u64) -> bool {
+    if t.in_slots + rows > 0xffff_ffff { return false }
+    let words = std.mem.replace(mut t.scratch.words, [])
+    resize_u64(mut words, rows)
+    let fits = pack_keys(t.packing, keys, mut words)
+    if fits {
+        t.in_slots += rows
+        t.reserve_int(rows)
+        if keys.len() == 1 && keys[0].nulls is .Some(b) { t.count_ints_or_null(words, b) } else { t.count_ints(words) }
+        t.len = t.int_keys.len()
+    }
+    t.scratch.words = move words
+    fits
+}
+
+@overflow(wrap)
+priv fn GroupTable.count_ints(mut t: GroupTable, words: [u64]) {
+    let mask: u64 = t.mask
+    let size: u64 = t.int_slots.len()
+    let slots: [IntSlot] = t.int_slots.slice_mut(0, size)
+    let first = FirstSlots.new()
+    let at: u64 = 0
+    while at < words.len() {
+        let m: u64 = std.num.min(AHEAD, words.len() - at)
+        let block: [u64] = words[at..at + m]
+        first.load(slots, mask, block)
+        for k in 0..m {
+            let s: u64 = if first.group[k] != 0 && first.key[k] == block[k] { first.at[k] } else {
+                slot_of_int(mut slots, mask, mut t.int_keys, block[k], first.at[k])
+            }
+            slots[s].rows += 1
+        }
+        at += m
+    }
+}
+
+@overflow(wrap)
+priv fn GroupTable.count_ints_or_null(mut t: GroupTable, words: [u64], valid: col.Bits) {
+    let mask: u64 = t.mask
+    let size: u64 = t.int_slots.len()
+    let slots: [IntSlot] = t.int_slots.slice_mut(0, size)
+    for i in 0..words.len() {
+        if valid.get(i) {
+            let key: u64 = words[i]
+            slots[slot_of_int(mut slots, mask, mut t.int_keys, key, col.hash_mix(col.HASH_SEED, key) & mask)].rows += 1
+            continue
+        }
+        if t.null_group == NO_GROUP {
+            t.null_group = t.int_keys.len().to_u32()
+            t.int_keys.push(0)
+        }
+        t.null_rows += 1
+    }
+}
+
+/// Take over the rows of each group that were counted so far. False if they do not fit into the slots.
+fn GroupTable.start_counts(mut t: GroupTable, counts: [i64]) -> bool {
+    if t.packing.len() == 0 || !t.hashed { return false }
+    let all: u64 = 0
+    for c in counts { all += c.to_u64() }
+    if all > 0xffff_ffff { return false }
+    for e in mut t.int_slots { if e.group != 0 { e.rows = counts[e.group.to_u64() - 1].to_u32() } }
+    if t.null_group != NO_GROUP { t.null_rows = counts[t.null_group.to_u64()] }
+    t.in_slots = all
+    true
+}
+
+/// How many rows each group has. The groups get new numbers, in the order of their slots, so that this goes through the memory
+/// from the start to the end.
+@overflow(wrap)
+fn GroupTable.take_counts(mut t: GroupTable) -> Vec<i64> {
+    let n: u64 = t.int_keys.len()
+    // One more, as a slot that is not taken is written there too.
+    let counts: Vec<i64> = Vec.filled(n + 1, 0)
+    let at: u64 = 0
+    {
+        let size: u64 = t.int_slots.len()
+        let slots: [IntSlot] = t.int_slots.slice_mut(0, size)
+        let keys: Vec<u64> = Vec.filled(n + 1, 0u64)
+        for s in 0..size {
+            let e: IntSlot = slots[s]
+            keys[at] = e.key
+            counts[at] = e.rows.to_i64()
+            at += if e.group != 0 { 1 } else { 0 }
+            slots[s] = IntSlot { key: e.key, group: if e.group != 0 { at.to_u32() } else { 0 }, rows: 0 }
+        }
+        if t.null_group != NO_GROUP {
+            t.null_group = at.to_u32()
+            keys[at] = 0
+            counts[at] = t.null_rows
+        }
+        keys.truncate(n)
+        t.int_keys = keys
+    }
+    t.null_rows = 0
+    t.in_slots = 0
+    counts.truncate(n)
+    counts
 }
 
 /// The same for a column with nulls. The null group has a key too, which means nothing.
@@ -833,14 +946,14 @@ priv fn lookup_ints(slots: [IntSlot], mask: u64, words: [u64], mut groups: [u32]
         first.load(slots, mask, block)
         for k in 0..m {
             let key: u64 = block[k]
-            let e = IntSlot { key: first.key[k], group: first.group[k] }
+            let e = IntSlot { key: first.key[k], group: first.group[k].to_u32(), rows: 0 }
             let s: u64 = first.at[k]
             while e.key != key && e.group != 0 {
                 s = (s + 1) & mask
                 e = slots[s]
             }
             // For an empty slot this is NO_GROUP.
-            groups[at + k] = (e.group - 1).to_u32()
+            groups[at + k] = e.group - 1
         }
         at += m
     }
@@ -1070,7 +1183,7 @@ priv fn GroupTable.assign_columns(mut t: GroupTable, keys: [view col.Column], kn
         from = to
     }
     if firsts.len() > 0 {
-        for k in 0..keys.len() { append_column(mut t.columns[k], keys[k].take(firsts))? }
+        for k in 0..keys.len() { append_rows(mut t.columns[k], keys[k], firsts)? }
         col.append_slice(mut t.hashes, col.gather(hashes, firsts, 0u64))
         for k in 0..shorts.len() { if shorts[k].len() > 0 {
             col.append_slice(mut t.shorts[k], col.gather(shorts[k], firsts, ShortText { a: 0, b: 0 }))
@@ -1205,11 +1318,7 @@ priv fn eq_texts(
     let rest: Vec<u32> = []
     compare_shorts(short_a, rows_a, short_b, rows_b, mut same, mut rest)
     if rest.len() == 0 { return }
-    let long: Vec<bool> = Vec.filled(rest.len(), true)
-    let x: Vec<u32> = [rows_a[j.to_u64()] for j in rest]
-    let y: Vec<u32> = [rows_b[j.to_u64()] for j in rest]
-    a.eq_pairs(x, b, y, mut long)
-    for j in 0..rest.len() { if !long[j] { same[rest[j].to_u64()] = false } }
+    if a.data is .Bytes(x) { if b.data is .Bytes(y) { compare_long(x, rows_a, y, rows_b, rest, mut same) } }
 }
 
 @overflow(wrap)
