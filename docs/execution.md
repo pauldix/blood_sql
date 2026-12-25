@@ -183,7 +183,7 @@ A smaller copy is made only if the plan expects at least 16 output rows for each
 That build side is in the cache anyway, but its short texts are then put out as words and not byte by byte.
 The copy is made straight from the batches of the build side and takes the place of the columns, so it needs no more memory.
 Keys, columns that the join's filter reads, and columns with a longer text stay as they are, and with a memory limit all do.
-On h2o_join q05, with 10 million rows on both sides, that saves a third of the time on one thread and half on eight.
+On h2o_join q05, with 10 million rows on both sides, that saves a third of the time on one thread and 40 % on eight.
 Numbers alone gain nothing: two or three of them took 0 to 12 % longer at almost every size from 100,000 to 9 million rows.
 
 Matches of build rows are marked in a bitmap per worker, and the rows that depend on them come after the last probe
