@@ -15,9 +15,12 @@ TITLES = {
     "clickbench": ("ClickBench", "43 queries on one of the 100 parts of the hits table, 1 million rows"),
     "h2o_groupby": ("db-benchmark, group by", "10 million rows"),
     "h2o_join": ("db-benchmark, join", "10 million rows"),
-    "h2o_window": ("db-benchmark, window functions", "10 million rows, the variant in DataFusion's repository"),
+    "h2o_window": ("db-benchmark, window functions", "10 million rows, queries 1 to 12 of the variant in DataFusion's repository"),
     "micro": ("Single operations", "one operation for each query on 10 million rows"),
 }
+# A file whose queries are of two kinds becomes two suites, so that neither hides the other in a mean:
+# the first query of the second one, its title, and what it is.
+SPLIT = {"h2o_window": (13, "db-benchmark, top rows of each partition", "10 million rows, queries 13 to 29 of the same variant: windows of which only the first rows are kept")}
 
 
 def number(s):
@@ -81,26 +84,34 @@ def main():
     a = ap.parse_args()
     with open(os.path.join(a.results, "meta.json")) as f:
         run = meta = json.load(f)
-    suites, engines, missing = [], [], []
+    suites, engines, missing, files = [], [], [], []
     for name in ORDER:
         path = os.path.join(a.results, name + ".tsv")
         if not os.path.exists(path):
             missing.append(TITLES[name][0])
             continue
         found, rows = load(path)
+        files.append(name)
         engines += [e for e in found if e not in engines]
         rows.sort(key=lambda r: (natural(r["q"]), r["t"]))
         title, about = TITLES[name]
-        suites.append({"id": name, "title": title, "about": about, "rows": rows})
+        if name in SPLIT:
+            start, second, what = SPLIT[name]
+            later = [r for r in rows if natural(r["q"].lstrip("q"))[1] >= start]
+            rows = [r for r in rows if r not in later]
+            suites.append({"id": name, "title": title, "about": about, "rows": rows})
+            suites.append({"id": name + "_top", "title": second, "about": what, "rows": later})
+        else:
+            suites.append({"id": name, "title": title, "about": about, "rows": rows})
     process = [
         {"suite": s["title"], "t": x["threads"], "e": x["engine"], "clock": 1 / float(x["process"]["time ratio by clock"]),
          "process": 1 / float(x["process"]["time ratio by process"])}
-        for s in suites for x in run["suites"][s["id"]].get("geometric means and counts", []) if x.get("process")]
+        for s in suites if s["id"] in files for x in run["suites"][s["id"]].get("geometric means and counts", []) if x.get("process")]
     data = json.dumps({"engines": engines, "suites": suites, "process": process}, separators=(",", ":")).replace("</", "<\\/")
     with open(os.path.join(HERE, "page.html")) as f:
         page = f.read()
     with open(os.path.join(HERE, "facts.json")) as f:
-        meta = dict(json.load(f), **describe(meta, [s["id"] for s in suites]))
+        meta = dict(json.load(f), **describe(meta, files))
     meta["pending"] = "Still being measured: %s." % "; ".join(missing) if missing else ""
     for key in re.findall(r"\{\{(\w+)\}\}", page):
         if key != "DATA":
