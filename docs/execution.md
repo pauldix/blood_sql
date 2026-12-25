@@ -457,11 +457,29 @@ A program that embeds the engine can do so in two ways, both only with glibc:
 The process then holds up to that much memory that no query uses.
 The limit on memory does not count it, so with a limit choose a small part of it.
 
-With glibc 2.35 or later, `glibc.malloc.hugetlb=1` in `GLIBC_TUNABLES` also asks the kernel for pages of 2 MB instead of
-4 KB.
-It does something only if `/sys/kernel/mm/transparent_hugepage/enabled` says `madvise`.
-Neither the engine nor the shell sets it: it can help one thread and slow down several
-([benchmarks.md](benchmarks.md#huge-pages-were-not-made-a-setting)), so measure it with your own queries.
+### Large pages
+
+With glibc 2.35 or later, a program that embeds the engine, and the shell too, can use pages of 2 MB instead of 4 KB:
+
+```sh
+GLIBC_TUNABLES=glibc.malloc.top_pad=67108864:glibc.malloc.hugetlb=1 program
+```
+
+- **What it gives:** the first run of a query in a process took 0.65 to 0.92 of the time in our suites, and joins that are
+  repeated 0.86 to 0.91.
+  Other queries that are repeated gain 1 to 3 %.
+- **What it costs:** up to two thirds more memory on eight threads and a fifth on one, on average over a suite.
+  The limit on memory does not see that.
+- **When not to use it:** on a machine that has run for long or has little free memory.
+  If the kernel finds no 2 MB in one piece, it moves other pages around first, and queries can take several times as long.
+  `/proc/buddyinfo` counts the free pieces of each size, from 4 KB in the first column, each twice as large as the one before:
+  the tenth column has those of 2 MB.
+  On the machine where it went wrong, that column and those behind it had less than ten.
+  Growing numbers for `compact_fail` in `/proc/vmstat` are a bad sign.
+- It does something only if `/sys/kernel/mm/transparent_hugepage/enabled` says `madvise`.
+
+If a program sets `GLIBC_TUNABLES` for both reasons, all settings go into the one variable, with colons between them.
+The numbers are in [benchmarks.md](benchmarks.md#huge-pages-what-they-give-and-why-the-shell-does-not-ask-for-them).
 
 ### Scalar subqueries and materialized CTEs
 

@@ -285,38 +285,66 @@ This is a setting of the program, not of the library: see [execution.md](executi
 for programs that embed the engine.
 DataFusion runs with the allocator that its Python package comes with.
 
-### Huge pages were not made a setting
+### Huge pages: what they give, and why the shell does not ask for them
 
-A variant of the shell asked the kernel with `madvise` for pages of 2 MB in 768 MB of its heap.
-It had to be 3 % faster on several queries and slower on none, and it was slower on one.
+A process that runs one query spends much of its time on new pages of memory, which the kernel clears one by one.
+Two settings of glibc reach nearly all buffers: `hugetlb=1` asks the kernel for pages of 2 MB, and `top_pad` makes the heaps
+grow in large steps, without which there are few places for such pages.
 
-First runs at e1933b9 on eight threads, on a machine without other work, 7 rounds; the ratio is the time with huge pages
-divided by the time without:
+```sh
+GLIBC_TUNABLES=glibc.malloc.top_pad=67108864:glibc.malloc.hugetlb=1
+```
 
-| Query | Without, ms | With, ms | Ratio | Lowest and highest | Ratio of CPU time |
-|---|---:|---:|---:|---:|---:|
-| tpch/q21 | 59.5 | 63.6 | 1.06 | 1.05 to 1.10 | 0.98 |
-| tpch/q09 | 78.0 | 79.2 | 1.02 | 1.00 to 1.04 | 0.97 |
-| clickbench/q33 | 83.5 | 86.0 | 1.01 | 0.99 to 1.05 | 1.00 |
-| clickbench/q18 | 45.2 | 43.2 | 1.00 | 0.95 to 1.06 | 1.01 |
-| h2o_groupby/q10 | 598.7 | 584.1 | 0.97 | 0.96 to 0.99 | 0.95 |
+Each cell is the geometric mean over the suite of the value with both settings divided by the value without them.
+Measured at c38102f on a machine without other work, a Graviton3 with much free memory in one piece.
+"Later" is the best of the later runs of a query in the same process.
 
-The mean of the five ratios is 1.01.
-A guess for q21, not measured: one worker clears a page of 2 MB while others wait for it.
+| Suite | First run, 8 threads | 1 thread | Later, 8 threads | 1 thread | Peak memory, 8 threads | 1 thread |
+|---|---:|---:|---:|---:|---:|---:|
+| tpch | 0.89 | 0.92 | 0.99 | 0.99 | 1.43 | 1.12 |
+| clickbench | 0.81 | 0.85 | 0.98 | 0.99 | 1.66 | 1.21 |
+| h2o_groupby | 0.90 | 0.91 | 0.97 | 0.97 | 1.47 | 1.22 |
+| h2o_join | 0.66 | 0.65 | 0.86 | 0.91 | 1.03 | 1.01 |
 
-`GLIBC_TUNABLES=glibc.malloc.hugetlb=1` reaches all large buffers, also those of worker threads.
-Best runs of 9f2fade on a machine without other work, the time with the tunable divided by the time without it:
+No later run was more than 0.4 % slower.
+Queries that need less than 50 MB took up to 29 MB more.
 
-| Query | 1 thread | 8 threads |
+**On a machine whose memory is in small pieces, the same settings make first runs several times slower.**
+A server gets there after some weeks.
+The kernel then moves other pages around to make room for each large one, and mostly fails: on the machine of this table in
+98 % of its attempts.
+Milliseconds of first runs on eight threads, the median of nine and the slowest:
+
+| Query | Without | With both settings |
 |---|---:|---:|
-| h2o_join/q05 | 0.84 | 0.78 (696 to 542 ms) |
-| h2o_groupby/q10 | 0.89 | 0.99 |
-| nine others of h2o_groupby, clickbench and tpch | 0.96 to 1.00 | 0.99 to 1.02 |
+| A `count(DISTINCT)` | 17, at most 22 | 85, at most 149 |
+| A grouping of ClickBench | 23, at most 47 | 28, at most 194 |
 
-For q01 to q04 of `h2o_join` it was between 0.95 and 0.98.
-The joins have changed since, so the gain may be different now.
-Small queries took up to a quarter more memory with it.
-All published results are measured without the tunable.
+So neither the engine nor the shell asks for huge pages, and all published results are measured without them.
+Those who know their machine can: [how, and when not to](execution.md#large-pages).
+
+The other engines with the same two settings from outside, on eight threads, with the same machine and meaning of the numbers:
+
+| Engine | Suite | First run | Later | Peak memory |
+|---|---|---:|---:|---:|
+| DataFusion | h2o_join | 0.93 | 0.99 | 1.02 |
+| DataFusion | clickbench | 1.00 | 1.00 | 1.14 |
+| DuckDB | h2o_join | 0.98 | 1.00 | 1.33 |
+| DuckDB | clickbench | 0.98 | 0.99 | 3.50 |
+| ClickHouse | h2o_join | 1.00 | 1.00 | 0.98 |
+| ClickHouse | clickbench | 0.99 | 1.00 | 1.00 |
+
+They gain less, perhaps because they mostly do not use the allocator of glibc; that is a guess.
+
+**Tried, not built: memory of our own.**
+Blood has no way to give a `Vec` another allocator.
+A C file that replaces `malloc` for the whole program can put large buffers into huge pages and keep the peak in bounds.
+On the machine with memory in small pieces it had the same trouble: the median of the `count(DISTINCT)` was 50 ms and the
+slowest run 417 ms.
+Giving up after two pages that took longer than half a millisecond left 21 ms and 57 ms, which is still worse than nothing.
+The branch `own-memory` has it, with the scripts.
+What would help in Blood is an allocator that a program can choose for a `Vec`, and a `Vec` with a length whose items are not
+written yet: today a buffer that is about to be filled is cleared first.
 
 ### Extra CPU on eight threads, and what was not done
 
