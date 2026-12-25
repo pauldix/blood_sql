@@ -189,6 +189,8 @@ two thirds of the time; there, snappy takes most of ours.
 Since these measurements, a dictionary whose texts have at most 15 bytes gives them out as two whole words each
 (`short_texts.blood`), once twice as many texts are wanted as it has.
 Ten million texts of 3 to 7 bytes then take a quarter to a third less time on one thread.
+PLAIN texts of which only some rows are wanted are copied without a jump for each row, if that is at least every eighth
+(`copy_picked_text`): with half of the rows wanted, a query for one such column takes 15 % less time.
 
 There are two snappy decoders: the library's, and one of our own (`unsnap.blood`) that hardly has branches.
 Which one is faster depends on the data.
