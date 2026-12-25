@@ -208,6 +208,8 @@ The build side is complete before the probe side opens its files. So a scan ther
 2. Rows that pass are looked up in the join's own index, before any other column is decoded. For a single whole number
    whose range is at most 256 times the number of rows, or below two million, there is a bitmap instead, which stays in
    the cache.
+   A hash table of few whole numbers gets 16 slots for each, up to 4096 (`GroupTable.spread`): in a table that is half full,
+   it is a matter of luck whether a missing key meets another one, and the processor often guesses wrong.
    If that keeps more than three quarters of the first 16,384 rows of a piece, the rest of the piece goes without.
 3. The join looks at all rows that are left as if there were no filter, so a filter never decides a result.
 
