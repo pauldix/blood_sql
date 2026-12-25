@@ -184,10 +184,14 @@ DuckDB is faster on text.
 It keeps dictionary text as codes, which is what the "codes" column measures here, and it decodes `l_comment` in
 two thirds of the time; there, snappy takes most of ours.
 
-Pages of plain text have a snappy decoder of their own (`unsnap.blood`), which takes 13 to 25 % less time than the
-library for comments, titles and search phrases.
-Numbers go to the library: they repeat in regular ways, so the library guesses its branches right, and over all pages of
-TPC-H the other decoder was 1 % slower.
+There are two snappy decoders: the library's, and one of our own (`unsnap.blood`) that hardly has branches.
+Which one is faster depends on the data.
+Ours takes 13 to 25 % less time for comments, titles and search phrases, but up to 45 % more where elements repeat in
+regular ways, as in many numbers and in generated text.
+Neither the ratio of a page's sizes nor the lengths, distances and order of its first elements tell which one it will be.
+A scan therefore times both on pages of each column (`snap_race.blood`).
+Plain text goes to ours and everything else to the library, unless the other one took at least a tenth less time.
+Both refuse the same damaged data, so the choice never changes a result.
 
 Nullable and nested columns (2,000,000 rows, uncompressed, one thread):
 

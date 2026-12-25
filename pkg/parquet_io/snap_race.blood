@@ -1,0 +1,83 @@
+/// Which of the two Snappy decoders reads a column.
+///
+/// The library guesses branches and is up to 30 % faster where elements repeat in regular ways; `unsnap` hardly has
+/// branches and is up to 25 % faster where they do not. No cheap look at a page tells which it is, so both are timed on
+/// pages of the column. The usual one for the kind of page reads the others, unless the other one is clearly faster. The
+/// result is the same either way, also for damaged data: `unsnap_tests.blood` compares them.
+namespace parquet_io
+
+/// What the pages of one kind of one column took so far.
+struct SnapRace {
+    priv pages: Atomic<u64>
+    /// Picoseconds for a byte, by the library and by `unsnap`; 0 if unknown.
+    priv library: Atomic<u64>
+    priv own: Atomic<u64>
+}
+
+/// How many races a scan has. Columns that are this many apart share one, which only costs time.
+priv const RACES: u64 = 256
+
+fn new_races() -> Vec<SnapRace> {
+    [SnapRace { pages: Atomic.new(0), library: Atomic.new(0), own: Atomic.new(0) } for _ in 0..RACES]
+}
+
+/// Smaller pages say too little.
+priv const RACE_BYTES: u64 = 16_384
+
+/// The first page that the other decoder reads, so that scans of a few pages lose nothing, and how often it gets another
+/// chance: the pages of a column can change.
+priv const RACE_START: u64 = 4
+priv const RACE_AGAIN: u64 = 32
+
+/// What is in a page, for `decompress`.
+@derive(Copy, Eq)
+enum Holds { Dictionary, Plain, Other }
+
+/// What helps to choose a decoder for a page: whether it is text as it is, which `unsnap` usually reads faster, and what
+/// has the races of the scan, if there is one.
+@derive(Copy)
+struct SnapHint {
+    text: bool = false
+    shared: Option<view SharedPages> = .None
+    race: u64 = 0
+}
+
+fn SnapHint.of(s: Source, t: LeafType, leaf: u64, kind: Holds) -> SnapHint from { s } {
+    SnapHint {
+        text: t.physical == .ByteArray && kind != .Other
+        shared: s.shared
+        race: (leaf * 4 + match kind { .Dictionary => 0, .Plain => 1, .Other => 2 }) % RACES
+    }
+}
+
+/// Decompresses Snappy data to all of `dst`. False if it is damaged.
+fn SnapHint.unpack(h: SnapHint, src: [u8], mut dst: [u8]) -> bool {
+    if h.shared is .Some(p) && dst.len() >= RACE_BYTES { return p.races[h.race].run(h.text, src, mut dst) }
+    unsnap_by(h.text, src, mut dst)
+}
+
+/// Reads a page and takes the time. The decoder that `prefer_own` names does it, unless the other one took at least a
+/// tenth less so far, or it is the turn of the other one.
+@overflow(wrap)
+priv fn SnapRace.run(r: SnapRace, prefer_own: bool, src: [u8], mut dst: [u8]) -> bool {
+    let k: u64 = r.pages.fetch_add(1, .Relaxed)
+    let (a, b): (u64, u64) = (r.library.load(.Relaxed), r.own.load(.Relaxed))
+    let (usual, other): (u64, u64) = if prefer_own { (b, a) } else { (a, b) }
+    let own: bool = if other != 0 && other * 10 <= usual * 9 { !prefer_own } else { prefer_own }
+    if k % RACE_AGAIN == RACE_START { own = !own }
+    let from: u64 = std.perf.now_ns()
+    let ok: bool = unsnap_by(own, src, mut dst)
+    let took: u64 = std.num.max((std.perf.now_ns() - from) * 1000 / dst.len(), 1)
+    // Something else may have run in between, so a slow page counts little.
+    let last: u64 = if own { b } else { a }
+    let now: u64 = if last == 0 { took } else { std.num.min(took, last + last / 8 + 1) }
+    if own { r.own.store(now, .Relaxed) } else { r.library.store(now, .Relaxed) }
+    ok
+}
+
+priv fn unsnap_by(own: bool, src: [u8], mut dst: [u8]) -> bool {
+    if own { return unsnap(src, mut dst) }
+    let n: u64 = dst.len()
+    let got: u64 = snappy.decompress_slice(src, mut dst) catch { _ => return false }
+    got == n
+}

@@ -34,18 +34,20 @@ pub linear struct SharedPages {
     /// The bytes of all pages, and a clock that goes on with each page that is opened.
     priv total: Atomic<u64>
     priv clock: Atomic<u64>
+    /// Which decoder is faster for which column.
+    races: Vec<SnapRace>
 }
 
 /// Shares nothing if only one reader works at a time, because it keeps its pages anyway.
 pub fn SharedPages.new(readers: u64) -> SharedPages {
     let slots: Vec<std.sync.Mutex<SharedPage>> = []
     if readers > 1 { for _ in 0..SHARED_SLOTS { slots.push(std.sync.Mutex.new(SharedPage { values: Vals.new(.Null), scratch: CodecScratch.new() })) } }
-    SharedPages { slots: move slots, total: Atomic.new(0), clock: Atomic.new(0) }
+    SharedPages { slots: move slots, total: Atomic.new(0), clock: Atomic.new(0), races: new_races() }
 }
 
 /// Gives the memory back.
 pub fn SharedPages.close(move p: SharedPages) {
-    let SharedPages { slots, total: _, clock: _ } = move p
+    let SharedPages { slots, total: _, clock: _, races: _ } = move p
     for s in move slots {
         let SharedPage { page, file: _, at: _, size: _, used: _, values: _, scratch: _ } = std.sync.Mutex.into_inner(move s)
         if move page is .Some(h) { std.sync.Shared.release(move h) }
@@ -95,26 +97,28 @@ fn SharedPages.make_room(p: SharedPages, more: u64) {
 /// Makes sure that the page that is stored at `at` has its place, decompressed. Without `wait` it leaves that to
 /// another reader who is at it.
 fn SharedPages.open(
-    p: SharedPages, file: u64, at: u64, codec: Codec, text: bool, body: [u8], size: u64, wait: bool,
+    p: SharedPages, file: u64, at: u64, codec: Codec, hint: SnapHint, body: [u8], size: u64, wait: bool,
 ) fails { Error } {
     let slot: view std.sync.Mutex<SharedPage> = p.slots[p.slot(file, at)]
     let now: u64 = p.clock.fetch_add(1, .Relaxed)
     if wait {
-        slot.with { mut x => x.fill(p.total, now, file, at, codec, text, body, size)? }
+        let r: Result<(), Error> = slot.with { mut x => try x.fill(p.total, now, file, at, codec, hint, body, size) }
+        r?
     } else {
-        let _ = slot.try_with { mut x => x.fill(p.total, now, file, at, codec, text, body, size)? }
+        let r: Option<Result<(), Error>> = slot.try_with { mut x => try x.fill(p.total, now, file, at, codec, hint, body, size) }
+        if move r is .Some(done) { done? }
     }
     if p.total.load(.Relaxed) > SHARED_TOTAL { p.make_room(0) }
 }
 
 /// Puts a page here if it is not here yet.
 priv fn SharedPage.fill(
-    mut x: SharedPage, total: Atomic<u64>, now: u64, file: u64, at: u64, codec: Codec, text: bool, body: [u8], size: u64,
+    mut x: SharedPage, total: Atomic<u64>, now: u64, file: u64, at: u64, codec: Codec, hint: SnapHint, body: [u8], size: u64,
 ) fails { Error } {
     x.used = now
     if x.file == file && x.at == at && x.page.is_some() { return }
     let page: Vec<u8> = x.clear(total)
-    decompress(codec, text, body, size, 0, mut x.scratch, mut page)?
+    decompress(codec, hint, body, size, 0, mut x.scratch, mut page)?
     x.size = page.len()
     let _ = total.fetch_add(x.size, .Relaxed)
     let before = std.mem.replace(mut x.page, .Some(std.sync.Shared.new(move page)))
@@ -132,31 +136,37 @@ fn SharedPages.lease(p: SharedPages, file: u64, at: u64) -> Option<std.sync.Shar
 }
 
 /// The dictionary that is stored at `at` with the header `h`.
-fn SharedPages.dictionary(p: SharedPages, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec) -> Vals fails { Error } {
+fn SharedPages.dictionary(p: SharedPages, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec, hint: SnapHint) -> Vals fails { Error } {
     let slot: view std.sync.Mutex<SharedPage> = p.slots[p.slot(file, at)]
-    slot.with { mut x =>
-        if x.file != file || x.at != at || x.values.kind != t.kind {
-            let page: Vec<u8> = x.clear(p.total)
-            decompress(codec, t.physical == .ByteArray, body, h.uncompressed, 0, mut x.scratch, mut page)?
-            let values: Vals = Vals.new(t.kind)
-            read_dictionary(t, page[0..h.uncompressed], h.num_values, mut values)?
-            x.values = move values
-            x.file = file
-            x.at = at
-        }
-        x.values.clone()
-    }
+    let r: Result<Vals, Error> = slot.with { mut x => try x.dictionary(p.total, file, at, h, body, t, codec, hint) }
+    r?
+}
+
+/// Puts a dictionary here if it is not here yet, and gives a copy.
+priv fn SharedPage.dictionary(
+    mut x: SharedPage, total: Atomic<u64>, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec, hint: SnapHint,
+) -> Vals fails { Error } {
+    if x.file == file && x.at == at && x.values.kind == t.kind { return x.values.clone() }
+    let page: Vec<u8> = x.clear(total)
+    decompress(codec, hint, body, h.uncompressed, 0, mut x.scratch, mut page)?
+    let values: Vals = Vals.new(t.kind)
+    read_dictionary(t, page[0..h.uncompressed], h.num_values, mut values)?
+    let out: Vals = values.clone()
+    x.values = move values
+    x.file = file
+    x.at = at
+    out
 }
 
 /// Decompresses `body`, which is stored at `at`, to `size` bytes: with `shared` into a place that others find too, and
 /// otherwise into `out`. Says whether it has such a place.
 fn unpack(
-    s: Source, shared: bool, at: u64, codec: Codec, text: bool, body: [u8], size: u64, mut scratch: CodecScratch, mut out: Vec<u8>,
+    s: Source, shared: bool, at: u64, codec: Codec, hint: SnapHint, body: [u8], size: u64, mut scratch: CodecScratch, mut out: Vec<u8>,
 ) -> bool fails { Error } {
     if shared && size <= SHARED_BYTES && s.shared is .Some(p) && p.slots.len() > 0 {
-        p.open(s.file, at, codec, text, body, size, true)?
+        p.open(s.file, at, codec, hint, body, size, true)?
         return true
     }
-    decompress(codec, text, body, size, 0, mut scratch, mut out)?
+    decompress(codec, hint, body, size, 0, mut scratch, mut out)?
     false
 }
