@@ -306,6 +306,25 @@ Without the pool, our ratio for q10 is 0.65 and not 0.25.
 sixteenth of the memory limit if there is one.
 Otherwise large buffers go back to the kernel after each query, which clears their pages again for the next one.
 
+Since 366d8aa it also sets `M_TOP_PAD` to 128 MB, or a sixteenth of the memory limit if that is less.
+Without it, the heaps of the threads (64 MB each) go back whenever they are empty.
+That did not show while the shell held one result too many ([above](#what-each-clock-includes)).
+
+- **It gives:** later runs of queries with large results.
+  Eight threads, nothing else running, mean of the later runs with and without it, freeing outside the clock in both: `h2o_join`
+  q01 61.5 and 68.0 ms, q02 69.0 and 77.7, q03 61.4 and 68.1, q04 73.0 and 73.5.
+- **It costs:** first runs of `h2o_window` q02 to q12, which get 50 to 84 ms longer on eight threads, for example q02
+  from 142 to 194 ms.
+  That compares the shells before ed5de09 and at 8c75414.
+  It is the padding and not the clock: on another, busy machine q02 took about 200 ms without the padding and 246 with it,
+  whether freeing was inside the clock or not.
+- **Open:** why first runs get longer.
+  Padding of 16 to 64 MB helped the windows or the joins there, but no value helped both.
+- **It is left out** where the system counts memory before anybody uses it: with `ulimit -d`, or if
+  `/proc/sys/vm/overcommit_memory` is 2.
+  Queries would fail there that need far less.
+  `bench/memory.py --check` runs one under `ulimit -d`; a system with strict overcommit was not tried.
+
 **Results that were published for 61bbf44 and before were measured without this setting, although we believed otherwise.**
 Blood's runtime sets limits of its own, 64 MB and 32 MB, at the first large buffer of the process.
 In 61bbf44 and later builds that came after ours and replaced it.

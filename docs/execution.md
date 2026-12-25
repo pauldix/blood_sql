@@ -455,6 +455,7 @@ A program that embeds the engine can do so in two ways, both only with glibc:
   Call it at the start, before there are other threads, and allocate a buffer of 1 MB first.
   Blood's runtime sets its own limits at the first large buffer, and would otherwise replace yours.
   The package needs `ffi: Ffi { symbols: ["mallopt"] }`.
+  The shell also sets `M_TOP_PAD`, which has a price: see [benchmarks.md](benchmarks.md#the-shell-keeps-freed-memory).
 
 The process then holds up to that much memory that no query uses.
 The limit on memory does not count it, so with a limit choose a small part of it.
