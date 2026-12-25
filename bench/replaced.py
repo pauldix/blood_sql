@@ -6,13 +6,15 @@
 Tables of all formats lie over a file, a link to a file, a directory, a link to a directory, a link inside of a directory and
 a directory with partitions. A session queries them all, then other processes replace the files, and it queries them again,
 three times: after a wait, so that a change shows in the time stamps, at once, and with the old time of modification. The
-answers must be those of a new session. The session reads each round of queries from a named pipe.
+answers must be those of a new session. The session reads each round of queries from a named pipe. Last, the file of a table
+is replaced all the time while a session queries it.
 """
 import argparse
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 FORMATS = ["parquet", "csv", "json", "arrow"]
@@ -54,6 +56,46 @@ def replace(file, version, way, keep_time):
         os.replace(file + ".new", file)
     if keep_time:
         os.utime(file, ns=(old.st_atime_ns, old.st_mtime_ns))
+
+
+def flipped(shell, top, rounds, others, pause):
+    """Queries while another process replaces a file all the time, every `pause` seconds: each answer has to be that of one
+    version. With `others`, the table has so many more files, and each query makes it anew. Then the planner lists all files
+    long before it opens the one that changes, which is the last."""
+    folder = f"{top}/flip{others}"
+    os.makedirs(folder)
+    versions = [f"{top}/flip{others}.{v}" for v in range(2)]
+    want = []
+    # The longer one has many row groups, most of them beyond the length of the other.
+    for v, (rows, add) in zip(versions, [(2000, 0), (300000, 10000)]):
+        run(shell, "SET datafusion.execution.parquet.max_row_group_size = 20000; "
+                   f"COPY (SELECT value + {add} AS i FROM generate_series(1, {rows})) TO '{v}' STORED AS PARQUET")
+    for i in range(others):
+        shutil.copy(versions[0], f"{folder}/{i:04}.parquet")
+    file, sql = folder + "/last.parquet", "SELECT (SELECT count(*) FROM t) AS n, count(i) AS c, min(i) AS a, max(i) AS b, sum(i) AS s FROM t"
+    create = f"CREATE OR REPLACE EXTERNAL TABLE t STORED AS PARQUET LOCATION '{folder}/'; "
+    for v in versions:
+        shutil.copy(v, file)
+        want.append(run(shell, create + sql).split()[-1])
+    with open(top + "/flip.sql", "w") as f:
+        f.write((create + sql + ";\n") * rounds if others else create + (sql + ";\n") * rounds)
+    session = subprocess.Popen([shell, "--format", "csv", "--file", top + "/flip.sql"], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True)
+    reader = threading.Thread(target=lambda: got.append(session.stdout.read()))
+    got, k = [], 0
+    reader.start()
+    while session.poll() is None:
+        os.link(versions[k % 2], file + ".new")
+        os.replace(file + ".new", file)
+        k += 1
+        time.sleep(pause)
+    reader.join()
+    lines = [x for x in got[0].split("\n") if x and not x.startswith("n,c,")]
+    seen = [lines.count(w) for w in want]
+    print(f"{'ok  ' if sum(seen) == rounds else 'FAIL'} {rounds} queries over {others + 1} files while one is replaced {k} times: "
+          f"{seen[0]} and {seen[1]} answers are those of the two versions"
+          + "".join("\n     " + x[:200] for x in lines if x not in want)[:1000], flush=True)
+    return sum(seen) == rounds
 
 
 def answers(text):
@@ -140,6 +182,8 @@ def main():
                     replace(file, versions[f, k + 1], way, k == 2)
                 if k == 0:
                     time.sleep(1.5)
+    bad += not flipped(shell, top, 2000, 0, 0.001)
+    bad += not flipped(shell, top, 300, 300, 0.02)
     if not bad:
         shutil.rmtree(top)
     sys.exit(1 if bad else 0)

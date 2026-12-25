@@ -1,0 +1,85 @@
+namespace exec
+
+const NOW: i64 = 100_000_000_000
+
+priv fn state(inode: u64, len: u64, seconds: i64) -> std.sys.Stat {
+    std.sys.Stat { kind: .File, len, modified: std.time.Timestamp { ns: seconds * 1_000_000_000 }, inode }
+}
+
+priv fn small_file() -> parquet_io.ParquetFile needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    write_text("/small.parquet", 0, 1000, 500)?
+    let bytes = std.sys.Fs.read("/small.parquet") catch { e => fail expr.SqlError.Io("$e") }
+    open_with(bytes, parquet_io.SchemaOptions {}, .None) catch { e => fail parquet_error(e) }
+}
+
+test "footers are kept for the state that they were read at" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_states()? }
+}
+
+priv fn check_states() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let f = small_file()?
+    let size = f.memory()
+    assert size > f.meta.footer.len()
+    let plain = parquet_io.SchemaOptions {}
+    let c = Footers.new()
+    // Nothing before the first statement, nor with a limit of 0.
+    assert c.keep(state(1, 5, 10), plain, f.clone()) is .Own(_)
+    c.begin(NOW, 0)
+    assert c.keep(state(1, 5, 10), plain, f.clone()) is .Own(_) && !c.wants(state(1, 5, 10))
+
+    c.begin(NOW, 10 * size)
+    assert c.wants(state(1, 5, 10))
+    assert c.keep(state(1, 5, 10), plain, f.clone()) is .Kept(0) && c.bytes() == size
+    assert c.find(state(1, 5, 10), plain) == .Some(0) && c.file(0).meta.num_rows == 1000
+    for other in [state(2, 5, 10), state(1, 6, 10), state(1, 5, 11)] { assert c.find(other, plain).is_none() && c.hold(other, plain).is_none() && c.wants(other) }
+    let touched = state(1, 5, 10)
+    touched.changed = std.time.Timestamp { ns: 1 }
+    let elsewhere = state(1, 5, 10)
+    elsewhere.dev = 3
+    assert c.find(touched, plain).is_none() && c.find(elsewhere, plain).is_none()
+
+    // A new state takes the place of the old one.
+    assert c.keep(state(1, 6, 10), plain, f.clone()) is .Kept(0) && c.bytes() == size
+    assert c.find(state(1, 5, 10), plain).is_none() && c.find(state(1, 6, 10), plain) == .Some(0)
+
+    // The types are chosen again for a statement that wants others.
+    let strings = parquet_io.SchemaOptions { view_types: false, skip_arrow_schema: true }
+    let view_type = c.file(0).schema.schema.fields[0].data_type.clone()
+    assert c.find(state(1, 6, 10), strings).is_none() && c.hold(state(1, 6, 10), strings) == .Some(0)
+    assert c.file(0).schema.schema.fields[0].data_type != view_type && c.find(state(1, 6, 10), plain).is_none()
+
+    // Files that have just changed, or without a time or an inode, are not kept.
+    for young in [state(3, 5, 100), state(3, 5, 0), state(0, 5, 10)] { assert c.keep(young, plain, f.clone()) is .Own(_) }
+    c.begin(NOW, 0)
+    assert c.bytes() == 0 && c.find(state(1, 6, 10), strings).is_none()
+}
+
+test "the footers that were not used for the longest make room" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_room()? }
+}
+
+priv fn check_room() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let f = small_file()?
+    let size = f.memory()
+    let plain = parquet_io.SchemaOptions {}
+    let c = Footers.new()
+    let limit: u64 = 2 * size + size / 2
+    c.begin(NOW, limit)
+    assert c.keep(state(1, 5, 10), plain, f.clone()) is .Kept(0)
+    assert c.keep(state(2, 5, 10), plain, f.clone()) is .Kept(1)
+    // Those of the same statement stay, and the third is not read in vain again as long as they are needed.
+    assert c.keep(state(3, 5, 10), plain, f.clone()) is .Own(_) && c.bytes() == 2 * size && !c.wants(state(3, 5, 10))
+    c.begin(NOW, limit)
+    assert c.hold(state(1, 5, 10), plain) == .Some(0) && c.wants(state(3, 5, 10))
+    assert c.keep(state(3, 5, 10), plain, f.clone()) is .Kept(2) && c.bytes() == 2 * size
+    assert c.find(state(1, 5, 10), plain) == .Some(0) && c.find(state(2, 5, 10), plain).is_none()
+    // A lower limit counts from the next statement on.
+    c.begin(NOW, size)
+    assert c.bytes() == size
+    c.begin(NOW, size - 1)
+    assert c.bytes() == 0 && !c.wants(state(3, 5, 10))
+}
+
+test "only a file that changed is worth another plan" {
+    assert is_changed(changed("/a")) && !is_changed(.Execution("no")) && !is_changed(.Plan("The file a changed after the statement was planned"))
+}

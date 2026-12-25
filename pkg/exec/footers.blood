@@ -1,0 +1,155 @@
+/// The footers of Parquet files that stay in memory, so that a query need not read them again.
+///
+/// A session owns them and lends them to its scans. A footer counts for the file whose state it was read at: device, inode,
+/// length and both times. Scans compare that with the file that they have opened, not with what its path leads to. Nothing is
+/// kept of encrypted files.
+namespace exec
+
+/// A file changed this recently, in nanoseconds, is read again: its next change could get the same time stamp.
+priv const SETTLED_NS: i64 = 1_000_000_000
+
+/// The states of more files than this are not remembered.
+priv const MOST_FILES: u64 = 20_000
+
+/// Whether a later change of the file will show in its state. `now` is the time in nanoseconds.
+pub fn is_settled(stat: std.sys.Stat, now: i64) -> bool {
+    // File systems without times say 0.
+    stat.modified.ns != 0 && std.num.max(stat.modified.ns, stat.changed.ns) <= now - SETTLED_NS
+}
+
+priv const CHANGED: str = "changed after the statement was planned"
+
+/// The error of a scan if a file is not the one for which it was planned: what the plan took from its statistics, and the
+/// ranges into which it was divided, would be wrong.
+fn changed(path: str) -> expr.SqlError { .Execution("The file $path $CHANGED") }
+
+/// Whether planning the statement again may help.
+pub fn is_changed(e: expr.SqlError) -> bool { e is .Execution(m) && m.ends_with(CHANGED) }
+
+/// The footers of a session.
+pub struct Footers {
+    priv kept: Vec<KeptFooter>
+    /// Their numbers by inode.
+    priv at: Map<u64, u64>
+    /// The most bytes that they may take, and how many they do.
+    priv limit: u64 = 0
+    priv total: u64 = 0
+    /// The number of the current statement, its time in nanoseconds, and the bytes of the footers that it uses.
+    priv turn: u64 = 0
+    priv now: i64 = 0
+    priv used: u64 = 0
+}
+
+priv struct KeptFooter {
+    stat: std.sys.Stat
+    options: parquet_io.SchemaOptions
+    /// One, or none if there was no room for it.
+    file: Vec<parquet_io.ParquetFile>
+    bytes: u64
+    /// The last statement that used it.
+    turn: u64
+}
+
+/// The number of a footer that is kept, or one that is not.
+pub enum Footer { Kept(u64), Own(parquet_io.ParquetFile) }
+
+/// None are kept before `begin`.
+pub fn Footers.new() -> Footers { Footers { kept: [], at: Map.new() } }
+
+/// Begins a statement, at the time `now` in nanoseconds. Its footers stay until the next one begins; those that no statement
+/// has used for the longest make room for others. With a limit of 0 none are kept.
+pub fn Footers.begin(mut c: Footers, now: i64, limit: u64) {
+    c.turn += 1
+    c.now = now
+    c.limit = limit
+    c.used = 0
+    if limit == 0 || c.kept.len() > MOST_FILES {
+        c.kept = []
+        c.at = Map.new()
+        c.total = 0
+    }
+    let _ = c.make_room(0)
+}
+
+/// How many bytes the footers take.
+pub fn Footers.bytes(c: Footers) -> u64 { c.total }
+
+/// Drops the footers that were not used for the longest, but none of this statement, until `more` bytes fit.
+priv fn Footers.make_room(mut c: Footers, more: u64) -> bool {
+    if c.total + more <= c.limit { return true }
+    if c.used + more > c.limit { return false }
+    let turns: Vec<(u64, u64)> = []
+    for i in 0..c.kept.len() { if c.kept[i].file.len() > 0 && c.kept[i].turn < c.turn { turns.push((c.kept[i].turn, i)) } }
+    turns.sort_by { a, b => a.0.cmp(b.0) }
+    for t in turns {
+        if c.total + more <= c.limit { break }
+        c.drop_at(t.1)
+    }
+    c.total + more <= c.limit
+}
+
+priv fn Footers.drop_at(mut c: Footers, i: u64) {
+    if c.kept[i].file.len() == 0 { return }
+    c.total -= c.kept[i].bytes
+    c.kept[i].file = []
+}
+
+/// The number of the footer of a file in this state, if it is kept.
+pub fn Footers.find(c: Footers, stat: std.sys.Stat, options: parquet_io.SchemaOptions) -> Option<u64> {
+    let .Some(i) = c.at.lookup(stat.inode) else { return .None }
+    if c.kept[i].stat == stat && c.kept[i].file.len() > 0 && c.kept[i].options == options { .Some(i) } else { .None }
+}
+
+/// The footer with this number.
+pub fn Footers.file(c: view Footers, i: u64) -> view parquet_io.ParquetFile from { c } { c.kept[i].file[0] }
+
+/// As `find`, and the footer stays for this statement. If it was read for other types, they are chosen again.
+pub fn Footers.hold(mut c: Footers, stat: std.sys.Stat, options: parquet_io.SchemaOptions) -> Option<u64> {
+    let .Some(i) = c.at.lookup(stat.inode) else { return .None }
+    if c.kept[i].stat != stat || c.kept[i].file.len() == 0 { return .None }
+    if c.kept[i].options != options {
+        if (try c.kept[i].file[0].resolve(options)) is .Err(_) { return .None }
+        c.kept[i].options = options.clone()
+    }
+    if c.kept[i].turn != c.turn {
+        c.kept[i].turn = c.turn
+        c.used += c.kept[i].bytes
+    }
+    .Some(i)
+}
+
+/// Whether a footer that `hold` does not find would be kept, as far as that can be known before it is read.
+pub fn Footers.wants(c: Footers, stat: std.sys.Stat) -> bool {
+    if c.limit == 0 || !is_settled(stat, c.now) { return false }
+    let .Some(i) = c.at.lookup(stat.inode) else { return c.used < c.limit }
+    c.kept[i].stat != stat || c.used + c.kept[i].bytes <= c.limit
+}
+
+/// Keeps a footer that was read without keys, if there is room for it.
+pub fn Footers.keep(mut c: Footers, stat: std.sys.Stat, options: parquet_io.SchemaOptions, move f: parquet_io.ParquetFile) -> Footer {
+    if c.limit == 0 || !is_settled(stat, c.now) || stat.file_id().is_none() || f.is_encrypted() { return .Own(f) }
+    let bytes: u64 = f.memory()
+    let i: u64 = c.at.lookup(stat.inode) ?? c.kept.len()
+    let one = KeptFooter { stat, options: options.clone(), file: [], bytes, turn: c.turn }
+    if i < c.kept.len() {
+        c.drop_at(i)
+        c.kept[i] = one
+    } else {
+        let _ = c.at.insert(stat.inode, i)
+        c.kept.push(one)
+    }
+    // Without room, its size is remembered, so that it is not read in vain again.
+    if !c.make_room(bytes) { return .Own(f) }
+    c.kept[i].file.push(f)
+    c.total += bytes
+    c.used += bytes
+    .Kept(i)
+}
+
+/// What `keep` returned.
+pub fn Footers.of(c: view Footers, x: view Footer) -> view parquet_io.ParquetFile from { c, x } {
+    match x {
+        .Own(f) => f
+        .Kept(i) => c.kept[i].file[0]
+    }
+}

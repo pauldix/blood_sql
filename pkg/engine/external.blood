@@ -63,7 +63,7 @@ fn Session.create_external(mut s: Session, move c: expr.CreateExternalTable, dec
 
 /// The table's schema and files.
 priv fn Session.open_listing(
-    s: Session, c: expr.CreateExternalTable, move options: FormatOptions, declared: col.Schema
+    mut s: Session, c: expr.CreateExternalTable, move options: FormatOptions, declared: col.Schema
 ) -> (col.Schema, Listing) needs { std.sys.Fs } fails { expr.SqlError } {
     let ignore = s.config.flag("execution.listing_table_ignore_subdirectory")
     let locations: Vec<Location> = []
@@ -115,7 +115,7 @@ priv fn Session.open_listing(
                     "No files found at ${l.url()}. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table."
                 )
             }
-            let one = infer_schema(options, s.config, found)?
+            let one = infer_schema(options, s.config, found, mut s.files.footers)?
             if first is .Some(f) && !same_fields(f, one) {
                 fail expr.SqlError.Plan(
                     "All locations of a CREATE EXTERNAL TABLE must have the same schema, but schema inferred from '${l.url()}' differs from schema inferred from '${locations[0].url()}'"
@@ -182,7 +182,8 @@ priv fn check_order_columns(orders: [Vec<expr.SortExpr>], schema: col.Schema) fa
 }
 
 /// The schema of all files together.
-priv fn infer_schema(o: FormatOptions, c: Config, files: [FoundFile]) -> col.Schema needs { std.sys.Fs } fails { expr.SqlError } {
+priv fn infer_schema(o: FormatOptions, c: Config, files: [FoundFile], mut footers: exec.Footers) -> col.Schema
+    needs { std.sys.Fs } fails { expr.SqlError } {
     if o.kind is .Csv | .Json { return infer_text_schema(o, c, files)? }
     if o.kind is .Arrow | .Avro { return infer_declared_schema(files, o.kind is .Avro)? }
     // Plain types until the schemas are merged.
@@ -193,7 +194,9 @@ priv fn infer_schema(o: FormatOptions, c: Config, files: [FoundFile]) -> col.Sch
     let schemas: Vec<col.Schema> = []
     for f in files {
         if f.size == 0 { continue }
-        let info = open_parquet(f.path, opts, o.crypto.read)?
+        let state: Option<std.sys.Stat> = .None
+        let opened = open_parquet(f.path, opts, o.crypto.read, mut footers, mut state)?
+        let info: view parquet_io.ParquetFile = footers.of(opened)
         try { check_unique_names(info.schema.schema)? } catch {
             e => { fail e.clone().context("Error when processing Parquet file ${f.path[1..]}") }
         }
@@ -290,21 +293,37 @@ pub fn parquet_schema_options(o: FormatOptions) -> parquet_io.SchemaOptions {
         view_types: o.flag("schema_force_view_types", true)
         binary_as_string: o.flag("binary_as_string", false)
     }
-    if o.scan_format(Config.new(1)) is .Parquet(p) && p.coerce_int96 is .Some(unit) {
+    if o.kind is .Parquet && int96_unit(o.get("coerce_int96") ?? "") is .Some(unit) {
         out.int96_unit = unit
-        out.int96_zone = p.coerce_int96_tz.clone()
+        out.int96_zone = o.get("coerce_int96_tz")
     }
     out
 }
 
-/// Read the footer of a Parquet file, which is encrypted if there are keys.
-fn open_parquet(path: str, opts: parquet_io.SchemaOptions, keys: Option<phys.FileKeys>) -> parquet_io.ParquetFile
+/// Read the footer of a Parquet file, which is encrypted if there are keys, unless it is in `footers`, and keep it there.
+/// `found` becomes the state of the file that was opened, if that is known.
+fn open_parquet(
+    path: str, opts: parquet_io.SchemaOptions, keys: Option<phys.FileKeys>, mut footers: exec.Footers, mut found: Option<std.sys.Stat>,
+) -> exec.Footer
     needs { std.sys.Fs } fails { expr.SqlError } {
-    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { e => { fail io_error(e, path) } }
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, 0)? } catch { e => { fail io_error(e, path) } }
+    let state = try std.sys.Fs.stat_fd(fd)
+    if keys.is_none() && state is .Ok(s) && footers.hold(s, opts) is .Some(i) {
+        let _ = try std.sys.Fs.close(move fd)
+        found = .Some(s)
+        return .Kept(i)
+    }
+    let mapped = try std.sys.Fs.mmap_ro_fd(fd)
+    let _ = try std.sys.Fs.close(move fd)
+    let map = match move mapped { .Ok(m) => m, .Err(e) => { fail io_error(e, path) } }
+    let length: u64 = map.len()
     let opened = try exec.open_with(map.view_of(), opts, keys)
     // Failing to unmap a file that was only read loses nothing.
     let _ = try map.close()
-    match move opened { .Ok(f) => f, .Err(e) => { fail parquet_error(e) } }
+    let f = match move opened { .Ok(f) => f, .Err(e) => { fail parquet_error(e) } }
+    // It may have grown after its state was asked for.
+    found = if state is .Ok(s) && s.len == length { .Some(s) } else { .None }
+    if keys.is_none() && found is .Some(s) { footers.keep(s, opts, f) } else { .Own(f) }
 }
 
 /// An error of package `parquet_io`, without the prefix that `SqlError` adds.

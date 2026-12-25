@@ -490,7 +490,26 @@ Milliseconds until the map is closed, and CPU time with 16 threads:
 Parts of the same file share its footer, what its bounds and bloom filters say about its row groups (`OpenFile.alive`), and
 for a top-k or for `min` and `max` the order in which to read them (`OpenFile.ranks`).
 There are as many parts as threads, and the footer of a file with 226 row groups of 105 columns takes 0.5 ms to copy.
-Reading it takes 6 ms, on one thread and again for each query; what the planner keeps of it are only the statistics.
+
+Reading that footer takes 6 ms, on one thread, so the session keeps the footers it has read (`footers.blood`).
+`CREATE EXTERNAL TABLE`, the planner and the scan all need it, so even the first query of a session gains.
+
+- A footer counts for the state of the file that it was read from: device, inode, length, and the times of modification and
+  change in nanoseconds.
+  A scan compares that with the file that it has opened, not with what the path leads to.
+- A file that changed less than a second ago is read again, because its next change could get the same time.
+- `datafusion.runtime.metadata_cache_limit` bounds their memory, 50 MB as in DataFusion; 0 keeps none.
+  The footers that no statement has used for the longest make room for others, but never those of the current statement.
+- Nothing is kept of encrypted files.
+- Text options change the types of columns, so a footer read with other options gets its schema made again.
+
+The plan knows the state of each file that its statistics and byte ranges belong to (`FilePart.state`).
+If the scan opens a file in another state, a query is planned again, up to 20 times.
+A statement that writes, and `EXPLAIN ANALYZE`, end with an error instead.
+
+On eight threads of the build machine, a top 5 of the file above takes 2.1 ms instead of 11.5, and 10 instead of 24 as the first
+query of a session.
+The queries of our suites hardly change, because their footers are small.
 
 A filter directly above a Parquet scan runs inside it, from the cheapest means to the dearest:
 

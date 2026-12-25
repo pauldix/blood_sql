@@ -13,7 +13,7 @@ pub struct FileSource {
     /// See `early_keys`.
     early: Vec<u64>
     /// Of a scan of Parquet files, one for each map.
-    footers: [parquet_io.ParquetFile]
+    footers: [view parquet_io.ParquetFile]
     files: Vec<OpenFile>
     /// The contents of each file, and its partition values. Apart from `files`, as a `Vec` cannot take a
     /// struct that both owns and borrows.
@@ -254,11 +254,17 @@ priv fn scan_mapped(
         }
     }
     let hold = env.cx.maps_for_workers && s.format is .Parquet(_) && may_own(firsts.len(), workers)
+    let states: Vec<Option<std.sys.Stat>> = []
     for i in firsts {
-        let m = map_file(parts[i].path, hold, mut open) catch {
+        let m = map_file(parts[i].path, hold, mut open, mut states) catch {
             e => fail expr.SqlError.ObjectStore("Object at location ${parts[i].path} not found: $e")
         }
         maps.push(m)
+        if parts[i].state is .Some(planned) {
+            let length: u64 = maps[maps.len() - 1].len()
+            let same = if states[states.len() - 1] is .Some(now) { planned == now } else { planned.len == length }
+            if !same { fail changed(parts[i].path) }
+        }
     }
     let filters: Vec<phys.PhysExpr> = []
     // Conditions that may drop rows by their bounds need not be exact.
@@ -357,14 +363,32 @@ priv fn scan_mapped(
     // Whether a limit may take any rows. Plans rely on the order that a scan has, whether or not it is marked to keep it.
     let any_rows = !s.preserve_order && !s.reverse_rows && s.reorder_by.is_none() && s.orderings.len() == 0
     // A footer may be large, so parts of the same file share it.
-    let footers: Vec<parquet_io.ParquetFile> = []
+    let read: Vec<parquet_io.ParquetFile> = []
+    let footers: Vec<view parquet_io.ParquetFile> = []
     if s.format is .Parquet(o) {
         let options = parquet_io.SchemaOptions {
             binary_as_string: o.binary_as_string, int96_unit: o.coerce_int96 ?? .Nanosecond
             int96_zone: if o.coerce_int96.is_some() { o.coerce_int96_tz.clone() } else { .None }
         }
         let begun: u64 = if measured { now_ns() } else { 0 }
-        for m in maps { footers.push(open_with(m.view_of(), options, o.keys) catch { e => fail parquet_error(e) }) }
+        let kept: Vec<Option<u64>> = []
+        for i in 0..maps.len() {
+            let known: Option<u64> =
+                if o.keys.is_none() && env.cx.footers is .Some(c) && states[i] is .Some(s) { c.find(s, options) } else { .None }
+            kept.push(known)
+            if known.is_none() { read.push(open_with(maps[i].view_of(), options, o.keys) catch { e => fail parquet_error(e) }) }
+        }
+        let next: u64 = 0
+        for i in 0..maps.len() {
+            if kept[i] is .Some(k) && env.cx.footers is .Some(c) {
+                let f: view parquet_io.ParquetFile = c.file(k)
+                footers.push(f)
+            } else {
+                let f: view parquet_io.ParquetFile = read[next]
+                footers.push(f)
+                next += 1
+            }
+        }
         if measured { footer_nanos += now_ns() - begun }
     }
     let files: Vec<OpenFile> = []
@@ -534,7 +558,7 @@ priv fn scan_mapped(
 }
 
 /// The stored size of these columns of the table in the row groups that are read.
-priv fn wanted_bytes(footers: [parquet_io.ParquetFile], files: [OpenFile], pieces: [Piece], columns: [u64]) -> u64 {
+priv fn wanted_bytes(footers: [view parquet_io.ParquetFile], files: [OpenFile], pieces: [Piece], columns: [u64]) -> u64 {
     let n: u64 = 0
     for p in pieces {
         if p.from > 0 { continue }

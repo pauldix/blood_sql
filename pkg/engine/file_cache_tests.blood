@@ -22,3 +22,59 @@ test "files that have just changed, or whose time is not known, are read again" 
         assert c.find(1, file(5, seconds)).is_none()
     }
 }
+
+/// A clock far in the future, for which every file has long been as it is.
+priv layer Later: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 9_000_000_000_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "which footers a session keeps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { keeps_footers()? }
+}
+
+priv fn keeps_footers() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random } fails { expr.SqlError, std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("footers")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let dir: str = t.join(".")?
+    provide { Later } { check_footers(dir)? }
+}
+
+priv fn check_footers(dir: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { expr.SqlError } {
+    let r = func.registry()
+    let s = Session.new(2, "/")
+    s.paths_are_tables = true
+    let rows: str = "(SELECT value AS a FROM generate_series(1, 100))"
+    let _ = answer_of(mut s, mut r, "COPY $rows TO '$dir/a.parquet' STORED AS PARQUET")
+    assert s.files.footers.bytes() == 0
+    let one: str = answer_of(mut s, mut r, "SELECT sum(a) FROM '$dir/a.parquet'")
+    let kept: u64 = s.files.footers.bytes()
+    assert kept > 0 && one.contains("5050")
+    assert answer_of(mut s, mut r, "SELECT sum(a) FROM '$dir/a.parquet'") == one && s.files.footers.bytes() == kept
+
+    // Written again by the same session, and by somebody else.
+    let _ = answer_of(mut s, mut r, "COPY (SELECT value AS a FROM generate_series(1, 10)) TO '$dir/a.parquet' STORED AS PARQUET")
+    assert answer_of(mut s, mut r, "SELECT sum(a), count(*) FROM '$dir/a.parquet'").contains("55 10")
+    let bytes = std.sys.Fs.read("$dir/a.parquet") catch { e => fail expr.SqlError.Io("$e") }
+    bytes[bytes.len() - 1] = 0
+    std.sys.Fs.write("$dir/a.parquet", bytes) catch { e => fail expr.SqlError.Io("$e") }
+    assert answer_of(mut s, mut r, "SELECT sum(a) FROM '$dir/a.parquet'").contains("error")
+
+    // Nothing with a limit of 0, and nothing of an encrypted file.
+    let _ = answer_of(mut s, mut r, "SET datafusion.runtime.metadata_cache_limit = '0'")
+    let _ = answer_of(mut s, mut r, "COPY $rows TO '$dir/b.parquet' STORED AS PARQUET")
+    assert answer_of(mut s, mut r, "SELECT sum(a) FROM '$dir/b.parquet'") == one && s.files.footers.bytes() == 0
+    let _ = answer_of(mut s, mut r, "RESET datafusion.runtime.metadata_cache_limit")
+    let key: str = "footer_key_as_hex' '30313233343536373839303132333435'"
+    let _ = answer_of(mut s, mut r, "COPY $rows TO '$dir/c.parquet' STORED AS PARQUET OPTIONS ('format.crypto.file_encryption.$key)")
+    let _ = answer_of(mut s, mut r, "CREATE EXTERNAL TABLE c STORED AS PARQUET LOCATION '$dir/c.parquet' OPTIONS ('format.crypto.file_decryption.$key)")
+    assert answer_of(mut s, mut r, "SELECT sum(a) FROM c") == one && s.files.footers.bytes() == 0
+    assert answer_of(mut s, mut r, "SELECT sum(a) FROM '$dir/b.parquet'") == one && s.files.footers.bytes() > 0
+}
+
+priv fn answer_of(mut s: Session, mut r: expr.Registry, sql: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let result = try { provide { exec.NoSources } { s.sql_encrypting(mut r, sql)? } }
+    match result { .Err(e) => "error: $e", .Ok(q) => cells(q.schema, [q.batches]) }
+}

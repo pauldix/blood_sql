@@ -68,6 +68,26 @@ Run these on a machine that does nothing else.
   Pinning can cost an engine that starts more threads than it has cores, since they then take turns.
   That is why the larger data is also measured with `all`: 16 cores, not pinned, and no setting for threads or memory.
 
+### Who keeps the footers of Parquet files
+
+Our time of a round is the best of several runs in one process, so an engine that keeps the footer of a file reads it only in the
+first.
+By default three of the four do.
+The times are those of `SELECT c1, c2 FROM t ORDER BY c4 LIMIT 5` on a file with 226 row groups of 105 columns, with one thread
+of the build machine, in milliseconds.
+
+| | Setting and default | First run | Later runs | First run, other setting | Later runs, other setting |
+|---|---|---:|---:|---:|---:|
+| blood_sql | `datafusion.runtime.metadata_cache_limit`, 50 MB | 7.2 | 2.8 | 21 | 10 |
+| DataFusion 56.0.0 | `datafusion.runtime.metadata_cache_limit`, 50 MB | 4.5 | 2.3 | 14 | 11 |
+| ClickHouse 26.12.6.9 | `use_parquet_metadata_cache`, on, 512 MB | 26 | 12 | 28 | 21 |
+| DuckDB 2.0.1 | `parquet_metadata_cache`, **off** | 105 | 95 | 20 | 19 |
+
+- We measure all of them with their defaults, so against DuckDB this is an advantage of configuration.
+  It matters for wide files with many row groups, and little for those of our suites.
+- The other setting is a limit of 0, or the opposite for ClickHouse and DuckDB.
+- The first run of blood_sql and DataFusion comes after `CREATE EXTERNAL TABLE`, which has read the footer already.
+
 ### What each clock includes
 
 | | Freeing the result | Dropping the plan | Closing files |
@@ -593,6 +613,11 @@ It has tables of all formats over a file, a link to it, a directory, a link to t
 partitions, and replaces files in place and by rename, once with the old time of modification.
 Up to 40f38c8, statistics were kept by the state of a link and not of its file, so that `count(*)` and `min` of such a table
 stayed what they were, and filters could leave out rows.
+
+Last, it replaces a file all the time by rename while a session queries its table, and each answer has to be that of one version.
+It does so for a table of one file, and for the last of 301 files, which are all listed long before that one is opened.
+Before the plan knew the state of its files, some mixed `count(*)` of one version with the `sum` of the other.
+[limits.md](limits.md#files-that-change-while-a-query-reads-them) says what holds for files that change during a query.
 
 ## Damaged files and hostile statements
 

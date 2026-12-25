@@ -53,3 +53,18 @@ In `FROM t |> WHERE x < 100 |> SELECT x + 1 AS x, y |> WHERE ..`, every conditio
 its way, so the work grows about with the cube of the length.
 At the limit of 300 steps, which are 146 such pairs, it took 2 s, and 240 pairs took 10 s with a higher limit (release
 build, one run on a busy machine); DataFusion took 4 s and 20 s.
+
+## Files that change while a query reads them
+
+- **A Parquet file that is replaced by rename**, at any time: a query sees one version of that file, the old or the new one.
+  If a file changes between planning and reading, a query is planned again, up to 20 times.
+  A statement that writes ends with an error instead, and so does `EXPLAIN ANALYZE`.
+- **Several files**: nothing promises that all are of the same moment.
+- **A file that is written in place** while a query reads it: nothing is promised.
+  The answer can mix both contents, or be an error.
+- **A file that gets shorter** while a query reads it can end the process with SIGBUS, because files are mapped into memory.
+  `clickhouse local` 26.12.6.9 ends in the same way; DataFusion 56.0.0 and DuckDB 2.0.1 read files instead, and report an error.
+  A setting that reads instead of mapping is planned, but does not exist yet.
+- CSV, JSON, Arrow and Avro files are not checked for changes between planning and reading.
+
+So replace files by rename, and never overwrite one that a query may read.
