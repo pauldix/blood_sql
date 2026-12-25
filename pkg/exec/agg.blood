@@ -76,6 +76,13 @@ const HEAVY_STATE: u64 = 4194304
 /// Groups after which a worker may find that looking up keys is a waste.
 const TRIAL_GROUPS: u64 = 32768
 
+/// Whether less than a fifth of the rows would have a key that came before once a worker has seen `most` keys, if the keys
+/// are at random: so far `rows` rows had `keys` keys, and the share of the others grows like the number of rows.
+fn few_again(keys: u64, rows: u64, most: u64) -> bool {
+    let again: u64 = rows - keys
+    again * 10 < rows && again.to_f64() * most.to_f64() < 0.2 * rows.to_f64() * rows.to_f64()
+}
+
 /// Rows that one of several workers divides at once if keys are not looked up and there is a memory limit. For each
 /// partition a part of them is picked, which is slow if they do not fit into the cache of a core. A lone worker gains
 /// nothing from smaller blocks. Without a limit, `scatter` does better.
@@ -324,10 +331,10 @@ priv fn AggLocal.add(
     // A lone worker has nobody to merge with, close keys come fast from one large array as well, and to divide texts
     // means to copy them.
     let one_table = p.alone && !l.skip && (l.table.is_direct() || p.has_text_key())
-    // If hardly any key came twice, a worker need not see so many rows before it stops looking them up.
-    // Keys may still come again later, for example in turns, and this holds only until the sample shows it. Looking up
-    // close keys costs too little for that.
-    let clear = !l.tried && !l.skip && after >= TRIAL_GROUPS && after * 100 >= l.rows * 99 && !l.table.is_direct()
+    // If few keys came twice so far, a worker need not see so many rows before it stops looking them up: with keys at
+    // random their share grows like the number of rows. Keys may still come again later, for example in turns, and this
+    // holds only until the sample shows it. Looking up close keys costs too little for that.
+    let clear = !l.tried && !l.skip && after >= TRIAL_GROUPS && !l.table.is_direct() && few_again(after, l.rows, p.local_groups)
     let most: u64 = if l.skip && !p.alone { std.num.min(p.local_groups, SKIP_ROWS) } else { p.local_groups }
     if p.key_types.len() > 0 && (clear || (after >= most && !one_table)) {
         // Barely fewer groups than rows: looking them up here is a waste.
@@ -623,7 +630,7 @@ priv fn merge_locals(
     divide_all(p, mut locals, env)?
     let samples: Vec<view KeySample> = []
     for i in 0..locals.len() { let s: view KeySample = locals[i].sample; samples.push(s) }
-    let alone = mostly_alone(samples)
+    let share = key_share(samples)
     let merges: Vec<PartMerge> = []
     for _ in 0..PARTITIONS { merges.push(PartMerge {}) }
     for l in mut locals {
@@ -633,9 +640,9 @@ priv fn merge_locals(
         }
     }
     if env.workers == 1 {
-        for m in mut merges { m.run(p, alone) }
+        for m in mut merges { m.run(p, share) }
     } else {
-        std.tasks.par_for_chunks_mut(mut merges, 1) { _, mut some => for m in mut some { m.run(p, alone) } }
+        std.tasks.par_for_chunks_mut(mut merges, 1) { _, mut some => for m in mut some { m.run(p, share) } }
     }
     let out: Vec<col.Batch> = []
     for m in move merges {
@@ -654,22 +661,23 @@ struct PartMerge {
     failed: Option<expr.SqlError> = .None
 }
 
-priv fn PartMerge.run(mut m: PartMerge, p: AggPlan, alone: bool) {
-    match move (try merge_part(p, std.mem.replace(mut m.parts, []), alone)) {
+priv fn PartMerge.run(mut m: PartMerge, p: AggPlan, share: KeyShare) {
+    match move (try merge_part(p, std.mem.replace(mut m.parts, []), share)) {
         .Ok(b) => { m.made = move b }
         .Err(e) => { m.failed = .Some(e) }
     }
 }
 
-/// `alone`: most rows that were not looked up are said to have a key of their own.
-priv fn merge_part(p: AggPlan, move parts: Vec<AggPart>, alone: bool) -> Vec<col.Batch> fails { expr.SqlError } {
-    if alone && mostly_raw(parts) && merge_single_rows(p, mut parts)? is .Some(out) { return out }
+/// `share` says how many keys there are among the rows that were not looked up.
+priv fn merge_part(p: AggPlan, move parts: Vec<AggPart>, share: KeyShare) -> Vec<col.Batch> fails { expr.SqlError } {
+    if share.alone() && mostly_raw(parts) && merge_single_rows(p, mut parts)? is .Some(out) { return out }
     let table = GroupTable.for_groups(p.key_types, p.key_nullable)
     let accs = new_accs(p.specs)?
     let first: Vec<u64> = []
     let rows: u64 = 0
     for d in parts { rows += d.len }
-    table.expect(std.num.min(rows, MOST_EXPECTED))
+    let expected: Option<u64> = if mostly_raw(parts) { share.keys_of(rows) } else { .None }
+    table.expect(expected ?? std.num.min(rows, MOST_EXPECTED))
     for d in parts { add_part(mut table, mut accs, mut first, d.keys, d.states, d.first, d.hashes, d.len)? }
     let n: u64 = table.len
     let done = AggDone { keys: table.take_keys(), accs, first, len: n }

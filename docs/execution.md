@@ -124,6 +124,7 @@ Partitions by a single whole number go by the hash of its block, so that a parti
 A worker that finds hardly any repeated keys stops looking them up and only partitions.
 A sample of the keys, chosen by their hashes, shows it when they repeat later on, and then it starts again
 (`key_sample.blood`).
+The sample also tells how many groups a partition will have, so that its table has the right size from the start.
 Without a memory limit it adds the rows of each chunk directly to the open parts of the partitions, so that each value is
 copied once on the way (`scatter.blood`).
 If most rows of a partition came that way, a bitmap of their hashes tells which of them are surely alone, for equal keys have
