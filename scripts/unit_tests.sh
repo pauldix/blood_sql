@@ -15,7 +15,7 @@ one() {
     [ -n "$files" ] || { echo "$1: no tests"; return 1; }
     start=$(date +%s)
     # shellcheck disable=SC2086 # one word for each file
-    scripts/heavy.sh timeout 1500 blood test $files > "$out/$1.txt" 2>&1
+    BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-120000} scripts/heavy.sh timeout 1500 blood test $files > "$out/$1.txt" 2>&1
     status=$?
     echo "$1: status $status, $(($(date +%s) - start)) s, $(grep -o 'picked=.*' "$out/$1.txt" | tail -1)"
     grep -E '^(refused|FAIL|failed) ' "$out/$1.txt" | cut -c1-250

@@ -356,7 +356,8 @@ class Case:
             want.sort(key=lambda x: (x[i] is None) != first)
         at = int(keys.group(3) or 0)
         # All columns are keys, or rows with equal keys could come in any order.
-        return want != ref and ours == want[at:at + int(keys.group(2) or len(want))]
+        # Its result without the limit may well be in order, so only ours is compared with what the query asks for.
+        return ours == want[at:at + int(keys.group(2) or len(want))]
 
     def scan_difference(self, sql, file, memory, out):
         """What a scan of the files makes different from the same rows in memory. An error of both is for the comparison with DataFusion."""
