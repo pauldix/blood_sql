@@ -469,9 +469,8 @@ Milliseconds until the map is closed, and CPU time with 16 threads:
 | `pread` | 117 | 15 | 8 | 123 |
 | one map, `madvise` by all threads at the end | 105 | 15 | 8 | 110 |
 
-Parts of the same file share what its bounds and bloom filters say about its row groups (`OpenFile.alive`).
-`group_ranks` and `extreme_ranks`, for a top-k or for `min` and `max`, still read the bounds again for each part, which has not
-been measured.
+Parts of the same file share what its bounds and bloom filters say about its row groups (`OpenFile.alive`), and for a top-k
+or for `min` and `max` the order in which to read them (`OpenFile.ranks`).
 
 A filter directly above a Parquet scan runs inside it, from the cheapest means to the dearest:
 
