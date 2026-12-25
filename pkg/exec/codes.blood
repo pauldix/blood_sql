@@ -72,6 +72,76 @@ priv fn among(xs: [u64], x: u64) -> bool {
 /// Buffers for `assign_codes`.
 pub struct CodeBuffers { codes: Vec<u32> = [], seen: Vec<u32> = [] }
 
+/// The groups of a lone key by its codes, as long as batches share a dictionary: a value is looked up once for all of
+/// them.
+pub struct CodeGroups {
+    /// The number of the dictionary, see `col.DictData.id`.
+    id: u64 = 0
+    /// The group of each value, or `NO_GROUP` as long as no row had it. One more item for null.
+    of: Vec<u32> = []
+}
+
+/// Whether `CodeGroups.assign` can take these keys.
+fn is_lone_code(keys: [view col.Column], types: [col.DataType]) -> bool {
+    if keys.len() != 1 || !(types[0].layout() is .Bytes) { return false }
+    let .Dict(d) = keys[0].data else { return false }
+    d.id != 0
+}
+
+/// A column in codes whose dictionary has the number `id`. Other columns stay as they are.
+fn with_dictionary_id(move c: col.Column, id: u64) -> col.Column {
+    if !(c.data is .Dict(_)) { return c }
+    let col.Column { data_type, len, nulls, data } = move c
+    let numbered: col.ColumnData = match move data {
+        .Dict(d) => {
+            let col.DictData { keys, values, .. } = move d
+            .Dict(col.DictData { keys, values, id })
+        }
+        other => other
+    }
+    col.Column { data_type, len, nulls, data: numbered }
+}
+
+/// `GroupTable.assign` for a key that `is_lone_code`. `fresh` says that the table was emptied since the last call.
+@overflow(wrap)
+fn CodeGroups.assign(mut g: CodeGroups, mut t: GroupTable, types: [col.DataType], key: col.Column, fresh: bool, mut groups: [u32])
+    fails { expr.SqlError } {
+    let n: u64 = groups.len()
+    let .Dict(d) = key.data else { fail expr.SqlError.Internal("a key is not in codes") }
+    let size: u64 = d.values.view().len
+    if fresh || g.id != d.id || g.of.len() != size + 1 {
+        g.id = d.id
+        g.of = Vec.filled(size + 1, NO_GROUP)
+    }
+    let of: [u32] = g.of.slice_mut(0, size + 1)
+    let keys: [u32] = d.keys[0..n]
+    // The first row of each value without a group. Its place in this list stands for the group until that is known.
+    let rows: Vec<u32> = []
+    for i in 0..n {
+        let c: u64 = if key.nulls is .Some(b) && !b.get(i) { size } else { keys[i].to_u64() }
+        let x: u32 = of[c]
+        if x == NO_GROUP {
+            x = FIRST_SEEN | rows.len().to_u32()
+            of[c] = x
+            rows.push(i.to_u32())
+        }
+        groups[i] = x
+    }
+    if rows.len() == 0 { return }
+    let firsts: Vec<col.Column> = [plain_key(key.take(rows), types[0])]
+    let found: Vec<u32> = Vec.filled(rows.len(), 0u32)
+    t.assign(column_refs(firsts), mut found)?
+    let known: [u32] = found
+    for i in 0..n { if groups[i] >= FIRST_SEEN { groups[i] = known[(groups[i] ^ FIRST_SEEN).to_u64()] } }
+    for r in rows {
+        let i: u64 = r.to_u64()
+        of[if key.nulls is .Some(b) && !b.get(i) { size } else { keys[i].to_u64() }] = groups[i]
+    }
+}
+
+/// Marks places in a list among group numbers, which are smaller.
+const FIRST_SEEN: u32 = 0x8000_0000
+
 /// Combinations of codes that are numbered through an array.
 const MOST_CODES: u64 = 32768
 
@@ -210,15 +280,16 @@ fn Coded.take(c: Coded, rows: [u32]) -> Coded {
     Coded { keys: [keys[r.to_u64()] for r in rows], nulls }
 }
 
-/// The column that codes stand for. It stays in codes if that is wanted and the dictionary is not larger.
-fn Dictionary.column(d: Dictionary, move c: Coded, keep_codes: bool) -> col.Column {
+/// The column that codes stand for. It stays in codes if that is wanted and the dictionary is not larger, or has a
+/// number `id`.
+fn Dictionary.column(d: Dictionary, move c: Coded, keep_codes: bool, id: u64) -> col.Column {
     let n: u64 = c.keys.len()
     let Coded { keys, nulls } = move c
     if d.values.len == 0 { return col.Column.new_null(d.values.data_type.clone(), n) }
-    if keep_codes && d.values.len <= n {
+    if keep_codes && (id != 0 || d.values.len <= n) {
         return col.Column {
             data_type: col.DataType.dict_of(.UInt32, d.values.data_type.clone())
-            len: n, nulls, data: .Dict(col.DictData { keys, values: Box.new(d.values.clone()) })
+            len: n, nulls, data: .Dict(col.DictData { keys, values: Box.new(d.values.clone()), id })
         }
     }
     let out = d.values.take(keys)

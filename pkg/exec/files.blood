@@ -35,6 +35,8 @@ pub struct FileSource {
     output_columns: Vec<u64>
     /// For each column of the table: whether the consumer takes it in codes.
     codes: Vec<bool>
+    /// Such a column is the only key, and groups are found by the codes of its dictionary, however large.
+    lone_key: bool
     /// The table's columns with only the fields that are read.
     fields: Vec<col.Field>
     table_schema: view col.Schema
@@ -483,7 +485,7 @@ priv fn scan_mapped(
     }
     if (top.is_some() || extremes.len() > 0) && files.len() > 0 && files[0].parquet.is_some() { cut_first(mut pieces, s.reverse_rows) }
     let source = FileSource {
-        early, codes, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top, extremes
+        early, codes, lone_key: sink is .Aggregate { spec } && spec.group.exprs.len() == 1, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top, extremes
         text: text_format(s), text_columns: stored
         files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
         reverse_rows: s.reverse_rows, shared
@@ -672,6 +674,8 @@ pub struct PieceReader {
     group: u64
     /// See `Piece.cuts`.
     cuts: u64
+    /// Its number among the readers of this worker, from 1.
+    serial: u64
     /// The first row that no reader was asked for.
     next: u64
     readers: Vec<Option<parquet_io.ColumnReader>>
@@ -724,10 +728,11 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     let first: u64 = 0
     for g in 0..p.group { first += q.meta.row_groups[g].num_rows }
     let full = file.full is .Some(b) && b.get(p.group)
+    l.readers += 1
     let r = match std.mem.replace(mut l.pieces, .None) {
         .Some(old) if old.file == p.file && old.group == p.group && old.next <= p.from => old
         _ => PieceReader {
-            file: p.file, group: p.group, cuts: p.cuts, next: 0, readers: [.None for _ in 0..width], dictionaries: [Dictionary.none() for _ in 0..width]
+            file: p.file, group: p.group, cuts: p.cuts, serial: l.readers, next: 0, readers: [.None for _ in 0..width], dictionaries: [Dictionary.none() for _ in 0..width]
             behind: Vec.filled(width, 0u64), tested: Vec.filled(f.members.len(), 0u64), kept: Vec.filled(f.members.len(), 0u64)
             // Where all rows pass, the page index is not even looked at.
             alive: if file.page_hints.len() > 0 && !full { page_filter(src, p.group, file.columns, file.page_hints)? } else { .None }, full
@@ -785,7 +790,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
                 let later = f.wanted_later(x, k)
                 if later || f.output_columns.contains(x) {
                     let keep = f.codes[x] && !later
-                    c.own[x] = r.dictionaries[x].column(if all { codes } else { codes.take(ok.indices()) }, keep)
+                    c.own[x] = r.dictionaries[x].column(if all { codes } else { codes.take(ok.indices()) }, keep, if f.lone_key { r.dictionary_id(x, r.dictionaries[x].id) } else { 0 })
                 }
             }
         }
@@ -928,6 +933,12 @@ fn read_codes_of(src: parquet_io.Source, n: u64, rows: Option<Vec<u32>>, mut rea
     }))
 }
 
+/// The number of the `nth` dictionary of column `x`, for `col.DictData.id`; 0 if it has none.
+priv fn PieceReader.dictionary_id(r: PieceReader, x: u64, nth: u64) -> u64 {
+    if r.serial >= 1 << 32 || x >= 1 << 16 || nth >= 1 << 16 { return 0 }
+    (r.serial << 32) | (x << 16) | nth
+}
+
 /// Read table column `x` for the wanted ones of the next `n` rows, unless that is done. They start at row `from`
 /// of the file. `codes` says whether the column may stay in codes.
 priv fn read_column(
@@ -953,10 +964,15 @@ priv fn read_column(
                 .Some(some) => reader.read_selected(src, n, some) catch { e => fail parquet_error(e) }
                 .None => reader.read(src, n) catch { e => fail parquet_error(e) }
             }
+            let at_dictionary: u64 = reader.dictionary_number()
             r.readers[x] = .Some(reader)
             c.own[x] = if cast {
                 convert(plain_key(move v, .Null), if file.cuts[x].whole { f.table_schema.fields[x] } else { f.fields[x] })?
-            } else if f.codes[x] && !codes { plain_key(move v, .Null) } else { v }
+            } else if f.codes[x] && !codes {
+                plain_key(move v, .Null)
+            } else if f.lone_key {
+                with_dictionary_id(move v, r.dictionary_id(x, at_dictionary))
+            } else { v }
         }
     }
 }
