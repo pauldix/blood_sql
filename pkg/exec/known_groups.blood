@@ -1,0 +1,95 @@
+/// `GROUP BY` with a limit and no order.
+///
+/// Any groups will do, but each needs all its rows. So the first rows of the input say which groups there will be: the
+/// first ones that appear, which is what a limit took of the finished result as well. The aggregation then reads the
+/// input from the start and leaves out all other rows, most of them in the scan already, which never decodes their
+/// other columns.
+///
+/// This happens before any worker starts, so all have the same groups, and spilling works as ever.
+namespace exec
+
+/// The groups that an aggregation is limited to.
+struct KnownGroups {
+    table: GroupTable
+    /// What a scan can know about them: `facts` of the keys that are columns of the scans in `aims`.
+    facts: Vec<Option<KeyFacts>>
+    aims: Vec<Aim>
+}
+
+/// Rows that are searched for groups, and more of them if many are wanted.
+const SAMPLE_ROWS: u64 = 8192
+
+/// A limit for more groups than this is applied to the result.
+const MOST_KNOWN: u64 = 8192
+
+/// An input with fewer rows is not worth a second look.
+const LEAST_LIMITED: u64 = 65536
+
+/// Whether the first rows of a plan can be had for little: there is nothing below but a scan that gives all its rows.
+priv fn gives_rows_early(p: phys.PhysicalPlan) -> bool {
+    match p.node {
+        .Scan(s) => match s {
+            .Files(f) => f.format is .Parquet(_) && f.limit.is_none() && f.predicate.is_none()
+            .Memory(_) => true
+            _ => false
+        }
+        .Projection { exprs } => !exprs.any({ e => e.expr.is_volatile() }) && gives_rows_early(p.inputs[0])
+        .CoalescePartitions { fetch } => fetch.is_none() && gives_rows_early(p.inputs[0])
+        .Repartition { .. } | .Cooperative => gives_rows_early(p.inputs[0])
+        _ => false
+    }
+}
+
+/// The first `need` groups of an aggregation, if it pays to find them first.
+fn find_first_groups(p: AggPlan, input: phys.PhysicalPlan, need: Option<u64>, env: Env) -> Option<KnownGroups>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let .Some(limit) = need else { return .None }
+    if limit == 0 || limit > MOST_KNOWN || env.meter.is_some() || p.from_state || p.to_state { return .None }
+    // Groups that come in order end early in another way, and some results depend on how the rows are divided.
+    if p.n_group == 0 || p.group.has_grouping_set || p.keep_order || p.split.is_some() { return .None }
+    if p.group.exprs.any({ g => g.expr.is_volatile() }) || !p.key_types.all({ t => is_plain_key(t) }) { return .None }
+    if !gives_rows_early(input) { return .None }
+    let .Some(rows) = input.statistics().num_rows.get() else { return .None }
+    if rows < LEAST_LIMITED { return .None }
+    // Several workers would each start with a part of the file, for nothing.
+    let one = env.nested()
+    one.workers = 1
+    let some = rows_of(input, one, .Some(std.num.max(SAMPLE_ROWS, limit * 4)))?
+    let table = GroupTable.for_groups(p.key_types, p.key_nullable)
+    let st = EvalState.new()
+    for b in some {
+        if table.len >= limit { break }
+        let c = Chunk.borrow(b)
+        let keys: Vec<col.Column> = []
+        for g in p.group.exprs { keys.push(eval_column(g.expr, c, env.eval_cx(), mut st)?.flatten()) }
+        let ids: Vec<u32> = Vec.filled(b.len, 0u32)
+        table.assign(column_refs(keys), mut ids)?
+    }
+    if table.len < limit { return .None }
+    let first = col.identity(limit)
+    let keys: Vec<col.Column> = [k.take(first) for k in table.take_keys()]
+    // Not `for_groups`: rows are looked up in it.
+    let known = GroupTable.new(p.key_types, p.key_nullable)
+    let ids: Vec<u32> = Vec.filled(limit, 0u32)
+    known.assign(column_refs(keys), mut ids)?
+    let read: Vec<u64> = [k for k in 0..p.n_group if p.group.exprs[k].expr.as_column().is_some()]
+    let columns: Vec<u64> = [p.group.exprs[k].expr.as_column() ?? 0 for k in read]
+    let aims: Vec<Aim> = []
+    if columns.len() > 0 { find_scans(input, columns, mut aims) }
+    let plain: Vec<col.Column> = [keys[k].clone() for k in read]
+    .Some(KnownGroups { table: known, facts: key_facts(column_refs(plain), true, false), aims })
+}
+
+/// Keys that `flatten` leaves in the form that the plan gives them.
+priv fn is_plain_key(t: col.DataType) -> bool { !(t.layout() is .Dict | .List | .Struct | .Union | .Run) }
+
+/// The rows of a chunk that belong to one of the groups.
+fn GroupTable.known_rows(t: GroupTable, exprs: [col.Datum], c: Chunk, mut buffers: LookupBuffers) -> Vec<u32> fails { expr.SqlError } {
+    let keys: Vec<col.Column> = []
+    for e in exprs { keys.push(arg_column(c.arg(e), c.len)?.flatten()) }
+    let groups: Vec<u32> = Vec.filled(c.len, NO_GROUP)
+    t.lookup(column_refs(keys), mut buffers, mut groups)?
+    let rows: Vec<u32> = []
+    for i in 0..groups.len() { if groups[i] != NO_GROUP { rows.push(i.to_u32()) } }
+    rows
+}

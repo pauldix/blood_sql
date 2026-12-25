@@ -97,6 +97,31 @@ def groups():
     return out
 
 
+def limits():
+    """Groups with a limit and no order: ours are the first ones that appear, and `id` is the number of the row."""
+    keys = {"text": "t", "long_text": "tl", "null_text": "tn", "near": "near", "wide": "w1, w2", "null_wide": "wn, tn", "late": "u, late", "decimal": "dec, u",
+            "float": "f", "null_float": "x", "time": "at, day", "skew": "skew", "number": "u", "few": "c", "few_two": "c, yes", "computed": "upper(t), v % 50"}
+    out = []
+
+    def first(name, what, of, limit):
+        sql = "SELECT %%s FROM %s GROUP BY %s" % (of, ", ".join(str(i + 1) for i in range(what.count(",") + 1)) if "upper" in what else what)
+        more = "sum(v) FILTER (WHERE yes), avg(x), min(tl), max(near), count(DISTINCT c)" if of == "b" else "max(few)"
+        columns = "%s, %s, %s" % (what, "count(*) AS n, min(id) AS lo, max(id) AS hi" if of == "big" else STATES, more)
+        out.append(Q(name, sql % columns + limit, ref="SELECT * FROM (%s ORDER BY min(id)%s)" % (sql % columns, limit)))
+
+    for k, by in keys.items():
+        for n in (10, 700):
+            first("%s_%d" % (k, n), by, "b", " LIMIT %d%s" % (n, " OFFSET 7" if n > 10 else ""))
+    first("big_text", "t", "big", " LIMIT 20")
+    first("big_two", "t, few", "big", " LIMIT 8192")
+    out.append(Q("distinct", "SELECT DISTINCT tl, c FROM b LIMIT 15", ref="SELECT tl, c FROM (SELECT tl, c, min(id) AS lo FROM b GROUP BY tl, c ORDER BY lo LIMIT 15)"))
+    out.append(Q("having", "SELECT count(*), min(n) FROM (SELECT near, count(*) AS n FROM b GROUP BY near HAVING count(*) > 1 LIMIT 100)"))
+    out.append(Q("condition", "SELECT count(*), min(n) FROM (SELECT near, count(*) AS n FROM b WHERE u % 50 < 2 GROUP BY near HAVING count(*) > 1 LIMIT 100)"))
+    out.append(Q("joined", "SELECT a.id, g.n FROM a JOIN (SELECT t, count(*) AS n FROM b GROUP BY t LIMIT 1000) g ON a.t = g.t",
+                 ref="SELECT a.id, g.n FROM a JOIN (SELECT t, count(*) AS n FROM b GROUP BY t ORDER BY min(id) LIMIT 1000) g ON a.t = g.t"))
+    return out
+
+
 def distinct():
     cols = {"text": "t", "long_text": "tl", "null_text": "tn", "wide": "w1, w2", "late": "u, late", "mixed": "t, w1, dec", "few": "c, day", "nulls": "wn, tn", "big": None}
     out = [Q(k, "SELECT DISTINCT %s FROM b" % c if c else "SELECT DISTINCT t, few FROM big", memory="12M") for k, c in cols.items()]
@@ -218,5 +243,5 @@ def files():
     return out
 
 
-PARTS = {"joins": joins(), "merge_joins": merge_joins(), "groups": groups(), "distinct": distinct(), "sets": sets(), "windows": windows(), "sorts": sorts(),
+PARTS = {"joins": joins(), "merge_joins": merge_joins(), "groups": groups(), "distinct": distinct(), "limits": limits(), "sets": sets(), "windows": windows(), "sorts": sorts(),
          "recursion": recursion(), "subqueries": subqueries(), "files": files()}

@@ -1,0 +1,92 @@
+namespace exec
+
+test "a limit of groups gives the first ones, complete" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_first_groups()? } }
+
+priv fn limited_to(p: phys.PhysicalPlan, skip: u64, fetch: u64) -> phys.PhysicalPlan {
+    phys.PhysicalPlan.new(.GlobalLimit { skip, fetch: .Some(fetch) }, [p.clone()], p.schema.clone())
+}
+
+/// Whether the groups of this plan are found first.
+priv fn finds_first(p: phys.PhysicalPlan, t: MemTable, need: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let cx = ExecContext { registry, config, options, tables: [TableRef { id: 1, table: t }] }
+    let env = Env { cx, workers: 3, subqueries: [] }
+    let .Aggregate(a) = p.node else { return false }
+    let own = agg_plan(a, p.inputs[0], false, false, false, .None, p.schema, env, [])?
+    let .Some(found) = find_first_groups(own, p.inputs[0], .Some(need), env)? else { return false }
+    assert found.table.len == need
+    true
+}
+
+priv fn check_first_groups() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    // In memory: as many groups as can be, so that the whole result has no order.
+    let t = numbers(200000, 90000, 5000)
+    let source = scan_of(t)
+    if source.node is .Scan(s) && s is .Memory(m) {
+        let g = m.clone()
+        g.statistics.num_rows = .Exact(200000)
+        source.node = .Scan(.Memory(g))
+    }
+    let p = grouped(source, registry)
+    let all = run_test(p, t)?
+    let sums: std.Map<Option<i64>, (Option<i64>, Option<i64>)> = std.Map.new()
+    let (k, sum, count) = (values_of(all.columns[0]), values_of(all.columns[1]), values_of(all.columns[2]))
+    for i in 0..all.len { sums.insert(k[i], (sum[i], count[i])) }
+    let order: Vec<Option<i64>> = []
+    let met: std.Set<Option<i64>> = std.Set.new()
+    for b in t.partitions[0] { for x in values_of(b.columns[0]) { if met.insert(x) { order.push(x) } } }
+    for (skip, fetch) in [(0u64, 1u64), (0, 10), (5, 100), (0, 3000)] {
+        assert finds_first(p, t, skip + fetch)?
+        for limit in [262144u64, 50] {
+            let some = concat_all(run_limited(limited_to(p, skip, fetch), t, limit)?)?
+            assert some.len == fetch
+            let (k, sum, count) = (values_of(some.columns[0]), values_of(some.columns[1]), values_of(some.columns[2]))
+            for i in 0..fetch {
+                assert k[i] == order[skip + i]
+                assert (sums.get(k[i]) ?? (.None, .None)) == (sum[i], count[i])
+            }
+        }
+    }
+    // With little memory.
+    std.sys.Fs.make_dir_all("/spill") catch { e => fail expr.SqlError.Io("$e") }
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions { memory_limit: .Some(1000000), temp_directory: .Some("/spill") }
+    let cx = ExecContext { registry, config, options, tables: [TableRef { id: 1, table: t }], workers: .Some(3) }
+    let tight = concat_all(collect(limited_to(p, 5, 100), cx)?)?
+    assert same_values(tight, run_test(limited_to(p, 5, 100), t)?)
+    // A run that counts rows reads all groups, and more than its workers keep.
+    assert count_rows(run_within(limited_to(p, 5, 100), t, .Some(1000000), 3)?.0) == 100
+    // More groups than the first rows have.
+    assert !finds_first(p, t, 9000)?
+    assert run_test(limited_to(p, 0, 9000), t)?.len == 9000
+    // From a file, whose scan leaves out the other rows: 100 texts and null.
+    std.sys.Fs.make_dir_all("/first") catch { e => fail expr.SqlError.Io("$e") }
+    let path: str = "/first/a.parquet"
+    write_file(path, 0, 90000)?
+    let scan = file_plan([path], [0, 2])
+    if scan.node is .Scan(s) && s is .Files(f) {
+        let g = f.clone()
+        g.statistics.num_rows = .Exact(90000)
+        scan.node = .Scan(.Files(g))
+    }
+    let q = grouped(scan, registry)
+    let whole = run_test(q, t)?
+    assert whole.len == 101
+    for fetch in [1u64, 10, 30, 101] {
+        assert finds_first(q, t, fetch)?
+        let some = run_test(limited_to(q, 0, fetch), t)?
+        assert some.len == fetch
+        let head = whole.slice(0, fetch)
+        for i in 0..3 { assert "${some.columns[i].data_type}" == "${whole.columns[i].data_type}" }
+        assert values_of(some.columns[2]) == values_of(head.columns[2])
+        assert values_of(some.columns[1]) == values_of(head.columns[1])
+        let same: Vec<bool> = Vec.filled(fetch, true)
+        some.columns[0].eq_pairs(col.identity(fetch), head.columns[0], col.identity(fetch), mut same)
+        assert !same.contains(false)
+    }
+    assert !finds_first(q, t, 102)?
+    assert run_test(limited_to(q, 0, 200), t)?.len == 101
+}

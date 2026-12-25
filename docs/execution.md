@@ -129,6 +129,14 @@ A limit above stops the input as soon as enough groups are finished.
 Runs of the ordered keys that are longer than a chunk gain nothing, except with a memory limit of less than 64 MB for each
 worker: then one worker does it all in the order of the input, and all groups are finished when the ordered keys change.
 
+With a limit above and no order, the groups can be chosen before any worker starts (`known_groups.blood`).
+They are the first ones that appear in the first rows of the input, just those that a limit takes of the whole result.
+The aggregation then reads the input again from its start and keeps only rows of these groups, so their results are complete.
+The scan gets their keys like those of a join's build side, see below, and does not decode the other columns of most rows.
+This needs an input of at least 65,536 rows that is only a scan without a condition, at most 8192 groups, and no node in
+between that drops rows, such as the filter of a `HAVING`.
+If the first rows have too few groups, all groups are made as ever.
+
 ### Joins
 
 The left input is the build side.
