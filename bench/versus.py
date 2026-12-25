@@ -43,6 +43,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [HERE, os.environ.get("BLOOD_SQL_REF", os.path.expanduser("~/blood_sql_ref")) + "/df_site"]
 import engines  # noqa: E402
 
+RESULTS = os.environ.get("BENCH_RESULTS", HERE + "/results")
 SUITES = ["tpch", "clickbench", "h2o_groupby", "h2o_join", "h2o_window", "micro", "tpch_sf10", "clickbench_10"]
 RIVALS = ["datafusion", "datafusion+", "duckdb", "clickhouse"]
 OPTIONS = ["datafusion.optimizer.enable_window_topn = true", "datafusion.execution.parquet.pushdown_filters = true",
@@ -67,7 +68,7 @@ def execute(engine, q, threads, repeat, out=None, limit=4000, sql=None, plain=Fa
 
 class Saved:
     def __init__(self, name):
-        self.path = os.path.join(HERE, "results", name + ".json")
+        self.path = os.path.join(RESULTS, name + ".json")
         self.rounds, self.checks, self.about, self.processes = {}, {}, [], {}
         if os.path.exists(self.path):
             with open(self.path) as f:
@@ -150,7 +151,7 @@ def check(q, rivals, threads, limit):
 
 def run(o):
     start, s, engines.pin = time.time(), Saved(o.name), True
-    os.makedirs(HERE + "/results", exist_ok=True)
+    os.makedirs(RESULTS, exist_ok=True)
     todo = []
     for w in o.what:
         suite, _, begin = w.partition("/")
@@ -227,8 +228,26 @@ def processes(o, s, todo, start):
     return 3 if left else 0
 
 
+def process_ratios(s, suite, t, e):
+    """What `process` found for a rival, or None: ratios by clock and by process over the queries that have both, and what
+    the clocks of both leave out."""
+    clock, whole, out = [], [], {"blood": [], e: []}
+    for q in (suite + "/" + n for n in names_of(suite)):
+        rs = [r for r in s.processes.get((q, t), []) if e in r["process_ms"] and "blood" in r["process_ms"]]
+        if not rs or not s.ratios(q, t, e):
+            continue
+        clock.append(statistics.median(s.ratios(q, t, e)))
+        whole.append(statistics.median(max(r["process_ms"]["blood"], 0.5) / max(r["process_ms"][e], 0.5) for r in rs))
+        for x in out:
+            out[x].append(statistics.median(r["process_ms"][x] - r["clock_ms"][x] for r in rs))
+    if not clock:
+        return None
+    return {"queries": len(clock), "time ratio by clock": num(mean(clock)), "time ratio by process": num(mean(whole)),
+            "outside the clock, ms, blood": num(statistics.median(out["blood"])), "outside the clock, ms, engine": num(statistics.median(out[e]))}
+
+
 def report_processes(s, better):
-    """The ratios of whole processes next to those of the clocks, over the queries that have both."""
+    """The ratios of whole processes next to those of the clocks."""
     print("\nWhole processes, see `process` above. Outside: the part of a run that the clock of the engine leaves out, median over the queries")
     print("| Suite | Threads | Rival | Queries | Ratio by clock | Ratio by process | Outside, ours | Outside, rival |\n| ----- | ---: | ----- | ---: | ---: | ---: | ---: | ---: |")
     for suite in SUITES:
@@ -236,17 +255,9 @@ def report_processes(s, better):
             for e in RIVALS:
                 if suite in better and e.startswith("datafusion") and better[suite][0] != e:
                     continue
-                a, b, out = [], [], {"blood": [], e: []}
-                for (q, u), rs in s.processes.items():
-                    rs = [r for r in rs if e in r["process_ms"] and "blood" in r["process_ms"]]
-                    if u != t or not q.startswith(suite + "/") or not rs or not s.ratios(q, t, e):
-                        continue
-                    a.append(statistics.median(s.ratios(q, t, e)))
-                    b.append(statistics.median(max(r["process_ms"]["blood"], 0.5) / max(r["process_ms"][e], 0.5) for r in rs))
-                    for x in out:
-                        out[x].append(statistics.median(r["process_ms"][x] - r["clock_ms"][x] for r in rs))
-                if a:
-                    print("| %s | %s | %s | %d | %.2f | %.2f | %.2f ms | %.2f ms |" % (suite, t or "all", e, len(a), mean(a), mean(b), *(statistics.median(out[x]) for x in ("blood", e))))
+                r = process_ratios(s, suite, t, e)
+                if r:
+                    print("| %s | %s | %s | %s |" % (suite, t or "all", e, " | ".join(map(str, r.values()))))
 
 
 def mean(xs):
@@ -258,7 +269,7 @@ def num(x, digits=2):
 
 
 HARDWARE = "AWS m7g.4xlarge, Graviton3, 16 vCPU, 64 GB, Ubuntu 22.04"
-PUBLISHED = HERE + "/results/published"
+PUBLISHED = RESULTS + "/published"
 
 
 def used_settings(e, limit):
@@ -300,6 +311,7 @@ def publish(s, suite, names, threads, who, counts):
         "ms": "median over the rounds; the time of a round is the best of its 2 to 10 runs, without the start of the process",
         "least ms, largest ms": "the same for the best and the worst round", "cpu_ms": "CPU time of a run, all threads, without the first run",
         "mb": "largest memory of the process without mapped files", "ratio": "median over the rounds of the time of blood divided by the time of the engine; below 1 blood is faster",
+        "process (in meta.json)": "a second measure without the clocks of the engines: the time of a process with 11 runs minus that of one with a single run, divided by 10; outside the clock is what a run takes beyond the time that the engine reports, median over the queries",
         "check": "whether the result is that of blood", "rewritten for": "engines that got another text with the same meaning, bench/queries/SUITE/ENGINE",
         "errors": "why an engine has no time"}
     meta["suites"][suite] = {
@@ -342,6 +354,8 @@ def report(o):
                     continue
                 counts.append({"threads": t or "all", "engine": e, "time ratio": num(mean(list(rs.values()))), "cpu ratio": num(mean(cpu)), "queries": len(rs),
                                "blood slower in": sum(r > 1 for r in rs.values()), "failed": failed[0], "blood failed": failed[1]})
+                if whole := process_ratios(s, suite, t, e):
+                    counts[-1]["process"] = whole
                 if e.startswith("datafusion") and suite in better and better[suite][0] != e and t:
                     continue
                 print("| %s | %s | %s | %d of %d | %s | %s | %d | %d | %s |" % (suite, t or "all", label[e], len(rs), len(names), num(mean(list(rs.values()))), num(mean(cpu)),
