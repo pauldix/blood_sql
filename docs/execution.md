@@ -432,6 +432,24 @@ forget every page that was touched. Four ways around that were measured and drop
 - Closing them when the result is there, while the next query runs: 41 runs of a query in one process took 4 to 7 % less time,
   but a single query ends no sooner, and as files stay mapped until its end, its resident memory grew by up to 84 %.
 
+Not tried in the engine yet: all workers give back the pages at the end of the scan, each 32 MB at a time with
+`madvise(MADV_DONTNEED)`, and only then is the map closed.
+`bench/unmap.c` compares the ways for a file of 2.2 GB (`lineitem` of SF 10) of which a quarter is read, as in TPC-H q06.
+Milliseconds until the map is closed, and CPU time with 16 threads:
+
+| | 1 thread | 8 threads | 16 threads | CPU |
+|---|---:|---:|---:|---:|
+| one `munmap`, as today | 103 | 32 to 37 | 30 to 32 | 115 |
+| `madvise` after each piece | 126 | 45 | 39 | 540 |
+| `pread` | 117 | 15 | 8 | 123 |
+| `madvise` by all threads at the end | 105 | 15 | 8 | 110 |
+
+In q06 of SF 10 with 16 threads the `munmap` takes about 22 ms, in which all other threads wait.
+
+Parts of the same file share what its bounds and bloom filters say about its row groups (`OpenFile.alive`).
+`group_ranks` and `extreme_ranks`, for a top-k or for `min` and `max`, still read the bounds again for each part, which has not
+been measured.
+
 A filter directly above a Parquet scan runs inside it, from the cheapest means to the dearest:
 
 1. Row groups are ruled out by their bounds and bloom filters, and then pages by theirs (`prune.blood`, `file_pages.blood`).
