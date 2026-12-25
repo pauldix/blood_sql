@@ -4,6 +4,7 @@
   bench/versus.py run NAME SUITE[/QUERY]... [--threads 1,8] [--seconds N] [--limit MB] [--rivals A,B]
   bench/versus.py check NAME SUITE[/QUERY]...   compares the results, and measures nothing
   bench/versus.py process NAME SUITE[/QUERY]... measures whole processes, see below
+  bench/versus.py first NAME SUITE[/QUERY]...   measures the first run in a process, see below
   bench/versus.py report NAME [--queries] [--publish]
 
 `report --publish` writes each suite with 3 rounds of every query to bench/results/published/SUITE.tsv, and what is needed to read the
@@ -26,6 +27,8 @@ the other one. `run` adds to bench/results/NAME.json and stops after --seconds (
 - `process` is a second measure that does not depend on what the clock of an engine includes, such as freeing the result or
   closing files: the time of a whole process with 11 runs, minus that of one with a single run, divided by 10. It is the
   mean of the later runs, so it is larger than the time of a round. 3 rounds, with the ratio as above.
+- `first` is a third one, with the clocks of the engines: the median of 5 processes that run the query once. The files are in the
+  system's cache, but the engine has everything else before it: memory from the system, threads, dictionaries of its own.
 - An engine that fails (an error, or more memory than --limit) is recorded as failed and not run again. If its runs together
   take more than 300 s, it gets one process with a single run instead, and only fails if that takes more than 300 s too.
 """
@@ -51,6 +54,7 @@ OPTIONS = ["datafusion.optimizer.enable_window_topn = true", "datafusion.executi
            "datafusion.execution.parquet.reorder_filters = true"]
 # Suites whose queries are of two kinds, which one mean would mix: name, what it is, first and last query.
 PARTS = {"h2o_window": [("q01 to q12", "plain windows", "q01", "q12"), ("q13 to q29", "top rows of each partition", "q13", "q29")]}
+FIRST_ROUNDS = 5
 ROUNDS, MORE_ROUNDS, SECONDS = 3, 7, 300
 WHOLE_MB = 56000  # The limit of a process with the number of threads `all`, which only keeps the machine alive.
 
@@ -72,7 +76,7 @@ def execute(engine, q, threads, repeat, out=None, limit=4000, sql=None, plain=Fa
 class Saved:
     def __init__(self, name):
         self.path = os.path.join(RESULTS, name + ".json")
-        self.rounds, self.checks, self.about, self.processes = {}, {}, [], {}
+        self.rounds, self.checks, self.about, self.processes, self.firsts = {}, {}, [], {}, {}
         if os.path.exists(self.path):
             with open(self.path) as f:
                 for line in f:
@@ -83,6 +87,8 @@ class Saved:
             self.checks[r["query"], r["engine"]] = r
         elif "process_ms" in r:
             self.processes.setdefault((r["query"], r["threads"]), []).append(r)
+        elif "first_ms" in r:
+            self.firsts.setdefault((r["query"], r["threads"]), []).append(r)
         elif "ms" in r:
             self.rounds.setdefault((r["query"], r["threads"]), []).append(r)
         else:
@@ -176,6 +182,8 @@ def run(o):
         return 0
     if o.do == "process":
         return processes(o, s, todo, start)
+    if o.do == "first":
+        return firsts(o, s, todo, start)
     rev = os.environ.get("BLOOD_SQL_REV") or subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     s.write({"when": time.strftime("%Y-%m-%d %H:%M", time.gmtime()), "commit": rev, "cores": os.cpu_count(), "limit_mb": o.limit, "threads": o.threads,
              "versions": {e: engines.version(e) for e in dict.fromkeys(e.rstrip("+") for e in o.rivals)}})
@@ -242,6 +250,44 @@ def processes(o, s, todo, start):
     return 3 if left else 0
 
 
+def firsts(o, s, todo, start):
+    """Measures processes that run a query once."""
+    left = [("/".join(q), q, t, k) for k in range(FIRST_ROUNDS) for q in todo for t in o.threads]
+    left = [x for x in left if len(s.firsts.get((x[0], x[2]), [])) <= x[3]]
+    while left and time.time() - start < o.seconds:
+        name, q, t, k = left.pop(0)
+        who = ["blood"] + [e for e in o.rivals if t or e != "datafusion+"]
+        who = who[k % len(who):] + who[:k % len(who)]
+        r = {"query": name, "threads": t, "first_ms": {}, "errors": {}}
+        for e in who:
+            x = execute(e, q, t, 1, None, o.limit)
+            if x.error or not x.ms:
+                r["errors"][e] = (x.error or "no time")[-300:]
+            else:
+                r["first_ms"][e] = round(x.ms[0], 3)
+        s.write(r)
+    print("%d rounds left, repeat the command" % len(left) if left else "complete")
+    return 3 if left else 0
+
+
+def first_ratios(s, suite, t, e):
+    """What `first` found for a rival, or None: the ratio of first runs, that of the best runs of the same queries, and how
+    many times as long as its best run the first run of each takes."""
+    first, best, more = [], [], {"blood": [], e: []}
+    for q in (suite + "/" + n for n in names_of(suite)):
+        rs = [r["first_ms"] for r in s.firsts.get((q, t), []) if e in r["first_ms"] and "blood" in r["first_ms"]]
+        if not rs or not s.ratios(q, t, e):
+            continue
+        first.append(statistics.median(max(r["blood"], 0.5) / max(r[e], 0.5) for r in rs))
+        best.append(statistics.median(s.ratios(q, t, e)))
+        for x in more:
+            more[x].append(max(statistics.median(r[x] for r in rs), 0.5) / max(s.median(q, t, x), 0.5))
+    if not first:
+        return None
+    return {"queries": len(first), "time ratio by clock": num(mean(first)), "time ratio of the best runs": num(mean(best)),
+            "first by best run, blood": num(mean(more["blood"])), "first by best run, engine": num(mean(more[e]))}
+
+
 def process_ratios(s, suite, t, e):
     """What `process` found for a rival, or None: ratios by clock and by process over the queries that have both, and what
     the clocks of both leave out."""
@@ -258,6 +304,18 @@ def process_ratios(s, suite, t, e):
         return None
     return {"queries": len(clock), "time ratio by clock": num(mean(clock)), "time ratio by process": num(mean(whole)),
             "outside the clock, ms, blood": num(statistics.median(out["blood"])), "outside the clock, ms, engine": num(statistics.median(out[e]))}
+
+
+def report_firsts(s, better):
+    """The ratios of first runs next to those of the best."""
+    print("\nFirst runs, see `first` above. Longer: the first run divided by the best, geometric mean")
+    print("| Suite | Threads | Rival | Queries | Ratio of first runs | Ratio of best runs | Longer, ours | Longer, rival |\n| ----- | ---: | ----- | ---: | ---: | ---: | ---: | ---: |")
+    for suite in SUITES:
+        for t in sorted({t for q, t in s.firsts if q.startswith(suite + "/")}):
+            for e in RIVALS:
+                r = None if suite in better and e.startswith("datafusion") and better[suite][0] != e else first_ratios(s, suite, t, e)
+                if r:
+                    print("| %s | %s | %s | %s |" % (suite, t or "all", e, " | ".join(map(str, r.values()))))
 
 
 def report_processes(s, better):
@@ -326,6 +384,7 @@ def publish(s, suite, names, threads, who, counts, parts):
         "least ms, largest ms": "the same for the best and the worst round", "cpu_ms": "CPU time of a run, all threads, without the first run",
         "mb": "largest memory of the process without mapped files", "ratio": "median over the rounds of the time of blood divided by the time of the engine; below 1 blood is faster",
         "process (in meta.json)": "a second measure without the clocks of the engines: the time of a process with 11 runs minus that of one with a single run, divided by 10; outside the clock is what a run takes beyond the time that the engine reports, median over the queries",
+        "first (in meta.json)": "the first run in a process, by the clock of the engine, median of %d processes; first by best run says how many times as long as the best run it takes" % FIRST_ROUNDS,
         "check": "whether the result is that of blood", "rewritten for": "engines that got another text with the same meaning, bench/queries/SUITE/ENGINE",
         "errors": "why an engine has no time",
         "single run": "engines whose time is that of one run, the first of its process, because several take more than %d s together" % SECONDS}
@@ -381,6 +440,8 @@ def report(o):
                                "blood slower in": sum(r > 1 for r in rs.values()), "failed": failed[0], "blood failed": failed[1]})
                 if whole := process_ratios(s, suite, t, e):
                     counts[-1]["process"] = whole
+                if once := first_ratios(s, suite, t, e):
+                    counts[-1]["first"] = once
                 if e.startswith("datafusion") and suite in better and better[suite][0] != e and t:
                     continue
                 print("| %s | %s | %s | %d of %d | %s | %s | %d | %d | %s |" % (suite, t or "all", label[e], len(rs), len(names), num(mean(list(rs.values()))), num(mean(cpu)),
@@ -406,6 +467,8 @@ def report(o):
             print("- %s, %s: %s" % (t or "all", e, ", ".join("%s %.2f (%+.0f ms, %.2f)" % (q, r, d, c) for q, _, _, r, d, c in xs) or "none"))
     if s.processes:
         report_processes(s, better)
+    if s.firsts:
+        report_firsts(s, better)
     bad = [r for r in s.checks.values() if r["check"] != "ok"]
     print("\nResults that differ or are missing: " + ("none" if not bad else ""))
     for r in bad:
@@ -423,7 +486,7 @@ def report(o):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("do", choices=["run", "check", "process", "report"])
+    ap.add_argument("do", choices=["run", "check", "process", "first", "report"])
     ap.add_argument("name")
     ap.add_argument("what", nargs="*")
     ap.add_argument("--threads", type=lambda s: [0 if x == "all" else int(x) for x in s.split(",")], default=[1, 8])
