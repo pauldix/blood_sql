@@ -167,6 +167,14 @@ The build side is complete before the probe side opens its files. So a scan ther
    If that keeps more than three quarters of the first 16,384 rows of a piece, the rest of the piece goes without.
 3. The join looks at all rows that are left as if there were no filter, so a filter never decides a result.
 
+If the join is the first step after the scan of a Parquet file, the scan does the lookup of the join itself
+(`early.blood`): it reads the keys, notes which build rows each row meets, and reads the other columns only for rows that
+the join needs.
+A text key in a dictionary is looked up once for each value of the dictionary.
+Then step 2 is only done if there is a bitmap, and for keys in an array and for texts the bounds of step 1 only rule out
+row groups and pages.
+Scans that count rows for `EXPLAIN ANALYZE` or that run backwards leave the lookup to the join.
+
 Only keys that are plain columns of the same type on both sides are used: another expression could fail for a row that
 the plan drops before the join. Joins for `NOT IN` pass on nothing, because there a null in the probe side counts.
 

@@ -10,6 +10,8 @@ namespace exec
 
 /// A scan, with its files open.
 pub struct FileSource {
+    /// See `early_keys`.
+    early: Vec<u64>
     files: Vec<OpenFile>
     /// The contents of each file, and its partition values. Apart from `files`, as a `Vec` cannot take a
     /// struct that both owns and borrows.
@@ -156,7 +158,14 @@ enum FileColumn {
 
 /// What a worker reads in one go: rows of a row group, or bytes of a text file.
 @derive(Copy)
-struct Piece { file: u64, group: u64, from: u64, to: u64 }
+struct Piece {
+    file: u64
+    group: u64
+    from: u64
+    to: u64
+    /// In how many parts the row group is read.
+    cuts: u64 = 1
+}
 
 /// Rows in a piece of a row group, about.
 const PIECE_ROWS: u64 = 131072
@@ -254,27 +263,8 @@ priv fn scan_mapped(
             hints.push(phys.PhysExpr { kind: .DynamicFilter { id: l.id }, args, data_type: .Boolean, nullable: false })
         }
     }
-    // Last, what joins know: only these conditions may be applied although `filter_exact` is not set.
-    let known = fill_in([h.clone() for h in hints if h.kind is .DynamicFilter { .. }], env)
-    filters.retain { f => !(f.kind is .DynamicFilter { .. }) }
-    // A run that counts rows leaves these to the join, like DataFusion, whose scans then only skip row groups and pages.
-    let by_row = s.filter_exact || env.meter.is_none()
-    let member_keys = if by_row { member_columns(hints, env) } else { [] }
-    let members: Vec<Member> = []
-    for i in 0..member_keys.len() {
-        let columns: [u64] = member_keys[i].1
-        if env.learned[member_keys[i].0].build is .Some(build) { members.push(Member { build, columns }) }
-    }
-    for k in known {
-        if by_row { filters.push(k.clone()) }
-        hints.push(k.clone())
-    }
-    // All conditions that rows are judged by, except for those that a top-k finds.
-    let settled: Vec<phys.PhysExpr> = [h.clone() for h in hints if !(h.kind is .DynamicFilter { .. })]
-    filters = cheap_first(filters, s.table_schema)
     let width: u64 = s.table_schema.fields.len()
     let has_rows = s.format is .Parquet(_)
-    for e in mut filters { read_file_facts(mut e, width, has_rows) }
     let computed: Vec<phys.PhysExpr> = []
     for x in s.projection {
         let e = x.expr.clone()
@@ -292,6 +282,31 @@ priv fn scan_mapped(
             outputs.push(e)
         } }
     }
+    // Last, what joins know: only these conditions may be applied although `filter_exact` is not set.
+    let early: Vec<u64> = if env.meter.is_some() || s.reverse_rows { [] } else { early_keys(outputs, ops, width) }
+    let (own, others) = early_apart([h.clone() for h in hints if h.kind is .DynamicFilter { .. }], early, ops)
+    let own_known = fill_in(move own, env)
+    let known = fill_in(move others, env)
+    filters.retain { f => !(f.kind is .DynamicFilter { .. }) }
+    // A run that counts rows leaves these to the join, like DataFusion, whose scans then only skip row groups and pages.
+    let by_row = s.filter_exact || env.meter.is_none()
+    let member_keys = if by_row { member_columns(hints, env) } else { [] }
+    let members: Vec<Member> = []
+    for i in 0..member_keys.len() {
+        let columns: [u64] = member_keys[i].1
+        // Looking the keys up once is enough, unless there is a cheaper way to rule out rows.
+        if early.len() > 0 && first_filter(ops) == .Some(env.learned[member_keys[i].0].id) && env.learned[member_keys[i].0].build is .Some(b) && b.bits.is_none() { continue }
+        if env.learned[member_keys[i].0].build is .Some(build) { members.push(Member { build, columns }) }
+    }
+    for k in known {
+        if by_row { filters.push(k.clone()) }
+        hints.push(k.clone())
+    }
+    for k in own_known { hints.push(k.clone()) }
+    // All conditions that rows are judged by, except for those that a top-k finds.
+    let settled: Vec<phys.PhysExpr> = [h.clone() for h in hints if !(h.kind is .DynamicFilter { .. })]
+    filters = cheap_first(filters, s.table_schema)
+    for e in mut filters { read_file_facts(mut e, width, has_rows) }
     let output_columns: Vec<u64> = []
     for e in outputs { e.push_columns(mut output_columns) }
     let extremes = extreme_scans(outputs, ops, sink, width)
@@ -374,7 +389,7 @@ priv fn scan_mapped(
                     let n: u64 = f.meta.row_groups[g].num_rows
                     let cuts: u64 = piece_count(n)
                     for k in 0..cuts {
-                        mine.push(Piece { file: i, group: g, from: parquet_io.part_start(n, cuts, k), to: parquet_io.part_start(n, cuts, k + 1) })
+                        mine.push(Piece { file: i, group: g, from: parquet_io.part_start(n, cuts, k), to: parquet_io.part_start(n, cuts, k + 1), cuts })
                         if extremes.len() > 0 || (s.reorder_by.is_some() && !s.reverse_rows) { urgency.push(if ranks.is_empty() { std.u64.MAX } else { ranks[g] }) }
                     }
                 }
@@ -468,7 +483,7 @@ priv fn scan_mapped(
     }
     if (top.is_some() || extremes.len() > 0) && files.len() > 0 && files[0].parquet.is_some() { cut_first(mut pieces, s.reverse_rows) }
     let source = FileSource {
-        codes, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top, extremes
+        early, codes, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top, extremes
         text: text_format(s), text_columns: stored
         files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
         reverse_rows: s.reverse_rows, shared
@@ -655,6 +670,8 @@ priv fn convert(move c: col.Column, f: col.Field) -> col.Column fails { expr.Sql
 pub struct PieceReader {
     file: u64
     group: u64
+    /// See `Piece.cuts`.
+    cuts: u64
     /// The first row that no reader was asked for.
     next: u64
     readers: Vec<Option<parquet_io.ColumnReader>>
@@ -710,7 +727,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     let r = match std.mem.replace(mut l.pieces, .None) {
         .Some(old) if old.file == p.file && old.group == p.group && old.next <= p.from => old
         _ => PieceReader {
-            file: p.file, group: p.group, next: 0, readers: [.None for _ in 0..width], dictionaries: [Dictionary.none() for _ in 0..width]
+            file: p.file, group: p.group, cuts: p.cuts, next: 0, readers: [.None for _ in 0..width], dictionaries: [Dictionary.none() for _ in 0..width]
             behind: Vec.filled(width, 0u64), tested: Vec.filled(f.members.len(), 0u64), kept: Vec.filled(f.members.len(), 0u64)
             // Where all rows pass, the page index is not even looked at.
             alive: if file.page_hints.len() > 0 && !full { page_filter(src, p.group, file.columns, file.page_hints)? } else { .None }, full
@@ -788,6 +805,10 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
             let ok = t.within(eval_column(t.key, c, cx, mut l.eval)?, limit)
             if !ok.all() { narrow(ok, have, mut c, mut rows) }
         }
+        let found: Option<Matches> = .None
+        if c.len > 0 && f.early.len() > 0 && ops[ops.len() - 1] is .Probe { join, build, .. } {
+            found = .Some(early_matches(f, file, src, p, first + at - n, n, join, build, mut rows, mut r, mut c, mut have, mut l)?)
+        }
         if c.len > 0 {
             for x in f.output_columns { read_column(f, file, src, p.file, p.group, x, first + at - n, n, rows, f.codes[x], mut r, mut c, mut have)? }
         }
@@ -800,7 +821,12 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
             turned.push((columns, c.len))
             continue
         }
-        if c.len > 0 { push_outputs(f, move c, ops, sink, cx, mut l)? }
+        if c.len > 0 {
+            if move found is .Some(m) && ops[ops.len() - 1] is .Probe { join, build, slot } {
+                project_chunk(mut c, f.outputs, [], cx, mut l.eval)?
+                probe_matched(ops.len() - 1, move c, join, build, m, slot, ops, sink, cx, mut l)?
+            } else { push_outputs(f, move c, ops, sink, cx, mut l)? }
+        }
         // A limit may need no more than the rows so far.
         if sink is .Collect { need } && need is .Some(most) && l.morsel_rows >= most {
             f.read_so_far(mut r)
@@ -835,9 +861,9 @@ fn FileSource.wanted_later(f: FileSource, x: u64, k: u64) -> bool {
 }
 
 /// The reader of a column of the file, at the current batch.
-priv fn PieceReader.reader(mut r: PieceReader, src: parquet_io.Source, group: u64, x: u64, at: u64, cut: ColumnCut, codes: bool)
+fn PieceReader.reader(mut r: PieceReader, src: parquet_io.Source, group: u64, x: u64, at: u64, cut: ColumnCut, codes: bool)
     -> parquet_io.ColumnReader fails { expr.SqlError } {
-    let options = parquet_io.ReadOptions { keep_dictionaries: codes, parts: piece_count(src.info.meta.row_groups[group].num_rows) }
+    let options = parquet_io.ReadOptions { keep_dictionaries: codes, parts: r.cuts }
     let reader = match std.mem.replace(mut r.readers[x], .None) {
         .Some(old) => old
         .None => match cut.part {
@@ -861,25 +887,38 @@ priv fn filter_codes(
     let .Stored { at, cast } = file.columns[x] else { return .None }
     if cast || !(f.table_schema.fields[x].data_type.layout() is .Bytes) || f.filters[k].is_volatile() { return .None }
     let reader = r.reader(src, group, x, at, file.cuts[x], f.codes[x])?
-    let out = codes_of(f, src, x, k, n, rows, cx, mut reader, mut r.dictionaries[x], mut st)
+    let out = codes_of(f, src, x, k, n, src.info.meta.row_groups[group].num_rows / r.cuts, rows, cx, mut reader, mut r.dictionaries[x], mut st)
     r.readers[x] = .Some(reader)
     out?
 }
 
 priv fn codes_of(
-    f: FileSource, src: parquet_io.Source, x: u64, k: u64, n: u64, rows: Option<Vec<u32>>, cx: EvalCx,
+    f: FileSource, src: parquet_io.Source, x: u64, k: u64, n: u64, piece_rows: u64, rows: Option<Vec<u32>>, cx: EvalCx,
     mut reader: parquet_io.ColumnReader, mut d: Dictionary, mut st: EvalState,
 ) -> Result<Option<Coded>, expr.SqlError> {
-    let id = reader.dictionary_ahead(src, n) catch { e => return .Err(parquet_error(e)) }
-    let .Some(dict) = id else { return .Ok(.None) }
+    if !(try next_dictionary(src, n, piece_rows, mut reader, mut d))? { return .Ok(.None) }
+    if d.of != k && !decide(mut d, k, f, x, cx, mut st) { return .Ok(.None) }
+    read_codes_of(src, n, rows, mut reader)
+}
+
+/// Whether the next `n` rows are codes of a dictionary that is worth looking at, which is in `d` then.
+fn next_dictionary(src: parquet_io.Source, n: u64, piece_rows: u64, mut reader: parquet_io.ColumnReader, mut d: Dictionary) -> bool
+    fails { expr.SqlError } {
+    let id = reader.dictionary_ahead(src, n) catch { e => fail parquet_error(e) }
+    let .Some(dict) = id else { return false }
     // Not worth it if the values are hardly fewer than the rows of a piece.
-    if dict.len * 4 > PIECE_ROWS { return .Ok(.None) }
+    if dict.len * 4 > piece_rows { return false }
     if d.id != dict.id {
         d = Dictionary.none()
         d.id = dict.id
         d.values = reader.dictionary(src)
     }
-    if d.of != k && !decide(mut d, k, f, x, cx, mut st) { return .Ok(.None) }
+    true
+}
+
+/// The codes of the wanted ones of the next `n` rows.
+fn read_codes_of(src: parquet_io.Source, n: u64, rows: Option<Vec<u32>>, mut reader: parquet_io.ColumnReader)
+    -> Result<Option<Coded>, expr.SqlError> {
     let read = reader.read_codes(src, n) catch { e => return .Err(parquet_error(e)) }
     let .Some(all) = read else { return .Ok(.None) }
     let c = Coded { keys: all.keys, nulls: all.nulls }

@@ -1,0 +1,113 @@
+/// Joins whose probe side is a Parquet file look up their keys in the scan. They must give what a table in memory gives, in
+/// the same order.
+namespace exec
+
+test "joins that look up keys in the scan of a file" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { assert said_by(try check_early(false)) == "" } }
+test "the same with a build side of several parts" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { assert said_by(try check_early(true)) == "" } }
+
+/// The columns of `JoinRows.table`, and the key as text.
+priv fn with_text(r: JoinRows) -> MemTable {
+    let t = r.table(r.k.len())
+    let text = col.Builder.new(.Utf8View, r.k.len())
+    for k in r.k { if k is .Some(x) { let _ = try text.push_str("key number $x") } else { text.push_null() } }
+    let b = t.partitions[0][0].clone()
+    b.columns.push(text.finish())
+    let schema = t.schema.clone()
+    schema.fields.push(col.Field.new("t", .Utf8View, true))
+    MemTable { schema, partitions: [[b]] }
+}
+
+priv fn write_table(t: MemTable, path: str, group: u64) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let w = parquet_io.ParquetWriter.new(t.schema.clone(), parquet_io.WriteOptions { row_group_rows: group }) catch { e => fail parquet_error(e) }
+    for b in t.partitions[0] { w.write(b.clone()) catch { e => fail parquet_error(e) } }
+    w.finish() catch { e => fail parquet_error(e) }
+    std.sys.Fs.write_os(std.path.OsPath.from_str(path), w.take_bytes()) catch { e => fail expr.SqlError.Io("$e") }
+}
+
+/// All columns of the file, for rows whose number `v` is not below `least`.
+priv fn table_file(schema: col.Schema, path: str, least: i64) -> phys.PhysicalPlan {
+    let part = phys.FilePart { location: path.clone(), path: path.clone(), size: 0, partition_values: [] }
+    let projection: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(schema, i), name: schema.fields[i].name.clone() } for i in 0..schema.fields.len()]
+    let predicate = phys.PhysExpr.predicate(phys.PhysExpr.col(schema, 1), .GtEq, phys.PhysExpr.lit(col.Scalar.new(.Int64, .Int(least))))
+    let s = phys.FileScan {
+        table: 1, format: .Parquet(phys.ParquetScan {}), groups: [[part]], table_schema: schema.clone(), n_partition_cols: 0, projection
+        predicate: .Some(predicate), filter_exact: true, statistics: phys.Statistics.unknown(schema.fields.len())
+    }
+    phys.PhysicalPlan.new(.Scan(.Files(s)), [], schema.clone())
+}
+
+/// `key` is the number of the key column, or 4 for both the number and the text.
+priv fn early_rows(l: MemTable, r: MemTable, move right: phys.PhysicalPlan, c: ManyCase, key: u64, workers: u64) -> Vec<i64>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let two = schema_of(["a", "b"], .Int64)
+    let e = phys.PhysExpr.predicate(phys.PhysExpr.col(two, 0), .Gt, phys.PhysExpr.col(two, 1))
+    let filter: Option<phys.JoinFilter> = if c.filtered {
+        .Some(phys.JoinFilter { expr: e, columns: [(.Left, 1), (.Right, 1)], schema: two.clone() })
+    } else { .None }
+    let on: Vec<(phys.PhysExpr, phys.PhysExpr)> = []
+    for k in 0..4u64 { if k == key || key == 4 && (k == 0 || k == 3) { on.push((phys.PhysExpr.col(l.schema, k), phys.PhysExpr.col(r.schema, k))) } }
+    let columns: Vec<u64> = match c.kind {
+        .Inner | .Left | .Right | .Full => [1, 5]
+        .LeftMark | .RightMark => [1, 4]
+        _ => [1]
+    }
+    let schema = if columns.len() == 2 { two.clone() } else { schema_of(["a"], .Int64) }
+    if c.kind is .LeftMark | .RightMark { schema.fields[1].data_type = .Boolean }
+    let j = phys.HashJoin {
+        on, join_type: c.kind, mode: .CollectLeft, filter, projection: .Some(columns), null_aware: false, null_aware_value_keys: 1
+        null_equals_null: c.scoped
+    }
+    let p = phys.PhysicalPlan.new(.HashJoin(j), [scan_table(l, 1), move right], schema)
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let cx = ExecContext {
+        registry, config, options, tables: [TableRef { id: 1, table: l }, TableRef { id: 2, table: r }], workers: .Some(workers)
+    }
+    let out: Vec<i64> = []
+    for b in collect(p, cx)? {
+        let x = numbers_or_flags(b.columns[0])
+        let y: Vec<Option<i64>> = if b.columns.len() > 1 { numbers_or_flags(b.columns[1]) } else { Vec.filled(b.len, .None) }
+        for i in 0..b.len { out.push(row_code(x[i], y[i])) }
+    }
+    out
+}
+
+/// The probe side has keys that are missing on the build side, nulls, and runs of rows without any match. Its texts are
+/// codes in the file. With `large` the build side is divided into parts.
+priv fn check_early(large: bool) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/early") catch { e => fail expr.SqlError.Io("$e") }
+    let n: u64 = if large { PARALLEL_BUILD_ROWS + 5000 } else { 400 }
+    let m: u64 = 30_000
+    let far: i64 = 1_000_003
+    let r = JoinRows {
+        k: [if i % 13 == 4 { .None } else if i / 3000 == 4 { .Some(-1) } else { .Some((i * i % 500).to_i64() * far) } for i in 0..m]
+        v: [i.to_i64() for i in 0..m], s: [0 for _ in 0..m]
+    }
+    let right = with_text(r)
+    let path: str = "/early/r.parquet"
+    write_table(right, path, 8000)?
+    for repeats in [false, true] {
+        let l = JoinRows {
+            k: [if i % 100 == 7 && i < 1000 { .None } else if repeats && i < 40 { .Some(4 * far) } else { .Some(i.to_i64() * far) } for i in 0..n]
+            v: [i.to_i64() * 50 for i in 0..n], s: [0 for _ in 0..n]
+        }
+        let left = with_text(l)
+        for kind in ALL_KINDS {
+            for (filtered, nulls_match) in [(false, false), (true, false), (false, true)] {
+                let c = ManyCase { kind, filtered, scoped: nulls_match }
+                for key in [0u64, 3, 4] {
+                    // Every second time some rows are left out before the join.
+                    let least: i64 = if key == 3 || filtered { 1000 } else { 0 }
+                    let some = JoinRows { k: r.k[least.to_u64()..].to_vec(), v: r.v[least.to_u64()..].to_vec(), s: r.s[least.to_u64()..].to_vec() }
+                    let rest = with_text(some)
+                    let want = early_rows(left, rest, scan_table(rest, 2), c, key, 1)?
+                    for workers in [1u64, 3] {
+                        let got = early_rows(left, rest, table_file(rest.schema, path, least), c, key, workers)?
+                        assert "$kind $filtered $nulls_match $key ${got.len()} ${got == want}" == "$kind $filtered $nulls_match $key ${want.len()} true"
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,112 @@
+/// Joins that look up their keys while the scan below them reads.
+///
+/// A scan right below the probe side of a join reads the keys first and looks them up. If the join drops the rows without a
+/// match, the other columns are only read for the rows that have one, and the join need not copy them. A text key that the
+/// file has in codes is looked up once for each value of the dictionary.
+namespace exec
+
+/// The columns of the table that hold the keys of the join above a scan, if that can look them up early. The last of `ops`
+/// is the first step.
+fn early_keys(outputs: [view phys.PhysExpr], ops: [Op], width: u64) -> Vec<u64> {
+    if ops.len() == 0 { return [] }
+    let .Probe { join, .. } = ops[ops.len() - 1] else { return [] }
+    if join.null_aware || join.node > 0 || !(join.join_type is .Inner | .Left | .LeftSemi | .LeftAnti | .LeftMark | .RightSemi) { return [] }
+    let out: Vec<u64> = []
+    for k in join.right_keys {
+        let .Some(i) = k.as_column() else { return [] }
+        let .Some(x) = outputs[i].as_column() else { return [] }
+        if x >= width { return [] }
+        out.push(x)
+    }
+    out
+}
+
+/// The dynamic filter of the join that is the first step.
+fn first_filter(ops: [Op]) -> Option<u64> {
+    if ops.len() > 0 && ops[ops.len() - 1] is .Probe { join, .. } { join.dynamic_filter } else { .None }
+}
+
+/// Dynamic filters in two parts: those that rows need not be tested by, because the lookup of the join finds the same as
+/// fast, and the others.
+fn early_apart(move filters: Vec<phys.PhysExpr>, early: [u64], ops: [Op]) -> (Vec<phys.PhysExpr>, Vec<phys.PhysExpr>) {
+    if early.len() != 1 { return ([], filters) }
+    let cheap = ops[ops.len() - 1] is .Probe { build, .. } && (build.dense.is_some() || build.key_types[0].layout() is .Bytes)
+    let own: Vec<phys.PhysExpr> = []
+    let others: Vec<phys.PhysExpr> = []
+    for f in move filters {
+        if cheap && f.kind is .DynamicFilter { id } && first_filter(ops) == .Some(id) { own.push(f) } else { others.push(f) }
+    }
+    (own, others)
+}
+
+/// Look up the keys of the next `n` rows, which start at row `from` of the file, and keep those that have a match.
+fn early_matches(
+    f: FileSource, file: OpenFile, src: parquet_io.Source, p: Piece, from: u64, n: u64, j: JoinSpec, b: JoinBuild,
+    mut rows: Option<Vec<u32>>, mut r: PieceReader, mut c: Chunk, mut have: Vec<bool>, mut l: Local,
+) -> Matches fails { expr.SqlError } {
+    let x: u64 = f.early[0]
+    let codes: Option<Coded> = if f.early.len() == 1 && !have[x] && !j.null_equals_null {
+        key_codes(f, file, src, p.group, x, n, rows, mut r)?
+    } else { .None }
+    let m = if codes is .Some(some) {
+        r.dictionaries[x].matches(some, b, mut l)?
+    } else {
+        for y in f.early { read_column(f, file, src, p.file, p.group, y, from, n, rows, false, mut r, mut c, mut have)? }
+        let keys: Vec<view col.Column> = []
+        for y in f.early { let k: view col.Column = c.own[y]; keys.push(k) }
+        find_matches(b, keys, c.len, j.null_equals_null, mut l)?
+    }
+    let ok: col.Bits = col.pack(c.len) { i => m.groups[i] != NO_GROUP }
+    let all = ok.all()
+    if !all {
+        let some = ok.indices()
+        m.groups = col.gather(m.groups, some, 0u32)
+        if m.part_of.len() > 0 { m.part_of = col.gather(m.part_of, some, 0u32) }
+        narrow(ok, have, mut c, mut rows)
+    }
+    if move codes is .Some(some) {
+        have[x] = true
+        c.own[x] = r.dictionaries[x].column(if all { some } else { some.take(ok.indices()) }, false)
+    }
+    m
+}
+
+/// Read a text column for the wanted ones of the next `n` rows in codes, or nothing if it is not stored like that.
+priv fn key_codes(
+    f: FileSource, file: OpenFile, src: parquet_io.Source, group: u64, x: u64, n: u64, rows: Option<Vec<u32>>, mut r: PieceReader,
+) -> Option<Coded> fails { expr.SqlError } {
+    let .Stored { at, cast } = file.columns[x] else { return .None }
+    if cast || !(f.table_schema.fields[x].data_type.layout() is .Bytes) { return .None }
+    let reader = r.reader(src, group, x, at, file.cuts[x], f.codes[x])?
+    let out = read_key_codes(src, n, src.info.meta.row_groups[group].num_rows / r.cuts, rows, mut reader, mut r.dictionaries[x])
+    r.readers[x] = .Some(reader)
+    out?
+}
+
+priv fn read_key_codes(
+    src: parquet_io.Source, n: u64, piece_rows: u64, rows: Option<Vec<u32>>, mut reader: parquet_io.ColumnReader, mut d: Dictionary,
+) -> Result<Option<Coded>, expr.SqlError> {
+    if !(try next_dictionary(src, n, piece_rows, mut reader, mut d))? { return .Ok(.None) }
+    read_codes_of(src, n, rows, mut reader)
+}
+
+/// The groups of build rows that codes meet. Each value of the dictionary is looked up once.
+fn Dictionary.matches(mut d: Dictionary, c: Coded, b: JoinBuild, mut l: Local) -> Matches fails { expr.SqlError } {
+    let found = match std.mem.replace(mut d.found, .None) {
+        .Some(old) => old
+        .None => {
+            let keys: Vec<view col.Column> = [d.values]
+            let all = find_matches(b, keys, d.values.len, false, mut l)?
+            // The code of a null in a dictionary without values.
+            all.groups.push(NO_GROUP)
+            if all.part_of.len() > 0 { all.part_of.push(0) }
+            all
+        }
+    }
+    let groups: Vec<u32> = col.gather(found.groups, c.keys, NO_GROUP)
+    let part_of: Vec<u32> = if found.part_of.len() > 0 { col.gather(found.part_of, c.keys, 0u32) } else { [] }
+    if c.nulls is .Some(v) { for i in 0..groups.len() { if !v.get(i) { groups[i] = NO_GROUP } } }
+    let unique = found.unique
+    d.found = .Some(found)
+    Matches { groups, part_of, unique }
+}
