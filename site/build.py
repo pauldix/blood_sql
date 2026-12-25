@@ -43,7 +43,7 @@ def load(path):
                 if check not in ("", "ok", "-"):
                     c["check"] = check
             q["e"][e] = c
-        for key, name in (("rewritten for", "rewritten"), ("errors", "errors")):
+        for key, name in (("rewritten for", "rewritten"), ("errors", "errors"), ("single run", "single")):
             v = (r.get(key) or "").strip()
             if v not in ("", "-"):
                 q[name] = v
