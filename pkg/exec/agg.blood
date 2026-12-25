@@ -121,6 +121,8 @@ pub struct AggLocal {
     raw: Vec<col.Column> = []
     raw_len: u64 = 0
     divided: Vec<AggPart> = []
+    /// The last groups, if whoever merges a partition takes them from here.
+    ordered: Option<OrderedGroups> = .None
     /// With `skip` and no memory limit: the parts that rows are added to, one for each partition. See `scatter`.
     open: Vec<AggPart> = []
     ids: Vec<u32> = []
@@ -470,15 +472,15 @@ priv fn note_first(mut first: Vec<u64>, ids: [u32], groups: u64, at: u64) {
     }
 }
 
-/// Move all groups to partitions.
-fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
+/// Everything that is in the table, which is empty afterwards, with the rows of each partition.
+fn AggLocal.order_groups(mut l: AggLocal, p: AggPlan) -> Option<OrderedGroups> fails { expr.SqlError } {
     let n: u64 = l.groups()
-    if n == 0 { return }
+    if n == 0 { return .None }
     if l.skip && p.pool.is_none() {
         // They are where they belong.
         l.raw_len = 0
         l.rows = 0
-        return
+        return .None
     }
     let hashes: Vec<u64> = if l.skip || l.numbers.columns.len() > 0 { [] } else { l.table.take_hashes() }
     let raw = l.skip
@@ -512,35 +514,33 @@ fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
     // Without an order there is no use for it.
     let has_first = p.keep_order && first.len() == n
     let RowsByPart { starts, rows } = order_by_part(hashes)
-    for q in 0..PARTITIONS {
-        let mine: [u32] = rows.view_of()[starts[q]..starts[q + 1]]
-        if mine.len() == 0 { continue }
-        l.divided.push(AggPart {
-            part: q
-            keys: [k.take(mine) for k in keys]
-            states: [[s.take(mine) for s in a] for a in states]
-            first: if has_first { [first[r.to_u64()] for r in mine] } else { [] }
-            hashes: if keep_hashes { [hashes[r.to_u64()] for r in mine] } else { [] }
-            raw: single
-            len: mine.len()
-        })
-    }
     l.rows = 0
+    .Some(OrderedGroups { keys, states, first: if has_first { first } else { [] }, hashes: if keep_hashes { hashes } else { [] }, raw: single, starts, rows })
 }
 
-/// `AggLocal.divide` for all workers' groups.
-priv fn divide_all(p: AggPlan, mut locals: [AggLocal], env: Env) needs { std.tasks.Tasks } fails { expr.SqlError } {
+/// Move all groups to partitions.
+fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
+    let .Some(g) = l.order_groups(p)? else { return }
+    for q in 0..PARTITIONS { if g.starts[q + 1] > g.starts[q] { l.divided.push(g.part(q, [])) } }
+}
+
+/// `AggLocal.divide` for all workers' groups. With `stay` they are only ordered, and stay where they are in `AggLocal.ordered`.
+priv fn divide_all(p: AggPlan, mut locals: [AggLocal], env: Env, stay: bool) needs { std.tasks.Tasks } fails { expr.SqlError } {
     if env.workers == 1 {
-        for l in mut locals { l.divide(p)? }
+        for l in mut locals { l.divide_or_order(p, stay)? }
         return
     }
     std.tasks.par_for_chunks_mut(mut locals, 1) { _, mut part =>
         for l in mut part {
-            let done = try l.divide(p)
+            let done = try l.divide_or_order(p, stay)
             if move done is .Err(e) { l.failed = .Some(e) }
         }
     }
     for l in locals { if l.failed is .Some(e) { fail e.clone() } }
+}
+
+priv fn AggLocal.divide_or_order(mut l: AggLocal, p: AggPlan, stay: bool) fails { expr.SqlError } {
+    if stay { l.ordered = l.order_groups(p)? } else { l.divide(p)? }
 }
 
 // Positions in `AggPlan.times`.
@@ -620,14 +620,14 @@ struct AggDone {
 
 /// Merge all workers' groups and put out the result. The files that this writes are added to `paths` and `counts`.
 ///
-/// If there is a list `later`, and the groups are in files and need no order, the files go there instead.
+/// If the caller can take over, `later` says what is left to do, and the answer is empty.
 fn finish_agg(
-    p: AggPlan, move locals: Vec<AggLocal>, env: Env, mut paths: Vec<str>, mut counts: SpillCounts, mut later: Option<Vec<SpillFile>>,
+    p: AggPlan, move locals: Vec<AggLocal>, env: Env, mut paths: Vec<str>, mut counts: SpillCounts, mut later: Onward,
 ) -> Vec<col.Batch>
     needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let pieces = take_pieces(mut locals)
     if pieces.len() == 0 { return merge_locals(p, move locals, env, false, mut paths, mut counts, mut later)? }
-    let none: Option<Vec<SpillFile>> = .None
+    let none: Onward = .Nothing
     let rest = merge_locals(p, move locals, env, true, mut paths, mut counts, mut none)?
     weave(p, move rest, pieces, env)?
 }
@@ -636,7 +636,7 @@ fn finish_agg(
 /// and leaves the order to the caller.
 priv fn merge_locals(
     p: AggPlan, move locals: Vec<AggLocal>, env: Env, with_first: bool, mut paths: Vec<str>, mut counts: SpillCounts,
-    mut later: Option<Vec<SpillFile>>,
+    mut later: Onward,
 ) -> Vec<col.Batch> needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     if p.pool is .Some(m) && locals.any({ l => l.spilled.len() > 0 }) {
         // The rest follows, so that there is one kind of partition.
@@ -648,8 +648,8 @@ priv fn merge_locals(
             note_files(own.view_of()[before..own.len()], mut paths, mut counts)
             for f in move own { files.push(f) }
         }
-        if later.is_some() && !p.keep_order {
-            later = .Some(files)
+        if later is .Offered { .. } && !p.keep_order {
+            later = .Files(files)
             return []
         }
         let out = merge_spilled(p, m, move files, env)?
@@ -672,7 +672,8 @@ priv fn merge_locals(
         let done = merge_small(p, move locals, ways)?
         return [agg_output(p, move done, with_first)?]
     }
-    divide_all(p, mut locals, env)?
+    let onward = later is .Offered { parts: true } && !p.keep_order && !with_first
+    divide_all(p, mut locals, env, onward)?
     let samples: Vec<view KeySample> = []
     for i in 0..locals.len() { let s: view KeySample = locals[i].sample; samples.push(s) }
     let share = key_share(samples)
@@ -683,6 +684,12 @@ priv fn merge_locals(
             let q: u64 = d.part
             merges[q].parts.push(d)
         }
+    }
+    if onward {
+        let ordered: Vec<OrderedGroups> = []
+        for l in mut locals { if move std.mem.replace(mut l.ordered, .None) is .Some(g) { ordered.push(g) } }
+        later = .Parts(move merges, move ordered, share)
+        return []
     }
     if env.workers == 1 {
         for m in mut merges { m.run(p, share) }
@@ -714,7 +721,7 @@ priv fn PartMerge.run(mut m: PartMerge, p: AggPlan, share: KeyShare) {
 }
 
 /// `share` says how many keys there are among the rows that were not looked up.
-priv fn merge_part(p: AggPlan, move parts: Vec<AggPart>, share: KeyShare) -> Vec<col.Batch> fails { expr.SqlError } {
+fn merge_part(p: AggPlan, move parts: Vec<AggPart>, share: KeyShare) -> Vec<col.Batch> fails { expr.SqlError } {
     if share.alone() && mostly_raw(parts) && merge_single_rows(p, mut parts)? is .Some(out) { return out }
     let table = GroupTable.for_groups(p.key_types, p.key_nullable)
     let accs = new_accs(p.specs)?

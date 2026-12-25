@@ -1,0 +1,101 @@
+/// Groups that go on while they are merged: the worker that merges a partition sends its results through the next steps.
+/// So the results of all partitions are never in memory together, and those of one are still in the worker's cache. For the
+/// same reason the groups of the workers' last tables are not copied to the partitions ahead, but by who merges one.
+namespace exec
+
+/// What an aggregation leaves to its caller. The order of the groups must not matter.
+enum Onward {
+    /// Nothing: it merges everything itself.
+    Nothing
+    /// The caller can take over. With `parts` not only from files.
+    Offered { parts: bool }
+    /// The groups are in these files.
+    Files(Vec<SpillFile>)
+    /// The partitions, what belongs to them from the workers' last tables, and `merge_part`'s last argument.
+    Parts(Vec<PartMerge>, Vec<OrderedGroups>, KeyShare)
+}
+
+/// Partial results of a worker, and which of them belong to partition `q`: `rows[starts[q]..starts[q + 1]]`.
+struct OrderedGroups {
+    keys: Vec<col.Column>
+    states: Vec<Vec<col.Column>>
+    /// Empty if they are not needed, as are the hashes.
+    first: Vec<u64>
+    hashes: Vec<u64>
+    /// See `AggPart.raw`.
+    raw: bool
+    starts: Vec<u64>
+    rows: Vec<u32>
+}
+
+/// The groups of partition `q`. `keys` has those columns of them that are there already.
+fn OrderedGroups.part(g: OrderedGroups, q: u64, move keys: Vec<Option<col.Column>>) -> AggPart {
+    let mine: [u32] = g.rows.view_of()[g.starts[q]..g.starts[q + 1]]
+    let own: Vec<col.Column> = []
+    for k in 0..g.keys.len() {
+        let there: Option<col.Column> = if k < keys.len() { std.mem.replace(mut keys[k], .None) } else { .None }
+        own.push(match move there {
+            .Some(c) => move c
+            .None => g.keys[k].take(mine)
+        })
+    }
+    AggPart {
+        part: q, keys: move own, states: [[s.take(mine) for s in a] for a in g.states]
+        first: if g.first.len() > 0 { [g.first[r.to_u64()] for r in mine] } else { [] }
+        hashes: if g.hashes.len() > 0 { [g.hashes[r.to_u64()] for r in mine] } else { [] }
+        raw: g.raw, len: mine.len()
+    }
+}
+
+/// Partial results of all partitions, which are merged one by one.
+pub struct GroupParts {
+    /// By partition. Who merges one takes its parts out.
+    parts: Vec<std.sync.Mutex<Vec<AggPart>>>
+    ordered: Vec<OrderedGroups>
+    /// The rows of each partition.
+    rows: Vec<u64>
+    share: KeyShare
+}
+
+fn GroupParts.new(move merges: Vec<PartMerge>, move ordered: Vec<OrderedGroups>, share: KeyShare) -> GroupParts {
+    let parts: Vec<std.sync.Mutex<Vec<AggPart>>> = []
+    let rows: Vec<u64> = []
+    for m in move merges {
+        let PartMerge { parts: own, .. } = move m
+        let n: u64 = 0
+        for d in own { n += d.len }
+        for g in ordered { n += g.starts[rows.len() + 1] - g.starts[rows.len()] }
+        rows.push(n)
+        parts.push(std.sync.Mutex.new(move own))
+    }
+    GroupParts { parts, ordered, rows, share }
+}
+
+fn GroupParts.close(move g: GroupParts) {
+    let GroupParts { parts, .. } = move g
+    for p in move parts { let _ = std.sync.Mutex.into_inner(move p) }
+}
+
+/// One morsel for each partition that has rows.
+fn GroupParts.morsels(g: GroupParts) -> Vec<Morsel> {
+    [Morsel { batch: q, from: 0, to: g.rows[q] } for q in 0..g.rows.len() if g.rows[q] > 0]
+}
+
+/// Merge partition `q` and send the results on.
+fn GroupParts.send(g: GroupParts, q: u64, p: AggPlan, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local)
+    needs { std.sys.Fs } fails { expr.SqlError } {
+    let mine: Vec<AggPart> = g.parts[q].with { mut v => std.mem.replace(mut v, []) }
+    for o in g.ordered { if o.starts[q + 1] > o.starts[q] { mine.push(o.part(q, [])) } }
+    for b in move merge_part(p, move mine, g.share)? {
+        let col.Batch { columns, len } = move b
+        let pieces = cut([len], MORSEL_ROWS, MORSEL_ROWS * 2)
+        if pieces.len() == 1 {
+            push(ops.len(), Chunk.own(move columns, len), ops, sink, cx, mut l)?
+            continue
+        }
+        for m in pieces {
+            let n: u64 = m.to - m.from
+            push(ops.len(), Chunk.own([c.slice(m.from, n) for c in columns], n), ops, sink, cx, mut l)?
+        }
+    }
+}

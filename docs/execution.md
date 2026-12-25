@@ -129,6 +129,8 @@ Every worker groups its rows in a table of at most 262,144 groups (`ExecContext.
 A worker with more moves its partial states to 64 partitions by hash and starts again.
 At the end, one worker merges the tables if they have at most 8192 groups together.
 Otherwise all are partitioned, and the partitions are merged in parallel.
+If nobody needs the order of the groups, the worker that merges a partition also sends its results through the next steps into
+the sink (`onward.blood`), and takes the partition's groups from the workers' last tables, which nobody copies before.
 If few groups have sets of many distinct values, one worker merges everything but these sets.
 The pairs of group and value in all sets are divided by hash, and the parts are merged in parallel (`merge_sets.blood`).
 For aggregates that keep all values, as `median` does, each worker brings its values into the order of the groups.
