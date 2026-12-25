@@ -62,6 +62,11 @@ struct Leaf {
 
     dict: Vals
     has_dict: bool = false
+    dict_len: u64 = 0
+    /// The dictionary is in `Source.shared`, and not in `dict`: its header, and where it starts. Only with `borrows`.
+    borrows: bool = false
+    dict_at: Option<u64> = .None
+    dict_head: PageHeader = PageHeader {}
     /// Changes when another dictionary is loaded.
     dict_pages: u64 = 0
     buf: Buffers = Buffers {}
@@ -205,7 +210,7 @@ priv fn check_crc(h: PageHeader, body: [u8]) fails { Error } {
     if h.crc is .Some(want) && std.hash.crc32(body) != want { fail .Malformed("page checksum") }
 }
 
-/// Loads a dictionary, or copies the one that another reader of the row group has loaded.
+/// Loads a dictionary, or finds the one that another reader of the row group has loaded.
 @cold
 priv fn load_dictionary(mut l: Leaf, s: Source, h: PageHeader, at: u64, stored: u64) fails { Error } {
     let shared: bool = l.parts > 1 && l.lock.is_none() && l.codec != .Uncompressed && h.uncompressed <= DICTIONARY_BYTES
@@ -213,9 +218,19 @@ priv fn load_dictionary(mut l: Leaf, s: Source, h: PageHeader, at: u64, stored: 
         if h.encoding != .Plain && h.encoding != .PlainDictionary { fail .Malformed("dictionary page encoding") }
         let body: [u8] = l.window.of(s, at, h.compressed)
         if l.check_crc { check_crc(h, body)? }
-        l.dict = p.dictionary(s.file, at, h, body, l.t, l.codec, SnapHint.of(s, l.t, l.leaf, .Dictionary))?
+        let hint = SnapHint.of(s, l.t, l.leaf, .Dictionary)
+        if l.borrows {
+            l.dict_len = p.open_dictionary(s.file, at, h, body, l.t, l.codec, hint)?
+            l.dict_at = .Some(at)
+            l.dict_head = h
+        } else {
+            l.dict = p.dictionary(s.file, at, h, body, l.t, l.codec, hint)?
+            l.dict_len = l.dict.len
+        }
     } else {
         read_dictionary_page(mut l, s, h, at, stored)?
+        l.dict_at = .None
+        l.dict_len = l.dict.len
     }
     l.has_dict = true
     l.dict_pages += 1
@@ -305,6 +320,40 @@ fn Leaf.on_page(mut l: Leaf, s: Source, step: |mut Leaf, [u8]| -> Result<(), Err
     let r = step(mut l, page)
     l.buf.page = move page
     r?
+}
+
+/// Like `on_page`, for a step that takes `n` rows' values, with the dictionary if the step looks at it.
+fn Leaf.on_values(mut l: Leaf, s: Source, n: u64, step: |mut Leaf, [u8], Vals| -> Result<(), Error>) needs { RangeReader } fails { Error } {
+    // Codes stay codes, unless the page has none.
+    let looks_up = l.vals.form == .Indexes && !l.in_codes
+    if l.dict_at is .Some(at) && (looks_up || (l.in_codes && l.vals.form != .Indexes)) {
+        if s.shared is .Some(p) && p.lease_dictionary(s.file, at, if looks_up { n } else { 0 }) is .Some(h) {
+            let r: Result<(), Error> = try l.on_page(s, { mut l, page => std.sync.Shared.with(h, { d => step(mut l, page, d) }) })
+            std.sync.Shared.release(move h)
+            r?
+            return
+        }
+        l.own_dictionary(s, at)?
+    }
+    if looks_up { l.dict.expect(n) }
+    let d: Vals = std.mem.replace(mut l.dict, Vals.new(l.t.kind))
+    let r: Result<(), Error> = try l.on_page(s, { mut l, page => step(mut l, page, d) })
+    l.dict = move d
+    r?
+}
+
+/// Loads the dictionary that was in `Source.shared` once more, for this reader alone: something else has taken its place.
+/// Touches nothing that belongs to the current page.
+@cold
+fn Leaf.own_dictionary(mut l: Leaf, s: Source, at: u64) needs { RangeReader } fails { Error } {
+    let h: PageHeader = l.dict_head
+    let window: Window = Window {}
+    window.fetch(s, at, h.compressed, h.compressed, at + h.compressed, "dictionary")?
+    let page: Vec<u8> = []
+    let scratch: CodecScratch = CodecScratch.new()
+    decompress(l.codec, SnapHint.of(s, l.t, l.leaf, .Dictionary), window.of(s, at, h.compressed), h.uncompressed, 0, mut scratch, mut page)?
+    read_dictionary(l.t, page[0..h.uncompressed], h.num_values, mut l.dict)?
+    l.dict_at = .None
 }
 
 /// What helps to decompress the current page.
@@ -649,7 +698,8 @@ fn Leaf.read_flat(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool) 
             // End at the last wanted row, so that the skip above can pass over the rest.
             k = rows[s1 - 1].to_u64() + 1 - done
         }
-        l.on_page(from, { mut l, page => try l.take_rows(file, page, rows, picked, done, k, s, s1, mut kept) })?
+        let wanted: u64 = if picked { s1 - s } else { k }
+        l.on_values(from, wanted, { mut l, page, d => try l.take_rows(file, page, d, rows, picked, done, k, s, s1, mut kept) })?
         l.left -= k
         if l.left == 0 { l.is_open = false }
         done += k
@@ -669,7 +719,7 @@ fn Leaf.read_flat(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool) 
 /// are in `rows[s..s1]`.
 @overflow(wrap)
 priv fn Leaf.take_rows(
-    mut l: Leaf, file: [u8], page: [u8], rows: [u32], picked: bool, done: u64, k: u64, s: u64, s1: u64, mut kept: Vec<u64>,
+    mut l: Leaf, file: [u8], page: [u8], dict: Vals, rows: [u32], picked: bool, done: u64, k: u64, s: u64, s1: u64, mut kept: Vec<u64>,
 ) fails { Error } {
     let optional: bool = l.max_def == 1
     let dense: u64 = k
@@ -680,10 +730,10 @@ priv fn Leaf.take_rows(
     if picked && dense == k {
         // No nulls, so that rows and values have the same positions.
         if optional { set_ones(mut kept, s, s1) }
-        if s1 - s == k { l.take(file, page, k, 0, false)? } else {
+        if s1 - s == k { l.take(file, page, dict, k, 0, false)? } else {
             size_to(mut l.pos_buf, s1 - s, 0)
             positions(rows[s..s1], done.to_u32(), mut l.pos_buf.slice_mut(0, s1 - s))
-            l.take(file, page, k, s1 - s, true)?
+            l.take(file, page, dict, k, s1 - s, true)?
         }
     } else if picked {
         size_to(mut l.pos_buf, s1 - s, 0)
@@ -704,9 +754,9 @@ priv fn Leaf.take_rows(
                 kept[j >> 6] |= 1u64 << (j & 63)
             }
         }
-        l.take(file, page, dense, count, true)?
+        l.take(file, page, dict, dense, count, true)?
     } else {
-        l.take(file, page, dense, 0, false)?
+        l.take(file, page, dict, dense, 0, false)?
     }
 }
 
@@ -728,21 +778,21 @@ fn Leaf.check_text(l: Leaf) fails { Error } {
 
 /// Looks up the values of the codes taken so far, and goes on with values.
 @cold
-fn Leaf.leave_codes(mut l: Leaf) fails { Error } {
+fn Leaf.leave_codes(mut l: Leaf, dict: Vals) fails { Error } {
     let k: u64 = l.codes.len
     l.out.start(std.num.max(l.room, k))
-    l.out.append_gather(l.dict, l.codes.u32s.view_of()[0..k])?
+    l.out.append_gather(dict, l.codes.u32s.view_of()[0..k])?
     l.in_codes = false
 }
 
 /// Takes the next `n` present values, or with `picked` those at the first `count` positions of `pos_buf`.
 @inline
-fn Leaf.take(mut l: Leaf, file: [u8], page: [u8], n: u64, count: u64, picked: bool) fails { Error } {
+fn Leaf.take(mut l: Leaf, file: [u8], page: [u8], dict: Vals, n: u64, count: u64, picked: bool) fails { Error } {
     let m: u64 = if picked { count } else { n }
     if l.vals.form != .Indexes {
         l.unchecked = true
         if l.in_codes {
-            l.leave_codes()?
+            l.leave_codes(dict)?
             l.out.more(m)
         }
     } else if l.in_codes {
@@ -751,7 +801,7 @@ fn Leaf.take(mut l: Leaf, file: [u8], page: [u8], n: u64, count: u64, picked: bo
         l.codes_from = l.dict_pages
         let pos: [u32] = l.pos_buf.view_of()[0..count]
         let src: [u8] = bytes_at(file, page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
-        take_codes(mut l.vals, src, l.dict.len, mut l.buf.index, n, pos, picked, mut l.codes)?
+        take_codes(mut l.vals, src, l.dict_len, mut l.buf.index, n, pos, picked, mut l.codes)?
         return
     }
     if l.vals.form == .LengthText && l.out.kind == .Bytes && m > 0 {
@@ -770,11 +820,10 @@ fn Leaf.take(mut l: Leaf, file: [u8], page: [u8], n: u64, count: u64, picked: bo
         return
     }
     if l.vals.form == .Indexes {
-        l.dict.expect(m)
-        l.dict.make_room(std.num.max(l.room - std.num.min(l.out.len, l.room), m), mut l.out)
+        dict.make_room(std.num.max(l.room - std.num.min(l.out.len, l.room), m), mut l.out)
     }
     let src: [u8] = bytes_at(file, page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
-    take_values(l.t, mut l.vals, src, l.buf.offsets, l.buf.nums, l.dict, mut l.buf.index, n, pos, picked, mut l.out)?
+    take_values(l.t, mut l.vals, src, l.buf.offsets, l.buf.nums, dict, mut l.buf.index, n, pos, picked, mut l.out)?
 }
 
 /// How many of `xs` are `x`. Counts in bytes, a block at a time, so that it runs 16 or 32 at once.
@@ -925,7 +974,7 @@ fn Leaf.read_nested(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool
         let at_end: bool = b < l.win_len
         if l.in_codes { l.codes.more(if picked { count } else { dense }) }
         else { l.out.more(if picked { count } else { dense }) }
-        l.on_page(from, { mut l, page => try l.take(file, page, dense, count, picked) })?
+        l.on_values(from, if picked { count } else { dense }, { mut l, page, d => try l.take(file, page, d, dense, count, picked) })?
         l.left -= b - a
         l.win_at = b
         if l.left == 0 { l.is_open = false }

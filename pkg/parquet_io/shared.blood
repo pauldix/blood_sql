@@ -66,6 +66,9 @@ linear struct SharedPage {
     used: u64 = 0
     /// The values, if it is a dictionary. There is no page then.
     values: Option<std.sync.Shared<Vals>> = .None
+    /// How many of its values were wanted, and whether that was enough to make its words, see `short_texts.blood`.
+    asked: u64 = 0
+    packed: bool = false
 }
 
 /// Shares pages between the readers of all files that have it in their `Source`.
@@ -98,7 +101,7 @@ pub fn SharedPages.leave(p: SharedPages, bytes: u64) { p.limit.store(SHARED_TOTA
 pub fn SharedPages.close(move p: SharedPages) {
     let SharedPages { slots, total: _, clock: _, limit: _, races: _ } = move p
     for s in move slots {
-        let SharedPage { page, values, file: _, at: _, size: _, used: _ } = std.sync.Mutex.into_inner(move s)
+        let SharedPage { page, values, file: _, at: _, size: _, used: _, asked: _, packed: _ } = std.sync.Mutex.into_inner(move s)
         if move page is .Some(h) { std.sync.Shared.release(move h) }
         if move values is .Some(h) { std.sync.Shared.release(move h) }
     }
@@ -186,19 +189,74 @@ fn SharedPages.lease(p: SharedPages, file: u64, at: u64) -> Option<std.sync.Shar
     }
 }
 
-/// The dictionary that is stored at `at` with the header `h`.
+/// Makes sure that the dictionary that is stored at `at` with the header `h` has its place. Returns the number of its values.
+fn SharedPages.open_dictionary(
+    p: SharedPages, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec, hint: SnapHint,
+) -> u64 fails { Error } {
+    let d: std.sync.Shared<Vals> = p.load_dictionary(file, at, h, body, t, codec, hint)?
+    let n: u64 = std.sync.Shared.with(d, { v => v.len })
+    std.sync.Shared.release(move d)
+    n
+}
+
+/// The dictionary that is stored at `at`, if it still has its place, to look up `n` values. Whoever asks for the value that
+/// makes them twice as many as it has makes the words for all readers, while the others go on without.
+fn SharedPages.lease_dictionary(p: SharedPages, file: u64, at: u64, n: u64) -> Option<std.sync.Shared<Vals>> {
+    let slot: view std.sync.Mutex<SharedPage> = p.slots[p.slot(file, at)]
+    let now: u64 = p.clock.fetch_add(1, .Relaxed)
+    let pack: bool = false
+    let found: Option<std.sync.Shared<Vals>> = slot.with { mut x =>
+        if x.file == file && x.at == at && x.values is .Some(h) {
+            x.used = now
+            if !x.packed && n > 0 {
+                x.asked += n
+                let enough: u64 = std.sync.Shared.with(h, { v => if v.kind == .Bytes { v.len * 2 } else { std.u64.MAX } })
+                if x.asked >= enough {
+                    x.packed = true
+                    pack = true
+                }
+            }
+            .Some(std.sync.Shared.share(h))
+        } else { .None }
+    }
+    let .Some(h) = move found else { return .None }
+    if !pack { return .Some(move h) }
+    let v: Vals = std.sync.Shared.with(h, { v => v.clone() })
+    v.pack_short()
+    let more: u64 = v.short.len() * 8
+    if more == 0 { return .Some(move h) }
+    std.sync.Shared.release(move h)
+    let made = std.sync.Shared.new(move v)
+    let mine = std.sync.Shared.share(made)
+    let old: Option<std.sync.Shared<Vals>> = slot.with { mut x =>
+        if x.file == file && x.at == at && x.values.is_some() {
+            x.size += more
+            let _ = p.total.fetch_add(more, .Relaxed)
+            std.mem.replace(mut x.values, .Some(move made))
+        } else { .Some(move made) }
+    }
+    if move old is .Some(o) { std.sync.Shared.release(move o) }
+    .Some(move mine)
+}
+
+/// A copy of the dictionary that is stored at `at` with the header `h`.
 fn SharedPages.dictionary(
     p: SharedPages, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec, hint: SnapHint,
 ) -> Vals fails { Error } {
+    let h: std.sync.Shared<Vals> = p.load_dictionary(file, at, h, body, t, codec, hint)?
+    let out: Vals = std.sync.Shared.with(h, { v => v.clone() })
+    std.sync.Shared.release(move h)
+    out
+}
+
+priv fn SharedPages.load_dictionary(
+    p: SharedPages, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec, hint: SnapHint,
+) -> std.sync.Shared<Vals> fails { Error } {
     let slot: view std.sync.Mutex<SharedPage> = p.slots[p.slot(file, at)]
     let now: u64 = p.clock.fetch_add(1, .Relaxed)
     let r: Result<std.sync.Shared<Vals>, Error> = slot.with { mut x => try x.dictionary(p.total, now, file, at, h, body, t, codec, hint) }
     if p.total.load(.Relaxed) > p.limit.load(.Relaxed) { p.make_room(0) }
-    // Others can do the same meanwhile: a dictionary may have a megabyte.
-    let h: std.sync.Shared<Vals> = r?
-    let out: Vals = std.sync.Shared.with(h, { v => v.clone() })
-    std.sync.Shared.release(move h)
-    out
+    r?
 }
 
 /// Puts a dictionary here if it is not here yet, and gives a handle of it.
@@ -218,6 +276,8 @@ priv fn SharedPage.dictionary(
     if move before is .Some(h) { std.sync.Shared.release(move h) }
     // Texts have offsets of 8 bytes beside them.
     x.size = h.uncompressed + h.num_values * 8
+    x.asked = 0
+    x.packed = false
     let _ = total.fetch_add(x.size, .Relaxed)
     x.file = file
     x.at = at

@@ -507,7 +507,9 @@ In TPC-H q11, 80 % of the work is decompression, and with two pieces for each of
 A worker keeps its column readers and decoded dictionaries for the next piece of the same row group.
 For another row group it makes new readers, which take over the buffers of the old ones.
 Pages and dictionaries that several pieces of a row group need are decompressed once and shared (`parquet_io/shared.blood`).
-Each reader has a copy of a dictionary, which it makes without holding up the others.
+Readers of flat columns look values up where the dictionary is shared.
+A reader whose dictionary has lost its place to something else loads a copy for itself.
+Readers of nested columns always have a copy.
 There are twice as many places for pages and dictionaries as workers times columns, at least 64 and at most 2048.
 If a page loses its place while it is read, its reader decompresses it again for itself.
 Shared pages and dictionaries take up to about 128 MB, which are not part of the memory limit.

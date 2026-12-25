@@ -1,0 +1,94 @@
+namespace parquet_io
+
+/// The columns whose pages have a dictionary, read in codes: each code is one of the values that the reader gives.
+priv fn check_codes(s: Source, t: Rows, i: u64, pages: SharedPages, drop: bool) -> u64 needs { RangeReader } fails { Error } {
+    let r: ColumnReader = ColumnReader.new(s, 0, i, ReadOptions { parts: 5, keep_dictionaries: true })?
+    let coded: u64 = 0
+    let at: u64 = 0
+    while at < t.batch.len {
+        let n: u64 = std.num.min(100, t.batch.len - at)
+        if drop && at % 300 == 200 { pages.make_room(SHARED_TOTAL + 1) }
+        let ahead = r.dictionary_ahead(s, n)?
+        if at % 200 == 0 && ahead is .Some(d) {
+            if drop { pages.make_room(SHARED_TOTAL + 1) }
+            let values: col.Column = r.dictionary(s)?
+            assert values.len == d.len
+            let .Some(c) = r.read_codes(s, n)? else { fail .Malformed("no codes") }
+            assert c.dictionary_id == d.id
+            for j in 0..n {
+                let valid: bool = if c.nulls is .Some(b) { b.get(j) } else { true }
+                assert valid != t.batch.columns[i].is_null(at + j)
+                assert !valid || values.eq_rows(c.keys[j].to_u64(), t.batch.columns[i], at + j)
+            }
+            coded += 1
+        } else {
+            let c: col.Column = r.read(s, n)?.flatten()
+            for j in 0..n {
+                assert c.is_null(j) == t.batch.columns[i].is_null(at + j)
+                assert c.is_null(j) || c.eq_rows(j, t.batch.columns[i], at + j)
+            }
+        }
+        at += n
+    }
+    coded
+}
+
+test "codes of a dictionary that readers share, also when it loses its place" {
+    provide { std.tasks.PoolTasks, NoRanges } {
+        let t: Rows = everything(3000)?
+        // Some columns end with pages that have no dictionary, because it got too large.
+        for size in [2000u64, 1_000_000] {
+            let o: WriteOptions = WriteOptions {
+                compression: Compression { codec: .Snappy }, data_page_rows: 700, write_batch_size: 50, dictionary_page_size: size,
+            }
+            let file: Vec<u8> = encode(t, move o, 3000)?
+            let f: ParquetFile = open(file, plain_views())?
+            for drop in [false, true] {
+                let pages: SharedPages = SharedPages.new(4, 1)
+                let done = try {
+                    let coded: u64 = 0
+                    for i in 0..t.schema.fields.len() { coded += check_codes(f.source(file).sharing(pages, 0), t, i, pages, drop)? }
+                    assert coded > 20
+                }
+                SharedPages.close(move pages)
+                done?
+            }
+        }
+    }
+}
+
+/// Whether the dictionary at `at` has its place.
+priv fn SharedPages.holds(p: SharedPages, file: u64, at: u64) -> bool {
+    let .Some(d) = p.lease_dictionary(file, at, 0) else { return false }
+    std.sync.Shared.release(move d)
+    true
+}
+
+test "the words of a shared dictionary are made once, when enough of its values were wanted" {
+    let count: u64 = 100
+    let texts: Vec<str> = some_texts(count, 3, 12)
+    let page: Vec<u8> = page_of(texts)
+    let packed: Vec<u8> = []
+    let scratch: PressScratch = PressScratch.new()
+    compress(Compression { codec: .Snappy }, page, mut scratch, mut packed)?
+    let h: PageHeader = PageHeader { kind: .Dictionary, uncompressed: page.len(), compressed: packed.len(), num_values: count }
+    let t: LeafType = LeafType { physical: .ByteArray, width: 0, kind: .Bytes, text: true }
+    let pages: SharedPages = SharedPages.new(4, 1)
+    let done = try {
+        assert pages.open_dictionary(7, 40, h, packed, t, .Snappy, SnapHint {})? == count
+        let size: u64 = pages.total.load(.Relaxed)
+        // Another file, and another place.
+        assert pages.holds(7, 40) && !pages.holds(8, 40) && !pages.holds(7, 41)
+        for (n, words) in [(0u64, 0u64), (count, 0), (count - 1, 0), (0, 0), (1, count * 2), (count, count * 2)] {
+            let .Some(d) = pages.lease_dictionary(7, 40, n) else { fail Error.Malformed("no dictionary") }
+            let (have, bytes): (u64, u64) = std.sync.Shared.with(d, { v => (v.short.len(), v.used) })
+            std.sync.Shared.release(move d)
+            assert have == words && bytes == page.len() - count * 4
+        }
+        assert pages.total.load(.Relaxed) == size + count * 16
+        pages.make_room(SHARED_TOTAL + 1)
+        assert pages.total.load(.Relaxed) == 0 && !pages.holds(7, 40)
+    }
+    SharedPages.close(move pages)
+    done?
+}
