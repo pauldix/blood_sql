@@ -34,15 +34,18 @@ def main():
             c, t = cpu(), time.perf_counter()
             df = ctx.sql(q["sql"])
             batches = df.collect()
-            ms.append((time.perf_counter() - t) * 1e3)
-            cpu_ms.append((cpu() - c) * 1e3)
+            spent, used = time.perf_counter() - t, cpu() - c
             rows = sum(b.num_rows for b in batches)
             if i == 0 and q["out"]:
                 schema = batches[0].schema if batches else df.schema()
                 with pa.OSFile(q["out"], "wb") as f, pa.ipc.new_stream(f, schema) as w:
                     for b in batches:
                         w.write_batch(b)
-            del batches
+            # Freeing the result belongs to the run, as in `blood` and DuckDB; writing it does not.
+            c, t = cpu(), time.perf_counter()
+            del batches, df
+            ms.append((spent + time.perf_counter() - t) * 1e3)
+            cpu_ms.append((used + cpu() - c) * 1e3)
         print(json.dumps({"ms": ms, "cpu_ms": cpu_ms, "rows": rows}))
     except Exception as e:  # DataFusion's errors have no common base class.
         print(json.dumps({"error": str(e)}))
