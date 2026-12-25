@@ -126,11 +126,13 @@ priv fn build_table(n: u64) -> MemTable {
     MemTable { schema, partitions: [batches] }
 }
 
-/// A scan that knows how many rows there are.
-priv fn sized_scan(t: MemTable, id: u64, n: u64) -> phys.PhysicalPlan {
+/// A scan that knows how many rows there are, and that the first column has numbers from 0 to `keys`.
+priv fn sized_scan(t: MemTable, id: u64, n: u64, keys: u64) -> phys.PhysicalPlan {
     let p = scan_table(t, id)
     let known = phys.Statistics.unknown(t.schema.fields.len())
     known.num_rows = .Exact(n)
+    known.columns[0].min_value = .Exact(phys.ScalarBox { value: col.Scalar { data_type: .Int64, value: .Int(0) } })
+    known.columns[0].max_value = .Exact(phys.ScalarBox { value: col.Scalar { data_type: .Int64, value: .Int(keys.to_i64()) } })
     if p.node is .Scan(s) && s is .Memory(m) {
         p.node = .Scan(.Memory(phys.MemoryScan { table: id, partitions: m.partitions.clone(), projection: m.projection.clone(), statistics: known }))
     }
@@ -139,17 +141,17 @@ priv fn sized_scan(t: MemTable, id: u64, n: u64) -> phys.PhysicalPlan {
 
 /// A copy of `t` and `v` takes 32 bytes for a row, so that 131,072 rows are the first that are copied. Every build side is
 /// joined with keys of which half have a partner, and some two. The filter reads `v`, so that only `t` is copied then, from
-/// twice as many rows on.
+/// twice as many rows on. A small build side is copied if there are many times as many output rows: 500 rows are, 1000 are not.
 priv fn join_at_the_boundary() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let least: u64 = LEAST_PACKED / 32
     let registry = func.registry()
     let config = expr.PlanConfig {}
     let options = phys.PhysOptions {}
-    for n in [least - 1, least, 2 * least] {
+    for n in [500u64, 1000, least - 1, least, 2 * least] {
         let build = build_table(n)
-        let m: u64 = 2 * n
+        let m: u64 = if n < 2000 { 20_000 } else { 2 * n }
         // Probe row `j` has key `j`, or that of another row, and the number `j * 7 % n`.
-        let keys: Vec<i64> = [(if j % 9 == 0 { j / 3 } else { j }).to_i64() for j in 0..m]
+        let keys: Vec<i64> = [((if j % 9 == 0 { j / 3 } else { j }) % (2 * n)).to_i64() for j in 0..m]
         let other: Vec<i64> = [(j * 7 % n).to_i64() for j in 0..m]
         let one = col.Batch { columns: [col.Column.new(.Int64, .None, .I64(keys.clone())), col.Column.new(.Int64, .None, .I64(other.clone()))], len: m }
         let probe = MemTable { schema: schema_of(["k", "o"], .Int64), partitions: [[one]] }
@@ -178,9 +180,10 @@ priv fn join_at_the_boundary() needs { std.tasks.Tasks, std.sys.Fs } fails { exp
                 }
                 let schema = schema_of(["t", "o", "v", "w", "t2", "k"], .Int64)
                 for f in [0u64, 3, 4] { schema.fields[f].data_type = .Utf8 }
-                let p = phys.PhysicalPlan.new(.HashJoin(j), [sized_scan(build, 1, n), sized_scan(probe, 2, m)], schema)
-                // Otherwise no build side of this test would be copied.
-                assert (p.statistics().num_rows.get() ?? 0) >= n / 2
+                let p = phys.PhysicalPlan.new(.HashJoin(j), [sized_scan(build, 1, n, 2 * n), sized_scan(probe, 2, m, 2 * n)], schema)
+                // The estimate decides whether a build side is copied.
+                let expected: u64 = p.statistics().num_rows.get() ?? 0
+                assert expected >= n / 2 && (expected >= n * MANY_TIMES) == (n == 500)
                 for workers in [1u64, 3] {
                     let cx = ExecContext {
                         registry, config, options, tables: [TableRef { id: 1, table: build }, TableRef { id: 2, table: probe }], workers: .Some(workers)
