@@ -546,6 +546,10 @@ Each query below was run in DataFusion 56.0.0 by itself.
     as 1, 2, 1, and a maximum that begins with NULL as NULL, 6, 6 instead of 6, 6, NULL:
     `SELECT count(*) OVER (PARTITION BY a ORDER BY b ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM t ORDER BY n`
     `SELECT max(x) OVER (ORDER BY b, a) AS m FROM t ORDER BY m`
+15. A `row_number()` still counts as unique after an outer join has made it NULL, so sort keys after it are left out.
+    With `t` as `SELECT * FROM (VALUES (1, 7), (2, 5), (3, 6)) AS v(a, b)`, this returns 7 instead of 5 for `b`:
+    `SELECT n, b FROM (SELECT x.n, y.b FROM (SELECT row_number() OVER (ORDER BY a) AS n, a FROM t WHERE a > 5) AS x
+    RIGHT JOIN t AS y ON x.a = y.a GROUP BY x.n, y.b) ORDER BY n, b LIMIT 1`
 
 Sums and averages of floats over a frame that slides differ in the last digits, because both engines add and subtract, in
 another order.

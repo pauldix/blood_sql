@@ -280,6 +280,10 @@ def orders():
         "union": ("SELECT c, day, sum(id) OVER (PARTITION BY c ORDER BY day, id) FROM (SELECT c, day, id FROM runs UNION ALL SELECT c, day, id + 1000000 FROM runs)", keep),
     }
     out = [Q("files_" + k, sql, "ORDER BY" in sql[-30:], settings, write, ref=sql.replace("FROM runs", "FROM b").replace("JOIN runs", "JOIN b")) for k, (sql, settings) in runs.items()]
+    numbers = ["COPY (SELECT third, v, id FROM b WHERE id % 3 = {0} ORDER BY third, v, id) TO '{{tmp}}/numbers/{0}.parquet'".format(k) for k in range(3)]
+    numbers.append("CREATE EXTERNAL TABLE numbers STORED AS PARQUET WITH ORDER (third, v, id) LOCATION '{tmp}/numbers/'")
+    limited = "SELECT row_number() OVER (ORDER BY id) AS third, v, u AS id FROM b WHERE id < 100 UNION ALL SELECT * FROM (SELECT third, v, id FROM %s ORDER BY third, v, id LIMIT 5000) ORDER BY 1, 2, 3"
+    out.append(Q("files_union_limit", limited % "numbers", True, ["SET datafusion.optimizer.repartition_sorts = false"], numbers, ref=limited % "b"))
     # Sorted by a window and by a sort. On several threads a second grouping by fewer keys is enough.
     two = "SELECT row_number() OVER (ORDER BY t) AS n, skew AS k FROM b UNION SELECT * FROM (SELECT third, v FROM a ORDER BY third, v LIMIT 200000)"
     out.append(Q("branches", two + " ORDER BY 1, 2", True))
