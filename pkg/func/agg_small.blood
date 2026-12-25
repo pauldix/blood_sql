@@ -1,0 +1,82 @@
+/// Sums of 128-bit decimals into a few groups, in 64 bits while the numbers of a batch are small.
+///
+/// With few groups the next row mostly adds to a sum that was stored a moment ago, and has to wait for it. So rows take
+/// turns in four lanes, each with sums of its own, and the lanes go into the state at the end of the batch.
+namespace func
+
+/// The most groups for which this pays, and the fewest rows.
+priv const SMALL_GROUPS: u64 = 64
+priv const SMALL_ROWS: u64 = 256
+priv const LANES: u64 = 4
+
+/// The sums of one batch: `LANES` numbers for each group.
+priv struct SmallSums { sums: [i64; 256], counts: [u64; 256] }
+
+/// The sums of the `n` groups, and with `counted` their numbers of rows, or `.None` if this way is not faster or not exact.
+@inline(always)
+@overflow(wrap)
+priv fn small_sums(xs: [col.I128], r: AggRows, n: u64, counted: bool) -> Option<SmallSums> {
+    let .Some(ids) = r.ids else { return .None }
+    let len: u64 = xs.len()
+    if r.mask.is_some() || n > SMALL_GROUPS || len < SMALL_ROWS { return .None }
+    // Each number is below 2^a, and there are fewer than 2^b.
+    if dec_bits(xs) + (64 - len.leading_zeros()) > 63 { return .None }
+    let s: SmallSums = SmallSums { sums: [0i64; 256], counts: [0u64; 256] }
+    let i: u64 = 0
+    while i + LANES <= len {
+        let x: [col.I128] = xs[i..i + LANES]
+        let g: [u32] = ids[i..i + LANES]
+        for lane: u64 in 0..LANES { add_small(mut s, g[lane], lane, x[lane], counted) }
+        i += LANES
+    }
+    while i < len {
+        add_small(mut s, ids[i], 0, xs[i], counted)
+        i += 1
+    }
+    .Some(s)
+}
+
+/// Group numbers are below `SMALL_GROUPS`; the mask only spares the check.
+@inline(always)
+@overflow(wrap)
+priv fn add_small(mut s: SmallSums, g: u32, lane: u64, x: col.I128, counted: bool) {
+    let k: u64 = (g.to_u64() * LANES + lane) & 255
+    s.sums[k] += x.lo.to_i64()
+    if counted { s.counts[k] += 1 }
+}
+
+/// The sum and the number of rows of group `g`.
+@inline
+@overflow(wrap)
+priv fn SmallSums.group(s: SmallSums, g: u64) -> (col.I128, u64) {
+    let k: u64 = g * LANES
+    (
+        col.I128.from_i64(s.sums[k] + s.sums[k + 1] + s.sums[k + 2] + s.sums[k + 3]),
+        s.counts[k] + s.counts[k + 1] + s.counts[k + 2] + s.counts[k + 3],
+    )
+}
+
+/// `agg_prim_update` for 128-bit decimals.
+priv fn agg_prim_update_i128(mut p: AggPrim<col.I128>, xs: [col.I128], r: AggRows, n: u64) {
+    if p.op is .Add && small_sums(xs, r, n, false) is .Some(s) {
+        agg_grow(mut p.vals, n, p.init)
+        agg_seen_mark(mut p.seen, r, n)
+        for g in 0..n { p.vals[g] = p.vals[g].wrapping_add(s.group(g).0) }
+        return
+    }
+    agg_prim_update(mut p, xs, r, n)
+}
+
+/// `agg_sums_update` for 128-bit decimals.
+@overflow(wrap)
+priv fn agg_sums_update_i128(retract: bool, mut v: Vec<AggSumCount<col.I128>>, xs: [col.I128], r: AggRows, n: u64) {
+    if !retract && small_sums(xs, r, n, true) is .Some(s) {
+        agg_grow(mut v, n, AggSumCount { sum: col.I128.ZERO, count: 0 })
+        for g in 0..n {
+            let (sum, count) = s.group(g)
+            v[g] = AggSumCount { sum: v[g].sum.wrapping_add(sum), count: v[g].count + count }
+        }
+        return
+    }
+    agg_sums_update(retract, mut v, xs, r, n)
+}
