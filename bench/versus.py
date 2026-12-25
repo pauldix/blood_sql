@@ -438,9 +438,9 @@ def report(o):
                     continue
                 counts.append({"threads": t or "all", "engine": e, "time ratio": num(mean(list(rs.values()))), "cpu ratio": num(mean(cpu)), "queries": len(rs),
                                "blood slower in": sum(r > 1 for r in rs.values()), "failed": failed[0], "blood failed": failed[1]})
-                if whole := process_ratios(s, suite, t, e):
+                if all(len(s.processes.get((q, t), [])) >= 3 for q in names) and (whole := process_ratios(s, suite, t, e)):
                     counts[-1]["process"] = whole
-                if once := first_ratios(s, suite, t, e):
+                if all(len(s.firsts.get((q, t), [])) >= FIRST_ROUNDS for q in names) and (once := first_ratios(s, suite, t, e)):
                     counts[-1]["first"] = once
                 if e.startswith("datafusion") and suite in better and better[suite][0] != e and t:
                     continue

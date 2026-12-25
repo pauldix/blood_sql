@@ -104,53 +104,58 @@ Then there is another text with the same meaning in `SUITE/duckdb` or `SUITE/cli
 The results of all engines are compared with ours.
 Averages of decimals are floats in DuckDB and ClickHouse, and count as equal if they agree to the last digit of ours.
 
-### Results of 9f2fade
+### Results of 40f38c8
 
 2026-12-25, AWS m7g.4xlarge (Graviton3, 16 cores, 64 GB), Ubuntu 22.04, nothing else running.
 Each cell has the geometric mean of our time divided by the rival's, the same for CPU time in brackets, and the number of
 queries in which we are slower.
 DataFusion counts with the options in `clickbench` and `h2o_groupby`, and with its defaults in the others.
-`h2o_window` is still being measured.
+`h2o_window` and the larger data are still being measured.
 
 <!-- results -->
 | Suite | Threads | DataFusion | DuckDB | ClickHouse |
 |---|---:|---:|---:|---:|
-| `tpch` | 1 | 0.73 (0.72), 0 | 0.84 (0.85), 3 | 0.67 (0.64), 1 |
-|  | 8 | 0.76 (0.65), 2 | 0.88 (0.79), 5 | 0.68 (0.61), 1 |
-| `clickbench` | 1 | 0.91 (0.97), 20 | 0.63 (0.72), 4 | 0.93 (0.98), 24 |
-|  | 8 | 0.61 (0.95), 0 | 0.48 (0.61), 3 | 0.85 (0.93), 20 |
-| `h2o_groupby` | 1 | 0.67 (0.68), 3 | 0.60 (0.61), 0 | 0.52 (0.50), 2 |
-|  | 8 | 0.79 (0.74), 3 | 0.70 (0.65), 1 | 0.67 (0.59), 4 |
-| `h2o_join` | 1 | 1.19 (1.40), 4 | 0.93 (1.10), 2 | 0.80 (0.94), 1 |
-|  | 8 | 0.93 (1.20), 1 of 4 | 0.85 (0.92), 1 | 0.73 (0.85), 2 |
-| `micro` | 1 | 0.72 (0.71), 5 | 0.64 (0.70), 5 | 0.59 (0.66), 8 |
-|  | 8 | 0.74 (0.68), 2 | 0.68 (0.68), 6 | 0.65 (0.67), 7 |
+| `tpch` | 1 | 0.67 (0.66), 0 | 0.77 (0.77), 1 | 0.61 (0.59), 0 |
+|  | 8 | 0.65 (0.59), 0 | 0.76 (0.73), 0 | 0.58 (0.56), 0 |
+| `clickbench` | 1 | 0.83 (0.86), 10 | 0.57 (0.65), 0 | 0.85 (0.88), 19 |
+|  | 8 | 0.54 (0.85), 0 | 0.42 (0.55), 2 | 0.75 (0.84), 12 |
+| `h2o_groupby` | 1 | 0.64 (0.64), 3 | 0.57 (0.58), 0 | 0.49 (0.48), 2 |
+|  | 8 | 0.68 (0.65), 2 | 0.61 (0.57), 0 | 0.58 (0.51), 3 |
+| `h2o_join` | 1 | 0.96 (1.17), 1 | 0.75 (0.92), 0 | 0.65 (0.78), 0 |
+|  | 8 | 0.78 (1.01), 0 of 4 | 0.65 (0.74), 0 | 0.56 (0.69), 0 |
+| `micro` | 1 | 0.64 (0.63), 3 | 0.58 (0.62), 1 | 0.53 (0.60), 3 |
+|  | 8 | 0.64 (0.59), 1 | 0.59 (0.59), 1 | 0.57 (0.59), 4 |
 <!-- end of results -->
 
 All results agree, and we failed in no query.
-DataFusion with its defaults needs more than 4000 MB in `h2o_join` q05 on eight threads, and in one round on one thread.
-With the options it runs there and is faster than we are (480 ms against 688).
+DataFusion with its defaults needs more than 4000 MB in `h2o_join` q05 on eight threads.
+With the options it runs there, in 490 ms; we take 356.
 
 Rivals are ahead mostly here, with our time divided by theirs on one and on eight threads:
 
 | What | Queries | Against | 1 thread | 8 threads |
 |---|---|---|---:|---:|
-| many groups, or long keys | `h2o_groupby` q10 | DataFusion | 0.93 | 1.90 |
-| | `micro` group_text_1m | ClickHouse | 1.20 | 1.84 |
-| | `clickbench` q33, q34 | ClickHouse | 1.6 | 1.9 |
-| | `clickbench` q32 | ClickHouse | 1.94 | 1.43 |
-| `GROUP BY` with `LIMIT` and no order | `clickbench` q17 | ClickHouse | 3.13 | 2.59 |
-| `count(DISTINCT)` | `clickbench` q05, q09 | ClickHouse | 1.7, 1.6 | 1.4, 1.8 |
-| | `micro` distinct_1m | ClickHouse | 1.41 | 1.96 |
-| `CASE` over a float | `micro` case | ClickHouse | 3.26 | 2.16 |
-| | | DuckDB | 1.75 | 1.52 |
-| joins with large results | `h2o_join` q04 | DataFusion | 1.43 | 1.18 |
-| | `h2o_join` q05 | DuckDB | 1.17 | 1.56 |
-| scan with many aggregates | `tpch` q01 | DuckDB | 1.39 | 1.34 |
-| correlated average | `tpch` q17 | DuckDB | 1.34 | 1.22 |
+| many groups, or long keys | `clickbench` q33, q34 | ClickHouse | 1.5 | 1.9, 1.8 |
+| | | DataFusion | 1.2 | 0.7, 0.8 |
+| | `clickbench` q18 | ClickHouse | 1.36 | 1.58 |
+| | `clickbench` q39 | ClickHouse | 0.95 | 2.17 |
+| | `clickbench` q32 | ClickHouse | 1.33 | 0.99 |
+| `count(DISTINCT)` | `clickbench` q04, q05 | ClickHouse | 1.7, 1.6 | 1.0, 1.3 |
+| | `clickbench` q08, q09 | ClickHouse | 1.5, 1.6 | 1.1, 1.8 |
+| | `micro` distinct_1m | ClickHouse | 1.27 | 1.25 |
+| 100,000 groups by a text | `h2o_groupby` q03, q07 | ClickHouse | 1.1 | 1.2, 1.1 |
+| | | DataFusion | 1.1, 1.2 | 1.1 |
+| `LIKE` on long texts | `clickbench` q20, q27 | ClickHouse | 1.3, 1.4 | 1.0 |
 
-Earlier results against DataFusion alone came from a machine that other work shared.
-Some leads there were larger: `h2o_groupby` q10 on eight threads was at 0.65.
+The same machine measured 9f2fade some hours earlier, with the same versions of the rivals.
+Our time went down to these shares of that:
+
+| Threads | `tpch` | `clickbench` | `h2o_groupby` | `h2o_join` | `micro` |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 0.91 | 0.91 | 0.95 | 0.81 | 0.90 |
+| 8 | 0.86 | 0.88 | 0.87 | 0.76 | 0.87 |
+
+The rivals' means stayed within 1 %, so the difference comes from our program and not from the machine.
 
 ## Comparing speed and results with one engine
 
