@@ -87,6 +87,9 @@ of the build machine, in milliseconds.
   It matters for wide files with many row groups, and little for those of our suites.
 - The other setting is a limit of 0, or the opposite for ClickHouse and DuckDB.
 - The first run of blood_sql and DataFusion comes after `CREATE EXTERNAL TABLE`, which has read the footer already.
+- Queries that read nothing but a footer became slower by 10 to 20 µs when we began to keep footers.
+  ClickBench q00 and q06 take 0.48 ms instead of 0.47 and 0.50 instead of 0.48, on the quiet machine with one thread.
+  Longer queries became faster: q01 by 6 %, and on ten times the data most by 1 to 4 %.
 
 ### What each clock includes
 
