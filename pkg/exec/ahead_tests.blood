@@ -1,0 +1,57 @@
+namespace exec
+
+test "build sides that run ahead change no result" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_ahead()? } }
+
+/// `t JOIN file` with a condition on `t`, and above it a join that builds on the whole file by the same key.
+priv fn check_ahead() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    std.sys.Fs.make_dir_all("/ahead") catch { e => fail expr.SqlError.Io("$e") }
+    let path: str = "/ahead/a.parquet"
+    write_file(path, 0, 90000)?
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let cx = ExecContext { registry, config, options, tables: [] }
+    let env = Env { cx, workers: 2, subqueries: [] }
+    // No key, few, many close together, and many far apart. Every tenth is null.
+    for (n, step) in [(1i64, 1i64), (15, 1999), (3000, 2), (1000, 97)] {
+        let there: Vec<bool> = [i % 10 != 3 for i in 0..n]
+        let keys: Vec<i64> = [i * step for i in 0..n]
+        let t = build_side(col.Column.new(.Int64, col.Bits.from_bools(there).into_nulls(), .I64(keys)))
+        for lower in [expr.JoinType.Inner, .RightSemi, .RightAnti, .Right] {
+            // Without the first row of `t`.
+            let chosen = filtered(scan_of(t), phys.PhysExpr.predicate(phys.PhysExpr.col(t.schema, 1), .GtEq, int(1)))
+            let names: Vec<str> = if lower is .Inner | .Right { ["k", "n", "v", "s"] } else { ["v", "s"] }
+            let low = joined(chosen, counted_scan(path), lower, names)
+            let last: u64 = low.schema.fields.len() - 1
+            low.schema.fields[last].data_type = .Utf8View
+            // The key from the left side of the lower join, and from its right side.
+            for key in 0..last {
+                if key == 1 { continue }
+                for upper in [expr.JoinType.Inner, .Right, .LeftSemi, .RightSemi, .RightAnti, .Left, .LeftAnti] {
+                    let first = above(said_to_have(counted_scan(path), 200000), low.clone(), upper, key)
+                    let plain = above(counted_scan(path), low.clone(), upper, key)
+                    let guided = lower is .Inner | .RightSemi && !(upper is .Left | .LeftAnti)
+                    if first.node is .HashJoin(j) {
+                        let g = guide_of(first, j, env)
+                        assert g.is_some() == guided
+                        if g is .Some(x) { assert x.column == 0 && x.join.id > 0 }
+                    }
+                    if plain.node is .HashJoin(j) { assert guide_of(plain, j, env).is_none() }
+                    assert same_batch(run_test(first, t)?, run_test(plain, t)?)
+                }
+            }
+        }
+    }
+}
+
+/// A numbered join of a file with column `key` of a plan.
+priv fn above(move big: phys.PhysicalPlan, move low: phys.PhysicalPlan, t: expr.JoinType, key: u64) -> phys.PhysicalPlan {
+    let fields: Vec<col.Field> = []
+    if !(t is .RightSemi | .RightAnti) { for f in big.schema.fields { fields.push(f.clone()) } }
+    if !(t is .LeftSemi | .LeftAnti) { for f in low.schema.fields { fields.push(f.clone()) } }
+    let on: Vec<(phys.PhysExpr, phys.PhysExpr)> = [(phys.PhysExpr.col(big.schema, 0), phys.PhysExpr.col(low.schema, key))]
+    let j = phys.HashJoin { on, join_type: t, mode: .CollectLeft }
+    let p = phys.PhysicalPlan.new(.HashJoin(j), [big, low], col.Schema { fields })
+    let _ = p.number_nodes()
+    p
+}

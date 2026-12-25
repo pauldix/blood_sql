@@ -229,6 +229,14 @@ Scans that count rows for `EXPLAIN ANALYZE` or that run backwards leave the look
 Only keys that are plain columns of the same type on both sides are used: another expression could fail for a row that
 the plan drops before the join. Joins for `NOT IN` pass on nothing, because there a null in the probe side counts.
 
+The build side of a join can be filtered too (`ahead.blood`).
+In `part JOIN lineitem ON p = lp JOIN partsupp ON lp = ps` with a condition on `part`, the upper join builds on all of
+`partsupp`, although it is only ever asked for the chosen parts.
+So if the build side of a join has at least 100,000 rows and no condition, the executor looks down the probe side for a join on
+the same key whose build side is smaller and has a condition.
+That build side runs first, its keys filter the scan of the upper one, and the lower join finds it finished.
+This is not done with a memory limit, nor for `EXPLAIN ANALYZE`, which counts the rows of each step as DataFusion does.
+
 The planner says which scans take a filter, as `EXPLAIN` must show the same plan as DataFusion.
 The executor finds more of them (`find_scans`): a join key that is only passed on by the nodes in between, an equal key of
 another join, or a key that is grouped by. It finds a scan by the number of its node, so a plan must be numbered

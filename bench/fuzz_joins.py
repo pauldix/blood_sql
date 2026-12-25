@@ -188,8 +188,63 @@ class Gen(gen.Gen):
         # The first condition becomes the comparison of IN.
         return E("bool", "(%s.%s %sIN (SELECT %s.%s FROM %s AS %s%s))" % (a, on[0], no, b, on[0], u, b, where(cond[1:])))
 
+    def chain_query(self):
+        """Three or four tables joined by one key: a table with a condition that may leave nothing of it, others by joins of any
+        kind, and above them one more, whose rows the first table's keys can rule out."""
+        r, inner, q = self.r, Query(), Query()
+        names = list(self.tables)
+        keys = [c for c, _ in self.tables[names[0]][0][1:]]
+        k = r.choice(keys)
+        length = lambda t: len(self.tables[t][1])  # noqa: E731
+        same = lambda x, y: E("bool", "%s.%s = %s.%s" % (x, k, y, k))  # noqa: E731
+        a, t = self.alias(), r.choice(names)
+        some = r.choice(["id < %d" % r.choice([0, 1, 5, 20, 100]), "id %% 7 = %d" % r.randrange(9), "%s IS NOT NULL" % k])
+        inner.source, sides, size, base = ("(SELECT * FROM %s WHERE %s)" % (t, some), a), [a], length(t), {a: t}
+        for _ in range(r.choice([1, 1, 2])):
+            for _ in range(20):
+                b, u, side = self.alias(), r.choice(names), r.choice(sides)
+                more = size * self.pairs(base[side], u, [k], False) / max(1, length(base[side]))
+                if more <= MOST / 10:
+                    break
+            else:
+                break
+            kind = r.choice(["INNER", "RIGHT SEMI"] + JOINS)
+            cond = [same(side, b)] + [self.both_sides(side, b, keys)] * (r.random() < 0.15)
+            inner.joins.append([kind, u, b, cond])
+            base[b] = u
+            size += more + length(u)
+            sides = sides if kind.startswith("LEFT ") else [b] if kind.startswith("RIGHT ") else sides + [b]
+        if r.random() < 0.2:
+            side = r.choice(sides)
+            c = self.subquery(side, base[side], keys, max(1, size / max(1, length(base[side]))))
+            inner.where.append(E("bool", "(", c, " OR ", E("bool", "%s.id %% 5 = 0" % side), ")"))
+        side = r.choice(sides)
+        inner.items = [E("other", "%s.%s" % (side, k)), E("int", "%s.id" % r.choice(sides))]
+        x, d = self.alias(), self.alias()
+        kind = r.choice(["INNER", "INNER"] + JOINS)
+        for _ in range(20):
+            u = r.choice(names)
+            if size * self.pairs(base[side], u, [k], False) / max(1, length(base[side])) <= MOST / 2:
+                break
+        else:
+            return inner
+        if r.random() < 0.5:
+            q.source, q.joins, sides = (u, d), [[kind, inner, x, [E("bool", "%s.%s = %s.c0" % (d, k, x))]]], (d, x)
+        else:
+            q.source, q.joins, sides = (inner, x), [[kind, u, d, [E("bool", "%s.c0 = %s.%s" % (x, d, k))]]], (x, d)
+        sides = sides[:1] if kind.startswith("LEFT ") else sides[1:] if kind.startswith("RIGHT ") else sides
+        q.items = [E("int", "count(*)")]
+        for z in sides:
+            row, key = ("c1", "c0") if z == x else ("id", k)
+            q.items += [E("int", "sum(%s.%s)" % (z, row)), E("int", "count(%s.%s)" % (z, key)), E("int", "min(%s.%s)" % (z, row))]
+        if len(sides) == 2:
+            q.items.append(E("int", "sum((%s.c1 * 31 + %s.id) %% 1009)" % (x, d)))
+        return q
+
     def join_query(self):
         r, q = self.r, Query()
+        if r.random() < 0.3:
+            return self.chain_query()
         names = list(self.tables)
         keys = [c for c, _ in self.tables[names[0]][0][1:]]
         a, t = self.alias(), r.choice(names)

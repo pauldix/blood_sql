@@ -1,0 +1,114 @@
+/// Build sides that run ahead, to make another build side smaller.
+///
+/// In `part JOIN lineitem ON p = lp JOIN partsupp ON lp = ps` with a condition on `part`, the last join builds on all of
+/// `partsupp`, although only the few chosen parts are ever looked up. The rows that come from below all have a key of
+/// `part`. So the build side of the lower join runs first, its keys tell the scan of `partsupp` which rows to leave out,
+/// and the lower join finds it finished when its turn comes.
+///
+/// A build row that no probe row can meet changes nothing for the joins that do this, not even the order.
+namespace exec
+
+/// The build side of the join `node`, finished before that join began.
+@derive(Copy)
+pub struct Ahead { node: u64, build: view JoinBuild }
+
+/// The least rows of a build side that it pays to make smaller.
+const GUIDED_ROWS: u64 = 100_000
+
+/// Where in `ahead` the build side of the join `node` is, if it ran ahead.
+fn Env.ran_ahead(e: Env, node: u64) -> Option<u64> {
+    for i in 0..e.ahead.len() { if e.ahead[i].node == node && node > 0 { return .Some(i) } }
+    .None
+}
+
+/// The lower join whose keys can guide the build side of a join, and the output columns of that side that they are.
+struct Guide { join: view phys.PhysicalPlan, column: u64 }
+
+/// Looks for a join below the probe side that keeps only rows with keys of a build side that has a condition, where the
+/// join `j` compares the same key. Not if the build side of `j` has a condition itself: then its keys make the other one
+/// smaller, as always.
+fn guide_of(plan: view phys.PhysicalPlan, j: view phys.HashJoin, env: Env) -> Option<Guide> from { plan } {
+    // Rows are counted for each node, and with a limit on memory the sides may have to be divided.
+    if env.meter.is_some() || env.pool.is_some() || j.null_aware || j.null_equals_null { return .None }
+    if !(j.join_type is .Inner | .Right | .LeftSemi | .RightSemi | .RightAnti | .RightMark) { return .None }
+    let rows: u64 = most_scanned(plan.inputs[0])
+    if rows < GUIDED_ROWS || is_filtered(plan.inputs[0]) { return .None }
+    for i in 0..j.on.len() {
+        let .Some(l) = j.on[i].0.as_column() else { continue }
+        let .Some(r) = j.on[i].1.as_column() else { continue }
+        let .Some(k) = guide_below(plan.inputs[1], r, env) else { continue }
+        if k.id > 0 && most_scanned(k.inputs[0]) < rows { return .Some(Guide { join: k, column: l }) }
+    }
+    .None
+}
+
+/// The join below which every row has in output column `c` of `p` a key of a build side with a condition.
+priv fn guide_below(p: view phys.PhysicalPlan, c: u64, env: Env) -> Option<view phys.PhysicalPlan> from { p } {
+    match p.node {
+        .Projection { exprs } => if exprs[c].expr.as_column() is .Some(b) { guide_below(p.inputs[0], b, env) } else { .None }
+        .Filter { projection, fetch, .. } => if fetch.is_none() { guide_below(p.inputs[0], through(projection, [c])[0], env) } else { .None }
+        .Repartition { .. } | .Buffer { .. } | .Cooperative => guide_below(p.inputs[0], c, env)
+        .CoalescePartitions { fetch } | .SortPreservingMerge { fetch, .. } => if fetch.is_none() { guide_below(p.inputs[0], c, env) } else { .None }
+        .HashJoin(j) => {
+            if j.fetch.is_some() || j.null_aware || j.null_equals_null { return .None }
+            let at: u64 = through(j.projection, [c])[0]
+            let width: u64 = p.inputs[0].schema.fields.len()
+            // The same column of the probe side.
+            let found: Option<u64> = match j.join_type {
+                .Inner => if at >= width { .Some(at - width) } else { equal_right(j, at) }
+                .Right => if at >= width { .Some(at - width) } else { .None }
+                .RightSemi | .RightAnti | .RightMark => if at < p.inputs[1].schema.fields.len() { .Some(at) } else { .None }
+                _ => .None
+            }
+            let .Some(right) = found else { return .None }
+            if j.join_type is .Inner | .RightSemi && j.on.len() == 1 && j.on[0].1.as_column() == .Some(right) && is_filtered(p.inputs[0])
+                && !right_first(p, j, env) { return .Some(p) }
+            guide_below(p.inputs[1], right, env)
+        }
+        _ => .None
+    }
+}
+
+/// The right column that a join compares with the left column `at`.
+priv fn equal_right(j: phys.HashJoin, at: u64) -> Option<u64> {
+    for i in 0..j.on.len() { if j.on[i].0.as_column() == .Some(at) { return j.on[i].1.as_column() } }
+    .None
+}
+
+/// A hash join whose build side is guided by that of a lower one.
+fn join_guided(
+    plan: phys.PhysicalPlan, left: [view phys.PhysExpr], spec: JoinSpec, g: Guide, env: Env, ops: [Op], sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    if env.ran_ahead(g.join.id) is .Some(i) {
+        let a: Ahead = env.ahead[i]
+        guided_rows(plan, left, spec, g, a.build, env, env, ops, sink, mut run)?
+        return
+    }
+    let .HashJoin(j) = g.join.node else { fail expr.SqlError.Internal("a guide is a hash join") }
+    let keys = left_keys_of(j)
+    let lower = hash_spec(g.join, j, keys, env)
+    // Its keys are needed here in any case.
+    if lower.dynamic_filter.is_none() { lower.dynamic_filter = .Some(OWN_FILTERS + g.join.id) }
+    let rows = rows_of(g.join.inputs[0], env, .None)?
+    let packed = pack_build(mut rows, lower, keys, env)
+    let b = JoinBuild.new(one_batch_shared(g.join.inputs[0].schema, move rows, env)?, keys, lower, env)?
+    b.packed = move packed
+    let inner = env.nested()
+    let done: view JoinBuild = b
+    inner.ahead.push(Ahead { node: g.join.id, build: done })
+    guided_rows(plan, left, spec, g, done, env, inner, ops, sink, mut run)?
+}
+
+/// Runs the build side with the keys of `b`, and the probe side in `below`.
+priv fn guided_rows(
+    plan: phys.PhysicalPlan, left: [view phys.PhysExpr], spec: JoinSpec, g: Guide, b: view JoinBuild, env: Env, below: Env, ops: [Op],
+    sink: Sink, mut run: Run,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let aims: Vec<Aim> = []
+    find_scans(plan.inputs[0], [g.column], mut aims)
+    let scope = env.nested()
+    if aims.len() > 0 { scope.learned.push(Learned { id: AHEAD_FILTERS + g.join.id, keys: b.facts, build: .Some(b), aims }) }
+    let rows = rows_of(plan.inputs[0], scope, .None)?
+    let packed = pack_build(mut rows, spec, left, scope)
+    join_rows(one_batch_shared(plan.inputs[0].schema, move rows, env)?, packed, 0, plan.inputs[1], left, spec, below, ops, sink, mut run)?
+}
