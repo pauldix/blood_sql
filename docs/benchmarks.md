@@ -172,6 +172,12 @@ In these three rows about frequent groups ClickHouse computes only the groups th
 With `query_plan_aggregation_bucket_top_k` and `enable_adaptive_aggregator` off it is slower than we are in these queries,
 except in q15 and q35 with only the first of them off (q34 was not tried).
 
+In q04 and q05 ClickHouse divides the values by their hash and counts each part in a table that fits into the cache.
+With `optimize_uniq_exact_radix_partitioning` off it is slower than we are in both.
+For texts, as in q05, its `count(DISTINCT)` keeps a SipHash of 128 bits and not the text, as its source says
+(`AggregateFunctionUniq.h`), so that two texts with the same hash would count as one.
+We compare the texts themselves whenever their hashes are equal, which is part of the difference.
+
 The same machine measured 40f38c8 some hours earlier, with the same versions of the rivals.
 Our time went down to these shares of that:
 
