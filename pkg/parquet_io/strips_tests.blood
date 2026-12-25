@@ -1,0 +1,133 @@
+namespace parquet_io
+
+/// `page` as Snappy literals of these lengths in turn, `before` bytes into a file.
+priv fn in_literals(page: [u8], lengths: [u64], before: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(before, 7u8)
+    let n: u64 = page.len()
+    while n >= 128 {
+        out.push(((n & 127) | 128).to_u8())
+        n = n >> 7
+    }
+    out.push(n.to_u8())
+    let at: u64 = 0
+    let i: u64 = 0
+    while at < page.len() {
+        let k: u64 = std.num.min(lengths[i % lengths.len()], page.len() - at)
+        if k <= 60 { out.push(((k - 1) << 2).to_u8()) } else {
+            out.push(61u8 << 2)
+            out.push(((k - 1) & 255).to_u8())
+            out.push((((k - 1) >> 8) & 255).to_u8())
+        }
+        out.push_bytes(page[at..at + k])
+        at += k
+        i += 1
+    }
+    out
+}
+
+/// A number that nothing can compress.
+@overflow(wrap)
+priv fn noise(i: u64) -> i64 {
+    let x: u64 = (i + 1) * 0x9e37_79b9_7f4a_7c15
+    x = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9
+    x = (x ^ (x >> 27)) * 0x94d0_49bb_1331_11eb
+    (x ^ (x >> 31)).cast_signed()
+}
+
+test "values are read from strips, also those between two of them" {
+    let rows: u64 = 3000
+    // The page begins with a few other bytes, as with levels, so that values lie across the strips.
+    for skew: u64 in [0u64, 3, 9] {
+        let page: Vec<u8> = Vec.filled(skew, 1u8)
+        for i: u64 in 0..rows {
+            let x: u64 = noise(i).cast_unsigned()
+            for k: u64 in 0..8 { page.push(((x >> (k * 8)) & 255).to_u8()) }
+        }
+        for lengths in [[24_100u64, 24_100, 24_100], [5000u64, 7001, 4099], [9001u64, 3, 9001]] {
+            let file = in_literals(page, lengths, 50)
+            let strips: Vec<Strip> = []
+            assert find_strips(file, 50, file.len(), page.len(), mut strips)
+            let t: LeafType = LeafType { physical: .Int64, width: 8, kind: .I64 }
+            for step: u64 in [1u64, 2, 7, 500] {
+                let v: PageValues = PageValues { place: .Strips, at: skew, end: page.len(), count: rows }
+                let at: u64 = 0
+                let turn: u64 = 0
+                while at < rows {
+                    let n: u64 = std.num.min(777, rows - at)
+                    let picked: bool = turn % 3 != 0
+                    let pos: Vec<u32> = [i.to_u32() for i in 0..n if i % step == turn % step]
+                    let m: u64 = if picked { pos.len() } else { n }
+                    let out: Vals = Vals.new(.I64)
+                    out.start(m)
+                    take_strips(t, mut v, file, strips, n, pos, picked, mut out)?
+                    assert out.len == m
+                    for j in 0..m { assert out.i64s[j] == noise(at + if picked { pos[j].to_u64() } else { j }) }
+                    at += n
+                    turn += 1
+                }
+                assert v.next == rows
+            }
+        }
+    }
+}
+
+test "only whole pages of long literals are strips" {
+    let page: Vec<u8> = Vec.filled(20_000, 5u8)
+    let strips: Vec<Strip> = []
+    let file = in_literals(page, [6000u64], 0)
+    assert find_strips(file, 0, file.len(), page.len(), mut strips) && strips.len() == 4
+    // Another size, a stream that ends early, bytes after the end, and one outside the file.
+    assert !find_strips(file, 0, file.len(), page.len() - 1, mut strips)
+    assert !find_strips(file, 0, file.len() - 1, page.len(), mut strips)
+    assert !find_strips(file, 1, file.len(), page.len(), mut strips)
+    assert !find_strips(file, 0, file.len() + 1, page.len(), mut strips)
+    let long: Vec<u8> = file.clone()
+    long.push(0)
+    assert !find_strips(long, 0, long.len(), page.len(), mut strips)
+    // Many short literals, and a copy.
+    let short = in_literals(page, [50u64], 0)
+    assert !find_strips(short, 0, short.len(), page.len(), mut strips)
+    let copy: Vec<u8> = file.clone()
+    copy[3] = 2
+    assert !find_strips(copy, 0, copy.len(), page.len(), mut strips)
+}
+
+test "random numbers in a file come back, with nulls, picked and in parts" {
+    provide { std.tasks.PoolTasks } {
+        for v2 in [false, true] {
+            for nulls in [false, true] {
+                let n: u64 = 40_000
+                let b: col.Builder = col.Builder.new(.Int64, n)
+                for i in 0..n { if nulls && i % 11 == 3 { b.push_null() } else { b.push_int(noise(i))? } }
+                let want: col.Column = b.finish()
+                let o: WriteOptions = WriteOptions {
+                    version_2: v2, dictionary: false, encoding: .Some(.Plain), compression: Compression { codec: .Snappy }, data_page_rows: 15_000,
+                }
+                let w: ParquetWriter = ParquetWriter.new(col.Schema.new([col.Field.new("x", .Int64, true)]), move o)?
+                w.write(col.Batch.new([want.clone()], n))?
+                w.finish()?
+                let file: Vec<u8> = w.take_bytes()
+                let f: ParquetFile = open(file, SchemaOptions { view_types: false })?
+                let s: Source = f.source(file)
+                let r: ColumnReader = ColumnReader.new(s, 0, 0, ReadOptions {})?
+                let at: u64 = 0
+                let turn: u64 = 0
+                while at < n {
+                    let k: u64 = std.num.min(8192, n - at)
+                    let pos: Vec<u32> = [i.to_u32() for i in 0..k if turn % 2 == 0 || i % 5 == 1]
+                    let got: col.Column = r.read_selected(s, k, pos)?
+                    assert got.len == pos.len()
+                    for j in 0..pos.len() {
+                        let i: u64 = at + pos[j].to_u64()
+                        assert got.is_null(j) == want.is_null(i)
+                        assert got.is_null(j) || got.eq_rows(j, want, i)
+                    }
+                    at += k
+                    turn += 1
+                }
+                // The writer leaves such pages of version 2 uncompressed, and with nulls the levels compress.
+                assert (r.leaves[0].strips.len() > 0) == (!v2 && !nulls) || nulls
+            }
+        }
+    }
+}

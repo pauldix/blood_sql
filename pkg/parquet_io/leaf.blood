@@ -53,6 +53,8 @@ struct Leaf {
     packed: u64 = 0
     packed_len: u64 = 0
     page_len: u64 = 0
+    /// Where the bytes of the current page are, if its values have the place `Strips`.
+    strips: Vec<Strip> = []
 
     dict: Vals
     has_dict: bool = false
@@ -110,6 +112,7 @@ fn Leaf.take_buffers(mut l: Leaf, move old: Leaf) {
     l.buf = std.mem.replace(mut old.buf, Buffers {})
     l.pos_buf = std.mem.take(mut old.pos_buf)
     l.kept = std.mem.take(mut old.kept)
+    l.strips = std.mem.take(mut old.strips)
     l.defs = std.mem.take(mut old.defs)
     l.reps = std.mem.take(mut old.reps)
     l.win_def = std.mem.take(mut old.win_def)
@@ -274,7 +277,7 @@ priv fn Leaf.find_packed(mut l: Leaf) -> bool {
 fn Leaf.open_ahead(mut l: Leaf, s: Source) fails { Error } {
     let .Some(p) = s.shared else { return }
     if p.slots.len() == 0 || l.is_open || (l.left == 0 && !l.next_page(s)?) { return }
-    if !l.crosses_parts() || !l.find_packed() || l.page_len > SHARED_BYTES { return }
+    if !l.crosses_parts() || !l.find_packed() || l.page_len > SHARED_BYTES || l.has_strips(s.bytes) { return }
     let body: [u8] = s.bytes[l.packed..l.packed + l.packed_len]
     if l.check_crc { check_crc(l.head, s.bytes[l.body..l.body + l.head.compressed])? }
     p.open(s.file, l.packed, l.codec, l.hint(s), body, l.page_len, false)?
@@ -297,6 +300,10 @@ fn Leaf.open_page(mut l: Leaf, s: Source) fails { Error } {
     let levels: u64 = if v2 { h.rep_len + h.def_len } else { 0 }
     let plain: bool = !l.find_packed()
     l.is_held = false
+    if !plain && l.has_strips(file) {
+        l.open_strips(file)?
+        return
+    }
     if !plain {
         let shared: bool = l.crosses_parts()
         l.is_held = unpack(s, shared, l.packed, l.codec, l.hint(s), body[levels..], l.page_len, mut l.scratch, mut l.buf.page)?
@@ -311,6 +318,41 @@ fn Leaf.open_page(mut l: Leaf, s: Source) fails { Error } {
     let from: u64 = if plain { start + levels } else { 0 }
     let to: u64 = if plain { start + h.compressed } else { l.page_len }
     l.on_page(s, { mut l, page => try l.open_body(file, page, place, from, to) })?
+}
+
+/// Whether the current page is numbers that did not compress. Finds its strips then.
+priv fn Leaf.has_strips(mut l: Leaf, file: [u8]) -> bool {
+    let h: PageHeader = l.head
+    if l.codec != .Snappy || l.packed_len <= l.page_len || l.lock.is_some() || l.max_rep > 0 || h.encoding != .Plain { return false }
+    if !(l.t.physical == .Int32 || l.t.physical == .Int64 || l.t.physical == .Float || l.t.physical == .Double) { return false }
+    if !find_strips(file, l.packed, l.packed + l.packed_len, l.page_len, mut l.strips) { return false }
+    if h.kind == .DataV2 || l.max_def == 0 { return true }
+    // The levels must be in one piece.
+    let first: Strip = l.strips[0]
+    h.def_encoding == .Rle && first.len >= 4 && std.bytes.load_u32_le(file, first.at).to_u64() <= first.len - 4
+}
+
+/// Opens a page that `has_strips`.
+priv fn Leaf.open_strips(mut l: Leaf, file: [u8]) fails { Error } {
+    let h: PageHeader = l.head
+    let first: Strip = l.strips[0]
+    let at: u64 = first.at
+    l.legacy_levels = false
+    l.level_place = .File
+    if h.kind == .DataV2 {
+        l.def = Rle.new(l.body + h.rep_len, l.body + h.rep_len + h.def_len, level_bits(l.max_def))
+    } else if l.max_def > 0 {
+        let legacy: bool = false
+        l.def = v1_levels(file, mut at, first.at + first.len, h.def_encoding, l.max_def, h.num_values, mut l.buf.levels, mut legacy)?
+    }
+    let from: u64 = at - first.at
+    l.vals = PageValues { place: .Strips, at: from, end: l.page_len, count: (l.page_len - from) / l.t.width }
+    l.is_open = true
+    if l.owed > 0 {
+        let k: u64 = l.owed
+        l.owed = 0
+        l.pass(file, [], k)?
+    }
 }
 
 /// Finds the levels of a version 1 page and the values in bytes `at..end` of `place`, and passes over `owed` entries.
@@ -606,8 +648,12 @@ fn Leaf.take(mut l: Leaf, file: [u8], page: [u8], n: u64, count: u64, picked: bo
         let part: u64 = rest / std.num.max(l.left, 1) * wanted
         l.out.need_bytes(std.num.min(part + part / 8, if wanted > l.left { rest * 2 } else { rest }))
     }
-    let src: [u8] = bytes_at(file, page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
     let pos: [u32] = l.pos_buf.view_of()[0..count]
+    if l.vals.place == .Strips && l.out.kind != .Null {
+        take_strips(l.t, mut l.vals, file, l.strips, n, pos, picked, mut l.out)?
+        return
+    }
+    let src: [u8] = bytes_at(file, page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
     take_values(l.t, mut l.vals, src, l.buf.offsets, l.buf.nums, l.dict, mut l.buf.index, n, pos, picked, mut l.out)?
 }
 

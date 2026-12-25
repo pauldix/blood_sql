@@ -1,0 +1,104 @@
+/// Numbers that did not compress, read where they are stored.
+///
+/// Snappy keeps bytes that it cannot shorten as literals: a tag and then the bytes themselves, 64 KB at a time. Random
+/// numbers give a page that is nothing but a few long literals. Such a page is not decompressed. It is a list of strips of
+/// the file, and a batch takes its values from them.
+namespace parquet_io
+
+/// Bytes `out..out + len` of a page, which start at `at` in the file.
+@derive(Copy)
+struct Strip { out: u64, at: u64, len: u64 }
+
+/// Strips are this long on average, or it is not worth it.
+priv const STRIP_BYTES: u64 = 4096
+
+/// Finds the strips of a page of `size` bytes that is stored in `file[at..end]`. False, with `strips` in any state, if the
+/// page has something else than literals, or many short ones, or is damaged.
+fn find_strips(file: [u8], at: u64, end: u64, size: u64, mut strips: Vec<Strip>) -> bool {
+    strips.clear()
+    // Literals make a page longer.
+    if end > file.len() || at >= end || end - at <= size { return false }
+    let p: u64 = at
+    let total: u64 = 0
+    let shift: u64 = 0
+    while true {
+        if p >= end || shift > 28 { return false }
+        let b: u64 = file[p].to_u64()
+        p += 1
+        total |= (b & 127) << shift
+        shift += 7
+        if b < 128 { break }
+    }
+    if total != size { return false }
+    let done: u64 = 0
+    while p < end {
+        let tag: u64 = file[p].to_u64()
+        if tag & 3 != 0 || (strips.len() + 1) * STRIP_BYTES > size + 2 * STRIP_BYTES { return false }
+        p += 1
+        let len: u64 = tag >> 2
+        if len >= 60 {
+            let wide: u64 = len - 59
+            if wide > end - p { return false }
+            len = 0
+            for i: u64 in 0..wide { len |= file[p + i].to_u64() << (i * 8) }
+            p += wide
+        }
+        len += 1
+        if len > end - p || len > size - done { return false }
+        strips.push(Strip { out: done, at: p, len })
+        p += len
+        done += len
+    }
+    done == size && size > 0
+}
+
+/// `take_values` for numbers of 4 or 8 bytes in strips. `v.at` counts from the start of the page.
+@overflow(wrap)
+fn take_strips(
+    t: LeafType, mut v: PageValues, file: [u8], strips: [Strip], n: u64, pos: [u32], picked: bool, mut out: Vals,
+) fails { Error } {
+    if n > v.count - v.next { fail .Truncated("page values") }
+    let w: u64 = t.width
+    // The first value of this call, from the start of the page.
+    let from: u64 = v.at + v.next * w
+    let k: u64 = strips.partition_point { s => s.out + s.len <= from }
+    let done: u64 = 0
+    let s: u64 = 0
+    while done < n && (!picked || s < pos.len()) {
+        let x: Strip = strips[k]
+        let b: u64 = from + done * w
+        let stop: u64 = x.out + x.len
+        if b >= stop {
+            k += 1
+            continue
+        }
+        let whole: u64 = std.num.min((stop - b) / w, n - done)
+        if whole == 0 {
+            // A value that goes on in the next strip.
+            if !picked || pos[s].to_u64() == done {
+                let one: [u8; 8] = [0u8; 8]
+                let j: u64 = k
+                for i: u64 in 0..w {
+                    while b + i >= strips[j].out + strips[j].len { j += 1 }
+                    one[i] = file[strips[j].at + (b + i - strips[j].out)]
+                }
+                append_fixed(t, one[0..w], 1, [], false, mut out)
+                s += 1
+            }
+            done += 1
+            continue
+        }
+        if picked {
+            let e: u64 = s
+            while e < pos.len() && pos[e].to_u64() < done + whole { e += 1 }
+            // Positions count from the first value, so the bytes begin where that would be if this strip went back so far.
+            // That is within the file, because every strip before this one is stored before it.
+            if e > s { append_fixed(t, file[x.at + (b - x.out) - done * w..x.at + x.len], e - s, pos[s..e], true, mut out) }
+            s = e
+        } else {
+            append_fixed(t, file[x.at + (b - x.out)..x.at + x.len], whole, [], false, mut out)
+        }
+        done += whole
+    }
+    v.next += n
+}
