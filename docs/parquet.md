@@ -127,6 +127,8 @@ Both scripts explain their arguments; `pkg/parquet_tool` is the program they dri
   * One has nulls in a required column, and neither side reads it.
   * Two only we read.
   * Date64 columns keep their type here, while pyarrow returns days.
+  * One INT96 time in `int96_from_spark.parquet` is too late for nanoseconds.
+    It overflows to the same value as in DataFusion, and to another one in pyarrow.
 * **Bad files:** all of `bad_data` gives errors.
   `parquet_tool fuzz` damages bytes of a file and decodes it, together with its indexes and bloom filters.
   Several million rounds gave no trap.
