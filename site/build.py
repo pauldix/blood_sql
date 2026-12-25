@@ -107,7 +107,12 @@ def main():
         {"suite": s["title"], "t": x["threads"], "e": x["engine"], "clock": 1 / float(x["process"]["time ratio by clock"]),
          "process": 1 / float(x["process"]["time ratio by process"])}
         for s in suites if s["id"] in files for x in run["suites"][s["id"]].get("geometric means and counts", []) if x.get("process")]
-    data = json.dumps({"engines": engines, "suites": suites, "process": process}, separators=(",", ":")).replace("</", "<\\/")
+    first = [
+        {"suite": s["title"], "t": x["threads"], "e": x["engine"], "best": 1 / float(x["first"]["time ratio of the best runs"]),
+         "first": 1 / float(x["first"]["time ratio by clock"]), "own": float(x["first"]["first by best run, blood"]),
+         "theirs": float(x["first"]["first by best run, engine"])}
+        for s in suites if s["id"] in files for x in run["suites"][s["id"]].get("geometric means and counts", []) if x.get("first")]
+    data = json.dumps({"engines": engines, "suites": suites, "process": process, "first": first}, separators=(",", ":")).replace("</", "<\\/")
     with open(os.path.join(HERE, "page.html")) as f:
         page = f.read()
     with open(os.path.join(HERE, "facts.json")) as f:
