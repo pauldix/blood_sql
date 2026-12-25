@@ -6,7 +6,7 @@
 
 `--check` needs no benchmark data: it makes a file, runs all queries under 50 MB with four threads, and fails if one takes
 more than twice the limit and 20 MB for each thread, or gives another result than without a limit. Joins with many matches
-must stay within that without a limit as well. It also reads several files under limits of open files and of address space.
+must stay within that without a limit as well. It also reads several files under limits of open files, of address space and of data.
 
 Memory is the peak of RssAnon in /proc/PID/status, sampled: what the process allocated itself, without mapped files, which
 the system can drop at any time. For DataFusion, which runs inside Python, the memory before the query is subtracted.
@@ -184,6 +184,12 @@ def keeps_limits(shell, scratch, path, read):
     # 3.1 GB, and only near that would too little be left for the rest, so the steps are small.
     failed = [n for n in range(1500, 5000, 50) if limited(shell, threads, folder, sql, resource.RLIMIT_AS, n << 20)[0] != want]
     print(f"{'FAIL' if failed else 'ok  '} from 1.5 to 5 GB of address space" + (f": fails with {failed} MB" if failed else ""), flush=True)
+    fine = fine and not failed
+    # `ulimit -d` counts memory that nobody has used yet. The padding of the heaps would take 64 MB for each thread.
+    sql = "SELECT count(*), sum(n) FROM (SELECT id3 % 200000, count(*) AS n FROM t GROUP BY id3 % 200000)"
+    want = limited(shell, 8, folder, sql)[0]
+    failed = want is None or limited(shell, 8, folder, sql, resource.RLIMIT_DATA, 500 << 20)[0] != want
+    print(f"{'FAIL' if failed else 'ok  '} 500 MB of data", flush=True)
     shutil.rmtree(folder)
     return fine and not failed
 
