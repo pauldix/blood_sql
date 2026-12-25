@@ -659,3 +659,18 @@ DuckDB 2.0.1 runs the same query on one thread, on the same machine:
 | 100,000 | 177 | 180 | 82 | 38 |
 | 1 million | 99 | 110 | 38 | 19 |
 | 10 million | 49 | 18 | 20 | 18 |
+
+### What planning costs
+
+The shortest queries spend nearly all of their time in planning, and how much depends on the width of the tables.
+`SELECT 1` takes about 0.03 ms, and `SELECT COUNT(*)` over the 105 columns of ClickBench about 0.33 ms, of which 0.01 ms is
+running the plan (one thread of the build machine).
+
+- A rule of the optimizer walks only through the parts of a plan that have a node it looks at: `Rule.looks_at`.
+  After a rule, the schemas of its nodes are compared, and nodes above a change get new ones.
+- `LogicalPlan.recompute_schema` first looks whether the schema is still the right one, and then keeps it.
+- Plans own their schemas, so to copy a plan copies the names and types of all columns.
+  These copies take about 0.08 ms of the 0.33.
+  Plans that share their schemas would save most of that, but `expr`, `plan`, `opt` and `phys` would have to change.
+- No plan is kept for a text that comes again.
+  That would make benchmarks look better, which repeat their queries, and help few programs.

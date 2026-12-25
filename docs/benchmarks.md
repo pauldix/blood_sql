@@ -90,6 +90,7 @@ of the build machine, in milliseconds.
 - Queries that read nothing but a footer became slower by 10 to 20 µs when we began to keep footers.
   ClickBench q00 and q06 take 0.48 ms instead of 0.47 and 0.50 instead of 0.48, on the quiet machine with one thread.
   Longer queries became faster: q01 by 6 %, and on ten times the data most by 1 to 4 %.
+  Planning with less work then took both to 0.32 and 0.34 ms ([what planning costs](execution.md#what-planning-costs)).
 
 ### What each clock includes
 

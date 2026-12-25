@@ -327,14 +327,16 @@ pub fn new_subquery_alias(move input: LogicalPlan, alias: TableRef, reg: Registr
         p = new_projection(exprs, p, reg)?
     }
     let t = p.schema()
-    let schema = DFSchema.from_schema(t.schema, .Some(alias.clone()))
-    schema.check_names()?
-    let out = schema.with_fdeps(t.fdeps.clone())?
+    // `check_names` would find nothing: all fields have one qualifier, and their names differ now.
+    let out = DFSchema.from_schema(t.schema, .Some(alias.clone())).with_fdeps(t.fdeps.clone())?
     plan1(.SubqueryAlias { alias: alias.clone() }, p, out)
 }
 
 /// New names for the fields whose name an earlier field has: `a`, `a:1`, `a:2`.
 pub fn unique_field_aliases(fields: [col.Field]) -> Vec<Option<str>> {
+    let names: Set<str> = Set.new()
+    for f in fields { let _ = names.insert(f.name.clone()) }
+    if names.len() == fields.len() { return [.None for _ in fields] }
     let counts: Map<str, u64> = Map.new()
     let seen: Set<str> = Set.new()
     let out: Vec<Option<str>> = []
@@ -600,6 +602,43 @@ priv fn unnested_fields(name: str, f: col.Field, depth: u64) -> Vec<QField> fail
     [QField { qualifier: .None, field: y }]
 }
 
+/// Whether `recompute_schema` would change nothing. For a wide table that is a fifth of the work of a new schema, which also
+/// has to look for repeated names. False if that is not easy to see.
+fn LogicalPlan.is_current(p: LogicalPlan, reg: Registry) -> bool {
+    if p.inputs.len() != 1 || !(p.node is .Projection { .. } | .SubqueryAlias { .. }) { return false }
+    let own: view DFSchema = p.own_schema
+    let s = p.inputs[0].schema()
+    if own.fdeps.len() > 0 || s.fdeps.len() > 0 || own.schema.metadata != s.schema.metadata { return false }
+    match p.node {
+        .SubqueryAlias { alias } => {
+            if own.len() != s.len() { return false }
+            for i in 0..s.len() {
+                if own.schema.fields[i] != s.schema.fields[i] || !(own.qualifiers[i] is .Some(q) && q == alias) { return false }
+            }
+            true
+        }
+        .Projection { exprs } => {
+            if own.len() != exprs.len() { return false }
+            // Columns mostly come in the order of the input.
+            let next: u64 = 0
+            for i in 0..exprs.len() {
+                let f: view col.Field = own.schema.fields[i]
+                if exprs[i].kind is .Column(c) {
+                    let here = next < s.len() && c.relation.is_some() && s.schema.fields[next].name == c.name && s.qualifiers[next] == c.relation
+                    let at: u64 = if here { next } else { (try s.resolve(c.relation, c.name)).ok() ?? std.u64.MAX }
+                    if at >= s.len() || f != s.schema.fields[at] || own.qualifiers[i] != c.relation { return false }
+                    next = at + 1
+                } else {
+                    let .Some(x) = (try exprs[i].qfield(s, reg)).ok() else { return false }
+                    if f != x.field || own.qualifiers[i] != x.qualifier { return false }
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
 /// Compute the output schema again after the inputs or the expressions of the node changed.
 pub fn LogicalPlan.recompute_schema(mut p: LogicalPlan, reg: Registry) fails { SqlError } {
     if p.node is .Union {
@@ -610,6 +649,7 @@ pub fn LogicalPlan.recompute_schema(mut p: LogicalPlan, reg: Registry) fails { S
     if !(p.node is .Projection { .. } | .Filter { .. } | .Window { .. } | .Aggregate { .. } | .Join(_) | .AsOfJoin { .. } | .SubqueryAlias { .. } | .DistinctOn { .. } | .RecursiveQuery { .. } | .Unnest(_)) {
         return
     }
+    if p.is_current(reg) { return }
     let inputs = std.mem.replace(mut p.inputs, [])
     let node = p.take_node()
     let b: LogicalPlan = if inputs.len() > 1 { inputs[1].take() } else { LogicalPlan.empty(false) }
