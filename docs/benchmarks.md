@@ -147,8 +147,9 @@ faster (07f9b5d).
 | `clickbench` | 1 | 1 | 1.00 | 0.96 | |
 | `clickbench` | 8 | 1 | 1.00 | 0.97 | |
 
-No single query has a best run that is more than 0.2 ms slower.
-Besides the windows, the first runs of `tpch` q09 (54 to 63 ms) and q21 (43 to 50) took longer on eight threads, in one round.
+In 160 pairs of query and threads, no best run is more than 0.9 ms slower, nor more than 3 % where it takes 10 ms or longer.
+Besides the windows, some first runs took longer on eight threads: `tpch` q09 (54 to 63 ms) and q21 (43 to 50), in one round, and
+`h2o_join` q05 (369 to 394).
 Peak memory is left out where most queries need too little of it for a ratio.
 
 `bench/versus.py process` measures without any clock of an engine: the time of a process with 21 runs, minus that of a
