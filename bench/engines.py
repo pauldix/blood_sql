@@ -42,6 +42,8 @@ pin = False
 cores = 1
 # Whether `blood` and `clickhouse` leave out the second process that they need to tell the CPU time.
 plain = False
+# Seconds between two looks at the memory of a process. A look costs a little time, and what comes and goes between two is missed.
+look = 0.02
 # The time that the last process took from its start to its end.
 wall_ms = 0.0
 
@@ -65,7 +67,7 @@ def spawn(cmd, stdin, env, limit_mb, seconds):
                 state["why"] = "more than %d MB" % limit_mb if now > limit_mb else "more than %d s" % seconds
                 p.kill()
                 return
-            time.sleep(0.02)
+            time.sleep(look)
 
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     t = threading.Thread(target=watch)
