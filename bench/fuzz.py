@@ -124,7 +124,8 @@ class Blood:
             path = outs[0] + ".sql"
             with open(path, "w") as f:
                 f.write(text)
-            code, out, err, _, _, why = engines.spawn([engines.CLI, "--timing", "--format", "arrow", "-f", path], b"",
+            check = ["--set", "blood_sql.check_memory=true"] if any("memory_limit" in s for s in setup) else []
+            code, out, err, _, _, why = engines.spawn([engines.CLI, "--timing", *check, "--format", "arrow", "-f", path], b"",
                                                       {"BLOOD_THREADS": str(self.threads)}, MEMORY, 60)
             err = err.decode(errors="replace")
             done = len(re.findall(r"^[\d.]+ ms, \d+ rows$", err, re.M)) - len(setup)

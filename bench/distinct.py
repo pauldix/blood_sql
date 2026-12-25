@@ -101,7 +101,7 @@ def queries(r, n):
 def ours(o, path, sqls, threads, little):
     text = "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '%s';\n" % path
     if little:
-        text += "SET datafusion.runtime.memory_limit = '%s';\nSET datafusion.runtime.temp_directory = '%s';\n" % (little, o.work)
+        text += "SET datafusion.runtime.memory_limit = '%s';\nSET datafusion.runtime.temp_directory = '%s';\nSET blood_sql.check_memory = true;\n" % (little, o.work)
     out = subprocess.run([o.shell, "--format", "json"], input=text + "".join(q + ";\n" for q in sqls), capture_output=True, text=True,
                          env=dict(os.environ, BLOOD_THREADS=str(threads)))
     rows = [json.loads(x) for x in out.stdout.splitlines() if x.startswith('{"a"')]

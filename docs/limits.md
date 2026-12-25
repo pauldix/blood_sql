@@ -118,7 +118,8 @@ What it costs, as time of reading divided by time of mapping (25 December 2026, 
 
 ## Settings of our own
 
-DataFusion has all settings of this engine but one, `blood_sql.map_files`.
-`SET`, `RESET` and `SHOW blood_sql.map_files` know it.
-`SHOW ALL` and `information_schema.df_settings` leave it out, because they list the settings of DataFusion, and DataFusion's
+DataFusion has all settings of this engine but two, `blood_sql.map_files` and `blood_sql.check_memory`.
+With the second, which is for tests, a query under a memory limit fails if an operator that has ended still counts against it.
+`SET`, `RESET` and `SHOW` know them.
+`SHOW ALL` and `information_schema.df_settings` leave them out, because they list the settings of DataFusion, and DataFusion's
 own tests compare that list.

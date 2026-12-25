@@ -121,7 +121,8 @@ def check(job):
             os.makedirs(tmp + "/spill")
             settings = ["SET datafusion.execution.target_partitions = %d" % partitions] + q.settings
             if limited:
-                settings += ["SET datafusion.runtime.memory_limit = '%s'" % q.memory, "SET datafusion.runtime.temp_directory = '%s/spill'" % tmp]
+                settings += ["SET datafusion.runtime.memory_limit = '%s'" % q.memory, "SET datafusion.runtime.temp_directory = '%s/spill'" % tmp,
+                             "SET blood_sql.check_memory = true"]
             fill = lambda s: s.replace("{tmp}", tmp).replace("{base}", base)  # noqa: E731
             statements = settings + tables + [fill(s) for s in q.setup] + [fill(q.sql)]
             out = tmp + "/ours"

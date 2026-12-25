@@ -10,7 +10,9 @@ pub fn collect(plan: phys.PhysicalPlan, cx: ExecContext) -> Vec<col.Batch>
     let again = ReadAgain.of(plan, pool.is_some())
     let rows = try {
         let env = Env { cx, workers, subqueries: [], pool: pool_of(pool), again: .Some(again) }
-        rows_of(plan, env, .None)?
+        let made = rows_of(plan, env, .None)?
+        if pool is .Some(m) { m.check(0, "a query")? }
+        made
     }
     // Whether it worked or not.
     ReadAgain.close(move again)
@@ -20,7 +22,7 @@ pub fn collect(plan: phys.PhysicalPlan, cx: ExecContext) -> Vec<col.Batch>
 /// The pool for the limit in the options.
 fn memory_pool(cx: ExecContext, workers: u64) -> Option<MemoryPool> {
     match cx.options.memory_limit {
-        .Some(n) => .Some(MemoryPool.new(n, cx.options.temp_directory, workers))
+        .Some(n) => .Some(MemoryPool.new(n, cx.options.temp_directory, workers, cx.check_memory))
         .None => .None
     }
 }
@@ -254,7 +256,9 @@ priv fn drive_other(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mu
             for i in 0..plan.inputs.len() {
                 // The next input may need the memory more than the rows of the ones before.
                 if i > 0 && env.pool is .Some(m) && m.is_half_full() { run.give_back(sink, env)? }
+                let before: u64 = match env.pool { .Some(m) => m.taken(), .None => 0 }
                 drive(plan.inputs[i], env, ops, sink, mut run)?
+                if env.pool is .Some(m) && sink is .Collect { .. } { m.check(before, "an input of a union")? }
             }
         }
         .WindowAgg { exprs, .. } | .BoundedWindowAgg { exprs, .. } =>
@@ -320,7 +324,10 @@ priv fn aggregate_onward(plan: phys.PhysicalPlan, a: phys.Aggregate, env: Env, o
         let _ = env.turn_to(before)
         if a.mode is .Partial && a.group.exprs.len() == 0 { for b in made { env.learn(plan.id, b.clone()) } }
     }
-    give(env.counted(plan, move made), env, ops, sink, mut run)?
+    let owed: u64 = std.mem.replace(mut run.owed, 0)
+    let given = try give(env.counted(plan, move made), env, ops, sink, mut run)
+    if env.pool is .Some(m) { m.shrink(owed) }
+    given?
 }
 
 priv fn loop_join(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
@@ -758,6 +765,9 @@ priv fn finish_aggregate(
         remove_files(paths)
         fail e.clone()
     }
+    // Groups in files are not counted any more, and if a worker has some, all others follow.
+    let held: u64 = 0
+    if !locals.any({ l => l.spilled.len() > 0 }) { for l in locals { held += l.held } }
     let later: Option<Vec<SpillFile>> = if onward { .Some([]) } else { .None }
     let done = try {
         let made = finish_agg(p, move locals, env, mut paths, mut counts, mut later)?
@@ -769,6 +779,7 @@ priv fn finish_aggregate(
         }
         made
     }
+    if onward && done is .Ok(_) { run.owed = held } else if env.pool is .Some(m) { m.shrink(held) }
     remove_files(paths)
     if env.meter_of(plan) is .Some(m) { m.spilled(counts) }
     done?

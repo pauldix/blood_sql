@@ -96,7 +96,7 @@ def watch(p, before=0.0):
 
 
 def ours(shell, threads, limit, setup, sql, scratch):
-    lines = TABLES + ([f"SET datafusion.runtime.memory_limit = '{limit}'"] if limit != "none" else []) + setup
+    lines = TABLES + ([f"SET datafusion.runtime.memory_limit = '{limit}'", "SET blood_sql.check_memory = true"] if limit != "none" else []) + setup
     path = os.path.join(scratch, "memory.sql")
     with open(path, "w") as f:
         f.write(";\n".join(lines + [sql]) + ";\n")

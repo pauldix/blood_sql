@@ -532,6 +532,11 @@ With little memory, "Resources exhausted" is allowed and counted: that was 18 of
 Without a memory limit we run a planned merge join as a hash join, so `merge_joins` finds the same errors as `joins`.
 Estimates such as `approx_distinct` are only checked to be within 5 % of the exact number.
 
+With a memory limit, `large.py`, `fuzz.py`, `distinct.py` and `memory.py` set `blood_sql.check_memory`: a query then fails if an
+operator has not given back what it took of the limit.
+Until 2026-12-25 a grouping that wrote no files did not, and a query with several large ones could fail without need.
+Shells from before do not know that setting.
+
 ### Differences where DataFusion 56 is wrong
 
 The fuzzer reports these too, because it cannot know which engine is right.
