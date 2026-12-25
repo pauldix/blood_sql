@@ -48,7 +48,7 @@ Run these on a machine that does nothing else.
 | Threads | `BLOOD_THREADS` | `target_partitions`, runtime threads | `threads` | `max_threads` |
 | Memory it knows of | none | none | 3200 MB, 80 % as by default | 3600 MB, 90 % as by default |
 | Other settings | none | none, or the options below | none | `join_use_nulls = 1`, as SQL has it |
-| Time is taken | by the shell, from parsing to the last row | around `ctx.sql(..).collect()` | by `.timer` | by `--time` |
+| Time is taken | by the shell, from parsing until the result is freed | around `ctx.sql(..).collect()` and freeing its result | by `.timer` | by `--time` |
 | Result goes | nowhere, after it is complete | into Arrow batches | nowhere (`.mode trash`) | nowhere (`FORMAT Null`) |
 
 - No time includes the start of a process.
@@ -94,20 +94,59 @@ of the build machine, in milliseconds.
 
 ### What each clock includes
 
-| | Freeing the result | Dropping the plan | Closing files |
-|---|---|---|---|
-| blood_sql, `--timing` | no | not looked at apart | yes |
-| DataFusion, `bench/df_worker.py` | no | not the logical plan; the rest not looked at apart | not looked at apart |
-| DuckDB, `.timer` | yes, but it keeps no result in this mode | yes | yes |
-| ClickHouse, `--time` | keeps no result | no, its last time stamp comes before | not looked at, probably no |
+**Since 8c75414 the clock ends when the result of the run is computed and freed again, for blood_sql and DataFusion.**
+DuckDB and ClickHouse keep no result.
+Results up to b31fd57 were measured with other clocks:
 
-**What a clock leaves out** matters only for large results.
-`bench/versus.py process` measures it without any clock of an engine: the time of a process with 11 runs, minus that of a
-process with one, divided by 10.
-For `h2o_join` q01 on eight threads, whose result has 9 million rows, that is 9 to 12 ms more than our clock says, 17 more than
-DataFusion's, 1 to 4 more than ClickHouse's, and the same as DuckDB's, which keeps no result.
-For `tpch` q01 and `clickbench` q04 the difference is below 1 ms in most rounds, for all four.
-`meta.json` has both ratios for each suite that was measured in this way.
+| | Freeing the result, first run | Freeing the result, later runs | Printing the result | Closing files |
+|---|---|---|---|---|
+| blood_sql up to b31fd57, and until ed5de09 | no | that of the run before | no | yes |
+| blood_sql from 8c75414 on | its own | its own | no | yes |
+| DataFusion up to b31fd57, `bench/df_worker.py` | no | no | no | not looked at apart |
+| DataFusion from 8c75414 on | its own | its own | no | not looked at apart |
+| DuckDB, `.timer` | keeps none | keeps none | keeps none | yes |
+| ClickHouse, `--time` | keeps none | keeps none | keeps none | not looked at, probably no |
+
+- For blood_sql this was settled by a library that notes each reading of the clock and each large `free`, with `h2o_join` q01.
+- For DataFusion it follows from the code of the worker.
+  From 8c75414 on, the worker also drops its data frame inside the clock.
+- The clock of DuckDB includes dropping the plan.
+  The one of ClickHouse does not, because its last time stamp comes before.
+- The shell of b31fd57 kept the result of a run until the next one had ended, so its peak memory had one result too many.
+
+**This moves the times without any change of the engine**, so do not read it as one when you compare with b31fd57.
+Eight threads, Graviton3, nothing else running, the new value divided by the old one, as a geometric mean:
+
+| | Queries | Best run | First run | Peak memory |
+|---|---|---:|---:|---:|
+| blood_sql, `h2o_join` | q01 to q05 | 0.97 | 1.00 | 0.52 |
+| blood_sql, `h2o_window` | q01 to q12 | 0.99 | 1.28 | 0.63 |
+| DataFusion, `h2o_join` | q01 to q04 | 1.07 | 1.05 | not measured |
+| DataFusion, `h2o_window` | q01 to q12 without q03 | 1.00 | 1.00 | not measured |
+
+- For blood_sql the rows compare the shell before ed5de09 with that of 8c75414, both with the engine of 1cf85b7.
+  So they contain the padding of the heaps as well ([below](#the-shell-keeps-freed-memory)), which came in between.
+  In `h2o_join` q01 freeing the own result takes 4.0 ms of 65.5, and the padding saves 6.5.
+- For DataFusion both clocks took the time of the same runs.
+  Its q05 of `h2o_join` and q03 of `h2o_window` need more than 4000 MB here.
+- On one thread only `h2o_join` q01 was measured in this way, in one round: 428 ms before and 426 after.
+
+`bench/versus.py process` measures without any clock of an engine: the time of a process with 21 runs, minus that of a
+process with 11, divided by 10.
+Until e2672bd it took 11 runs and one run.
+That was wrong for large results: a process with 11 runs holds more memory at its end, which the kernel has to clear, and
+this came out as time that each run spends outside the clock.
+Milliseconds of `h2o_join` q01 on eight threads that lie outside the clock, medians of three rounds:
+
+| | 11 less 1 run | 21 less 11 runs |
+|---|---:|---:|
+| blood_sql before ed5de09 | 7.35 | -0.23 |
+| blood_sql at 8c75414 | 0.33 | -0.23 |
+| DuckDB | -0.39 | 0.19 |
+| ClickHouse | 1.29 | -1.20 |
+
+DataFusion needed more than 4000 MB with that many runs.
+So the 7 ms that we published for b31fd57 as time for freeing results were the end of the process.
 
 ### Where the texts differ
 
