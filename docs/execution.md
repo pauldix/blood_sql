@@ -112,6 +112,7 @@ Only these fail, and by design:
 - What runs out of time, as work grows with the square of the number of keys: three tests of `pkg/exec` need more than 30
   seconds, and `cte.slt:2159`, `aggregate_memory_spill.slt:493` and query 5 of TPC-H more than the 120 for a file.
 - `ordered_aggregate_spill.slt:128`, whose limit then lacks 3 KB.
+- Random queries over many keys, which can run out of the fuzzer's 60 seconds in the same way.
 
 ### Aggregation
 
