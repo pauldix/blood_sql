@@ -77,6 +77,8 @@ linear struct SharedPage {
 pub linear struct SharedPages {
     /// The first half for pages and the second one for dictionaries, which many readers want for long.
     priv slots: Vec<std.sync.Mutex<SharedPage>>
+    /// For each place of a dictionary the name of the one that has it or is about to, see `dictionary_slot`; 0 if there is none.
+    priv names: Vec<Atomic<u64>>
     /// Buffers of pages that nobody reads any more, for the next ones.
     priv spare: std.sync.Mutex<Vec<Vec<u8>>>
     /// The bytes of all pages, and a clock that goes on with each page that is opened.
@@ -95,8 +97,12 @@ pub linear struct SharedPages {
 pub fn SharedPages.new(readers: u64, columns: u64) -> SharedPages {
     let places: u64 = std.num.clamp(readers * columns * 2, LEAST_SLOTS, MOST_SLOTS)
     let slots: Vec<std.sync.Mutex<SharedPage>> = []
-    if readers > 1 { for _ in 0..places * 2 { slots.push(std.sync.Mutex.new(SharedPage {})) } }
-    SharedPages { slots: move slots, spare: std.sync.Mutex.new([]), total: Atomic.new(0), clock: Atomic.new(0), limit: Atomic.new(SHARED_TOTAL), races: new_races() }
+    let names: Vec<Atomic<u64>> = []
+    if readers > 1 {
+        for _ in 0..places * 2 { slots.push(std.sync.Mutex.new(SharedPage {})) }
+        for _ in 0..places { names.push(Atomic.new(0)) }
+    }
+    SharedPages { slots: move slots, names: move names, spare: std.sync.Mutex.new([]), total: Atomic.new(0), clock: Atomic.new(0), limit: Atomic.new(SHARED_TOTAL), races: new_races() }
 }
 
 /// Leaves room for so many bytes of `KeptPages`, so that both together do not take more than `SHARED_TOTAL`.
@@ -104,7 +110,7 @@ pub fn SharedPages.leave(p: SharedPages, bytes: u64) { p.limit.store(SHARED_TOTA
 
 /// Gives the memory back.
 pub fn SharedPages.close(move p: SharedPages) {
-    let SharedPages { slots, spare, total: _, clock: _, limit: _, races: _ } = move p
+    let SharedPages { slots, names: _, spare, total: _, clock: _, limit: _, races: _ } = move p
     let _ = std.sync.Mutex.into_inner(move spare)
     for s in move slots {
         let SharedPage { page, values, file: _, at: _, size: _, used: _, asked: _, packed: _, rows: _ } = std.sync.Mutex.into_inner(move s)
@@ -114,13 +120,64 @@ pub fn SharedPages.close(move p: SharedPages) {
 }
 
 @overflow(wrap)
-fn SharedPages.slot(p: SharedPages, file: u64, at: u64) -> u64 {
-    let h: u64 = (at + file * 0x1_0000_0001) * 0x9e37_79b9_7f4a_7c15
-    (h >> 32) % (p.slots.len() / 2)
+priv fn page_name(file: u64, at: u64) -> u64 { (at + file * 0x1_0000_0001) * 0x9e37_79b9_7f4a_7c15 }
+
+fn SharedPages.slot(p: SharedPages, file: u64, at: u64) -> u64 { (page_name(file, at) >> 32) % (p.slots.len() / 2) }
+
+/// A dictionary may have one of so many places. All readers of a row group want it until they are done with their part, so one
+/// that takes the place of another costs much more than a page that does.
+priv const CHOICES: u64 = 4
+
+priv fn name_at(a: Atomic<u64>) -> u64 { a.load(.Acquire) }
+
+priv fn set_name(a: Atomic<u64>, name: u64) { a.store(name, .Release) }
+
+/// Gives a free place a name. Also true if another reader of the same row group was faster.
+priv fn take_name(a: Atomic<u64>, name: u64) -> bool {
+    let (seen, ok) = a.compare_exchange(0, name, .AcqRel, .Acquire)
+    ok || seen == name
 }
 
-/// The place of a dictionary.
-priv fn SharedPages.dictionary_slot(p: SharedPages, file: u64, at: u64) -> u64 { p.slots.len() / 2 + p.slot(file, at) }
+/// When somebody last asked for what is in the place: 0 if it is empty, and `MAX` if somebody is at it.
+priv fn last_use(slot: std.sync.Mutex<SharedPage>) -> u64 {
+    let used: Option<u64> = slot.try_with { mut x => if x.size > 0 { x.used } else { 0u64 } }
+    used ?? std.u64.MAX
+}
+
+/// The place of a dictionary, if it has one. The names only say where to look, without a lock: who takes the place must see
+/// whether the dictionary is there.
+priv fn SharedPages.dictionary_slot(p: SharedPages, file: u64, at: u64) -> Option<u64> {
+    let name: u64 = page_name(file, at) | 1
+    let first: u64 = p.slot(file, at)
+    for k in 0..CHOICES {
+        let i: u64 = (first + k) % p.names.len()
+        if name_at(p.names[i]) == name { return .Some(p.names.len() + i) }
+    }
+    .None
+}
+
+/// The place of a dictionary, which gets a free one if it has none, or else that of the one that nobody has asked for the longest.
+priv fn SharedPages.claim_dictionary_slot(p: SharedPages, file: u64, at: u64) -> u64 {
+    if p.dictionary_slot(file, at) is .Some(i) { return i }
+    let name: u64 = page_name(file, at) | 1
+    let first: u64 = p.slot(file, at)
+    for k in 0..CHOICES {
+        let i: u64 = (first + k) % p.names.len()
+        if take_name(p.names[i], name) { return p.names.len() + i }
+    }
+    let oldest: u64 = std.u64.MAX
+    let which: u64 = first
+    for k in 0..CHOICES {
+        let i: u64 = (first + k) % p.names.len()
+        let used: u64 = last_use(p.slots[p.names.len() + i])
+        if used < oldest {
+            oldest = used
+            which = i
+        }
+    }
+    set_name(p.names[which], name)
+    p.names.len() + which
+}
 
 /// Buffers smaller than this are not worth the trouble, and at most so many are spare.
 priv const SPARE_BYTES: u64 = 65536
@@ -254,7 +311,8 @@ fn SharedPages.open_dictionary(
 /// The dictionary that is stored at `at`, if it still has its place, to look up `n` values. Whoever asks for the value that
 /// makes them twice as many as it has makes the words for all readers, while the others go on without.
 fn SharedPages.lease_dictionary(p: SharedPages, file: u64, at: u64, n: u64) -> Option<std.sync.Shared<Vals>> {
-    let slot: view std.sync.Mutex<SharedPage> = p.slots[p.dictionary_slot(file, at)]
+    let .Some(place) = p.dictionary_slot(file, at) else { return .None }
+    let slot: view std.sync.Mutex<SharedPage> = p.slots[place]
     let now: u64 = p.clock.fetch_add(1, .Relaxed)
     let pack: bool = false
     let found: Option<std.sync.Shared<Vals>> = slot.with { mut x =>
@@ -304,7 +362,7 @@ fn SharedPages.dictionary(
 priv fn SharedPages.load_dictionary(
     p: SharedPages, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec, hint: SnapHint,
 ) -> std.sync.Shared<Vals> fails { Error } {
-    let slot: view std.sync.Mutex<SharedPage> = p.slots[p.dictionary_slot(file, at)]
+    let slot: view std.sync.Mutex<SharedPage> = p.slots[p.claim_dictionary_slot(file, at)]
     let now: u64 = p.clock.fetch_add(1, .Relaxed)
     let r: Result<std.sync.Shared<Vals>, Error> = slot.with { mut x => try x.dictionary(p.total, now, file, at, h, body, t, codec, hint) }
     if p.total.load(.Relaxed) > p.limit.load(.Relaxed) { p.make_room(0) }

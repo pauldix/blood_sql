@@ -531,6 +531,8 @@ Readers of nested columns always have a copy.
 A page goes when the readers together have read all of its rows, and its buffer serves the next page that is opened.
 Pages that some reader passed over stay until something else takes their place.
 There are twice as many places for pages as workers times columns, at least 64 and at most 2048, and as many for dictionaries.
+A page has one place where it can be, and a dictionary four: its readers come back to it for each batch, so two of them must not
+chase each other out of one place.
 If a page loses its place while it is read, its reader decompresses it again for itself.
 Shared pages and dictionaries take up to about 128 MB, which are not part of the memory limit.
 Only very wide scans come near that: with 420 columns and eight threads, the peak was 40 to 160 MB higher than with 64 places.
