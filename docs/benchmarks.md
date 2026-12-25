@@ -501,6 +501,9 @@ Each query below was run in DataFusion 56.0.0 by itself.
     With `f` as `CREATE TABLE f AS SELECT * FROM (VALUES (1)) AS t(a)`, this returns one row instead of none:
     `SELECT 1 AS x FROM (SELECT count(*) AS n FROM f) AS s
     WHERE n NOT IN (3, 4, 5, 6) AND CASE WHEN false THEN n END NOT IN (1, 2, 5, 6)`
+13. `ORDER BY` can be left out of a plan with two joins, a constant from a subquery and `GROUP BY`; the cause is not known.
+    With `t` as `SELECT column1 AS d, column2 AS s FROM (VALUES (1, 0), (1, -33))`, this returns 0 before -33:
+    `SELECT x.s AS c0, CAST(z.c0 AS TIMESTAMP WITH TIME ZONE) AS c1 FROM t AS x JOIN t AS y ON x.s = x.s JOIN (SELECT 5 AS c0, d AS c2 FROM t) AS z ON x.d = z.c2 GROUP BY x.s, CAST(z.c0 AS TIMESTAMP WITH TIME ZONE) ORDER BY 1`
 
 Sums and averages of floats over a frame that slides differ in the last digits, because both engines add and subtract, in
 another order.
