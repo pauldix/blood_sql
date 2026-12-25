@@ -2,13 +2,14 @@
 """Measures blood_sql against DataFusion, DuckDB and ClickHouse, and sums up what was measured.
 
   bench/versus.py run NAME SUITE[/QUERY]... [--threads 1,8] [--seconds N] [--limit MB] [--rivals A,B]
-  bench/versus.py check NAME SUITE/QUERY...     compares results once more, and measures nothing
+  bench/versus.py check NAME SUITE[/QUERY]...   compares the results, and measures nothing
   bench/versus.py report NAME [--queries] [--publish]
 
 `report --publish` writes each suite with 3 rounds of every query to bench/results/published/SUITE.tsv, and what is needed to read the
 files to meta.json there.
 
-`run` adds to bench/results/NAME.json and stops after --seconds (default 800); repeat it until it says "complete".
+`check` can run on another machine with the same data, since it takes longer than the measurement; add the lines of its file to
+the other one. `run` adds to bench/results/NAME.json and stops after --seconds (default 800); repeat it until it says "complete".
 
 - A round is one process of each engine for one query and number of threads, right after each other. The order changes from
   round to round: each engine takes each place.
@@ -20,7 +21,7 @@ files to meta.json there.
   on both sides of 1. Those of h2o_window get 3 in any case. A ratio is the median of the ratios of the rounds, our time divided by the rival's.
 - `datafusion` runs with its defaults, `datafusion+` with the options below. Each suite counts from the better of the two.
 - Every rival gets the text of the query in bench/queries. Where its dialect or its meaning differs, there is another text
-  in SUITE/duckdb or SUITE/clickhouse, whose first line says why. The results are compared with ours before the first round.
+  in SUITE/duckdb or SUITE/clickhouse, whose first line says why. `check` compares the results with ours.
 - An engine that fails (an error, more memory than --limit, more than 300 s) is recorded as failed and not run again.
 """
 import argparse
@@ -152,8 +153,10 @@ def run(o):
         todo += [q for q in found if q not in todo]
     if o.do == "check":
         for q in todo:
+            if o.missing and all((("/".join(q)), e) in s.checks for e in o.rivals):
+                continue
             for e, state, why in check(q, o.rivals, max(o.threads) or 16, o.limit):
-                print("/".join(q), e, state, why[:200])
+                print("/".join(q), e, state, why[:200], flush=True)
                 s.write({"query": "/".join(q), "engine": e, "check": state, "why": why[:1500]})
         return 0
     rev = os.environ.get("BLOOD_SQL_REV") or subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
@@ -166,9 +169,6 @@ def run(o):
         # Those with the fewest rounds first, so that the rounds of one query lie apart.
         q, t = min(left, key=lambda x: len(s.rounds.get(("/".join(x[0]), x[1]), [])))
         name, began = "/".join(q), time.time()
-        if any((name, e) not in s.checks for e in o.rivals):
-            for e, state, why in check(q, [e for e in o.rivals if (name, e) not in s.checks], max(o.threads) or 16, o.limit):
-                s.write({"query": name, "engine": e, "check": state, "why": why[:1500]})
         first = execute("blood", q, t, 2, None, o.limit)
         repeat = 3 if first.error else 2 if min(first.ms) > 2000 else max(3, min(10, math.ceil(1000 / max(min(first.ms), 0.1))))
         # The options do not belong to DataFusion as it comes.
@@ -329,6 +329,7 @@ def main():
     ap.add_argument("--limit", type=int, default=4000)
     ap.add_argument("--rivals", type=lambda s: s.split(","), default=RIVALS)
     ap.add_argument("--queries", action="store_true")
+    ap.add_argument("--missing", action="store_true", help="check: only what has not been compared")
     ap.add_argument("--publish", action="store_true")
     o = ap.parse_args()
     return report(o) if o.do == "report" else run(o)
