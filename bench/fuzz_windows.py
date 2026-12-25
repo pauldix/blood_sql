@@ -4,7 +4,13 @@ Frames are of ROWS, RANGE and GROUPS, before, around or after the row, often emp
 one, some, one large among tiny ones, or a row each, and some have more than the 32,768 rows after which sums of floats are
 made in pieces. Floats are multiples of 1/4, so that sums are exact in any order: what differs is a wrong frame and not
 rounding. Some columns have infinite values and NaN. Calls that look at more than ties order by all columns.
+
+If another call of the query needs the rows the other way round, DataFusion 56 turns a frame around. It then has to take
+values out of a sum that otherwise only grows, and one infinite value makes all later sums NaN. So sums of such columns stand
+alone in their query.
 """
+import math
+
 from fuzz_gen import E, Query
 
 
@@ -44,7 +50,7 @@ class Numbered(Query):
 
 class Gen:
     def __init__(self, r, tables):
-        self.r, self.tables = r, tables
+        self.r, self.tables, self.no_sums = r, tables, False
 
     def frame(self, sliding, ranges):
         """A frame, and whether it goes by ROWS."""
@@ -69,6 +75,8 @@ class Gen:
                          "lag", "lead", "ntile"])
         if kind == "text" and name in ("sum", "avg"):
             kind, x = "float", "a.x"
+        if self.no_sums and x == "a.x" and name in ("sum", "avg"):
+            kind, x = "int", "a.i"
         part = "PARTITION BY %s " % r.choice(["a.p", "a.p", "a.p", "a.p, a.o", "a.id"]) if r.random() < 0.55 else ""
         turn = lambda: r.choice(["", "", " DESC", " NULLS FIRST", " DESC NULLS LAST"])  # noqa: E731
         if name in ("rank", "dense_rank"):
@@ -91,7 +99,9 @@ class Gen:
     def window_query(self):
         r, q = self.r, Numbered()
         q.source = (r.choice(["t0", "t1", "t2", "t2"]), "a")
-        q.items = [E("int", "a.id")] + [self.call() for _ in range(r.choice([1, 1, 2, 3, 4]))]
+        calls = r.choice([1, 1, 2, 3, 4])
+        self.no_sums = calls > 1 and any(x is not None and not math.isfinite(x) for _, _, _, x, _, _ in self.tables[q.source[0]][1])
+        q.items = [E("int", "a.id")] + [self.call() for _ in range(calls)]
         if r.random() < 0.2:
             q.where = [E("bool", r.choice(["a.i < 700", "a.p = 0", "a.id < 33000", "a.x IS NULL"]))]
         if r.random() < 0.1:
