@@ -126,7 +126,9 @@ With more groups that only happens if one of them has so many of the values that
 Partitions by a single whole number go by the hash of its block, so that a partition's keys stay close together.
 A worker that finds hardly any repeated keys stops looking them up and only partitions.
 A lone worker does so only if it expects more than 524,288 groups, since one table for fewer costs up to 45 % less.
-It knows what part of its source is read (`Local.part`): 32,768 groups after a quarter of the file will be about 131,000.
+It knows what part of its source is read (`Local.part`) and how the number of groups has grown so far (`growth.blood`).
+Keys at random give ever fewer new groups: 262,144 after 620,000 of 4 million rows mean 300,000 at the end.
+Sorted keys go on in proportion, and if some keys are frequent, the number grows like a power of the number of rows.
 It gives the table the size for so many at once, and looks again with each chunk, so that a wrong guess ends where it shows.
 A sample of the keys, chosen by their hashes, shows it when they repeat later on, and then it starts again
 (`key_sample.blood`).
