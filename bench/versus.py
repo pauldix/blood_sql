@@ -25,8 +25,9 @@ the other one. `run` adds to bench/results/NAME.json and stops after --seconds (
 - Every rival gets the text of the query in bench/queries. Where its dialect or its meaning differs, there is another text
   in SUITE/duckdb or SUITE/clickhouse, whose first line says why. `check` compares the results with ours.
 - `process` is a second measure that does not depend on what the clock of an engine includes, such as freeing the result or
-  closing files: the time of a whole process with 11 runs, minus that of one with a single run, divided by 10. It is the
-  mean of the later runs, so it is larger than the time of a round. 3 rounds, with the ratio as above.
+  closing files: the time of a whole process with 21 runs, minus that of one with 11, divided by 10. It is the mean of
+  the later runs, so it is larger than the time of a round. 3 rounds, with the ratio as above. A process with a single run would not
+  do for the smaller one: it often holds less memory at its end, which the system has to clear.
 - `first` is a third one, with the clocks of the engines: the median of 5 processes that run the query once. The files are in the
   system's cache, but the engine has everything else before it: memory from the system, threads, dictionaries of its own.
 - An engine that fails (an error, or more memory than --limit) is recorded as failed and not run again. If its runs together
@@ -226,7 +227,7 @@ def run(o):
 
 
 def processes(o, s, todo, start):
-    """Measures the difference between processes with 11 runs and with one."""
+    """Measures the difference between processes with 21 runs and with 11."""
     left = [("/".join(q), q, t, k) for k in range(ROUNDS) for q in todo for t in o.threads]
     left = [x for x in left if len(s.processes.get((x[0], x[2]), [])) <= x[3]]
     while left and time.time() - start < o.seconds:
@@ -236,7 +237,7 @@ def processes(o, s, todo, start):
         r = {"query": name, "threads": t, "process_ms": {}, "clock_ms": {}, "errors": {}}
         for e in who:
             wall, x = [], None
-            for repeat in (1, 11):
+            for repeat in (11, 21):
                 x = execute(e, q, t, repeat, None, o.limit, plain=True)
                 wall.append(engines.wall_ms)
                 if x.error:
@@ -244,7 +245,7 @@ def processes(o, s, todo, start):
             if x.error:
                 r["errors"][e] = x.error[-300:]
                 continue
-            r["process_ms"][e], r["clock_ms"][e] = round((wall[1] - wall[0]) / 10, 3), round(sum(x.ms[1:]) / 10, 3)
+            r["process_ms"][e], r["clock_ms"][e] = round((wall[1] - wall[0]) / 10, 3), round(sum(x.ms[11:]) / 10, 3)
         s.write(r)
     print("%d rounds left, repeat the command" % len(left) if left else "complete")
     return 3 if left else 0
@@ -383,7 +384,7 @@ def publish(s, suite, names, threads, who, counts, parts):
         "ms": "median over the rounds; the time of a round is the best of its 2 to 10 runs, without the start of the process",
         "least ms, largest ms": "the same for the best and the worst round", "cpu_ms": "CPU time of a run, all threads, without the first run",
         "mb": "largest memory of the process without mapped files", "ratio": "median over the rounds of the time of blood divided by the time of the engine; below 1 blood is faster",
-        "process (in meta.json)": "a second measure without the clocks of the engines: the time of a process with 11 runs minus that of one with a single run, divided by 10; outside the clock is what a run takes beyond the time that the engine reports, median over the queries",
+        "process (in meta.json)": "a second measure without the clocks of the engines: the time of a process with 21 runs minus that of one with 11, divided by 10; outside the clock is what a run takes beyond the time that the engine reports, median over the queries",
         "first (in meta.json)": "the first run in a process, by the clock of the engine, median of %d processes; first by best run says how many times as long as the best run it takes" % FIRST_ROUNDS,
         "check": "whether the result is that of blood", "rewritten for": "engines that got another text with the same meaning, bench/queries/SUITE/ENGINE",
         "errors": "why an engine has no time",
