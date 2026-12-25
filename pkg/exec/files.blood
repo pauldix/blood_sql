@@ -12,6 +12,8 @@ namespace exec
 pub struct FileSource {
     /// See `early_keys`.
     early: Vec<u64>
+    /// Of a scan of Parquet files, one for each map.
+    footers: [parquet_io.ParquetFile]
     files: Vec<OpenFile>
     /// The contents of each file, and its partition values. Apart from `files`, as a `Vec` cannot take a
     /// struct that both owns and borrows.
@@ -104,7 +106,8 @@ enum TextFormat {
 }
 
 struct OpenFile {
-    parquet: Option<parquet_io.ParquetFile>
+    /// The number of its footer.
+    parquet: Option<u64>
     arrow: Option<ipc_io.IpcReader> = .None
     avro: Option<avro_io.AvroReader> = .None
     /// The columns of a CSV file whose header says which ones it has.
@@ -350,6 +353,17 @@ priv fn scan_mapped(
 
     // Whether a limit may take any rows. Plans rely on the order that a scan has, whether or not it is marked to keep it.
     let any_rows = !s.preserve_order && !s.reverse_rows && s.reorder_by.is_none() && s.orderings.len() == 0
+    // A footer may be large, so parts of the same file share it.
+    let footers: Vec<parquet_io.ParquetFile> = []
+    if s.format is .Parquet(o) {
+        let options = parquet_io.SchemaOptions {
+            binary_as_string: o.binary_as_string, int96_unit: o.coerce_int96 ?? .Nanosecond
+            int96_zone: if o.coerce_int96.is_some() { o.coerce_int96_tz.clone() } else { .None }
+        }
+        let begun: u64 = if measured { now_ns() } else { 0 }
+        for m in maps { footers.push(open_with(m.view_of(), options, o.keys) catch { e => fail parquet_error(e) }) }
+        if measured { footer_nanos += now_ns() - begun }
+    }
     let files: Vec<OpenFile> = []
     let contents: Vec<[u8]> = []
     let partition_values: Vec<[col.Scalar]> = []
@@ -365,18 +379,9 @@ priv fn scan_mapped(
         partition_values.push(of_path)
         match s.format {
             .Parquet(o) => {
-                let options = parquet_io.SchemaOptions {
-                    binary_as_string: o.binary_as_string, int96_unit: o.coerce_int96 ?? .Nanosecond
-                    int96_zone: if o.coerce_int96.is_some() { o.coerce_int96_tz.clone() } else { .None }
-                }
-                let begun: u64 = if measured { now_ns() } else { 0 }
-                // Partitions may have parts of the same file.
                 let same: u64 = opened[map_of[i]]
-                let f = if same < i && files[same].parquet is .Some(q) { q.clone() } else {
-                    open_with(bytes, options, o.keys) catch { e => fail parquet_error(e) }
-                }
+                let f: view parquet_io.ParquetFile = footers[map_of[i]]
                 opened[map_of[i]] = std.num.min(same, i)
-                if measured { footer_nanos += now_ns() - begun }
                 let columns = match_columns(s.table_schema, s.n_partition_cols, f.schema.schema)
                 let alive = col.Bits.filled(f.meta.row_groups.len(), true)
                 let full: Option<col.Bits> = .None
@@ -419,7 +424,7 @@ priv fn scan_mapped(
                 if s.reverse_rows { mine.reverse() }
                 pieces.append_copy(mine)
                 let cuts = cut_columns(f, mut columns, fields, s.table_schema)
-                files.push(OpenFile { parquet: .Some(f), columns, cuts, page_hints, alive: .Some(judged), full, ranks })
+                files.push(OpenFile { parquet: .Some(map_of[i]), columns, cuts, page_hints, alive: .Some(judged), full, ranks })
             }
             .Csv(o) => {
                 let end: Option<u8> = o.terminator
@@ -484,7 +489,8 @@ priv fn scan_mapped(
         for x in 0..width { if used.contains(x) && output_columns.contains(x) { c.shared_columns += 1 } }
         let limit: Option<u64> = if any_rows { s.limit } else { .None }
         for i in 0..parts.len() {
-            if files[i].parquet is .Some(q) {
+            if files[i].parquet is .Some(at) {
+                let q: view parquet_io.ParquetFile = footers[at]
                 c.add_file(ScannedFile {
                     src: q.source(contents[i]), part: parts[i], columns: files[i].columns, options: o
                     hints: with_constants(q, files[i].columns, partition_values[i], settled)?, page_hints: files[i].page_hints, limit
@@ -500,17 +506,17 @@ priv fn scan_mapped(
     let met: Vec<Vec<GroupTally>> = []
     if counted.is_some() && (top.is_some() || extremes.len() > 0) {
         for x in files {
-            let n: u64 = if x.parquet is .Some(q) { q.meta.row_groups.len() } else { 0 }
+            let n: u64 = if x.parquet is .Some(at) { footers[at].meta.row_groups.len() } else { 0 }
             met.push([GroupTally { read: Tally.new(), passed: Tally.new() } for _ in 0..n])
         }
     }
     if (top.is_some() || extremes.len() > 0) && files.len() > 0 && files[0].parquet.is_some() { cut_first(mut pieces, s.reverse_rows) }
-    if hold && pieces.len() > 1 && pays(wanted_bytes(files, pieces, stored), workers) { map_for_workers(maps, open, workers, mut own_maps) }
+    if hold && pieces.len() > 1 && pays(wanted_bytes(footers, files, pieces, stored), workers) { map_for_workers(maps, open, workers, mut own_maps) }
     close_files(mut open)
     let source = FileSource {
         early, codes, lone_key: sink is .Aggregate { spec } && spec.group.exprs.len() == 1, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top, extremes
         text: text_format(s), text_columns: stored
-        files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
+        footers, files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
         reverse_rows: s.reverse_rows, shared, maps: WorkerMaps.new(maps, own_maps, move map_of, workers)
     }
     run_source(.Files(source), ops, sink, env, mut run)?
@@ -525,12 +531,13 @@ priv fn scan_mapped(
 }
 
 /// The stored size of these columns of the table in the row groups that are read.
-priv fn wanted_bytes(files: [OpenFile], pieces: [Piece], columns: [u64]) -> u64 {
+priv fn wanted_bytes(footers: [parquet_io.ParquetFile], files: [OpenFile], pieces: [Piece], columns: [u64]) -> u64 {
     let n: u64 = 0
     for p in pieces {
         if p.from > 0 { continue }
         let file: view OpenFile = files[p.file]
-        let .Some(q) = file.parquet else { continue }
+        let .Some(foot) = file.parquet else { continue }
+        let q: view parquet_io.ParquetFile = footers[foot]
         for c in columns {
             if c >= file.columns.len() { continue }
             let .Stored { at, .. } = file.columns[c] else { continue }
@@ -746,7 +753,7 @@ pub struct PieceReader {
 pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local) needs { std.sys.Fs } fails { expr.SqlError } {
     let p: Piece = f.pieces[i]
     let file: view OpenFile = f.files[p.file]
-    let .Some(q) = file.parquet else {
+    let .Some(foot) = file.parquet else {
         if file.arrow is .Some(r) {
             let (wanted, targets) = stored_columns(f, file)
             let b = r.read(f.contents[p.file], p.group, wanted) catch { e => fail arrow_error(e) }
@@ -762,6 +769,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         read_text(f, file, p, ops, sink, cx, mut l)?
         return
     }
+    let q: view parquet_io.ParquetFile = f.footers[foot]
     let src = q.source(f.maps.of(p.file, l.worker)).sharing(f.shared, p.file)
     if f.filters.len() == 0 && f.output_columns.len() == 0 {
         // Only the number of rows counts.

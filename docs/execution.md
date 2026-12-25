@@ -469,8 +469,10 @@ Milliseconds until the map is closed, and CPU time with 16 threads:
 | `pread` | 117 | 15 | 8 | 123 |
 | one map, `madvise` by all threads at the end | 105 | 15 | 8 | 110 |
 
-Parts of the same file share what its bounds and bloom filters say about its row groups (`OpenFile.alive`), and for a top-k
-or for `min` and `max` the order in which to read them (`OpenFile.ranks`).
+Parts of the same file share its footer, what its bounds and bloom filters say about its row groups (`OpenFile.alive`), and
+for a top-k or for `min` and `max` the order in which to read them (`OpenFile.ranks`).
+There are as many parts as threads, and the footer of a file with 226 row groups of 105 columns takes 0.5 ms to copy.
+Reading it takes 6 ms, on one thread and again for each query; what the planner keeps of it are only the statistics.
 
 A filter directly above a Parquet scan runs inside it, from the cheapest means to the dearest:
 
