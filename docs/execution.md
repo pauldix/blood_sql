@@ -211,7 +211,7 @@ The build side is complete before the probe side opens its files. So a scan ther
 1. The least and the greatest key, or a list of all keys if there are at most 20, become ordinary conditions of the
    scan. They also rule out row groups by their bounds.
 2. Rows that pass are looked up in the join's own index, before any other column is decoded. For a single whole number
-   whose range is at most 256 times the number of rows, or below two million, there is a bitmap instead, which stays in
+   whose range is at most 256 times the number of rows, or below eight million, there is a bitmap instead, which stays in
    the cache.
    A hash table of few whole numbers gets 16 slots for each, up to 4096 (`GroupTable.spread`): in a table that is half full,
    it is a matter of luck whether a missing key meets another one, and the processor often guesses wrong.
