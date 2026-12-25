@@ -357,6 +357,10 @@ bench/large.py groups/late_last --seed 2 --shell PATH
 
 Some errors only show at size: two of 400,000 keys share 32 bits of their hash, or a table of groups is divided among
 workers.
+`bench/decimals.py --shell PATH --work DIR` compares sums and products of decimals with exact arithmetic in Python, and
+writes and reads the largest number of every precision. On 2026-12-25 it found that our Parquet writer cut off large
+numbers of 19, 24, 36, 48, 60, 65 or 72 digits, since its first version.
+
 `bench/large.py` runs 261 fixed queries over tables of 200,000 to 3 million rows, which are made from a seed, and compares
 all rows of each result with DataFusion's.
 Nearly every query puts out the numbers of the rows that it used, so a row with the values of another one is seen.
