@@ -1,0 +1,652 @@
+/// Grouping for `ORDER BY count(*) DESC LIMIT k`, without forming the groups that cannot be among the first `k`.
+///
+/// Once a worker has some thousand groups, its table takes no new keys. It stays in the cache, and frequent keys are mostly in
+/// it. Rows with other keys are put aside. At the end the groups in the tables of all workers give a bound: the first `k`
+/// groups are not later than the `k`-th of these. Then the rows that were put aside are counted by some bits of their hashes,
+/// together with the groups in the tables. A group cannot have more rows than there are with its bits, so most rows can be
+/// dropped without a look at their keys. The few that are left are grouped as usual.
+///
+/// Groups with equal counts come in the order in which they first appeared, whatever the number of workers. So each row that is
+/// put aside keeps its position.
+///
+/// The idea is from ClickHouse, by what its log and its settings `enable_adaptive_aggregator` and
+/// `query_plan_aggregation_bucket_top_k` say.
+namespace exec
+
+/// Groups from which a table takes no more.
+const FROZEN_GROUPS: u64 = 16384
+
+/// With more groups it is too late for that: the table does not fit into the cache.
+const LATEST_GROUPS: u64 = 49152
+
+/// It has to be likely that a worker would have so many in the end.
+const LEAST_GROUPS: u64 = 65536
+
+/// Rows after which a worker checks whether it was right to put rows aside, and whether to look for keys in its table.
+const FROZEN_TRIAL: u64 = 16384
+
+/// If more rows are wanted, all groups are formed.
+const MOST_TOP: u64 = 1000
+
+/// The first `k` groups by the aggregate `agg`, which counts all rows, are wanted.
+@derive(Copy)
+struct TopCounts { k: u64, agg: u64, workers: u64 }
+
+/// How many rows a group has, and the position of the first.
+@derive(Copy)
+struct GroupRank { count: u64, first: u64 }
+
+fn GroupRank.is_before(a: GroupRank, b: GroupRank) -> bool { a.count > b.count || (a.count == b.count && a.first < b.first) }
+
+/// Rows of one chunk whose keys are not in the table.
+struct AsidePart {
+    keys: Vec<col.Column>
+    args: Vec<Vec<col.Datum>>
+    filters: Vec<Option<col.Bits>>
+    /// Where the chunk begins, and how many of its rows these are.
+    at: u64
+    len: u64
+    /// Half of the hash of each key.
+    hashes: Vec<u32>
+}
+
+/// A table that takes no new keys.
+struct FrozenKeys {
+    on: bool = false
+    /// Keys are not looked up any more, because hardly any was in the table.
+    blind: bool = false
+    /// It was given up, or is over.
+    done: bool = false
+    /// Rows since then, and those among them that were put aside.
+    rows: u64 = 0
+    aside: u64 = 0
+    /// How many rows may be put aside, and how many bytes they may take. So far they take `bytes`.
+    most: u64 = 0
+    most_bytes: u64 = 0
+    bytes: u64 = 0
+    /// The rows put aside after which their keys are counted.
+    next_check: u64 = FIRST_CHECK
+    /// Two bits for the hash of each key in the table.
+    filter: Vec<u64> = []
+    parts: Vec<AsidePart> = []
+    /// The numbers of the rows that are to be grouped after all, for `add_left`.
+    left: Vec<u32> = []
+}
+
+/// What a top-k above the aggregation `a` asks for, if this can use it.
+fn top_counts_of(a: phys.Aggregate, p: AggPlan, ops: [Op], sink: Sink, env: Env) -> Option<TopCounts> {
+    let .TopK { keys, k, .. } = sink else { return .None }
+    if k == 0 || keys.len() != 1 || !keys[0].options.descending { return .None }
+    if p.pool.is_some() || p.clusters.len() > 0 || p.from_state || p.to_state || a.group.has_grouping_set || p.n_group == 0 { return .None }
+    let .Some(at) = source_column(ops, keys[0].expr) else { return .None }
+    if at < p.n_group || at >= p.n_group + a.aggs.len() { return .None }
+    let x: view phys.AggExpr = a.aggs[at - p.n_group]
+    if x.distinct || x.filter.is_some() || x.args.any({ e => e.nullable }) || p.specs[at - p.n_group].code != func.AGG_COUNT { return .None }
+    .Some(TopCounts { k, agg: at - p.n_group, workers: env.workers })
+}
+
+/// The column that the expression is before all of `ops`, if these only compute or choose columns.
+fn source_column(ops: [Op], e: phys.PhysExpr) -> Option<u64> {
+    let .Some(at) = e.as_column() else { return .None }
+    // The first is the last one that rows go through.
+    for i in 0..ops.len() {
+        match ops[i] {
+            .Project { exprs, .. } => {
+                let .Some(x) = exprs[at].expr.as_column() else { return .None }
+                at = x
+            }
+            .Select { columns } => { at = columns[at] }
+            _ => { return .None }
+        }
+    }
+    .Some(at)
+}
+
+/// Whether the table should take no more keys from now on, of which it has `groups`. Not if `keys` are codes of texts, whose
+/// groups are in a list.
+fn AggLocal.freezes(l: AggLocal, p: AggPlan, groups: u64, keys: [view col.Column]) -> bool {
+    let .Some(top) = p.top else { return false }
+    if top.k > MOST_TOP || l.frozen.on || l.frozen.done || l.skip || groups < FROZEN_GROUPS || groups > LATEST_GROUPS { return false }
+    if l.progress <= 0.0 || l.table.is_direct() || is_lone_code(keys, p.key_types) { return false }
+    let all: f64 = l.rows.to_f64() / l.progress
+    let expected: f64 = l.growth.expect(l.rows, groups, all)
+    if expected < LEAST_GROUPS.to_f64() { return false }
+    // Frequent keys save more if they are texts. For others this is only worth it if it is sure to be.
+    let share: f64 = if p.has_text_key() { 0.5 } else { 1.0 }
+    let aside: f64 = (all - l.rows.to_f64()) * share
+    let bytes: u64 = 4
+    for k in keys { bytes += aside_bytes(k) / std.num.max(k.len, 1) }
+    aside <= expected * l.rows_aside(p) && aside * bytes.to_f64() <= expected * l.bytes_aside()
+}
+
+/// Note the positions of the groups that are new with some rows of a chunk. Others of it may come at another time.
+fn AggLocal.note_places(mut l: AggLocal, ids: [u32], groups: u64, at: u64) {
+    if l.first.len() == groups { return }
+    for i in 0..ids.len() { if ids[i].to_u64() == l.first.len() { l.first.push(at + l.places[i].to_u64()) } }
+}
+
+/// How many rows may be put aside for each group that there will be. A group that has more is better added up at once, but to
+/// look up a key of several columns, or a text, in a large table takes longer than to keep a row and count it at the end.
+priv fn AggLocal.rows_aside(l: AggLocal, p: AggPlan) -> f64 { if l.table.is_packed() { 2.0 } else if p.has_text_key() { 12.0 } else { 3.0 } }
+
+/// How many bytes they may take for each group: twice as many as in the table, because at times that is there twice while it
+/// grows.
+priv fn AggLocal.bytes_aside(l: AggLocal) -> f64 {
+    let held: u64 = l.table.memory()
+    for a in l.accs { held += a.size() }
+    held.to_f64() / l.table.len.to_f64() * 2.0
+}
+
+/// Work out the position of each group of the table.
+fn AggLocal.know_first(mut l: AggLocal) {
+    let marks = std.mem.replace(mut l.marks, [])
+    if marks.len() == 0 { return }
+    let n: u64 = l.table.len
+    // The groups before were worked out already.
+    assert l.first.len() == marks[0].0
+    l.first.reserve(n - l.first.len())
+    for i in 0..marks.len() {
+        let (from, at) = marks[i]
+        let to: u64 = if i + 1 < marks.len() { marks[i + 1].0 } else { n }
+        for g in from..to { l.first.push(at + (g - from)) }
+    }
+}
+
+/// Take no more keys from now on.
+fn AggLocal.freeze(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
+    let all: f64 = l.rows.to_f64() / l.progress
+    let expected: f64 = l.growth.expect(l.rows, l.table.len, all)
+    let most: u64 = (expected * l.rows_aside(p)).to_u64()
+    let most_bytes: u64 = (expected * l.bytes_aside()).to_u64()
+    if l.numbers.columns.len() > 0 { l.stop_numbers(p)? }
+    let filter: Vec<u64> = Vec.filled(FILTER_WORDS, 0u64)
+    let (keys, hashes) = (l.table.copy_keys(), Vec.filled(l.table.len, 0u64))
+    col.hash_columns(column_refs(keys), mut hashes)
+    for h in hashes {
+        let (a, b) = filter_bits(h)
+        filter[a >> 6] |= 1 << (a & 63)
+        filter[b >> 6] |= 1 << (b & 63)
+    }
+    l.frozen = FrozenKeys { on: true, most, most_bytes, filter }
+}
+
+/// 32 KB, or 16 bits for each of `FROZEN_GROUPS`.
+const FILTER_WORDS: u64 = 4096
+
+@inline(always)
+priv fn filter_bits(h: u64) -> (u64, u64) { ((h >> 2) & (FILTER_WORDS * 64 - 1), (h >> 40) & (FILTER_WORDS * 64 - 1)) }
+
+const FIRST_CHECK: u64 = 131072
+
+/// About how many different keys were put aside, by those with one in 256 hashes.
+priv fn FrozenKeys.keys_aside(f: FrozenKeys) -> u64 {
+    let some: Vec<u32> = []
+    for d in f.parts { for h in d.hashes { if h & 255 == 0 { some.push(h) } } }
+    some.sort_unstable()
+    let n: u64 = 0
+    for i in 0..some.len() { if i == 0 || some[i] != some[i - 1] { n += 1 } }
+    n * 256
+}
+
+/// Bytes in use. Texts of a dictionary belong to it.
+priv fn AsidePart.memory(d: AsidePart) -> u64 {
+    let n: u64 = d.hashes.len() * 4
+    for k in d.keys { n += aside_bytes(k) }
+    for a in d.args { for x in a { if x is .Column(c) { n += aside_bytes(c) } } }
+    for f in d.filters { if f is .Some(b) { n += b.words.len() * 8 } }
+    n
+}
+
+priv fn aside_bytes(c: col.Column) -> u64 { if c.data is .Dict(d) { d.keys.len() * 4 } else { column_bytes(c) } }
+
+/// `AggLocal.add` for a table that takes no new keys.
+@overflow(wrap)
+fn AggLocal.add_frozen(
+    mut l: AggLocal, p: AggPlan, keys: [view col.Column], args: [Vec<col.Datum>], filters: [Option<col.Bits>], c: Chunk, at: u64,
+) fails { expr.SqlError } {
+    let n: u64 = c.len
+    let hashes: Vec<u64> = Vec.filled(n, 0u64)
+    col.hash_columns(keys, mut hashes)
+    let aside: Vec<u32> = if l.frozen.blind { col.identity(n) } else { l.add_known(p, keys, args, filters, c, hashes)? }
+    if aside.len() > 0 {
+        let d = AsidePart {
+            keys: [k.take(aside) for k in keys], args: take_args(args, c, aside), filters: take_filters(filters, aside), at
+            hashes: [(hashes[r.to_u64()] >> 32).to_u32() for r in aside], len: aside.len()
+        }
+        l.frozen.bytes += d.memory()
+        l.frozen.parts.push(d)
+    }
+    let before: u64 = l.frozen.rows
+    l.frozen.rows += n
+    l.frozen.aside += aside.len()
+    l.rows += n
+    if before < FROZEN_TRIAL && l.frozen.rows >= FROZEN_TRIAL {
+        let rest: f64 = l.rows.to_f64() / std.num.max(l.progress, 0.001) - l.rows.to_f64()
+        let share: f64 = l.frozen.aside.to_f64() / l.frozen.rows.to_f64()
+        let all: u64 = l.frozen.aside + (rest * share).to_u64()
+        let bytes: f64 = all.to_f64() * l.frozen.bytes.to_f64() / std.num.max(l.frozen.aside, 1).to_f64()
+        if all > l.frozen.most || bytes.to_u64() > l.frozen.most_bytes { l.thaw(p)? } else if share > 0.95 { l.frozen.blind = true }
+    } else if l.frozen.aside > l.frozen.most || l.frozen.bytes > l.frozen.most_bytes { l.thaw(p)? } else if l.frozen.aside >= l.frozen.next_check {
+        // There may be fewer groups than it seemed.
+        l.frozen.next_check = l.frozen.aside * 2
+        let groups: u64 = l.table.len + l.frozen.keys_aside()
+        if l.frozen.bytes.to_f64() > groups.to_f64() * l.bytes_aside() { l.thaw(p)? }
+    }
+}
+
+/// Add the rows whose keys are in the table, and tell which are not.
+@overflow(wrap)
+priv fn AggLocal.add_known(
+    mut l: AggLocal, p: AggPlan, keys: [view col.Column], args: [Vec<col.Datum>], filters: [Option<col.Bits>], c: Chunk, hashes: [u64],
+) -> Vec<u32> fails { expr.SqlError } {
+    let n: u64 = c.len
+    // Most rows whose key is not in the table are known by the filter.
+    let maybe: Vec<u32> = Vec.filled(n, 0u32)
+    let aside: Vec<u32> = Vec.filled(n, 0u32)
+    let (a, b): (u64, u64) = (0, 0)
+    {
+        let filter: [u64] = l.frozen.filter
+        for i in 0..n {
+            let (x, y) = filter_bits(hashes[i])
+            let hit: u64 = (filter[x >> 6] >> (x & 63)) & (filter[y >> 6] >> (y & 63)) & 1
+            maybe[a] = i.to_u32()
+            aside[b] = i.to_u32()
+            a += hit
+            b += 1 - hit
+        }
+    }
+    maybe.truncate(a)
+    aside.truncate(b)
+    if a == 0 { return aside }
+    let some: Vec<col.Column> = []
+    for i in 0..keys.len() {
+        let k = keys[i].take(maybe)
+        some.push(if k.data is .Dict(_) && !(p.key_types[i].layout() is .Dict) { k.flatten() } else { k })
+    }
+    let found: Vec<u32> = Vec.filled(a, NO_GROUP)
+    l.table.find_known(column_refs(some), col.gather(hashes, maybe, 0u64), mut l.lookup, mut found)?
+    let (known, ids): (Vec<u32>, Vec<u32>) = ([], [])
+    for i in 0..a {
+        if found[i] == NO_GROUP { aside.push(maybe[i]) } else {
+            known.push(maybe[i])
+            ids.push(found[i])
+        }
+    }
+    if aside.len() > b { aside.sort_unstable() }
+    if known.len() > 0 {
+        let rows = Chunk.own([], known.len())
+        add_rows(p, mut l.accs, ids, l.table.len, take_args(args, c, known), take_filters(filters, known), rows)?
+    }
+    aside
+}
+
+/// Take new keys again, first those of the rows that were put aside, so that groups stay in the order of their first rows.
+priv fn AggLocal.thaw(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
+    l.rows -= l.frozen.aside
+    let old = std.mem.replace(mut l.frozen, FrozenKeys { done: true })
+    let (seq, base) = (l.last_seq, l.row_base)
+    for d in move old.parts { l.add_again(p, move d)? }
+    l.last_seq = seq
+    l.row_base = base
+}
+
+/// Add rows that were put aside.
+priv fn AggLocal.add_again(mut l: AggLocal, p: AggPlan, move d: AsidePart) fails { expr.SqlError } {
+    let AsidePart { keys, args, filters, at, len, .. } = move d
+    let c = Chunk.own([], len)
+    l.row_base = at & 0xff_ffff_ffff
+    let made: Vec<col.Datum> = []
+    for k in move keys { made.push(.Column(k)) }
+    l.push_inputs(p, AggInputs { keys: made, args, filters }, c, at >> 40)?
+}
+
+priv fn take_args(args: [Vec<col.Datum>], c: Chunk, rows: [u32]) -> Vec<Vec<col.Datum>> {
+    let out: Vec<Vec<col.Datum>> = []
+    for one in args {
+        let xs: Vec<col.Datum> = []
+        for d in one {
+            match c.arg(d) {
+                .Scalar(s) => { xs.push(.Scalar(s.to_owned())) }
+                .Column(x) => { xs.push(.Column(x.take(rows))) }
+            }
+        }
+        out.push(xs)
+    }
+    out
+}
+
+priv fn take_filters(filters: [Option<col.Bits>], rows: [u32]) -> Vec<Option<col.Bits>> {
+    let out: Vec<Option<col.Bits>> = []
+    for f in filters { out.push(match f { .Some(b) => .Some(b.take(rows)), .None => .None }) }
+    out
+}
+
+priv fn counts_of(c: view col.Column) -> [i64] from { c } fails { expr.SqlError } {
+    match c.data {
+        .I64(v) => v
+        _ => { fail expr.SqlError.Internal("a count that is no Int64") }
+    }
+}
+
+/// The first `k` groups and their numbers, not in order.
+fn best_ranks(counts: [i64], first: [u64], k: u64) -> Vec<(GroupRank, u32)> {
+    let out: Vec<(GroupRank, u32)> = []
+    let least: i64 = 0
+    for i in 0..counts.len() {
+        if counts[i] < least { continue }
+        out.push((GroupRank { count: counts[i].to_u64(), first: first[i] }, i.to_u32()))
+        if out.len() >= k * 4 + 64 {
+            keep_best(mut out, k)
+            least = out[k - 1].0.count.to_i64()
+        }
+    }
+    if out.len() > k { keep_best(mut out, k) }
+    out
+}
+
+priv fn keep_best(mut v: Vec<(GroupRank, u32)>, k: u64) {
+    v.sort_unstable_by { a, b => if a.0.is_before(b.0) { .Less } else { .Greater } }
+    v.truncate(k)
+}
+
+/// `merge_part`, but only the groups that can be among the first, if only these are wanted.
+fn merge_top_part(p: AggPlan, move parts: Vec<AggPart>, share: KeyShare) -> Vec<col.Batch> fails { expr.SqlError } {
+    let made = merge_part(p, move parts, share)?
+    let .Some(top) = p.top else { return made }
+    let out: Vec<col.Batch> = []
+    for b in made { out.push(keep_top(p, top, b)?) }
+    out
+}
+
+/// Keep only the groups of a finished batch that can be among the first. The last column has the position of each.
+fn keep_top(p: AggPlan, top: TopCounts, b: col.Batch) -> col.Batch fails { expr.SqlError } {
+    if b.len <= top.k { return b.clone() }
+    let .U64(first) = b.columns[b.columns.len() - 1].data else { fail expr.SqlError.Internal("no positions") }
+    let best: Vec<u32> = [x.1 for x in best_ranks(counts_of(b.columns[p.n_group + top.agg])?, first, top.k)]
+    col.Batch { columns: [c.take(best) for c in b.columns], len: best.len() }
+}
+
+/// What a worker has of one partition: rows that were put aside, with half of the hash and the number among its rows, and
+/// groups with half of the hash.
+struct HashShare { rows: Vec<u64> = [], groups: Vec<(u32, GroupRank)> = [] }
+
+/// Group the rows that all workers put aside, as far as they can matter.
+fn finish_frozen(p: AggPlan, top: TopCounts, mut locals: Vec<AggLocal>, env: Env) needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let aside: u64 = 0
+    for l in mut locals {
+        aside += l.frozen.aside
+        l.frozen.on = false
+        l.frozen.done = true
+        // It is 0 if the table was divided.
+        l.rows -= std.num.min(l.rows, l.frozen.aside)
+    }
+    let .Some(least) = least_rank(p, top, mut locals, env)? else {
+        for l in mut locals { l.add_all(p)? }
+        return
+    }
+    let of_parts = share_hashes(top, locals, env)?
+    // Groups that came first need not be like the others. If the bound that they give drops too few rows of the first
+    // partition, this is grouped, for a better one.
+    let before: u64 = of_parts[0].len()
+    drop_rows(mut of_parts[0].of, least, rows_until(locals, least))
+    if of_parts[0].len() * 16 > before && aside >= PROBED_ROWS {
+        for i in 0..locals.len() {
+            let rows = std.mem.replace(mut of_parts[0].of[i].rows, [])
+            locals[i].add_left(p, row_numbers(rows))?
+        }
+        if least_rank(p, top, mut locals, env)? is .Some(r) { least = r }
+    }
+    let early = rows_until(locals, least)
+    if env.workers == 1 { for x in mut of_parts { drop_rows(mut x.of, least, early) } } else {
+        std.tasks.par_for_chunks_mut(mut of_parts, 1) { _, mut some => for x in mut some { drop_rows(mut x.of, least, early) } }
+    }
+    for x in of_parts { for i in 0..x.of.len() { for row in x.of[i].rows { locals[i].frozen.left.push((row & 0xffff_ffff).to_u32()) } } }
+    if env.workers == 1 {
+        for l in mut locals { l.finish_left(p)? }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut locals, 1) { _, mut some =>
+        for l in mut some {
+            let done = try l.finish_left(p)
+            if move done is .Err(e) { l.failed = .Some(e) }
+        }
+    }
+    for l in locals { if l.failed is .Some(e) { fail e.clone() } }
+}
+
+/// With fewer rows it does not pay to look for a better bound.
+const PROBED_ROWS: u64 = 65536
+
+priv fn row_numbers(rows: [u64]) -> Vec<u32> { [(r & 0xffff_ffff).to_u32() for r in rows] }
+
+/// Of each worker the number of rows put aside before which all rows are that are not later than the first one of `least`. It
+/// goes by whole chunks, so a few more rows may be before it.
+priv fn rows_until(locals: [AggLocal], least: GroupRank) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for l in locals {
+        let (n, early): (u64, u64) = (0, 0)
+        for d in l.frozen.parts {
+            n += d.len
+            if d.at <= least.first { early = n }
+        }
+        out.push(early)
+    }
+    out
+}
+
+/// The hashes of all workers' rows and groups by partition.
+priv fn share_hashes(top: TopCounts, locals: [AggLocal], env: Env) -> Vec<PartShares> needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let each: Vec<u64> = [i for i in 0..locals.len()]
+    let of_locals: Vec<Result<Vec<HashShare>, expr.SqlError>> = if env.workers == 1 {
+        [shares_of(locals[i], top) for i in each]
+    } else { std.tasks.par_map_dynamic(each, 1, { i => shares_of(locals[i], top) }) }
+    let out: Vec<PartShares> = [PartShares {} for _ in 0..PARTITIONS]
+    for made in move of_locals {
+        match move made {
+            .Err(e) => { fail e }
+            .Ok(shares) => {
+                let q: u64 = 0
+                for x in move shares {
+                    out[q].of.push(x)
+                    q += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The shares that all workers have of one partition.
+struct PartShares { of: Vec<HashShare> = [] }
+
+priv fn PartShares.len(x: PartShares) -> u64 {
+    let n: u64 = 0
+    for h in x.of { n += h.rows.len() }
+    n
+}
+
+/// The `k`-th group of those in the tables.
+priv fn least_rank(p: AggPlan, top: TopCounts, mut locals: Vec<AggLocal>, env: Env) -> Option<GroupRank>
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let all: Vec<GroupRank> = []
+    if locals.len() == 1 {
+        let n: u64 = locals[0].table.len
+        if n == 0 { return .None }
+        locals[0].know_first()
+        locals[0].accs[top.agg].resize(n)
+        let state = locals[0].accs[top.agg].state(0, n)?
+        for b in best_ranks(counts_of(state[0])?, locals[0].first, top.k) { all.push(b.0) }
+    } else {
+        divide_all(p, mut locals, env, false)?
+        let numbers: Vec<u64> = [q for q in 0..PARTITIONS]
+        let best: Vec<Result<Vec<GroupRank>, expr.SqlError>> = std.tasks.par_map_dynamic(numbers, 1, { q => part_ranks(p, top, locals, q) })
+        for b in move best { match move b { .Ok(v) => for r in v { all.push(r) }, .Err(e) => { fail e } } }
+    }
+    if all.len() < top.k { return .None }
+    all.sort_unstable_by { a, b => if a.is_before(b) { .Less } else { .Greater } }
+    .Some(all[top.k - 1])
+}
+
+/// The first `k` groups of a partition of the workers' tables.
+priv fn part_ranks(p: AggPlan, top: TopCounts, locals: [AggLocal], q: u64) -> Result<Vec<GroupRank>, expr.SqlError> {
+    let table = GroupTable.for_groups(p.key_types, p.key_nullable)
+    let (counts, first): (Vec<i64>, Vec<u64>) = ([], [])
+    for l in locals {
+        for d in l.divided {
+            if d.part != q { continue }
+            let ids: Vec<u32> = Vec.filled(d.len, 0u32)
+            if move (try table.assign_hashed(column_refs(d.keys), d.hashes, mut ids)) is .Err(e) { return .Err(e) }
+            while counts.len() < table.len {
+                counts.push(0)
+                first.push(std.u64.MAX)
+            }
+            let own = counts_of(d.states[top.agg][0]) catch { e => { return .Err(e) } }
+            for i in 0..d.len {
+                let g: u64 = ids[i].to_u64()
+                counts[g] += own[i]
+                first[g] = std.num.min(first[g], d.first[i])
+            }
+        }
+    }
+    .Ok([b.0 for b in best_ranks(counts, first, top.k)])
+}
+
+/// Divide the hashes of a worker's rows and groups among the partitions.
+priv fn shares_of(l: AggLocal, top: TopCounts) -> Result<Vec<HashShare>, expr.SqlError> {
+    let sizes: Vec<u64> = Vec.filled(PARTITIONS, 0u64)
+    for d in l.frozen.parts { for h in d.hashes { sizes[(h >> 26).to_u64()] += 1 } }
+    let out: Vec<HashShare> = [HashShare { rows: Vec.with_capacity(sizes[q]) } for q in 0..PARTITIONS]
+    let from: u64 = 0
+    for d in l.frozen.parts {
+        let n: u64 = d.hashes.len()
+        for i in 0..n { out[(d.hashes[i] >> 26).to_u64()].rows.push((d.hashes[i].to_u64() << 32) | (from + i)) }
+        from += n
+    }
+    // The table's groups, or what `divide` made of them.
+    if l.table.len > 0 {
+        let n: u64 = l.table.len
+        let state = l.accs[top.agg].state(0, n) catch { e => { return .Err(e) } }
+        let counts = counts_of(state[0]) catch { e => { return .Err(e) } }
+        note_groups(mut out, l.table.copy_keys(), counts, l.first)
+    }
+    for d in l.divided {
+        let counts = counts_of(d.states[top.agg][0]) catch { e => { return .Err(e) } }
+        note_groups(mut out, d.keys, counts, d.first)
+    }
+    .Ok(out)
+}
+
+priv fn note_groups(mut out: Vec<HashShare>, keys: [col.Column], counts: [i64], first: [u64]) {
+    let hashes: Vec<u64> = Vec.filled(counts.len(), 0u64)
+    col.hash_columns(column_refs(keys), mut hashes)
+    for i in 0..counts.len() {
+        let h: u32 = (hashes[i] >> 32).to_u32()
+        out[(h >> 26).to_u64()].groups.push((h, GroupRank { count: counts[i].to_u64(), first: first[i] }))
+    }
+}
+
+const MOST_ROUNDS: u64 = 4
+
+/// Drop the rows of a partition that belong to no group which is `least` or comes before it.
+///
+/// Each hash has a counter that several can share. It counts by two; the lowest bit is set if one of the rows is not later than
+/// the first one of `least`. So a counter that does not reach `least.count * 2 + 1` has either fewer rows, or as many that are
+/// all later. Counters stop there and are as small as that allows, so that they stay in the cache. Each round divides the rows
+/// that are left in another way.
+@overflow(wrap)
+priv fn drop_rows(mut shares: Vec<HashShare>, least: GroupRank, early: [u64]) {
+    if least.count >= 1u64 << 30 { return }
+    let limit: u64 = least.count * 2 + 1
+    // The logarithm of the bits of a counter.
+    let wide: u64 = 1
+    while wide < 5 && limit >= 1u64 << (1u64 << wide) { wide += 1 }
+    let mask: u64 = (1u64 << (1u64 << wide)) - 1
+    for round in 0u64..MOST_ROUNDS {
+        let before: u64 = 0
+        for s in shares { before += s.rows.len() }
+        if before == 0 { return }
+        let bits: u64 = 8
+        while bits < 20 && (1u64 << bits) * (least.count + 1) < before * 12 { bits += 1 }
+        let factor: u64 = 0x9e37_79b9_7f4a_7c15 + round * 0x5851_f42d_4c95_7f2e
+        let sums: Vec<u64> = Vec.filled((1u64 << bits) >> (6 - wide), 0u64)
+        for i in 0..shares.len() {
+            let s: view HashShare = shares[i]
+            for g in s.groups {
+                let at: u64 = (g.0.to_u64() * factor) >> (64 - bits)
+                let shift: u64 = (at & ((1u64 << (6 - wide)) - 1)) << wide
+                let word: u64 = sums[at >> (6 - wide)]
+                let x: u64 = (word >> shift) & mask
+                let weight: u64 = std.num.min(g.1.count, least.count + 1) * 2
+                let is_early: u64 = if g.1.first <= least.first { 1 } else { 0 }
+                let more: u64 = std.num.min((x + weight) | is_early, limit)
+                sums[at >> (6 - wide)] = word ^ ((x ^ more) << shift)
+            }
+            let before_all: u64 = early[i]
+            for r in s.rows {
+                let at: u64 = ((r >> 32) * factor) >> (64 - bits)
+                let shift: u64 = (at & ((1u64 << (6 - wide)) - 1)) << wide
+                let word: u64 = sums[at >> (6 - wide)]
+                let x: u64 = (word >> shift) & mask
+                let is_early: u64 = if r & 0xffff_ffff < before_all { 1 } else { 0 }
+                let more: u64 = std.num.min((x + 2) | is_early, limit)
+                sums[at >> (6 - wide)] = word ^ ((x ^ more) << shift)
+            }
+        }
+        let after: u64 = 0
+        for s in mut shares {
+            let kept: u64 = 0
+            let n: u64 = s.rows.len()
+            for i in 0..n {
+                let r: u64 = s.rows[i]
+                let at: u64 = ((r >> 32) * factor) >> (64 - bits)
+                let x: u64 = (sums[at >> (6 - wide)] >> ((at & ((1u64 << (6 - wide)) - 1)) << wide)) & mask
+                s.rows[kept] = r
+                kept += if x == limit { 1 } else { 0 }
+            }
+            s.rows.truncate(kept)
+            after += kept
+        }
+        // What is left then may really be needed.
+        if after * 8 > before * 7 || after < 64 { return }
+    }
+}
+
+/// Add rows that were put aside, by their numbers, which come in any order.
+priv fn AggLocal.add_left(mut l: AggLocal, p: AggPlan, move left: Vec<u32>) fails { expr.SqlError } {
+    if left.len() == 0 { return }
+    left.sort_unstable()
+    l.know_first()
+    let parts = std.mem.replace(mut l.frozen.parts, [])
+    let from: u64 = 0
+    let next: u64 = 0
+    for d in parts {
+        let start: u64 = next
+        while next < left.len() && left[next].to_u64() < from + d.len { next += 1 }
+        if next > start {
+            let mine: Vec<u32> = [r - from.to_u32() for r in left.view_of()[start..next]]
+            let (c, some) = (Chunk.own([], d.len), mine.len())
+            l.places = mine.clone()
+            l.add_again(p, AsidePart {
+                keys: [k.take(mine) for k in d.keys], args: take_args(d.args, c, mine), filters: take_filters(d.filters, mine)
+                at: d.at, len: some, hashes: []
+            })?
+        }
+        from += d.len
+    }
+    l.places = []
+    l.frozen.parts = move parts
+}
+
+/// Add the rows that are left at the end, and forget the others.
+priv fn AggLocal.finish_left(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
+    let left = std.mem.replace(mut l.frozen.left, [])
+    l.add_left(p, move left)?
+    l.frozen.parts = []
+    // The first partition may have come before the others, so the groups need not be in order.
+    l.know_first()
+}
+
+/// Add all rows that were put aside.
+priv fn AggLocal.add_all(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
+    for d in move std.mem.replace(mut l.frozen.parts, []) { l.add_again(p, move d)? }
+}

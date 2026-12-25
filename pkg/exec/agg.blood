@@ -50,6 +50,8 @@ pub struct AggPlan {
     pub shares: Vec<u64>
     /// If the aggregates only want the least or the greatest value of all rows: one for each.
     extremes: Vec<Extreme>
+    /// Only the groups with the greatest counts are wanted. Then `keep_order` is set.
+    top: Option<TopCounts> = .None
 }
 
 const NOT_SHARED: u64 = 0xffff_ffff_ffff_ffff
@@ -132,6 +134,11 @@ pub struct AggLocal {
     codes: CodeBuffers = CodeBuffers {}
     code_groups: CodeGroups = CodeGroups {}
     runs: KeyRuns = KeyRuns {}
+    frozen: FrozenKeys = FrozenKeys {}
+    /// With `AggPlan.top`, in place of `first` until `know_first`: the groups before a chunk that had new ones, and where it is.
+    marks: Vec<(u64, u64)> = []
+    /// Where the rows of the chunk are among those that were put aside together, if they are not all of them.
+    places: Vec<u32> = []
     /// Texts that `table` knows by number.
     numbers: KeyNumbers = KeyNumbers {}
     last_seq: u64 = 0xffff_ffff_ffff_ffff
@@ -282,7 +289,7 @@ fn AggLocal.push_inputs(mut l: AggLocal, p: AggPlan, v: AggInputs, c: Chunk, seq
         if !l.skip && l.numbers.columns.any({ i => !(keys[i].data is .Dict(_)) }) { l.stop_numbers(p)? }
         let numbered = !l.skip && l.numbers.columns.len() > 0
         // Codes of texts are no trouble for `scatter`, which takes the texts from the dictionary.
-        let flat = if l.skip { p.pool.is_some() || !only_texts_coded(keys) } else { !(is_lone_code(keys, p.key_types) || codes_fit(keys)) }
+        let flat = if l.skip || l.frozen.on { p.pool.is_some() || !only_texts_coded(keys) } else { !(is_lone_code(keys, p.key_types) || codes_fit(keys)) }
         if numbered || (coded && flat) {
             // Other columns take the place of those in codes.
             let made: Vec<col.Column> = []
@@ -314,6 +321,10 @@ priv fn AggLocal.add(
     c: Chunk, seq: u64,
 ) fails { expr.SqlError } {
     let n: u64 = c.len
+    if l.frozen.on {
+        l.add_frozen(p, keys, args, filters, c, (seq << 40) | l.row_base)?
+        return
+    }
     let ids = std.mem.replace(mut l.ids, [])
     if ids.len() > n { ids.truncate(n) }
     if ids.len() < n { ids = Vec.filled(n, 0u32) }
@@ -340,17 +351,22 @@ priv fn AggLocal.add(
     let _ = p.lap(TIME_IDS, clock)
     if l.skip { p.note(SKIPPED_ROWS, n) }
     let after: u64 = l.groups()
-    // Rows are in order, so a new group's first row is the first one with its number.
     let at: u64 = (seq << 40) | l.row_base
     if scatters { l.scatter(p, keys, args, filters, c, at)? } else {
-        if p.keep_order || after <= p.one_merges() { note_first(mut l.first, ids, after, at) }
+        if p.top.is_some() {
+            if l.places.len() > 0 { l.note_places(ids, after, at) } else if after > before { l.marks.push((before, at)) }
+        } else if p.keep_order || after <= p.one_merges() { note_first(mut l.first, after, at) }
         add_rows(p, mut l.accs, ids, after, args, filters, c)?
     }
     l.rows += n
     l.ids = move ids
     // A lone worker has nobody to merge with, close keys come fast from one large array as well, and to divide texts
     // means to copy them.
-    if p.alone && !l.skip { l.growth.note(l.rows, after) }
+    if (p.alone || p.top.is_some()) && !l.skip { l.growth.note(l.rows, after) }
+    if l.freezes(p, after, keys) {
+        l.freeze(p)?
+        return
+    }
     if !l.skip && after >= SETTLED_GROUPS && l.table.unsettled() && l.mostly_groups(after) { l.table.leave_pairs()? }
     let few = p.alone && after >= std.num.min(TRIAL_GROUPS, p.local_groups) && l.expects_few(after)
     let one_table = p.alone && !l.skip && (l.table.is_direct() || p.has_text_key() || few)
@@ -394,7 +410,7 @@ priv fn AggLocal.expects_few(l: AggLocal, groups: u64) -> bool {
 }
 
 /// Go on without numbers for texts: the file has no codes for them any more, so each row would be looked up twice.
-priv fn AggLocal.stop_numbers(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
+fn AggLocal.stop_numbers(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
     let n: u64 = l.table.len
     let keys = l.take_keys()
     l.numbers = KeyNumbers {}
@@ -460,20 +476,16 @@ fn any_text(types: [col.DataType]) -> bool {
 
 fn AggLocal.groups(l: AggLocal) -> u64 { if l.skip { l.raw_len } else { l.table.len } }
 
-priv fn note_first(mut first: Vec<u64>, ids: [u32], groups: u64, at: u64) {
-    let next: u64 = first.len()
-    if next >= groups { return }
-    for i in 0..ids.len() {
-        if ids[i].to_u64() == next {
-            first.push(at + i)
-            next += 1
-            if next == groups { return }
-        }
-    }
+/// Give the groups that are new with the chunk at `at` a position. Their number in the chunk will do for the row: groups are
+/// numbered in the order of their first rows, and no other worker has rows of this chunk.
+priv fn note_first(mut first: Vec<u64>, groups: u64, at: u64) {
+    let before: u64 = first.len()
+    for g in before..groups { first.push(at + (g - before)) }
 }
 
 /// Everything that is in the table, which is empty afterwards, with the rows of each partition.
 fn AggLocal.order_groups(mut l: AggLocal, p: AggPlan) -> Option<OrderedGroups> fails { expr.SqlError } {
+    l.know_first()
     let n: u64 = l.groups()
     if n == 0 { return .None }
     if l.skip && p.pool.is_none() {
@@ -525,7 +537,7 @@ fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
 }
 
 /// `AggLocal.divide` for all workers' groups. With `stay` they are only ordered, and stay where they are in `AggLocal.ordered`.
-priv fn divide_all(p: AggPlan, mut locals: [AggLocal], env: Env, stay: bool) needs { std.tasks.Tasks } fails { expr.SqlError } {
+fn divide_all(p: AggPlan, mut locals: [AggLocal], env: Env, stay: bool) needs { std.tasks.Tasks } fails { expr.SqlError } {
     if env.workers == 1 {
         for l in mut locals { l.divide_or_order(p, stay)? }
         return
@@ -656,6 +668,9 @@ priv fn merge_locals(
         if p.keep_order && !with_first { return order_batches(p, move out)? }
         return out
     }
+    if p.top is .Some(top) && locals.any({ l => l.frozen.on }) { finish_frozen(p, top, mut locals, env)? }
+    // The groups of a single table are in order.
+    if locals.len() > 1 { for l in mut locals { l.know_first() } }
     for l in mut locals { l.close_parts() }
     let divided = false
     let total: u64 = 0
@@ -714,7 +729,7 @@ struct PartMerge {
 }
 
 priv fn PartMerge.run(mut m: PartMerge, p: AggPlan, share: KeyShare) {
-    match move (try merge_part(p, std.mem.replace(mut m.parts, []), share)) {
+    match move (try merge_top_part(p, std.mem.replace(mut m.parts, []), share)) {
         .Ok(b) => { m.made = move b }
         .Err(e) => { m.failed = .Some(e) }
     }
