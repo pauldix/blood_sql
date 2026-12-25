@@ -5,25 +5,24 @@
 namespace func
 
 /// The most groups for which this pays, and the fewest rows.
-priv const SMALL_GROUPS: u64 = 64
+pub const SHARED_GROUPS: u64 = 64
 priv const SMALL_ROWS: u64 = 256
 priv const LANES: u64 = 4
 
 /// The sums of one batch: `LANES` numbers for each group.
-priv struct SmallSums { sums: [i64; 256], counts: [u64; 256] }
+priv struct SmallSums { sums: [i64; 256] }
 
-/// The sums of the `n` groups, and with `counted` their numbers of rows, or `.None` if this way is not faster or not exact.
-@inline(always)
+/// The sums of the `n` groups, or `.None` if this way is not faster or not exact.
 @overflow(wrap)
-priv fn small_sums(xs: [col.I128], r: AggRows, n: u64, counted: bool) -> Option<SmallSums> {
+priv fn small_sums(xs: [col.I128], r: AggRows, n: u64) -> Option<SmallSums> {
     let .Some(ids) = r.ids else { return .None }
     let len: u64 = xs.len()
-    if r.mask.is_some() || n > SMALL_GROUPS || len < SMALL_ROWS { return .None }
+    if r.mask.is_some() || n > SHARED_GROUPS || len < SMALL_ROWS { return .None }
     // Each number is below 2^a, and there are fewer than 2^b.
     let b: u64 = 64 - len.leading_zeros()
     // The first rows tell whether it is worth a try. The others are looked at while they are added, to read them once.
     if dec_bits(xs[0..SMALL_ROWS]) + b > 63 { return .None }
-    let s: SmallSums = SmallSums { sums: [0i64; 256], counts: [0u64; 256] }
+    let s: SmallSums = SmallSums { sums: [0i64; 256] }
     let high: u64 = 0
     let low: u64 = 0
     let i: u64 = 0
@@ -34,44 +33,154 @@ priv fn small_sums(xs: [col.I128], r: AggRows, n: u64, counted: bool) -> Option<
             let sign: u64 = (x[lane].lo.to_i64() >> 63).to_u64()
             high |= x[lane].hi.to_u64() ^ sign
             low |= x[lane].lo ^ sign
-            add_small(mut s, g[lane], lane, x[lane], counted)
+            s.sums[small_place(g[lane], lane)] += x[lane].lo.to_i64()
         }
         i += LANES
     }
     if high != 0 || 64 - low.leading_zeros() + b > 63 || dec_bits(xs[i..len]) + b > 63 { return .None }
     while i < len {
-        add_small(mut s, ids[i], 0, xs[i], counted)
+        s.sums[small_place(ids[i], 0)] += xs[i].lo.to_i64()
         i += 1
     }
     .Some(s)
 }
 
-/// Group numbers are below `SMALL_GROUPS`; the mask only spares the check.
+/// Group numbers are below `SHARED_GROUPS`; the mask only spares the check.
 @inline(always)
 @overflow(wrap)
-priv fn add_small(mut s: SmallSums, g: u32, lane: u64, x: col.I128, counted: bool) {
-    let k: u64 = (g.to_u64() * LANES + lane) & 255
-    s.sums[k] += x.lo.to_i64()
-    if counted { s.counts[k] += 1 }
-}
+priv fn small_place(g: u32, lane: u64) -> u64 { (g.to_u64() * LANES + lane) & 255 }
 
-/// The sum and the number of rows of group `g`.
+/// The sum of group `g`.
 @inline
 @overflow(wrap)
-priv fn SmallSums.group(s: SmallSums, g: u64) -> (col.I128, u64) {
+priv fn SmallSums.group(s: SmallSums, g: u64) -> col.I128 {
     let k: u64 = g * LANES
-    (
-        col.I128.from_i64(s.sums[k] + s.sums[k + 1] + s.sums[k + 2] + s.sums[k + 3]),
-        s.counts[k] + s.counts[k + 1] + s.counts[k + 2] + s.counts[k + 3],
-    )
+    col.I128.from_i64(s.sums[k] + s.sums[k + 1] + s.sums[k + 2] + s.sums[k + 3])
+}
+
+/// The rows of each of the `n` groups, or `.None` as for `small_sums`.
+@overflow(wrap)
+priv fn small_counts(r: AggRows, n: u64) -> Option<SmallSums> {
+    let .Some(ids) = r.ids else { return .None }
+    if r.mask.is_some() || n > SHARED_GROUPS || r.len < SMALL_ROWS { return .None }
+    let s: SmallSums = SmallSums { sums: [0i64; 256] }
+    let i: u64 = 0
+    while i + LANES <= r.len {
+        let g: [u32] = ids[i..i + LANES]
+        for lane: u64 in 0..LANES { s.sums[small_place(g[lane], lane)] += 1 }
+        i += LANES
+    }
+    while i < r.len {
+        s.sums[small_place(ids[i], 0)] += 1
+        i += 1
+    }
+    .Some(s)
+}
+
+/// What several aggregates of one batch need: how many rows each group has, and the sums of an argument.
+pub struct BatchSums {
+    priv counts: Option<SmallSums> = .None
+    priv counted: bool = false
+    /// The sums by the number of the argument.
+    priv sums: Vec<(u64, Option<SmallSums>)> = []
+}
+
+/// Nothing yet: for the next batch.
+pub fn BatchSums.new() -> BatchSums { BatchSums {} }
+
+/// Whether `update_shared` may do something for the call.
+pub fn AggSpec.can_share(s: AggSpec) -> bool {
+    !s.distinct && s.order_fields.len() == 0 && (s.code == AGG_COUNT || s.code == AGG_SUM || s.code == AGG_AVG)
+}
+
+/// `update` for rows that all count, where other aggregates get the same rows and `s` too. Those with the same argument
+/// give the same number `arg`.
+pub fn Accumulator.update_shared(mut a: Accumulator, b: AggInput, n_groups: u64, arg: u64, mut s: BatchSums) fails { expr.SqlError } {
+    if !a.add_shared(b, n_groups, arg, mut s) { a.update(b, n_groups)? }
+}
+
+/// The place in `sums` of the sums of argument `arg`, the first of `b`. `.None` if they cannot be had this way.
+priv fn BatchSums.sum(mut s: BatchSums, b: AggInput, r: AggRows, n: u64, arg: u64) -> Option<u64> {
+    for i in 0..s.sums.len() { if s.sums[i].0 == arg { return if s.sums[i].1.is_some() { .Some(i) } else { .None } } }
+    let made: Option<SmallSums> = match b.args[0] {
+        .Column(c) => if c.data is .I128(v) { small_sums(v[b.from..b.to], r, n) } else { .None }
+        .Scalar(_) => .None
+    }
+    let ok: bool = made.is_some()
+    s.sums.push((arg, move made))
+    if ok { .Some(s.sums.len() - 1) } else { .None }
+}
+
+/// Whether `counts` has the rows of each group.
+priv fn BatchSums.count(mut s: BatchSums, r: AggRows, n: u64) -> bool {
+    if !s.counted { s.counts = small_counts(r, n) }
+    s.counted = true
+    s.counts.is_some()
+}
+
+/// False, with nothing done, if this is not for shared sums.
+@overflow(wrap)
+priv fn Accumulator.add_shared(mut a: Accumulator, b: AggInput, n_groups: u64, arg: u64, mut s: BatchSums) -> bool {
+    if b.filter.is_some() || a.gaps { return false }
+    let n: u64 = std.num.max(a.groups, n_groups)
+    if n > SHARED_GROUPS { return false }
+    for x in b.args {
+        match x {
+            .Column(c) => if c.nulls.is_some() { return false }
+            .Scalar(k) => if k.value is .Null { return false }
+        }
+    }
+    let all: AggMask = .All
+    let r: AggRows = agg_rows(b, all)
+    // Look before the state is taken out.
+    let at: u64 = 0
+    match a.state {
+        .Count(_) => if !s.count(r, n) { return false }
+        .I128(p) => {
+            if !(p.op is .Add) { return false }
+            let .Some(i) = s.sum(b, r, n, arg) else { return false }
+            at = i
+        }
+        .AvgI128(_) => {
+            let .Some(i) = s.sum(b, r, n, arg) else { return false }
+            if !s.count(r, n) { return false }
+            at = i
+        }
+        _ => { return false }
+    }
+    a.groups = n
+    let none: SmallSums = SmallSums { sums: [0i64; 256] }
+    let counts: view SmallSums = if s.counts is .Some(c) { c } else { none }
+    let sums: view SmallSums = if at < s.sums.len() && s.sums[at].1 is .Some(k) { k } else { none }
+    let st: AggState = std.mem.replace(mut a.state, .Null)
+    a.state = match move st {
+        .Count(v) => {
+            agg_grow(mut v, n, 0)
+            for g in 0..n { v[g] += counts.group(g).lo.to_i64() }
+            .Count(move v)
+        }
+        .I128(p) => {
+            agg_grow(mut p.vals, n, p.init)
+            agg_seen_mark(mut p.seen, r, n)
+            for g in 0..n { p.vals[g] = p.vals[g].wrapping_add(sums.group(g)) }
+            .I128(move p)
+        }
+        .AvgI128(v) => {
+            agg_grow(mut v, n, AggSumCount { sum: col.I128.ZERO, count: 0 })
+            for g in 0..n { v[g] = AggSumCount { sum: v[g].sum.wrapping_add(sums.group(g)), count: v[g].count + counts.group(g).lo } }
+            .AvgI128(move v)
+        }
+        other => other
+    }
+    true
 }
 
 /// `agg_prim_update` for 128-bit decimals.
 priv fn agg_prim_update_i128(mut p: AggPrim<col.I128>, xs: [col.I128], r: AggRows, n: u64) {
-    if p.op is .Add && small_sums(xs, r, n, false) is .Some(s) {
+    if p.op is .Add && small_sums(xs, r, n) is .Some(s) {
         agg_grow(mut p.vals, n, p.init)
         agg_seen_mark(mut p.seen, r, n)
-        for g in 0..n { p.vals[g] = p.vals[g].wrapping_add(s.group(g).0) }
+        for g in 0..n { p.vals[g] = p.vals[g].wrapping_add(s.group(g)) }
         return
     }
     agg_prim_update(mut p, xs, r, n)
@@ -80,12 +189,9 @@ priv fn agg_prim_update_i128(mut p: AggPrim<col.I128>, xs: [col.I128], r: AggRow
 /// `agg_sums_update` for 128-bit decimals.
 @overflow(wrap)
 priv fn agg_sums_update_i128(retract: bool, mut v: Vec<AggSumCount<col.I128>>, xs: [col.I128], r: AggRows, n: u64) {
-    if !retract && small_sums(xs, r, n, true) is .Some(s) {
+    if !retract && small_sums(xs, r, n) is .Some(s) && small_counts(r, n) is .Some(c) {
         agg_grow(mut v, n, AggSumCount { sum: col.I128.ZERO, count: 0 })
-        for g in 0..n {
-            let (sum, count) = s.group(g)
-            v[g] = AggSumCount { sum: v[g].sum.wrapping_add(sum), count: v[g].count + count }
-        }
+        for g in 0..n { v[g] = AggSumCount { sum: v[g].sum.wrapping_add(s.group(g)), count: v[g].count + c.group(g).lo } }
         return
     }
     agg_sums_update(retract, mut v, xs, r, n)
