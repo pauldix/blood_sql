@@ -1,7 +1,8 @@
 # The `parquet_io` package
 
 Reads and writes Parquet files as `col` columns.
-The package does no I/O: it reads from a byte slice (usually a mapped file) and writes to a byte vector.
+The package does no I/O: it reads from a byte slice (usually a mapped file) or asks a service for ranges of the file, and
+writes to a byte vector.
 
 ## Reading
 
@@ -13,6 +14,14 @@ while r.rows_left > 0 {
     let c: col.Column = r.read(s, std.num.min(8192, r.rows_left))?
 }
 ```
+
+To read a file in ranges, provide a layer of `parquet_io.RangeReader`, whose `read(file, at, len, into)` appends bytes of the file
+with the number `file`.
+Open the file with `open_ranges(ranges, ..)` and make the source with `f.source_of(ranges)`, where `ranges` has that number and
+the length of the file.
+Everything else is the same.
+With a byte slice, provide `parquet_io.NoRanges`.
+`exec/ranges.blood` has the layer for open files.
 
 `ParquetFile` owns its data, so it can be cached apart from the mapped bytes.
 A `Source` can be used by any number of threads at once; each thread has readers of its own.

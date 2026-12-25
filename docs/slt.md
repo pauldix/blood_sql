@@ -17,6 +17,8 @@ scripts/slt.sh --release                     # optimized: a build of minutes, fo
 
 `--engine`, `--jobs` (default 4), `--timeout` (seconds for each file, default 120), `--sqlite`,
 `--no-tpch`, `--quiet`, `--list` and the rest are in `slt --help`.
+`--set NAME=VALUE` sets an option before each file, such as `--set blood_sql.map_files=false`, with which files are read and not
+mapped.
 The exit status is 0 if every record passed, or with `--compare` if none newly fails.
 
 A line filter leaves out other *queries*; statements still run, since they set up tables.

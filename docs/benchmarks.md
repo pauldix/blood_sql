@@ -653,6 +653,12 @@ It does so for a table of one file, and for the last of 301 files, which are all
 Before the plan knew the state of its files, some mixed `count(*)` of one version with the `sum` of the other.
 [limits.md](limits.md#files-that-change-while-a-query-reads-them) says what holds for files that change during a query.
 
+`bench/shortened.py --shell PATH` cuts a file while a query reads it, with `blood_sql.map_files = false`: the query has to end with
+an error, or with the right answer if it was done with the file.
+With `--map` it counts how many processes end with a signal, as they may.
+`memory.py --check --read` and `replaced.py --others 100` are for a shell that reads: it has no maps, and needs a descriptor for each
+file.
+
 ## Damaged files and hostile statements
 
 ```sh

@@ -1,0 +1,107 @@
+namespace parquet_io
+
+test "footers and indexes that are read are those of the file in memory" {
+    provide { std.tasks.PoolTasks } {
+        // Small groups, so that the second footer is longer than what is read at once.
+        for rows in [900u64, 20] {
+            let o: WriteOptions = WriteOptions { data_page_rows: 100, write_batch_size: 50, row_group_rows: rows, bloom_filter: true }
+            let file: Vec<u8> = encode(everything(2000)?, move o, 2000)?
+            let r: Ranges = Ranges { file: 7, len: file.len() }
+            provide { OneFile(file.clone()) } { compare(file, r)? }
+            // The file got shorter after it was opened.
+            let short = try { provide { OneFile(file[0..file.len() - 9].to_vec()) } { compare(file, r)? } }
+            assert short is .Err(.Truncated(w)) && w.contains("was longer")
+            let nobody = try { provide { NoRanges } { compare(file, r)? } }
+            assert nobody is .Err(.Unreadable(_))
+        }
+    }
+}
+
+priv fn compare(file: [u8], r: Ranges) needs { RangeReader } fails { Error } {
+    let a: ParquetFile = open(file, plain_views())?
+    let b: ParquetFile = open_ranges(r, plain_views(), .None)?
+    assert a.schema.schema == b.schema.schema && a.meta.footer == b.meta.footer
+    let (x, y): (Source, Source) = (a.source(file), b.source_of(r))
+    for g in 0..a.meta.row_groups.len() {
+        for i in 0..a.schema.leaves.len() {
+            let (p, q) = (x.page_rows(g, i)?, y.page_rows(g, i)?)
+            assert p is .Some(m) && q is .Some(n) && m.offset == n.offset && m.first_row == n.first_row
+            assert x.page_bounds(g, i)?.is_some() == y.page_bounds(g, i)?.is_some()
+            assert x.awaited_bytes(g, i, 40) == y.awaited_bytes(g, i, 40)
+            if x.bloom_filter(g, i)? is .Some(m) { assert y.bloom_filter(g, i)? is .Some(n) && m.words == n.words && m.stored == n.stored }
+        }
+    }
+}
+
+/// A file whose bytes are read from memory.
+priv layer OneFile(bytes: Vec<u8>): RangeReader {
+    fn read(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) fails { Error } {
+        assert file == 7
+        let n: u64 = bytes.len()
+        into.push_bytes(bytes[std.num.min(at, n)..std.num.min(at + len, n)])
+    }
+}
+
+test "pages that are read have the values of those in memory, and a file that got shorter is an error" {
+    provide { std.tasks.PoolTasks } {
+        let t: Rows = everything(3000)?
+        // Pages that are longer than what is read at once, of numbers that do not compress.
+        let long: col.Builder = col.Builder.new(.Int64, 90_000)
+        for i in 0..90_000u64 { long.push_int(noise(i))? }
+        let big: Rows = Rows { schema: col.Schema.new([]), batch: col.Batch { columns: [], len: 90_000 } }
+        add(mut big, "x", long.finish())
+        for k in 0..8u64 {
+            let codec: Codec = if k & 1 == 0 { .Snappy } else { .Uncompressed }
+            let o: WriteOptions = WriteOptions {
+                version_2: k & 2 > 0, dictionary: k < 4, compression: Compression { codec }, data_page_rows: if k < 4 { 700 } else { 40_000 }, write_batch_size: 50
+            }
+            let rows: view Rows = if k < 4 { t } else { big }
+            let file: Vec<u8> = encode(rows, move o, 90_000)?
+            let f: ParquetFile = open(file, plain_views())?
+            let r: Ranges = Ranges { file: 7, len: file.len() }
+            for parts in [1u64, 5] {
+                let pages: SharedPages = SharedPages.new(4, 1)
+                let done = try {
+                    provide { OneFile(file.clone()) } { read_picked(f.source_of(r).sharing(pages, 0), rows, parts)? }
+                    // With all bytes there, and with fewer and fewer.
+                    for cut in 1..12u64 {
+                        let short: Vec<u8> = file[0..file.len() * cut / 12].to_vec()
+                        let got = try { provide { OneFile(short) } { read_picked(f.source_of(r), rows, parts)? } }
+                        assert got is .Err(.Truncated(w)) && w.contains("was longer")
+                    }
+                }
+                SharedPages.close(move pages)
+                done?
+            }
+        }
+    }
+}
+
+/// Reads each column in parts, every second batch only in some rows and every fifth not at all.
+priv fn read_picked(s: Source, t: Rows, parts: u64) needs { RangeReader } fails { Error } {
+    let n: u64 = t.batch.len
+    for i in 0..t.schema.fields.len() {
+        let want: view col.Column = t.batch.columns[i]
+        for k in 0..parts {
+            let r: ColumnReader = ColumnReader.new(s, 0, i, ReadOptions { parts, check_crc: true })?
+            let at: u64 = part_start(n, parts, k)
+            r.skip(s, at)?
+            let turn: u64 = 0
+            while at < part_start(n, parts, k + 1) {
+                let m: u64 = std.num.min(n / 25, part_start(n, parts, k + 1) - at)
+                if turn % 5 == 3 { r.skip(s, m)? } else {
+                    if turn % 5 == 1 { r.open_ahead(s)? }
+                    let pos: Vec<u32> = [j.to_u32() for j in 0..m if turn % 2 == 0 || j % 7 == 1]
+                    let got: col.Column = r.read_selected(s, m, pos)?
+                    assert got.len == pos.len()
+                    for j in 0..pos.len() {
+                        assert got.is_null(j) == want.is_null(at + pos[j].to_u64())
+                        assert got.is_null(j) || got.eq_rows(j, want, at + pos[j].to_u64())
+                    }
+                }
+                at += m
+                turn += 1
+            }
+        }
+    }
+}

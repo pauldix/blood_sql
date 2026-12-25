@@ -127,20 +127,19 @@ priv fn Session.open_listing(
         schema.fields.retain { f => !names.contains(f.name) }
         check_order_columns(c.order_exprs, schema)?
     }
-    if options.kind is .Arrow { options.arrow_stream = holds_streams(locations, extension, ignore)? }
+    if options.kind is .Arrow { options.arrow_stream = holds_streams(locations, extension, ignore, s.config.read_files)? }
     for p in partitions { schema.fields.push(p.clone()) }
     (schema, Listing { locations, options, extension, partitions })
 }
 
 /// Whether Arrow files have the format for streams. The first file that has contents tells.
-priv fn holds_streams(locations: [Location], extension: str, ignore: bool) -> bool needs { std.sys.Fs } fails { expr.SqlError } {
+priv fn holds_streams(locations: [Location], extension: str, ignore: bool, read: bool) -> bool needs { std.sys.Fs } fails { expr.SqlError } {
     for l in locations {
         for f in l.list(extension, ignore)? {
             if f.size == 0 { continue }
-            let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f.path))? } catch { e => { fail io_error(e, f.path) } }
+            let map = try { exec.FileBytes.open(f.path, read)? } catch { e => { fail io_error(e, f.path) } }
             let is_file = ipc_io.is_file(map.view_of())
-            // Failing to unmap a file that was only read loses nothing.
-            let _ = try map.close()
+            map.close()
             return !is_file
         }
     }
@@ -185,7 +184,7 @@ priv fn check_order_columns(orders: [Vec<expr.SortExpr>], schema: col.Schema) fa
 priv fn infer_schema(o: FormatOptions, c: Config, files: [FoundFile], mut footers: exec.Footers) -> col.Schema
     needs { std.sys.Fs } fails { expr.SqlError } {
     if o.kind is .Csv | .Json { return infer_text_schema(o, c, files)? }
-    if o.kind is .Arrow | .Avro { return infer_declared_schema(files, o.kind is .Avro)? }
+    if o.kind is .Arrow | .Avro { return infer_declared_schema(files, o.kind is .Avro, c.read_files)? }
     // Plain types until the schemas are merged.
     let opts = parquet_schema_options(o)
     opts.view_types = false
@@ -209,13 +208,12 @@ priv fn infer_schema(o: FormatOptions, c: Config, files: [FoundFile], mut footer
 }
 
 /// The schema that Arrow or Avro files declare.
-priv fn infer_declared_schema(files: [FoundFile], avro: bool) -> col.Schema needs { std.sys.Fs } fails { expr.SqlError } {
+priv fn infer_declared_schema(files: [FoundFile], avro: bool, read: bool) -> col.Schema needs { std.sys.Fs } fails { expr.SqlError } {
     let schemas: Vec<col.Schema> = []
     for f in files {
-        let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f.path))? } catch { e => { fail io_error(e, f.path) } }
+        let map = try { exec.FileBytes.open(f.path, read)? } catch { e => { fail io_error(e, f.path) } }
         let opened = try declared_schema(map.view_of(), avro)
-        // Failing to unmap a file that was only read loses nothing.
-        let _ = try map.close()
+        map.close()
         match move opened {
             .Ok(x) => schemas.push(x)
             .Err(e) => { fail e }
@@ -233,14 +231,14 @@ priv fn declared_schema(data: [u8], avro: bool) -> col.Schema fails { expr.SqlEr
 priv fn infer_text_schema(o: FormatOptions, c: Config, files: [FoundFile]) -> col.Schema
     needs { std.sys.Fs } fails { expr.SqlError } {
     let left = o.num("schema_infer_max_rec") ?? 1000
+    let read = c.read_files
     let format = o.scan_format(c)
     let schemas: Vec<col.Schema> = []
     for f in files {
         if f.size == 0 { continue }
-        let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f.path))? } catch { e => { fail io_error(e, f.path) } }
+        let map = try { exec.FileBytes.open(f.path, read)? } catch { e => { fail io_error(e, f.path) } }
         let found = try infer_text(map.view_of(), format, left)
-        // Failing to unmap a file that was only read loses nothing.
-        let _ = try map.close()
+        map.close()
         let what: str = "Error when processing CSV file ${f.path[1..]}"
         let one = match move found {
             .Ok(x) => x
@@ -313,16 +311,13 @@ fn open_parquet(
         found = .Some(s)
         return .Kept(i)
     }
-    let mapped = try std.sys.Fs.mmap_ro_fd(fd)
-    let _ = try std.sys.Fs.close(move fd)
-    let map = match move mapped { .Ok(m) => m, .Err(e) => { fail io_error(e, path) } }
-    let length: u64 = map.len()
-    let opened = try exec.open_with(map.view_of(), opts, keys)
-    // Failing to unmap a file that was only read loses nothing.
-    let _ = try map.close()
+    let open: Vec<std.os.Fd> = [move fd]
+    let size: Result<u64, std.sys.IoError> = if state is .Ok(s) { .Ok(s.len) } else { try std.sys.Fs.size(open[0]) }
+    let opened = try exec.open_footer(open, if size is .Ok(n) { n } else { 0 }, opts, keys)
+    for one in move open { let _ = try std.sys.Fs.close(move one) }
+    if size is .Err(e) { fail io_error(e, path) }
     let f = match move opened { .Ok(f) => f, .Err(e) => { fail parquet_error(e) } }
-    // It may have grown after its state was asked for.
-    found = if state is .Ok(s) && s.len == length { .Some(s) } else { .None }
+    found = state.ok()
     if keys.is_none() && found is .Some(s) { footers.keep(s, opts, f) } else { .Own(f) }
 }
 

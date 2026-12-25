@@ -35,6 +35,28 @@ fn map_file(path: str, keep: bool, mut open: Vec<std.os.Fd>, mut states: Vec<Opt
     std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
 }
 
+/// Maps the files of a scan, or, with `read` and where one of them cannot be mapped, opens them to read them. A file system
+/// may refuse maps, and the address space may not have room for them.
+fn open_scan(paths: [str], read: bool, keep: bool, mut maps: Vec<std.ReadMap>, mut open: Vec<std.os.Fd>, mut states: Vec<Option<std.sys.Stat>>) -> ReadFiles
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !read {
+        let failed: Option<std.sys.IoError> = .None
+        for p in paths {
+            match try map_file(p, keep, mut open, mut states) {
+                .Ok(m) => maps.push(m)
+                .Err(e) => { failed = .Some(e); break }
+            }
+        }
+        let .Some(why) = failed else { return ReadFiles {} }
+        while maps.try_pop() is .Some(m) { let _ = try m.close() }
+        close_files(mut open)
+        states = []
+        // The first error says more than one that comes from reading.
+        return open_to_read(paths, mut open, mut states) catch { _ => fail why }
+    }
+    open_to_read(paths, mut open, mut states)?
+}
+
 /// Whether the files of a scan with this many should stay open.
 fn may_own(files: u64, workers: u64) -> bool { files <= OWN_FILES && workers > 1 }
 
@@ -82,16 +104,25 @@ struct WorkerMaps {
     own: [std.ReadMap]
     /// The map of each file of the scan.
     map_of: Vec<u64>
+    /// The lengths of the files, if they are read and not mapped.
+    lengths: [u64]
 }
 
-fn WorkerMaps.new(maps: [std.ReadMap], own: [std.ReadMap], move map_of: Vec<u64>, workers: u64) -> WorkerMaps {
-    WorkerMaps { maps, own: if own.len() == maps.len() * (workers - 1) { own } else { own[0..0] }, map_of }
+fn WorkerMaps.new(maps: [std.ReadMap], own: [std.ReadMap], move map_of: Vec<u64>, workers: u64, lengths: [u64]) -> WorkerMaps {
+    WorkerMaps { maps, own: if own.len() == maps.len() * (workers - 1) { own } else { own[0..0] }, map_of, lengths }
 }
 
 /// The map from which worker `w` reads file `i`.
 fn WorkerMaps.of(m: WorkerMaps, i: u64, w: u64) -> [u8] {
     let at: u64 = m.map_of[i]
     if w == 0 || m.own.len() == 0 { m.maps[at].view_of() } else { m.own[(w - 1) * m.maps.len() + at].view_of() }
+}
+
+/// Where worker `w` reads the pages of file `i` from.
+fn WorkerMaps.source(m: WorkerMaps, q: view parquet_io.ParquetFile, i: u64, w: u64) -> parquet_io.Source from { m, q } {
+    if m.lengths.len() == 0 { return q.source(m.of(i, w)) }
+    let at: u64 = m.map_of[i]
+    q.source_of(parquet_io.Ranges { file: at, len: m.lengths[at] })
 }
 
 /// Worker `w` is done. A later read would only bring the pages back.

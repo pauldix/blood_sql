@@ -164,8 +164,9 @@ def limited(shell, threads, folder, sql, kind=None, limit=0, times=1):
     return out if p.returncode == 0 else None, maps
 
 
-def keeps_limits(shell, scratch, path):
-    """Scans whose workers have maps of their own still run where the system allows only few files or little space."""
+def keeps_limits(shell, scratch, path, read):
+    """Scans whose workers have maps of their own still run where the system allows only few files or little space.
+    A shell that reads files instead of mapping them needs a descriptor for each file besides the usual three."""
     folder = os.path.abspath(os.path.join(scratch, "memory_limits"))
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
@@ -173,10 +174,11 @@ def keeps_limits(shell, scratch, path):
     for i in range(files):
         os.link(path, os.path.join(folder, f"{i}.parquet"))
     want, maps = limited(shell, threads, folder, sql, times=10)
-    fine = want is not None and maps == files * threads
+    fine = want is not None and maps == (0 if read else files * threads)
     print(f"{'ok  ' if fine else 'FAIL'} maps of {files} files for {threads} workers: {maps}", flush=True)
-    failed = [n for n in range(4, 24) if limited(shell, threads, folder, sql, resource.RLIMIT_NOFILE, n)[0] != want]
-    print(f"{'FAIL' if failed else 'ok  '} from 4 to 23 open files" + (f": fails with {failed}" if failed else ""), flush=True)
+    least = files + 3 if read else 4
+    failed = [n for n in range(least, 24) if limited(shell, threads, folder, sql, resource.RLIMIT_NOFILE, n)[0] != want]
+    print(f"{'FAIL' if failed else 'ok  '} from {least} to 23 open files" + (f": fails with {failed}" if failed else ""), flush=True)
     fine = fine and not failed
     # Below about 1250 MB it is chance whether this query runs, also if all workers share one map. A map for each worker takes
     # 3.1 GB, and only near that would too little be left for the rest, so the steps are small.
@@ -186,7 +188,7 @@ def keeps_limits(shell, scratch, path):
     return fine and not failed
 
 
-def check(shell, scratch):
+def check(shell, scratch, read):
     path = os.path.join(scratch, "memory_check.parquet")
     make = (f"COPY (SELECT (value * 7919) % {CHECK_ROWS} AS id3, value % 10007 AS id2, value * 0.5 AS v1, value * 0.25 AS v2 "
             f"FROM generate_series(1, {CHECK_ROWS})) TO '{path}' STORED AS PARQUET;")
@@ -202,7 +204,7 @@ def check(shell, scratch):
         print(f"{'ok  ' if fine else 'FAIL'} {name}: {most:.0f} MB of {allowed} MB, without a limit {free:.0f} MB"
               + ("" if fine else f": {got} instead of {want}"), flush=True)
     bad += not keeps_memory(shell, scratch)
-    bad += not keeps_limits(shell, scratch, path)
+    bad += not keeps_limits(shell, scratch, path, read)
     os.remove(path)
     sys.exit(1 if bad else 0)
 
@@ -218,9 +220,10 @@ def main():
     a.add_argument("--ours-only", action="store_true")
     a.add_argument("names", nargs="*")
     a.add_argument("--check", action="store_true")
+    a.add_argument("--read", action="store_true", help="the shell reads files and does not map them")
     o = a.parse_args()
     if o.check:
-        check(o.shell, o.scratch)
+        check(o.shell, o.scratch, o.read)
     print("| Query | Limit | Memory | Time | DataFusion memory | Time |\n|---|---|---|---|---|---|")
     for name, (setup, sql) in QUERIES.items():
         if o.names and name not in o.names:

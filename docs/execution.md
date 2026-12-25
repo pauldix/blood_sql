@@ -534,9 +534,20 @@ Resident memory does not grow, because each page is mapped by the worker that re
 
 On eight threads of the build machine a sum over 16, 78 and 160 MB took 0.9, 0.7 and 0.6 of the time, with the same CPU time.
 
+With `blood_sql.map_files = false`, or where a file cannot be mapped, files are read (`ranges.blood`): Parquet in ranges and the others
+whole.
+A reader of a column has a window of the file (`parquet_io/window.blood`).
+It gets 256 KB at a time while pages are small, and otherwise a page with the header behind it.
+A page whose bytes are needed while it is open, because it is not compressed, takes the buffer of the window with it, so that it is
+not copied again.
+The files stay open during the scan if they are at most 128.
+Otherwise they are opened for each range.
+Footers are always read and never mapped.
+What reading costs is in [limits.md](limits.md#files-that-are-read-and-not-mapped).
+
 Other ways were measured and dropped:
 
-- Reading pages with `pread` instead: 1 to 3 % less time on eight threads, 2 % more on one.
+- Reading pages with `pread` instead, as it was tried before the setting existed: 1 to 3 % less time on eight threads, 2 % more on one.
 - A map for each piece, closed by the worker that read it: 3 to 19 % more on eight threads.
 - A map for each worker, and all call `munmap` at the same time: no gain, in a C program, because `munmap` locks the address
   space of the process and `madvise` does not.

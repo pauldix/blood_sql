@@ -58,11 +58,14 @@ pub struct FileSource {
     bytes: Tally
     /// Pages that the workers share.
     shared: view parquet_io.SharedPages
-    /// Pages that the scans of the query share, and for each map which of its columns are among them.
+    /// Pages that the scans of the query share, and for each different file which of its columns are among them.
     again: Option<view ReadAgain>
     kept_as: Vec<Vec<u64>>
     /// The mapped files. Parquet is read from these and not from `contents`.
     maps: WorkerMaps
+    /// The files, if they are read and not mapped.
+    open: [std.os.Fd]
+    read_files: view ReadFiles
 }
 
 struct GroupTally { read: Tally, passed: Tally }
@@ -237,7 +240,9 @@ priv fn cut_groups(groups: [Piece], sizes: (u64, u64), waits: [bool], from_end: 
 
 /// For each row group, whether workers that read pieces of it would wait for each other for long: DuckDB for one writes a
 /// single page for each column, and then all pieces need the same one.
-priv fn wait_in_groups(groups: [Piece], sizes: (u64, u64), files: [OpenFile], footers: [view parquet_io.ParquetFile], contents: [[u8]], columns: [u64]) -> Vec<bool> {
+priv fn wait_in_groups(
+    groups: [Piece], sizes: (u64, u64), files: [OpenFile], footers: [view parquet_io.ParquetFile], contents: [[u8]], read_files: view ReadFiles, columns: [u64],
+) -> Vec<bool> needs { parquet_io.RangeReader } {
     let (small, large) = sizes
     let out: Vec<bool> = []
     for g in groups {
@@ -246,7 +251,7 @@ priv fn wait_in_groups(groups: [Piece], sizes: (u64, u64), files: [OpenFile], fo
         let file: view OpenFile = files[g.file]
         // The headers of the pages are read only if it matters.
         if g.to / small > 1 && file.parquet is .Some(at) {
-            let src = footers[at].source(contents[g.file])
+            let src = source_at(footers[at], contents[g.file], read_files, at)
             for c in columns {
                 let .Stored { at: x, .. } = file.columns[c] else { continue }
                 bytes += src.awaited_bytes(g.group, x, small)
@@ -311,10 +316,23 @@ priv fn parquet_error(e: parquet_io.Error) -> expr.SqlError {
 pub fn open_with(bytes: [u8], options: parquet_io.SchemaOptions, keys: Option<phys.FileKeys>) -> parquet_io.ParquetFile
     fails { parquet_io.Error } {
     let .Some(k) = keys else { return parquet_io.open(bytes, options)? }
-    let mine = parquet_io.ReadKeys {
-        footer: k.footer.clone(), columns: k.columns.clone(), aad_prefix: k.aad_prefix.clone(), check_footer: k.check_footer
-    }
+    let mine = read_keys(k)
     parquet_io.open_locked(bytes, options, .Some(mine))?
+}
+
+priv fn read_keys(k: phys.FileKeys) -> parquet_io.ReadKeys {
+    parquet_io.ReadKeys { footer: k.footer.clone(), columns: k.columns.clone(), aad_prefix: k.aad_prefix.clone(), check_footer: k.check_footer }
+}
+
+/// As `open_with`, for file `i` of those that are read.
+fn open_read(open: [std.os.Fd], files: view ReadFiles, i: u64, options: parquet_io.SchemaOptions, keys: Option<phys.FileKeys>) -> parquet_io.ParquetFile
+    needs { std.sys.Fs } fails { parquet_io.Error } {
+    let r = parquet_io.Ranges { file: i, len: files.lengths[i] }
+    provide { FileRanges(open, files) } {
+        let .Some(k) = keys else { return parquet_io.open_ranges(r, options, .None)? }
+        let mine = read_keys(k)
+        parquet_io.open_ranges(r, options, .Some(mine))?
+    }
 }
 
 /// Read the files of a scan. `filter` is a condition on the scan's output that the caller leaves to the scan;
@@ -367,17 +385,22 @@ priv fn scan_mapped(
     }
     let hold = env.cx.maps_for_workers && s.format is .Parquet(_) && may_own(firsts.len(), workers)
     let states: Vec<Option<std.sys.Stat>> = []
-    for i in firsts {
-        let m = map_file(parts[i].path, hold, mut open, mut states) catch {
-            e => fail expr.SqlError.ObjectStore("Object at location ${parts[i].path} not found: $e")
-        }
-        maps.push(m)
-        if parts[i].state is .Some(planned) {
-            let length: u64 = maps[maps.len() - 1].len()
-            let same = if states[states.len() - 1] is .Some(now) { planned == now } else { planned.len == length }
-            if !same { fail changed(parts[i].path) }
+    let of_files: Vec<str> = [parts[i].path.clone() for i in firsts]
+    let read_files = open_scan(of_files, env.cx.read_files, hold, mut maps, mut open, mut states) catch {
+        // It names the file.
+        e => fail expr.SqlError.ObjectStore("Object at location ${e.path} not found: $e")
+    }
+    let reads = read_files.lengths.len() > 0
+    for k in 0..firsts.len() {
+        if parts[firsts[k]].state is .Some(planned) {
+            let length: u64 = if reads { read_files.lengths[k] } else { maps[k].len() }
+            let same = if states[k] is .Some(now) { planned == now } else { planned.len == length }
+            if !same { fail changed(parts[firsts[k]].path) }
         }
     }
+    // Only Parquet is read in ranges.
+    let loaded: Vec<std.bytes.Bytes> = []
+    if reads && !(s.format is .Parquet(_)) { for k in 0..firsts.len() { loaded.push(read_whole(open, read_files, k)?) } }
     let filters: Vec<phys.PhysExpr> = []
     // Conditions that may drop rows by their bounds need not be exact.
     let hints: Vec<phys.PhysExpr> = []
@@ -467,8 +490,8 @@ priv fn scan_mapped(
     let is_packed = packing != .Uncompressed
     let unpacked: Vec<Vec<u8>> = []
     if is_packed {
-        for i in 0..maps.len() {
-            unpacked.push(text_io.decompress(maps[i].view_of(), packing, MAX_UNPACKED) catch { e => fail text_error(e) })
+        for i in 0..firsts.len() {
+            unpacked.push(text_io.decompress(bytes_of(maps, loaded, i), packing, MAX_UNPACKED) catch { e => fail text_error(e) })
         }
     }
 
@@ -484,14 +507,20 @@ priv fn scan_mapped(
         }
         let begun: u64 = if measured { now_ns() } else { 0 }
         let kept: Vec<Option<u64>> = []
-        for i in 0..maps.len() {
+        for i in 0..firsts.len() {
             let known: Option<u64> =
                 if o.keys.is_none() && env.cx.footers is .Some(c) && states[i] is .Some(s) { c.find(s, options) } else { .None }
             kept.push(known)
-            if known.is_none() { read.push(open_with(maps[i].view_of(), options, o.keys) catch { e => fail parquet_error(e) }) }
+            if known.is_none() {
+                if reads {
+                    read.push(open_read(open, read_files, i, options, o.keys) catch { e => fail parquet_error(e) })
+                } else {
+                    read.push(open_with(maps[i].view_of(), options, o.keys) catch { e => fail parquet_error(e) })
+                }
+            }
         }
         let next: u64 = 0
-        for i in 0..maps.len() {
+        for i in 0..firsts.len() {
             if kept[i] is .Some(k) && env.cx.footers is .Some(c) {
                 let f: view parquet_io.ParquetFile = c.file(k)
                 footers.push(f)
@@ -503,10 +532,10 @@ priv fn scan_mapped(
         }
         if measured { footer_nanos += now_ns() - begun }
     }
-    // For each map which of its columns the query reads again.
+    // For each different file which of its columns the query reads again.
     let kept_as: Vec<Vec<u64>> = []
     if s.format is .Parquet(_) && env.again is .Some(a) {
-        for i in 0..maps.len() { kept_as.push(a.begin(s, parts[firsts[i]].path, states[i], env.cx.footers, footers[i])) }
+        for i in 0..firsts.len() { kept_as.push(a.begin(s, parts[firsts[i]].path, states[i], env.cx.footers, footers[i])) }
         shared.leave(a.pages.reserved())
     }
     let files: Vec<OpenFile> = []
@@ -516,9 +545,9 @@ priv fn scan_mapped(
     // See `group_ranks`: for each piece, if that matters across files.
     let urgency: Vec<u64> = []
     // For each map the first part of it, once that is open.
-    let opened: Vec<u64> = Vec.filled(maps.len(), std.u64.MAX)
+    let opened: Vec<u64> = Vec.filled(firsts.len(), std.u64.MAX)
     for i in 0..parts.len() {
-        let bytes: [u8] = if is_packed { unpacked[map_of[i]] } else { maps[map_of[i]].view_of() }
+        let bytes: [u8] = if is_packed { unpacked[map_of[i]] } else { bytes_of(maps, loaded, map_of[i]) }
         contents.push(bytes)
         let of_path: [col.Scalar] = parts[i].partition_values
         partition_values.push(of_path)
@@ -543,7 +572,8 @@ priv fn scan_mapped(
                     let all_pass = alive.and(full_groups(f, columns, known)?)
                     if o.bloom_filter_on_read {
                         let asked = alive.and(all_pass.not())
-                        alive = bloom_groups(f.source(bytes), columns, known, asked)?.or(all_pass)
+                        let src = source_at(f, bytes, read_files, map_of[i])
+                        provide { FileRanges(open, read_files) } { alive = bloom_groups(src, columns, known, asked)?.or(all_pass) }
                     }
                     full = .Some(all_pass)
                     if o.enable_page_index { page_hints = [h.clone() for h in known if has_bounds(h) && !h.columns().is_empty()] }
@@ -617,7 +647,7 @@ priv fn scan_mapped(
         let rows: u64 = 0
         for p in pieces { rows += p.to }
         let sizes = least_rows(rows, unpacked_bytes, workers)
-        let waits = wait_in_groups(pieces, sizes, files, footers, contents, stored)
+        let waits = provide { FileRanges(open, read_files) } { wait_in_groups(pieces, sizes, files, footers, contents, read_files, stored) }
         pieces = cut_groups(pieces, sizes, waits, s.reverse_rows)
     }
     // Two more for the file's name and the row's number.
@@ -642,11 +672,12 @@ priv fn scan_mapped(
         for i in 0..parts.len() {
             if files[i].parquet is .Some(at) {
                 let q: view parquet_io.ParquetFile = footers[at]
-                c.add_file(ScannedFile {
-                    src: q.source(contents[i]), part: parts[i], columns: files[i].columns, options: o
+                let one = ScannedFile {
+                    src: source_at(q, contents[i], read_files, at), part: parts[i], columns: files[i].columns, options: o
                     hints: with_constants(q, files[i].columns, partition_values[i], settled)?, page_hints: files[i].page_hints, limit
                     judges_rows: judges_rows && !dynamic
-                })?
+                }
+                provide { FileRanges(open, read_files) } { c.add_file(one)? }
             }
         }
         counted = .Some(c)
@@ -662,13 +693,13 @@ priv fn scan_mapped(
         }
     }
     if (top.is_some() || extremes.len() > 0) && files.len() > 0 && files[0].parquet.is_some() { cut_first(mut pieces, s.reverse_rows) }
-    if hold && pieces.len() > 1 && pays(packed_bytes, workers) { map_for_workers(maps, open, workers, mut own_maps) }
-    close_files(mut open)
+    if hold && !reads && pieces.len() > 1 && pays(packed_bytes, workers) { map_for_workers(maps, open, workers, mut own_maps) }
+    if !reads { close_files(mut open) }
     let source = FileSource {
         early, codes, lone_key: sink is .Aggregate { spec } && spec.group.exprs.len() == 1, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top, extremes
         text: text_format(s), text_columns: stored
         footers, files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
-        reverse_rows: s.reverse_rows, workers, shared, again: env.again, kept_as, maps: WorkerMaps.new(maps, own_maps, move map_of, workers)
+        reverse_rows: s.reverse_rows, workers, shared, again: env.again, kept_as, maps: WorkerMaps.new(maps, own_maps, move map_of, workers, read_files.lengths), open, read_files
     }
     run_source(.Files(source), ops, sink, env, mut run)?
     if counted is .Some(c) && env.meter is .Some(m) {
@@ -679,6 +710,16 @@ priv fn scan_mapped(
         all.partition_rows = partition_rows(s, only, source.given)
         m.keep_scan(node, all)
     }
+}
+
+/// Where the pages of file `i` of a scan are read from.
+priv fn source_at(q: view parquet_io.ParquetFile, bytes: [u8], files: view ReadFiles, i: u64) -> parquet_io.Source from { q, bytes } {
+    if files.lengths.len() == 0 { q.source(bytes) } else { q.source_of(parquet_io.Ranges { file: i, len: files.lengths[i] }) }
+}
+
+/// The bytes of file `i` of a scan, or none if only ranges of it are read.
+priv fn bytes_of(maps: [std.ReadMap], whole: [std.bytes.Bytes], i: u64) -> [u8] from { maps, whole } {
+    if i < maps.len() { maps[i].view_of() } else if i < whole.len() { whole[i].view_of() } else { [] }
 }
 
 /// The size of a column in a row group, stored and unpacked.
@@ -917,6 +958,11 @@ pub struct PieceReader {
 
 /// Read a piece and push its rows through the steps.
 pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local) needs { std.sys.Fs } fails { expr.SqlError } {
+    provide { FileRanges(f.open, f.read_files) } { read_one(f, i, ops, sink, cx, mut l)? }
+}
+
+priv fn read_one(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut l: Local)
+    needs { std.sys.Fs, parquet_io.RangeReader } fails { expr.SqlError } {
     let p: Piece = f.pieces[i]
     let file: view OpenFile = f.files[p.file]
     let .Some(foot) = file.parquet else {
@@ -936,9 +982,8 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         return
     }
     let q: view parquet_io.ParquetFile = f.footers[foot]
-    let src = if f.again is .Some(a) && f.kept_as.len() > 0 {
-        q.source(f.maps.of(p.file, l.worker)).sharing(f.shared, p.file).keeping(a.pages, f.kept_as[f.maps.map_of[p.file]])
-    } else { q.source(f.maps.of(p.file, l.worker)).sharing(f.shared, p.file) }
+    let own = f.maps.source(q, p.file, l.worker).sharing(f.shared, p.file)
+    let src = if f.again is .Some(a) && f.kept_as.len() > 0 { own.keeping(a.pages, f.kept_as[f.maps.map_of[p.file]]) } else { own }
     if f.filters.len() == 0 && f.output_columns.len() == 0 {
         // Only the number of rows counts.
         f.gave(p.file, p.to - p.from)
@@ -1123,7 +1168,7 @@ priv fn PieceReader.done_readers(move r: PieceReader) -> Vec<Option<parquet_io.C
 
 /// The reader of a column of the file, at the current batch.
 fn PieceReader.reader(mut r: PieceReader, src: parquet_io.Source, group: u64, x: u64, at: u64, cut: ColumnCut, codes: bool)
-    -> parquet_io.ColumnReader fails { expr.SqlError } {
+    -> parquet_io.ColumnReader needs { parquet_io.RangeReader } fails { expr.SqlError } {
     let options = parquet_io.ReadOptions { keep_dictionaries: codes, parts: r.cuts }
     let reader = match std.mem.replace(mut r.readers[x], .None) {
         .Some(old) => old
@@ -1145,7 +1190,7 @@ fn PieceReader.reader(mut r: PieceReader, src: parquet_io.Source, group: u64, x:
 priv fn filter_codes(
     f: FileSource, file: OpenFile, src: parquet_io.Source, group: u64, x: u64, k: u64, n: u64, rows: Option<Vec<u32>>, cx: EvalCx,
     mut r: PieceReader, mut st: EvalState,
-) -> Option<Coded> fails { expr.SqlError } {
+) -> Option<Coded> needs { parquet_io.RangeReader } fails { expr.SqlError } {
     let .Stored { at, cast } = file.columns[x] else { return .None }
     if cast || !(f.table_schema.fields[x].data_type.layout() is .Bytes) || f.filters[k].is_volatile() { return .None }
     let reader = r.reader(src, group, x, at, file.cuts[x], f.codes[x])?
@@ -1157,7 +1202,7 @@ priv fn filter_codes(
 priv fn codes_of(
     f: FileSource, src: parquet_io.Source, x: u64, k: u64, n: u64, share: u64, rows: Option<Vec<u32>>, cx: EvalCx,
     mut reader: parquet_io.ColumnReader, mut d: Dictionary, mut st: EvalState,
-) -> Result<Option<Coded>, expr.SqlError> {
+) -> Result<Option<Coded>, expr.SqlError> needs { parquet_io.RangeReader } {
     if !(try next_dictionary(src, n, share, mut reader, mut d))? { return .Ok(.None) }
     if d.of != k && !decide(mut d, k, f, x, cx, mut st) { return .Ok(.None) }
     read_codes_of(src, n, rows, mut reader)
@@ -1165,7 +1210,7 @@ priv fn codes_of(
 
 /// Whether the next `n` rows are codes of a dictionary that is worth looking at, which is in `d` then.
 fn next_dictionary(src: parquet_io.Source, n: u64, share: u64, mut reader: parquet_io.ColumnReader, mut d: Dictionary) -> bool
-    fails { expr.SqlError } {
+    needs { parquet_io.RangeReader } fails { expr.SqlError } {
     let id = reader.dictionary_ahead(src, n) catch { e => fail parquet_error(e) }
     let .Some(dict) = id else { return false }
     // Not worth it if the values are hardly fewer than the rows that this worker reads. See `PieceReader.share`.
@@ -1180,7 +1225,7 @@ fn next_dictionary(src: parquet_io.Source, n: u64, share: u64, mut reader: parqu
 
 /// The codes of the wanted ones of the next `n` rows.
 fn read_codes_of(src: parquet_io.Source, n: u64, rows: Option<Vec<u32>>, mut reader: parquet_io.ColumnReader)
-    -> Result<Option<Coded>, expr.SqlError> {
+    -> Result<Option<Coded>, expr.SqlError> needs { parquet_io.RangeReader } {
     let read = reader.read_codes(src, n) catch { e => return .Err(parquet_error(e)) }
     let .Some(all) = read else { return .Ok(.None) }
     let c = Coded { keys: all.keys, nulls: all.nulls }
@@ -1201,7 +1246,7 @@ priv fn PieceReader.dictionary_id(r: PieceReader, x: u64, nth: u64) -> u64 {
 priv fn read_column(
     f: FileSource, file: OpenFile, src: parquet_io.Source, at_file: u64, group: u64, x: u64, from: u64, n: u64, rows: Option<Vec<u32>>,
     codes: bool, mut r: PieceReader, mut c: Chunk, mut have: Vec<bool>,
-) fails { expr.SqlError } {
+) needs { parquet_io.RangeReader } fails { expr.SqlError } {
     if have[x] { return }
     have[x] = true
     match file.columns[x] {

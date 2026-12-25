@@ -35,6 +35,8 @@ struct Leaf {
     /// The current page: its header, where its body starts, and whether it is open.
     head: PageHeader = PageHeader {}
     body: u64 = 0
+    /// Its size in the file, with what encryption adds.
+    stored: u64 = 0
     is_open: bool = false
     /// Stored bytes of the current page, and of all pages that were opened or loaded as dictionaries, with headers.
     page_size: u64 = 0
@@ -63,6 +65,7 @@ struct Leaf {
     /// Changes when another dictionary is loaded.
     dict_pages: u64 = 0
     buf: Buffers = Buffers {}
+    window: Window = Window {}
     scratch: CodecScratch
 
     /// Keep dictionary indexes in `codes` instead of looking values up. Turned off within a batch when a page
@@ -90,19 +93,19 @@ struct Leaf {
     win_len: u64 = 0
 }
 
-/// Prepares to read a column chunk of `rows` rows.
-fn Leaf.new(file: [u8], c: ColumnChunkMeta, l: LeafColumn, rows: u64, check_crc: bool, v2_compressed: bool) -> Leaf fails { Error } {
+/// Prepares to read a column chunk of `rows` rows. `size` is the length of the file.
+fn Leaf.new(size: u64, c: ColumnChunkMeta, l: LeafColumn, rows: u64, check_crc: bool, v2_compressed: bool) -> Leaf fails { Error } {
     if c.external { fail .Unsupported("column chunk in another file") }
     if c.seal == .Unknown { fail .Locked("No column decryption key set for encrypted column '${l.path}'") }
     if c.physical != l.storage.physical { fail .Malformed("column chunk type differs from the schema") }
     if l.max_rep == 0 && c.num_values != rows { fail .Malformed("column chunk and row group differ in length") }
     let start: u64 = c.first_page()
-    if start > file.len() || c.total_compressed_size > file.len() - start { fail .Truncated("column chunk") }
+    if start > size || c.total_compressed_size > size - start { fail .Truncated("column chunk") }
     Leaf {
         t: l.storage, codec: c.codec, max_def: l.max_def, max_rep: l.max_rep, check_crc, v2_compressed,
         // Old parquet-mr versions leave the dictionary page's header out of the size. The number of values
         // is what ends the chunk, so a little room does no harm.
-        pos: start, end: std.num.min(start + c.total_compressed_size + 100, file.len()), unseen: c.num_values, rows,
+        pos: start, end: std.num.min(start + c.total_compressed_size + 100, size), unseen: c.num_values, rows,
         dict: Vals.new(l.storage.kind), out: Vals.new(l.storage.kind), codes: Vals.new(.U32), scratch: CodecScratch.new(),
     }
 }
@@ -116,6 +119,9 @@ fn ColumnChunkMeta.first_page(c: ColumnChunkMeta) -> u64 {
 /// Takes over the buffers of `old`. Whoever uses one expects what an earlier page left there.
 fn Leaf.take_buffers(mut l: Leaf, move old: Leaf) {
     l.buf = std.mem.replace(mut old.buf, Buffers {})
+    l.window = std.mem.replace(mut old.window, Window {})
+    // It may be of another file.
+    l.window.bytes.clear()
     l.pos_buf = std.mem.take(mut old.pos_buf)
     l.kept = std.mem.take(mut old.kept)
     l.strips = std.mem.take(mut old.strips)
@@ -127,17 +133,41 @@ fn Leaf.take_buffers(mut l: Leaf, move old: Leaf) {
 
 /// Reads the page header at `at`, and moves `at` past it. `page` counts the data pages before it, and `stored` becomes the
 /// size of the page's body in the file.
-fn Leaf.header_at(mut l: Leaf, file: [u8], mut at: u64, page: u64, mut stored: u64) -> PageHeader fails { Error } {
+fn Leaf.header_at(mut l: Leaf, s: Source, mut at: u64, page: u64, mut stored: u64) -> PageHeader needs { RangeReader } fails { Error } {
+    if s.ranges.is_none() { return l.parse_header(s.bytes[0..l.end], mut at, at, page, mut stored)? }
+    // How long the header is shows only when it is read.
+    let some: u64 = HEADER
+    while true {
+        let have: u64 = std.num.min(some, l.end - at)
+        l.window.fetch(s, at, have, read_ahead(l.page_size), l.end, "page header")?
+        let window: Window = std.mem.replace(mut l.window, Window {})
+        let from: u64 = at - window.from
+        let pos: u64 = from
+        let r = try l.parse_header(window.bytes.view_of(), mut pos, at, page, mut stored)
+        let whole: bool = window.end() >= l.end
+        l.window = move window
+        if r is .Ok(h) {
+            at += pos - from
+            return h
+        }
+        if whole { return r? }
+        some = (l.window.end() - at) * 2
+    }
+    fail .Truncated("page header")
+}
+
+/// `start` is where the header is in the file, and `at` where it is in `file`.
+priv fn Leaf.parse_header(mut l: Leaf, file: [u8], mut at: u64, start: u64, page: u64, mut stored: u64) -> PageHeader fails { Error } {
     let .Some(lock) = l.lock else {
-        let h: PageHeader = read_page_header(file[0..l.end], mut at)?
+        let h: PageHeader = read_page_header(file, mut at)?
         stored = h.compressed
         return h
     }
-    lock.page_header(file[0..l.end], mut at, page, mut stored, mut l.header)?
+    lock.page_header(file, mut at, start < lock.data_start, page, mut stored, mut l.header)?
 }
 
 /// Moves to the header of the next data page that has values. False at the end of the chunk.
-fn Leaf.next_page(mut l: Leaf, s: Source) -> bool fails { Error } {
+fn Leaf.next_page(mut l: Leaf, s: Source) -> bool needs { RangeReader } fails { Error } {
     l.is_open = false
     l.owed = 0
     l.win_at = 0
@@ -147,11 +177,12 @@ fn Leaf.next_page(mut l: Leaf, s: Source) -> bool fails { Error } {
         let from: u64 = l.pos
         let at: u64 = from
         let stored: u64 = 0
-        let h: PageHeader = l.header_at(s.bytes, mut at, l.pages, mut stored)?
+        let h: PageHeader = l.header_at(s, mut at, l.pages, mut stored)?
         if stored > l.end - at { fail .Truncated("page") }
         l.pos = at + stored
         if h.kind == .Dictionary {
-            load_dictionary(mut l, s, h, at)?
+            l.window.fetch(s, at, stored, read_ahead(stored), l.end, "dictionary")?
+            load_dictionary(mut l, s, h, at, stored)?
             l.bytes_read += l.pos - from
             continue
         }
@@ -161,6 +192,7 @@ fn Leaf.next_page(mut l: Leaf, s: Source) -> bool fails { Error } {
             l.unseen -= h.num_values
             l.head = h
             l.body = at
+            l.stored = stored
             l.page_size = l.pos - from
             l.left = h.num_values
             return true
@@ -175,24 +207,24 @@ priv fn check_crc(h: PageHeader, body: [u8]) fails { Error } {
 
 /// Loads a dictionary, or copies the one that another reader of the row group has loaded.
 @cold
-priv fn load_dictionary(mut l: Leaf, s: Source, h: PageHeader, at: u64) fails { Error } {
+priv fn load_dictionary(mut l: Leaf, s: Source, h: PageHeader, at: u64, stored: u64) fails { Error } {
     let shared: bool = l.parts > 1 && l.lock.is_none() && l.codec != .Uncompressed && h.uncompressed <= DICTIONARY_BYTES
     if shared && s.shared is .Some(p) && p.slots.len() > 0 {
         if h.encoding != .Plain && h.encoding != .PlainDictionary { fail .Malformed("dictionary page encoding") }
-        let body: [u8] = s.bytes[at..at + h.compressed]
+        let body: [u8] = l.window.of(s, at, h.compressed)
         if l.check_crc { check_crc(h, body)? }
         l.dict = p.dictionary(s.file, at, h, body, l.t, l.codec, SnapHint.of(s, l.t, l.leaf, .Dictionary))?
     } else {
-        read_dictionary_page(mut l, s, h, at)?
+        read_dictionary_page(mut l, s, h, at, stored)?
     }
     l.has_dict = true
     l.dict_pages += 1
 }
 
-priv fn read_dictionary_page(mut l: Leaf, s: Source, h: PageHeader, at: u64) fails { Error } {
+priv fn read_dictionary_page(mut l: Leaf, s: Source, h: PageHeader, at: u64, stored: u64) fails { Error } {
     if h.encoding != .Plain && h.encoding != .PlainDictionary { fail .Malformed("dictionary page encoding") }
-    if l.lock is .Some(x) { x.page_body(s.bytes, at, h, 0, mut l.buf.opened)? }
-    let body: [u8] = if l.lock.is_some() { l.buf.opened.view_of() } else { s.bytes[at..at + h.compressed] }
+    if l.lock is .Some(x) { x.page_body(l.window.of(s, at, stored), h, 0, mut l.buf.opened)? }
+    let body: [u8] = if l.lock.is_some() { l.buf.opened.view_of() } else { l.window.of(s, at, h.compressed) }
     // The tag of an encrypted page checks more than a checksum does.
     if l.check_crc && l.lock.is_none() { check_crc(h, body)? }
     if l.codec == .Uncompressed {
@@ -244,7 +276,7 @@ priv fn v1_levels(
 }
 
 /// Runs one step on the open page, with its decompressed bytes if it has any.
-fn Leaf.on_page(mut l: Leaf, s: Source, step: |mut Leaf, [u8]| -> Result<(), Error>) fails { Error } {
+fn Leaf.on_page(mut l: Leaf, s: Source, step: |mut Leaf, [u8]| -> Result<(), Error>) needs { RangeReader } fails { Error } {
     if l.kept_in > 0 {
         if s.kept is .Some(k) && k.lease(l.kept_in - 1, l.packed) is .Some(h) {
             let r = std.sync.Shared.with(h, { page => step(mut l, page) })
@@ -254,7 +286,8 @@ fn Leaf.on_page(mut l: Leaf, s: Source, step: |mut Leaf, [u8]| -> Result<(), Err
         }
         // It cannot go before this scan is done, but if it did, this reader could go on alone.
         l.kept_in = 0
-        decompress(l.codec, l.hint(s), s.bytes[l.packed..l.packed + l.packed_len], l.page_len, 0, mut l.scratch, mut l.buf.page)?
+        l.window.fetch(s, l.packed, l.packed_len, read_ahead(l.stored), l.end, "page")?
+        decompress(l.codec, l.hint(s), l.window.of(s, l.packed, l.packed_len), l.page_len, 0, mut l.scratch, mut l.buf.page)?
     }
     if l.is_held {
         if s.shared is .Some(p) && p.lease(s.file, l.packed) is .Some(h) {
@@ -265,7 +298,8 @@ fn Leaf.on_page(mut l: Leaf, s: Source, step: |mut Leaf, [u8]| -> Result<(), Err
         }
         // Another page has taken the place. This reader goes on alone, so that two pages cannot chase each other.
         l.is_held = false
-        decompress(l.codec, l.hint(s), s.bytes[l.packed..l.packed + l.packed_len], l.page_len, 0, mut l.scratch, mut l.buf.page)?
+        l.window.fetch(s, l.packed, l.packed_len, read_ahead(l.stored), l.end, "page")?
+        decompress(l.codec, l.hint(s), l.window.of(s, l.packed, l.packed_len), l.page_len, 0, mut l.scratch, mut l.buf.page)?
     }
     let page: Vec<u8> = std.mem.take(mut l.buf.page)
     let r = step(mut l, page)
@@ -291,41 +325,74 @@ priv fn Leaf.find_packed(mut l: Leaf) -> bool {
 }
 
 /// Decompresses the page that is read next into its shared place, unless it is there or another reader is at it.
-fn Leaf.open_ahead(mut l: Leaf, s: Source) fails { Error } {
+fn Leaf.open_ahead(mut l: Leaf, s: Source) needs { RangeReader } fails { Error } {
     let .Some(p) = s.shared else { return }
     if p.slots.len() == 0 || l.is_open || (l.left == 0 && !l.next_page(s)?) { return }
-    if !l.crosses_parts() || !l.find_packed() || l.page_len > SHARED_BYTES || l.has_strips(s.bytes) { return }
+    if !l.crosses_parts() || !l.find_packed() || l.page_len > SHARED_BYTES { return }
+    // If the file is read, this page is not read just to know.
+    if l.may_have_strips() && (s.ranges.is_some() || l.has_strips(s.bytes, l.packed)) { return }
     if s.kept is .Some(k) && l.kept_column(s) > 0 && k.has(l.kept_column(s) - 1, l.packed) { return }
-    let body: [u8] = s.bytes[l.packed..l.packed + l.packed_len]
-    if l.check_crc { check_crc(l.head, s.bytes[l.body..l.body + l.head.compressed])? }
+    l.window.fetch(s, l.body, l.stored, read_ahead(l.stored), l.end, "page")?
+    let body: [u8] = l.window.of(s, l.packed, l.packed_len)
+    if l.check_crc { check_crc(l.head, l.window.of(s, l.body, l.head.compressed))? }
     p.open(s.file, l.packed, l.codec, l.hint(s), body, l.page_len, false)?
 }
 
 /// Opens the current page: decompresses it, finds its levels and values, and passes over `owed` entries.
-fn Leaf.open_page(mut l: Leaf, s: Source) fails { Error } {
+fn Leaf.open_page(mut l: Leaf, s: Source) needs { RangeReader } fails { Error } {
+    l.window.fetch(s, l.body, l.stored, read_ahead(l.stored), l.end, "page")?
+    let window: Window = std.mem.replace(mut l.window, Window {})
+    let done = try l.open_stored(s, mut window)
+    l.window = move window
+    done?
+}
+
+priv fn Leaf.open_stored(mut l: Leaf, s: Source, mut window: Window) needs { RangeReader } fails { Error } {
     let h: PageHeader = l.head
     let file: [u8] = s.bytes
     l.bytes_read += l.page_size
-    // The bytes that have the stored page, and where it starts there.
     let sealed: bool = l.lock.is_some()
-    let raw: Place = if sealed { .Opened } else { .File }
-    let start: u64 = if sealed { 0 } else { l.body }
-    if l.lock is .Some(x) { x.page_body(file, l.body, h, l.pages - 1, mut l.buf.opened)? }
-    let stored: [u8] = if sealed { l.buf.opened.view_of() } else { file }
-    let body: [u8] = stored[start..start + h.compressed]
-    if l.check_crc && !sealed { check_crc(h, body)? }
-    let v2: bool = h.kind == .DataV2
-    let levels: u64 = if v2 { h.rep_len + h.def_len } else { 0 }
     let plain: bool = !l.find_packed()
-    l.is_held = false
-    l.kept_in = 0
-    if !plain && l.has_strips(file) {
-        l.open_strips(file)?
+    let v2: bool = h.kind == .DataV2
+    let strips: bool = !plain && l.may_have_strips()
+    // What is not compressed is taken from where it is stored as long as the page is open.
+    let kept: bool = s.ranges.is_some() && !sealed && (plain || v2 || strips)
+    // The bytes that have the stored page, and where it starts there.
+    let raw: Place = if sealed || kept { .Opened } else { .File }
+    let start: u64 = if kept { window.keep(l.body, l.stored, mut l.buf.opened) } else if sealed { 0 } else { l.body }
+    if l.lock is .Some(x) { x.page_body(window.of(s, l.body, l.stored), h, l.pages - 1, mut l.buf.opened)? }
+    let opened: std.bytes.Bytes = std.mem.replace(mut l.buf.opened, std.bytes.Bytes.new())
+    let stored: [u8] = if sealed || kept { opened.view_of()[start..start + h.compressed] } else { window.of(s, l.body, h.compressed) }
+    let whole: [u8] = if strips { bytes_at(file, [], [], opened.view_of(), raw) } else { file[0..0] }
+    let done = try l.open_bytes(s, stored, whole, start, raw)
+    l.buf.opened = move opened
+    if done? {
+        if l.owed > 0 { l.pass(file, [], std.mem.replace(mut l.owed, 0))? }
         return
     }
-    if !plain && !l.open_kept(s, body[levels..])? {
+    let levels: u64 = if v2 { h.rep_len + h.def_len } else { 0 }
+    let place: Place = if plain { raw } else { .Page }
+    let from: u64 = if plain { start + levels } else { 0 }
+    let to: u64 = if plain { start + h.compressed } else { l.page_len }
+    l.on_page(s, { mut l, page => try l.open_body(file, page, place, from, to) })?
+}
+
+/// Decompresses the current page, which is stored as `stored`. True if there is no more to do, because its values are taken from
+/// `whole`, where it starts at `start`. That is empty if it has no strips.
+priv fn Leaf.open_bytes(mut l: Leaf, s: Source, stored: [u8], whole: [u8], start: u64, raw: Place) -> bool fails { Error } {
+    let h: PageHeader = l.head
+    if l.check_crc && l.lock.is_none() { check_crc(h, stored)? }
+    let v2: bool = h.kind == .DataV2
+    let levels: u64 = if v2 { h.rep_len + h.def_len } else { 0 }
+    l.is_held = false
+    l.kept_in = 0
+    if whole.len() > 0 && l.has_strips(whole, start + levels) {
+        l.open_strips(whole, start, raw)?
+        return true
+    }
+    if l.find_packed() && !l.open_kept(s, stored[levels..])? {
         let shared: bool = l.crosses_parts()
-        l.is_held = unpack(s, shared, l.packed, l.codec, l.hint(s), body[levels..], l.page_len, mut l.scratch, mut l.buf.page)?
+        l.is_held = unpack(s, shared, l.packed, l.codec, l.hint(s), stored[levels..], l.page_len, mut l.scratch, mut l.buf.page)?
         if l.is_held { l.keep_held(s) }
     }
     if v2 {
@@ -334,45 +401,41 @@ fn Leaf.open_page(mut l: Leaf, s: Source) fails { Error } {
         l.def = Rle.new(start + h.rep_len, start + levels, level_bits(l.max_def))
         l.level_place = raw
     }
-    let place: Place = if plain { raw } else { .Page }
-    let from: u64 = if plain { start + levels } else { 0 }
-    let to: u64 = if plain { start + h.compressed } else { l.page_len }
-    l.on_page(s, { mut l, page => try l.open_body(file, page, place, from, to) })?
+    false
 }
 
-/// Whether the current page is numbers that did not compress. Finds its strips then.
-priv fn Leaf.has_strips(mut l: Leaf, file: [u8]) -> bool {
+/// Whether the current page can be numbers that did not compress.
+priv fn Leaf.may_have_strips(l: Leaf) -> bool {
+    l.codec == .Snappy && l.packed_len > l.page_len && l.lock.is_none() && l.max_rep == 0 && l.head.encoding == .Plain
+        && (l.t.physical is .Int32 | .Int64 | .Float | .Double)
+}
+
+/// Whether the current page, which `may_have_strips` and is packed at `at` in `bytes`, has them. Finds them then.
+priv fn Leaf.has_strips(mut l: Leaf, bytes: [u8], at: u64) -> bool {
+    if !find_strips(bytes, at, at + l.packed_len, l.page_len, mut l.strips) { return false }
     let h: PageHeader = l.head
-    if l.codec != .Snappy || l.packed_len <= l.page_len || l.lock.is_some() || l.max_rep > 0 || h.encoding != .Plain { return false }
-    if !(l.t.physical == .Int32 || l.t.physical == .Int64 || l.t.physical == .Float || l.t.physical == .Double) { return false }
-    if !find_strips(file, l.packed, l.packed + l.packed_len, l.page_len, mut l.strips) { return false }
     if h.kind == .DataV2 || l.max_def == 0 { return true }
     // The levels must be in one piece.
     let first: Strip = l.strips[0]
-    h.def_encoding == .Rle && first.len >= 4 && std.bytes.load_u32_le(file, first.at).to_u64() <= first.len - 4
+    h.def_encoding == .Rle && first.len >= 4 && std.bytes.load_u32_le(bytes, first.at).to_u64() <= first.len - 4
 }
 
-/// Opens a page that `has_strips`.
-priv fn Leaf.open_strips(mut l: Leaf, file: [u8]) fails { Error } {
+/// Opens a page that `has_strips` and starts at `start` in `bytes`, which are those of `raw`.
+priv fn Leaf.open_strips(mut l: Leaf, bytes: [u8], start: u64, raw: Place) fails { Error } {
     let h: PageHeader = l.head
     let first: Strip = l.strips[0]
     let at: u64 = first.at
     l.legacy_levels = false
-    l.level_place = .File
+    l.level_place = raw
     if h.kind == .DataV2 {
-        l.def = Rle.new(l.body + h.rep_len, l.body + h.rep_len + h.def_len, level_bits(l.max_def))
+        l.def = Rle.new(start + h.rep_len, start + h.rep_len + h.def_len, level_bits(l.max_def))
     } else if l.max_def > 0 {
         let legacy: bool = false
-        l.def = v1_levels(file, mut at, first.at + first.len, h.def_encoding, l.max_def, h.num_values, mut l.buf.levels, mut legacy)?
+        l.def = v1_levels(bytes, mut at, first.at + first.len, h.def_encoding, l.max_def, h.num_values, mut l.buf.levels, mut legacy)?
     }
     let from: u64 = at - first.at
     l.vals = PageValues { place: .Strips, at: from, end: l.page_len, count: (l.page_len - from) / l.t.width }
     l.is_open = true
-    if l.owed > 0 {
-        let k: u64 = l.owed
-        l.owed = 0
-        l.pass(file, [], k)?
-    }
 }
 
 /// The number of this column in `Source.kept` plus one, or 0 if its pages are not kept.
@@ -479,7 +542,7 @@ fn Leaf.drop_values(mut l: Leaf, file: [u8], page: [u8], n: u64) fails { Error }
 }
 
 /// Skips `n` rows of a column without lists. Pages that are skipped whole are not decompressed.
-fn Leaf.skip_flat(mut l: Leaf, s: Source, n: u64) fails { Error } {
+fn Leaf.skip_flat(mut l: Leaf, s: Source, n: u64) needs { RangeReader } fails { Error } {
     let file: [u8] = s.bytes
     let todo: u64 = n
     while todo > 0 {
@@ -548,7 +611,7 @@ priv fn positions(rows: [u32], base: u32, mut out: [u32]) {
 /// rows at the rising positions `rows` are kept. Fills `l.out`, and returns the validity of the kept rows,
 /// or `.None` when all are valid.
 @overflow(wrap)
-fn Leaf.read_flat(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool) -> Option<col.Bits> fails { Error } {
+fn Leaf.read_flat(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool) -> Option<col.Bits> needs { RangeReader } fails { Error } {
     let file: [u8] = from.bytes
     let m: u64 = if picked { rows.len() } else { n }
     l.start_batch(m)
@@ -702,7 +765,8 @@ fn Leaf.take(mut l: Leaf, file: [u8], page: [u8], n: u64, count: u64, picked: bo
     }
     let pos: [u32] = l.pos_buf.view_of()[0..count]
     if l.vals.place == .Strips && l.out.kind != .Null {
-        take_strips(l.t, mut l.vals, file, l.strips, n, pos, picked, mut l.out)?
+        let whole: [u8] = bytes_at(file, page, [], l.buf.opened.view_of(), l.level_place)
+        take_strips(l.t, mut l.vals, whole, l.strips, n, pos, picked, mut l.out)?
         return
     }
     if l.vals.form == .Indexes {
@@ -771,7 +835,7 @@ priv fn read_levels(mut r: Rle, src: [u8], max: u64, mut dst: [u8]) fails { Erro
 
 /// Reads `n` rows of a nested column: `l.defs` and `l.reps` get the levels, `l.out` the present values.
 @overflow(wrap)
-fn Leaf.read_nested(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool) fails { Error } {
+fn Leaf.read_nested(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool) needs { RangeReader } fails { Error } {
     let file: [u8] = from.bytes
     l.defs.clear()
     l.reps.clear()

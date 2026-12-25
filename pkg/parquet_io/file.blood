@@ -13,8 +13,10 @@ pub struct ParquetFile {
 /// A file's bytes with its parsed metadata.
 @derive(Copy)
 pub struct Source {
+    /// All bytes of the file, or none if `ranges` reads them.
     pub bytes: [u8]
     pub info: view ParquetFile
+    ranges: Option<Ranges> = .None
     /// See `sharing`.
     shared: Option<view SharedPages> = .None
     file: u64 = 0
@@ -41,7 +43,11 @@ pub fn open(bytes: [u8], opts: SchemaOptions) -> ParquetFile fails { Error } { o
 /// As `open`, for a file that is encrypted if there are keys. A column whose key is missing fails when it is read. The
 /// result has the keys in it.
 pub fn open_locked(bytes: [u8], opts: SchemaOptions, keys: Option<view ReadKeys>) -> ParquetFile fails { Error } {
-    let meta: FileMeta = read_locked_metadata(bytes, keys)?
+    finish_open(read_locked_metadata(bytes, keys)?, opts)?
+}
+
+/// Resolves the schema of a footer, and opens what the footer says about encrypted columns.
+fn finish_open(move meta: FileMeta, opts: SchemaOptions) -> ParquetFile fails { Error } {
     let schema: FileSchema = resolve_schema(meta, opts)?
     for g in meta.row_groups {
         if g.columns.len() != schema.leaves.len() { fail .Malformed("row group and schema differ in columns") }
@@ -68,9 +74,12 @@ pub fn ParquetFile.memory(f: ParquetFile) -> u64 {
 /// Pairs an open file with its bytes.
 pub fn ParquetFile.source(f: view ParquetFile, bytes: [u8]) -> Source from { f, bytes } { Source { bytes, info: f } }
 
+/// As `source`, for a file that is read.
+pub fn ParquetFile.source_of(f: view ParquetFile, ranges: Ranges) -> Source from { f } { Source { bytes: [], info: f, ranges: .Some(ranges) } }
+
 /// Lets the readers of one row group share pages. `file` tells the files apart that share `pages`.
 pub fn Source.sharing(s: Source, pages: view SharedPages, file: u64) -> Source from { s, pages } {
-    Source { bytes: s.bytes, info: s.info, shared: .Some(pages), file, kept: s.kept, kept_as: s.kept_as }
+    Source { bytes: s.bytes, info: s.info, ranges: s.ranges, shared: .Some(pages), file, kept: s.kept, kept_as: s.kept_as }
 }
 
 /// Whether readers of one row group share pages.
@@ -79,7 +88,7 @@ fn Source.shares(s: Source) -> bool { s.shared is .Some(p) && p.slots.len() > 0 
 /// Lets the scans of a query share pages. `kept_as` has for each leaf of the file the number of its column in `pages` plus
 /// one, or 0 if it is not there. It may also be empty.
 pub fn Source.keeping(s: Source, pages: view KeptPages, kept_as: [u64]) -> Source from { s, pages, kept_as } {
-    Source { bytes: s.bytes, info: s.info, shared: s.shared, file: s.file, kept: .Some(pages), kept_as: .Some(kept_as) }
+    Source { bytes: s.bytes, info: s.info, ranges: s.ranges, shared: s.shared, file: s.file, kept: .Some(pages), kept_as: .Some(kept_as) }
 }
 
 /// Reads one top-level column of one row group, front to back.
@@ -130,7 +139,7 @@ priv fn open_leaves(s: Source, group: u64, from: [u64], opts: ReadOptions) -> Ve
     let leaves: Vec<Leaf> = Vec.with_capacity(from.len())
     for i in from {
         let info: view LeafColumn = s.info.schema.leaves[i]
-        let l: Leaf = Leaf.new(s.bytes, g.columns[i], info, g.num_rows, opts.check_crc, s.info.meta.marks_v2_wrongly())?
+        let l: Leaf = Leaf.new(s.len(), g.columns[i], info, g.num_rows, opts.check_crc, s.info.meta.marks_v2_wrongly())?
         l.lock = s.info.meta.chunk_lock(group, i, info.path)?
         l.want_codes = info.as_dictionary
         l.parts = opts.parts
@@ -149,7 +158,7 @@ pub fn ColumnReader.bytes_read(r: ColumnReader) -> u64 {
 }
 
 /// Reads the next `n` rows.
-pub fn ColumnReader.read(mut r: ColumnReader, s: Source, n: u64) -> col.Column fails { Error } {
+pub fn ColumnReader.read(mut r: ColumnReader, s: Source, n: u64) -> col.Column needs { RangeReader } fails { Error } {
     read_rows(mut r, s, n, [], false)?
 }
 
@@ -165,13 +174,13 @@ priv fn rising(xs: [u32]) -> bool {
 
 /// Passes over the next `n` rows and returns those at `rows`, which rise and count from the first of the
 /// `n`. Rows that are not wanted cost little: pages without any are not decompressed.
-pub fn ColumnReader.read_selected(mut r: ColumnReader, s: Source, n: u64, rows: [u32]) -> col.Column fails { Error } {
+pub fn ColumnReader.read_selected(mut r: ColumnReader, s: Source, n: u64, rows: [u32]) -> col.Column needs { RangeReader } fails { Error } {
     if !rising(rows) || (rows.len() > 0 && rows[rows.len() - 1].to_u64() >= n) { fail .Invalid("selected rows must rise and be in range") }
     read_rows(mut r, s, n, rows, true)?
 }
 
 /// Passes over the next `n` rows.
-pub fn ColumnReader.skip(mut r: ColumnReader, s: Source, n: u64) fails { Error } {
+pub fn ColumnReader.skip(mut r: ColumnReader, s: Source, n: u64) needs { RangeReader } fails { Error } {
     if n > r.rows_left { fail .Invalid("skip past the end of the row group") }
     if n == 0 { return }
     r.rows_left -= n
@@ -183,12 +192,12 @@ pub fn ColumnReader.skip(mut r: ColumnReader, s: Source, n: u64) fails { Error }
 /// Decompresses the page that is read next, if other readers of the row group need it too and none of them is at it. Does
 /// nothing otherwise, and never waits. Readers of several columns that call it for all of them before they read share the
 /// work, instead of waiting for the same page.
-pub fn ColumnReader.open_ahead(mut r: ColumnReader, s: Source) fails { Error } {
+pub fn ColumnReader.open_ahead(mut r: ColumnReader, s: Source) needs { RangeReader } fails { Error } {
     if r.rows_left == 0 { return }
     for l in mut r.leaves { l.open_ahead(s)? }
 }
 
-priv fn read_rows(mut r: ColumnReader, s: Source, n: u64, rows: [u32], picked: bool) -> col.Column fails { Error } {
+priv fn read_rows(mut r: ColumnReader, s: Source, n: u64, rows: [u32], picked: bool) -> col.Column needs { RangeReader } fails { Error } {
     if n > r.rows_left { fail .Invalid("read past the end of the row group") }
     r.rows_left -= n
     let m: u64 = if picked { rows.len() } else { n }
@@ -216,7 +225,7 @@ priv fn read_rows(mut r: ColumnReader, s: Source, n: u64, rows: [u32], picked: b
 }
 
 /// Whether the rows ahead are dictionary encoded with a dictionary of at most `n` values.
-fn Leaf.worth_codes(mut l: Leaf, s: Source, n: u64) -> bool fails { Error } {
+fn Leaf.worth_codes(mut l: Leaf, s: Source, n: u64) -> bool needs { RangeReader } fails { Error } {
     if l.left == 0 && !l.next_page(s)? { return false }
     let e: Encoding = l.head.encoding
     (e == .PlainDictionary || e == .RleDictionary) && l.has_dict && l.dict.len <= n
@@ -239,7 +248,7 @@ pub struct DictionaryInfo {
 
 /// The dictionary of the next `n` rows of a flat column, or `.None` if they may not all be dictionary encoded.
 /// `read_codes` succeeds for the same rows then.
-pub fn ColumnReader.dictionary_ahead(mut r: ColumnReader, s: Source, n: u64) -> Option<DictionaryInfo> fails { Error } {
+pub fn ColumnReader.dictionary_ahead(mut r: ColumnReader, s: Source, n: u64) -> Option<DictionaryInfo> needs { RangeReader } fails { Error } {
     if !r.flat || n > r.rows_left || n == 0 { return .None }
     if !r.leaves[0].codes_ahead(s, n)? { return .None }
     .Some(DictionaryInfo { id: r.leaves[0].dict_pages, len: r.leaves[0].dict.len })
@@ -250,7 +259,7 @@ pub fn ColumnReader.dictionary_number(r: ColumnReader) -> u64 { if r.flat { r.le
 
 /// Reads the next `n` rows of a flat column as codes, or returns `.None` without reading anything when they
 /// may not all be dictionary encoded. Check `ColumnReader.dictionary_only` first to know in advance.
-pub fn ColumnReader.read_codes(mut r: ColumnReader, s: Source, n: u64) -> Option<Codes> fails { Error } {
+pub fn ColumnReader.read_codes(mut r: ColumnReader, s: Source, n: u64) -> Option<Codes> needs { RangeReader } fails { Error } {
     if !r.flat || n > r.rows_left || n == 0 { return .None }
     let g: bool = r.leaves[0].codes_ahead(s, n)?
     if !g { return .None }
@@ -263,7 +272,7 @@ pub fn ColumnReader.read_codes(mut r: ColumnReader, s: Source, n: u64) -> Option
 }
 
 /// Whether the next `n` rows are in the current page and dictionary encoded, or in dictionary pages after it.
-fn Leaf.codes_ahead(mut l: Leaf, s: Source, n: u64) -> bool fails { Error } {
+fn Leaf.codes_ahead(mut l: Leaf, s: Source, n: u64) -> bool needs { RangeReader } fails { Error } {
     if l.left == 0 && !l.next_page(s)? { return false }
     if (l.head.encoding != .PlainDictionary && l.head.encoding != .RleDictionary) || !l.has_dict { return false }
     let have: u64 = l.left
@@ -272,7 +281,7 @@ fn Leaf.codes_ahead(mut l: Leaf, s: Source, n: u64) -> bool fails { Error } {
     while have < n {
         if pos >= l.end { return false }
         let stored: u64 = 0
-        let h: PageHeader = l.header_at(s.bytes, mut pos, page, mut stored)?
+        let h: PageHeader = l.header_at(s, mut pos, page, mut stored)?
         if stored > l.end - pos { fail .Truncated("page") }
         pos += stored
         page += 1
@@ -303,7 +312,7 @@ pub fn RowGroupReader.new(s: Source, group: u64, columns: [u64], opts: ReadOptio
 }
 
 /// The next batch of at most `n` rows, or `.None` at the end.
-pub fn RowGroupReader.next(mut r: RowGroupReader, s: Source, n: u64) -> Option<col.Batch> fails { Error } {
+pub fn RowGroupReader.next(mut r: RowGroupReader, s: Source, n: u64) -> Option<col.Batch> needs { RangeReader } fails { Error } {
     let k: u64 = std.num.min(n, r.rows_left)
     if k == 0 { return .None }
     r.rows_left -= k

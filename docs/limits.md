@@ -64,7 +64,7 @@ build, one run on a busy machine); DataFusion took 4 s and 20 s.
   The answer can mix both contents, or be an error.
 - **A file that gets shorter** while a query reads it can end the process with SIGBUS, because files are mapped into memory.
   `clickhouse local` 26.12.6.9 ends in the same way; DataFusion 56.0.0 and DuckDB 2.0.1 read files instead, and report an error.
-  A setting that reads instead of mapping is planned, but does not exist yet.
+  `SET blood_sql.map_files = false` does the same here, see [below](#files-that-are-read-and-not-mapped).
 - CSV, JSON, Arrow and Avro files are not checked for changes between planning and reading.
 
 So replace files by rename, and never overwrite one that a query may read.
@@ -76,3 +76,49 @@ threads: that of the rows for each worker, one worker after the other.
 `first_value` and `last_value` then take the first or last value in that order.
 SQL promises no order, and neither does DataFusion with several partitions.
 An `ORDER BY` in the call fixes it, and so does a single thread.
+
+## Files that are read and not mapped
+
+With `SET blood_sql.map_files = false`, or `--set blood_sql.map_files=false` in the shell, files are read into buffers.
+Then a file that gets shorter during a query is an error of that query, and the process goes on.
+Use it if other programs write files in place, if files are on a network, or if the engine is part of a program that must
+not end.
+
+`bench/shortened.py` cuts a file at some moment of a query, on 4 and 16 threads, for Parquet (also encrypted, uncompressed,
+and with small pages), CSV, JSON and Arrow files.
+With reading, each of 2,800 queries ended with an error or with the right answer, for the whole file or for the shorter one.
+With mapping, 76 of 300 ended the process with SIGBUS.
+
+What it costs, as time of reading divided by time of mapping (25 December 2026, benchmark machine, files in the page cache):
+
+| | 1 thread | 8 threads | first run in a new process, 1 thread | the same, 8 threads |
+|---|---:|---:|---:|---:|
+| TPC-H, 22 queries | 1.01 | 1.00 | 1.02 | 1.06 |
+| ClickBench, 43 queries | 1.00 | 1.00 | 1.02 | 1.05 |
+
+- **Parquet** is read in ranges: each column of each worker has a buffer of 256 KB, or of the size of its largest page.
+  Pages that are skipped are mostly not read.
+- **Open files**: a scan keeps its files open while it runs, so that it needs a descriptor for each, where mapping needs only one
+  at a time.
+  A scan of more than 128 files opens them again for each range.
+  If one of them is replaced by another meanwhile, the statement is planned and run again, as for a mapped file that changed after
+  planning, and after some tries it is an error.
+  A scan of fewer files goes on with the old one.
+- **CSV, JSON, Arrow and Avro** files are read whole into memory before the first row, and that memory is not part of
+  `datafusion.runtime.memory_limit`.
+  A mapped file needs none that the kernel cannot take back.
+- **Where a file cannot be mapped**, it is read, whatever the setting says.
+  We tried that with a limit of the address space (`ulimit -v`) below the size of the file.
+- **Network file systems** need nothing else from us than local ones, but we have tested none.
+  If the server goes away, a mapped file ends the process like one that got shorter, and one that is read is an error.
+- **Pipes, sockets and devices** such as `/dev/stdin` are an error with both settings.
+  The schema of a table and its rows are found in two passes, and a pipe has only one.
+- **Object stores**: `parquet_io` asks a service for ranges (`RangeReader`, see [parquet.md](parquet.md)), which could fetch them
+  from anywhere, but none exists for a store.
+
+## Settings of our own
+
+DataFusion has all settings of this engine but one, `blood_sql.map_files`.
+`SET`, `RESET` and `SHOW blood_sql.map_files` know it.
+`SHOW ALL` and `information_schema.df_settings` leave it out, because they list the settings of DataFusion, and DataFusion's
+own tests compare that list.

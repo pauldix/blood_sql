@@ -107,6 +107,7 @@ def main():
     a.add_argument("--shell", default=os.environ.get("BLOOD_SQL_CLI", "target/bsql"))
     a.add_argument("--scratch", default="target/replaced")
     a.add_argument("--show", type=int, default=8, help="how many wrong answers to print for each round")
+    a.add_argument("--others", type=int, default=300, help="how many more files the last table has: at most 127 stay open while they are read")
     o = a.parse_args()
     shell, top = os.path.abspath(o.shell), os.path.abspath(o.scratch)
     shutil.rmtree(top, ignore_errors=True)
@@ -183,7 +184,7 @@ def main():
                 if k == 0:
                     time.sleep(1.5)
     bad += not flipped(shell, top, 2000, 0, 0.001)
-    bad += not flipped(shell, top, 300, 300, 0.02)
+    bad += not flipped(shell, top, 300, o.others, 0.02)
     if not bad:
         shutil.rmtree(top)
     sys.exit(1 if bad else 0)
