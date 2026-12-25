@@ -182,7 +182,9 @@ pub fn sort_rows(k: SortKeys, n: u64, env: Env) -> Vec<u32> needs { std.tasks.Ta
     if k.columns.len() == 0 { return col.identity(n) }
     let prefix = k.prefixes_shared(env)
     if is_sorted(k, prefix) { return col.identity(n) }
-    if n <= PARALLEL_SORT_ROWS || env.workers == 1 { return sort_part(k, sort_items(prefix, 0, n)) }
+    if n <= PARALLEL_SORT_ROWS || env.workers == 1 {
+        return sort_part_shared(k, sort_items(prefix, 0, n), n >= SHARED_TIE_ROWS && env.workers > 1)
+    }
     let bounds = sample_bounds(prefix, env.workers * SORT_PARTS)
     let ranges: Vec<(u64, u64)> = [(n * i / env.workers, n * (i + 1) / env.workers) for i in 0..env.workers]
     let divided: Vec<Vec<Vec<SortRow>>> = std.tasks.par_map_dynamic(ranges, 1, { r => divide_rows(prefix, r.0, r.1, bounds) })
@@ -255,32 +257,51 @@ priv fn divide_rows(prefix: [u64], from: u64, to: u64, bounds: [u64]) -> Vec<Vec
     out
 }
 
-priv fn sort_divided(k: SortKeys, divided: [Vec<Vec<SortRow>>], q: u64) -> Vec<u32> {
+priv fn sort_divided(k: SortKeys, divided: [Vec<Vec<SortRow>>], q: u64) -> Vec<u32> needs { std.tasks.Tasks } {
     let n: u64 = 0
     for d in divided { n += d[q].len() }
     let rows: Vec<SortRow> = Vec.with_capacity(n)
     for d in divided { rows.append_copy(d[q]) }
-    sort_part(k, move rows)
+    // Bounds do not divide rows that share a prefix.
+    sort_part_shared(k, move rows, n >= PARALLEL_SORT_ROWS)
 }
 
 /// Sort rows that come in the order of their numbers.
 priv fn sort_part(k: SortKeys, move rows: Vec<SortRow>) -> Vec<u32> {
-    let sorted = if rows.len() < RADIX_ROWS {
-        rows.sort_unstable_by { a, b => word_order(a, b) }
-        rows
-    } else { radix_sort(move rows) }
-    if !k.exact || k.columns.len() > 1 {
-        // Order the rows that share a prefix by the whole keys.
-        let n: u64 = sorted.len()
-        let from: u64 = 0
-        while from < n {
-            let to: u64 = from + 1
-            while to < n && sorted[to].prefix == sorted[from].prefix { to += 1 }
-            if to - from > 1 { k.sort_run(mut sorted[from..to]) }
-            from = to
-        }
-    }
+    let sorted = sort_words(move rows)
+    if k.has_ties() { for (from, to) in runs_of(sorted) { k.sort_run(mut sorted[from..to]) } }
     [r.row for r in sorted]
+}
+
+/// `sort_part`, but with `shared` all workers order the rows that share a prefix.
+priv fn sort_part_shared(k: SortKeys, move rows: Vec<SortRow>, shared: bool) -> Vec<u32> needs { std.tasks.Tasks } {
+    if !shared || !k.has_ties() { return sort_part(k, move rows) }
+    let sorted = sort_words(move rows)
+    k.sort_runs_shared(mut sorted)
+    [r.row for r in sorted]
+}
+
+/// Whether rows with equal prefixes have to be compared.
+priv fn SortKeys.has_ties(k: SortKeys) -> bool { !k.exact || k.columns.len() > 1 }
+
+/// Sort by prefix. Equal ones stay in order.
+fn sort_words(move rows: Vec<SortRow>) -> Vec<SortRow> {
+    if rows.len() >= RADIX_ROWS { return radix_sort(move rows) }
+    rows.sort_unstable_by { a, b => word_order(a, b) }
+    rows
+}
+
+/// Where in sorted rows there are two or more with the same prefix.
+fn runs_of(sorted: [SortRow]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < sorted.len() {
+        let to: u64 = from + 1
+        while to < sorted.len() && sorted[to].prefix == sorted[from].prefix { to += 1 }
+        if to - from > 1 { out.push((from, to)) }
+        from = to
+    }
+    out
 }
 
 /// Sort by prefix, a byte at a time from the lowest. Bytes that all rows share are left out, so that small

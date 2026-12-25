@@ -357,6 +357,7 @@ definition, followed by the subqueries that have all they read. The plan itself 
 Rows are sorted by a 64-bit prefix of the first key.
 Rows with equal prefixes get the next eight bytes of the key, or the next key, as their new prefix and are sorted
 again (`ties.blood`), until fewer than 20 are left, whose keys are compared.
+From 8192 rows with equal prefixes on, all workers do that, each for some groups of such rows.
 Position decides last, so sorting is stable. Prefixes are sorted with a radix sort that skips bytes all rows share.
 Large inputs are first divided by prefix, at bounds from a sample, so that workers sort parts with nothing to merge.
 A top-k keeps the best rows per worker and drops rows by prefix before it copies them.

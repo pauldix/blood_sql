@@ -11,12 +11,16 @@ const TIE_ROWS: u64 = 20
 /// The rest of texts that share so many bytes is compared.
 const MOST_TIED: u64 = 4096
 
-/// Sort rows with the same prefix that come in the order of their numbers.
+/// Sort rows with the same prefix, which come in the order of their numbers.
 fn SortKeys.sort_run(k: SortKeys, mut rows: [SortRow]) {
-    if k.exact {
-        k.sort_ties(mut rows, 1, 0)
-        return
-    }
+    let (i, known) = k.after_prefix()
+    k.sort_ties(mut rows, i, known)
+}
+
+/// What rows with the same prefix can still differ in: the keys from the first number on, without as many bytes of the
+/// first of them as the second says.
+priv fn SortKeys.after_prefix(k: SortKeys) -> (u64, u64) {
+    if k.exact { return (1, 0) }
     // Where nulls are possible, the prefix has lost a bit, so its last byte does not count.
     let c: view col.Column = k.columns[0]
     let known: u64 = if c.nulls.is_some() {
@@ -24,20 +28,92 @@ fn SortKeys.sort_run(k: SortKeys, mut rows: [SortRow]) {
     } else if c.data is .Bytes(_) {
         if k.null_bit { 7 } else { 8 }
     } else if c.data is .I128(_) && !k.null_bit { 8 } else { 0 }
-    k.sort_ties(mut rows, 0, known)
+    (0, known)
+}
+
+/// From so many rows on, all workers sort those with the same prefix.
+const SHARED_TIE_ROWS: u64 = 8192
+/// Rows that one worker takes at a time then, about.
+const TIE_TASK: u64 = 2048
+
+/// Rows `from..to` that are equal up to key `i` and its first `known` bytes.
+@derive(Copy)
+priv struct TiedRun { from: u64, to: u64, i: u64, known: u64 }
+
+/// `sort_run` for all runs of rows that are sorted by prefix, by all workers.
+fn SortKeys.sort_runs_shared(k: SortKeys, mut sorted: [SortRow]) needs { std.tasks.Tasks } {
+    let (i, known) = k.after_prefix()
+    let open: Vec<TiedRun> = [TiedRun { from, to, i, known } for (from, to) in runs_of(sorted)]
+    let ready: Vec<TiedRun> = []
+    // A run that is too long for one worker takes a step here, which leaves shorter ones or more known bytes.
+    while open.try_pop() is .Some(r) {
+        if r.to - r.from <= TIE_TASK * 2 {
+            ready.push(r)
+            continue
+        }
+        let (at, skip, done) = k.tie_step(mut sorted[r.from..r.to], r.i, r.known)
+        if !done {
+            ready.push(TiedRun { from: r.from, to: r.to, i: at, known: skip })
+            continue
+        }
+        for (a, b) in runs_of(sorted[r.from..r.to]) { open.push(TiedRun { from: r.from + a, to: r.from + b, i: at, known: skip }) }
+    }
+    ready.sort_by_key { r => r.from }
+    let tasks: Vec<(u64, u64)> = []
+    let first: u64 = 0
+    let rows: u64 = 0
+    for x in 0..ready.len() {
+        rows += ready[x].to - ready[x].from
+        if rows < TIE_TASK && x + 1 < ready.len() { continue }
+        tasks.push((first, x + 1))
+        first = x + 1
+        rows = 0
+    }
+    let lent: [SortRow] = sorted
+    let done: Vec<Vec<SortRow>> = std.tasks.par_map_dynamic(tasks, 1, { t =>
+        let base: u64 = ready[t.0].from
+        let mine: Vec<SortRow> = lent[base..ready[t.1 - 1].to].to_vec()
+        for x in t.0..t.1 {
+            let r: TiedRun = ready[x]
+            k.sort_ties(mut mine[r.from - base..r.to - base], r.i, r.known)
+        }
+        mine
+    })
+    for q in 0..tasks.len() {
+        let base: u64 = ready[tasks[q].0].from
+        let _ = std.slice.copy_from(mut sorted[base..base + done[q].len()], done[q])
+    }
 }
 
 /// Sort rows that agree in the keys before key `i` and in its first `known` bytes, as far as they are that long. They
 /// come in the order of their numbers.
 priv fn SortKeys.sort_ties(k: SortKeys, mut rows: [SortRow], i: u64, known: u64) {
+    // Each step can go one call deeper.
+    let (at, skip, done) = if rows.len() < TIE_ROWS || known > MOST_TIED { (i, known, false) } else { k.tie_step(mut rows, i, known) }
+    if !done {
+        if at < k.columns.len() { std.slice.sort_unstable_by(mut rows) { a, b => k.tie_from(at, a.row, b.row) } }
+        return
+    }
+    let n: u64 = rows.len()
+    let from: u64 = 0
+    while from < n {
+        let to: u64 = from + 1
+        while to < n && rows[to].prefix == rows[from].prefix { to += 1 }
+        if to - from > 1 { k.sort_ties(mut rows[from..to], at, skip) }
+        from = to
+    }
+}
+
+/// Sort such rows by the next bytes in which they differ. The result says how much rows with the same prefix have in
+/// common then, and whether that was possible. Without, the rows are as they were, and the first key that they may differ
+/// in is known.
+priv fn SortKeys.tie_step(k: SortKeys, mut rows: [SortRow], i: u64, known: u64) -> (u64, u64, bool) {
     let n: u64 = rows.len()
     let at: u64 = i
     let skip: u64 = known
     loop {
         // Equal rows are in the order of their numbers already.
-        if at == k.columns.len() { return }
-        // Each step can go one call deeper.
-        if n < TIE_ROWS || skip > MOST_TIED { break }
+        if at == k.columns.len() || skip > MOST_TIED { return (at, skip, false) }
         let c: view col.Column = k.columns[at]
         if skip == 0 && c.nulls is .Some(v) {
             let there: u64 = 0
@@ -46,7 +122,7 @@ priv fn SortKeys.sort_ties(k: SortKeys, mut rows: [SortRow], i: u64, known: u64)
                 at += 1
                 continue
             }
-            if there < n { break }
+            if there < n { return (at, skip, false) }
         }
         if skip > 0 {
             let (least, most) = key_lengths(c, rows)
@@ -56,9 +132,9 @@ priv fn SortKeys.sort_ties(k: SortKeys, mut rows: [SortRow], i: u64, known: u64)
                 continue
             }
             // A shorter text is not told from one that goes on with zeros.
-            if least < skip { break }
+            if least < skip { return (at, skip, false) }
         }
-        if !next_words(c, k.options[at].descending, mut rows, skip) { break }
+        if !next_words(c, k.options[at].descending, mut rows, skip) { return (at, skip, false) }
         if n >= RADIX_ROWS {
             // Stable, and the rows come in the order of their numbers.
             let sorted = radix_sort(rows.to_vec())
@@ -67,17 +143,8 @@ priv fn SortKeys.sort_ties(k: SortKeys, mut rows: [SortRow], i: u64, known: u64)
             std.slice.sort_unstable_by(mut rows) { a, b => word_order(a, b) }
         }
         skip += 8
-        if rows[0].prefix == rows[n - 1].prefix { continue }
-        let from: u64 = 0
-        while from < n {
-            let to: u64 = from + 1
-            while to < n && rows[to].prefix == rows[from].prefix { to += 1 }
-            if to - from > 1 { k.sort_ties(mut rows[from..to], at, skip) }
-            from = to
-        }
-        return
+        if rows[0].prefix != rows[n - 1].prefix { return (at, skip, true) }
     }
-    std.slice.sort_unstable_by(mut rows) { a, b => k.tie_from(at, a.row, b.row) }
 }
 
 @inline(always)
