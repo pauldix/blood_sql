@@ -37,7 +37,9 @@ Run these on a machine that does nothing else.
   So files are in the page cache, and engines that compile or remember something may do so.
 - A ratio is the median over the rounds of our time divided by the time of the rival: **below 1 we are faster**.
 - Results are compared apart from the measurement, with `bench/versus.py check`, which may run on any machine.
-- A process that needs more than 4000 MB (without mapped files) or 300 s is stopped, and counts as failed.
+- A process that needs more than 4000 MB (without mapped files) is stopped, and counts as failed.
+  If the runs of a process together take more than 300 s, the engine gets one process with a single run instead, and the
+  tables name it under `single run`.
 
 | | blood_sql | DataFusion | DuckDB | ClickHouse |
 |---|---|---|---|---|

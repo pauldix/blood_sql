@@ -26,7 +26,8 @@ the other one. `run` adds to bench/results/NAME.json and stops after --seconds (
 - `process` is a second measure that does not depend on what the clock of an engine includes, such as freeing the result or
   closing files: the time of a whole process with 11 runs, minus that of one with a single run, divided by 10. It is the
   mean of the later runs, so it is larger than the time of a round. 3 rounds, with the ratio as above.
-- An engine that fails (an error, more memory than --limit, more than 300 s) is recorded as failed and not run again.
+- An engine that fails (an error, or more memory than --limit) is recorded as failed and not run again. If its runs together
+  take more than 300 s, it gets one process with a single run instead, and only fails if that takes more than 300 s too.
 """
 import argparse
 import json
@@ -91,10 +92,14 @@ class Saved:
             f.write(json.dumps(r) + "\n")
 
     def failure(self, q, t, e):
-        """Why an engine has no time for a query: the first error."""
-        for r in self.rounds.get((q, t), []):
-            if e in r["errors"]:
-                return r["errors"][e]
+        """Why an engine has no time for a query: the last error."""
+        if self.single(q, t, e):
+            return None
+        return next((r["errors"][e] for r in reversed(self.rounds.get((q, t), [])) if e in r["errors"]), None)
+
+    def single(self, q, t, e):
+        """Whether the time of an engine is that of a single run."""
+        return any(e in r.get("single", []) for r in self.rounds.get((q, t), []))
 
     def ratios(self, q, t, e, what="ms"):
         """Ours divided by the rival's, for each round. Both have a floor, because rivals print whole milliseconds."""
@@ -188,12 +193,19 @@ def run(o):
         who = who[k % len(who):] + who[:k % len(who)]
         if k % 2:
             who.reverse()
-        r = {"query": name, "threads": t, "repeat": repeat, "order": who, "load": round(os.getloadavg()[0], 1), "ms": {}, "cpu_ms": {}, "mb": {}, "errors": {}}
+        r = {"query": name, "threads": t, "repeat": repeat, "order": who, "load": round(os.getloadavg()[0], 1), "ms": {}, "cpu_ms": {}, "mb": {}, "errors": {}, "single": []}
         for e in who:
-            old = s.failure(name, t, e)
-            x = None if old else execute(e, q, t, repeat, None, o.limit)
-            if old or x.error or not x.ms:
-                r["errors"][e] = old or (x.error or "no time")[-500:]
+            if s.single(name, t, e):
+                continue
+            why = s.failure(name, t, e)
+            x = None if why else execute(e, q, t, repeat, None, o.limit)
+            why = why or x.error or (None if x.ms else "no time")
+            if why == "more than %d s" % SECONDS:
+                x = execute(e, q, t, 1, None, o.limit)
+                why = x.error and x.error + " for a single run"
+                r["single"] += [] if why else [e]
+            if why:
+                r["errors"][e] = why[-500:]
                 continue
             r["ms"][e], r["cpu_ms"][e], r["mb"][e] = round(min(x.ms), 3), round(x.cpu_ms, 3), round(x.peak_mb)
         r["took_s"] = round(time.time() - began, 1)
@@ -286,7 +298,7 @@ def publish(s, suite, names, threads, who, counts):
     rivals = who[1:]
     with open("%s/%s.tsv" % (PUBLISHED, suite), "w") as f:
         f.write("\t".join(["query", "threads", "rounds"] + [x + " " + e for x in ("ms", "cpu_ms", "mb", "least ms", "largest ms") for e in who]
-                          + [x + " " + e for x in ("ratio", "least ratio", "largest ratio", "cpu ratio", "check") for e in rivals] + ["rewritten for", "errors"]) + "\n")
+                          + [x + " " + e for x in ("ratio", "least ratio", "largest ratio", "cpu ratio", "check") for e in rivals] + ["rewritten for", "errors", "single run"]) + "\n")
         for q, t in ((q, t) for q in names for t in threads if (q, t) in s.rounds):
             ms = [[r["ms"][e] for r in s.rounds[q, t] if e in r["ms"]] for e in who]
             rs = [s.ratios(q, t, e) for e in rivals]
@@ -294,7 +306,7 @@ def publish(s, suite, names, threads, who, counts):
             row += [num(g(x) if x else None) for g in (min, max) for x in ms] + [num(g(x) if x else None, 3) for g in (statistics.median, min, max) for x in rs]
             row += [num(statistics.median(x) if (x := s.ratios(q, t, e, "cpu_ms")) else None, 3) for e in rivals]
             row += [s.checks.get((q, e), {"check": "-"})["check"] for e in rivals]
-            row += [" ".join(e for e in rivals if engines.rewritten(*q.split("/"), e)) or "-", "; ".join("%s: %s" % (e, reason(w)) for e in who if (w := s.failure(q, t, e))) or "-"]
+            row += [" ".join(e for e in rivals if engines.rewritten(*q.split("/"), e)) or "-", "; ".join("%s: %s" % (e, reason(w)) for e in who if (w := s.failure(q, t, e))) or "-", " ".join(e for e in who if s.single(q, t, e)) or "-"]
             f.write("\t".join(map(str, row)) + "\n")
     path, meta = PUBLISHED + "/meta.json", {"suites": {}}
     if os.path.exists(path):
@@ -313,7 +325,8 @@ def publish(s, suite, names, threads, who, counts):
         "mb": "largest memory of the process without mapped files", "ratio": "median over the rounds of the time of blood divided by the time of the engine; below 1 blood is faster",
         "process (in meta.json)": "a second measure without the clocks of the engines: the time of a process with 11 runs minus that of one with a single run, divided by 10; outside the clock is what a run takes beyond the time that the engine reports, median over the queries",
         "check": "whether the result is that of blood", "rewritten for": "engines that got another text with the same meaning, bench/queries/SUITE/ENGINE",
-        "errors": "why an engine has no time"}
+        "errors": "why an engine has no time",
+        "single run": "engines whose time is that of one run, the first of its process, because several take more than %d s together" % SECONDS}
     meta["suites"][suite] = {
         "commit": about["commit"], "versions": about["versions"], "date": about["when"][:10], "threads": [t or "all" for t in threads], "limit_mb": about["limit_mb"],
         "settings": {e: used_settings(e, about["limit_mb"]) for e in who}, "queries": len(names), "rounds": len(rounds), "geometric means and counts": counts}
