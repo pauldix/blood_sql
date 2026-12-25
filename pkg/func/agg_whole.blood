@@ -1,38 +1,69 @@
-/// Accumulators that keep all values are merged by handing over what they have, without lists in between.
+/// Accumulators that keep all values are merged without lists in between: each worker brings its own into the order of the
+/// groups, and then each part of the groups gets its values from all of them.
 namespace func
 
-/// Whether `take_whole` works with accumulators of this call. Not if the values are in an order, for then every worker sorts
-/// its own, nor if they are joined to text, which is shorter.
+/// Whether the functions below work with accumulators of this call. Not if the values are in an order, for then every worker
+/// sorts its own, nor if they are joined to text, which is shorter.
 pub fn Accumulator.takes_whole(a: Accumulator) -> bool {
     let .Buffer(b) = a.state else { return false }
     b.set.is_none() && b.values == 1 && b.order.len() == 0 && !(b.param is .Text(_))
 }
 
-/// Add everything that `other` has, whose group `i` has the number `ids[i]` here. `other` is empty afterwards.
-pub fn Accumulator.take_whole(mut a: Accumulator, mut other: Accumulator, ids: [u32], groups: u64) {
-    match move std.mem.replace(mut a.state, .Null) {
-        .Buffer(b) => {
-            if move std.mem.replace(mut other.state, .Null) is .Buffer(more) {
-                let AggBuffer { chunks, bytes, groups: of, .. } = move more
-                b.groups.reserve(of.len())
-                for g in of { b.groups.push(ids[g]) }
-                b.chunks.append_move(move chunks)
-                b.bytes += bytes
-            }
-            a.state = .Buffer(move b)
-        }
-        state => { a.state = move state }
-    }
-    a.groups = std.num.max(a.groups, groups)
+/// Everything that `a` has, which is empty afterwards.
+pub fn Accumulator.take_all(mut a: Accumulator) -> Accumulator {
+    let state: AggState = std.mem.replace(mut a.state, .Null)
+    Accumulator { state: move state, spec: a.spec.clone(), keep: col.copy_vec(a.keep), groups: a.groups, percentile: a.percentile }
 }
 
-/// After `seal`: where to cut the groups for `parts` calls of `evaluate` with about as many values each.
-pub fn Accumulator.cut_groups(a: Accumulator, parts: u64) -> Vec<u64> {
-    let cuts: Vec<u64> = [0]
-    if a.state is .Buffer(b) && b.bounds.len() == a.groups + 1 {
-        let each: u64 = b.bounds[a.groups] / parts + 1
-        for g in 1..a.groups { if b.bounds[g] - b.bounds[cuts[cuts.len() - 1]] >= each { cuts.push(g) } }
+/// Bring the values into the order of the groups. Group `i` gets the number `ids[i]` out of `groups`.
+@overflow(wrap)
+pub fn Accumulator.arrange(mut a: Accumulator, ids: [u32], groups: u64) {
+    let st: AggState = std.mem.replace(mut a.state, .Null)
+    a.state = match move st {
+        .Buffer(b) => {
+            for i in 0..b.groups.len() { b.groups[i] = ids[b.groups[i]] }
+            agg_buffer_seal(mut b, groups)
+            .Buffer(move b)
+        }
+        other => other
     }
-    cuts.push(a.groups)
+    a.groups = groups
+}
+
+/// Where to cut the groups for `parts` calls of `gather` with about as many values each. `from` has been arranged.
+@overflow(wrap)
+pub fn cut_arranged(from: [Accumulator], groups: u64, parts: u64) -> Vec<u64> {
+    // How many values are in the groups before each one.
+    let before: Vec<u64> = Vec.filled(groups + 1, 0)
+    for a in from {
+        if a.state is .Buffer(b) { for g in 0..groups + 1 { before[g] += b.bounds[g] } }
+    }
+    let each: u64 = before[groups] / parts + 1
+    let cuts: Vec<u64> = [0]
+    for g in 1..groups { if before[g] - before[cuts[cuts.len() - 1]] >= each { cuts.push(g) } }
+    cuts.push(groups)
     cuts
+}
+
+/// Groups `first..end` with their values from all of `from`, which has been arranged. They are ready for `evaluate`.
+pub fn gather(from: [Accumulator], first: u64, end: u64) -> Accumulator fails { expr.SqlError } {
+    let spec: AggSpec = from[0].spec.clone()
+    let st: AggState = match agg_new_state(spec)? {
+        .Buffer(to) => {
+            for a in from {
+                let .Buffer(b) = a.state else { continue }
+                let rows: [u32] = b.rows.view_of()[b.bounds[first]..b.bounds[end]]
+                if rows.len() == 0 { continue }
+                to.chunks.push([b.chunks[0][0].take(rows)])
+                for g in first..end { for _ in b.bounds[g]..b.bounds[g + 1] { to.groups.push((g - first).to_u32()) } }
+            }
+            .Buffer(move to)
+        }
+        other => other
+    }
+    let out: Accumulator = Accumulator {
+        state: move st, spec: move spec, keep: col.copy_vec(from[0].keep), groups: end - first, percentile: from[0].percentile,
+    }
+    out.seal()?
+    out
 }

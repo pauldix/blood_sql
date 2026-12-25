@@ -8,7 +8,7 @@ enum MergeWay {
     States
     /// It only sees different values, which are in sets. Each worker merges a share of the values.
     Distinct
-    /// It keeps the values themselves. They are put together as they are, and the workers share the evaluation.
+    /// It keeps the values themselves. Each worker arranges its own by groups, and then takes a share of the groups.
     Whole
 }
 
@@ -19,6 +19,9 @@ priv const SHARED_SETS: u64 = 1048576
 /// Unless one group is so large that it would keep a worker busy when all others are done.
 priv const SHARED_GROUPS: u64 = 65536
 priv const SHARED_WITH_LARGE: u64 = 1048576
+
+/// So many parts the groups of `MergeWay.Whole` have at most.
+priv const WHOLE_PIECES: u64 = 64
 
 /// The ways to merge, if some aggregate has large sets or buffers and everything else is small. Otherwise nothing.
 fn merge_ways(p: AggPlan, locals: [AggLocal], workers: u64) -> Vec<MergeWay> {
@@ -96,8 +99,9 @@ fn merge_shared(p: AggPlan, move h: AggLocal, move rest: Vec<AggLocal>, ways: [M
                 }
             }
             .Whole => {
-                for i in 0..rest.len() { accs[k].take_whole(mut rest[i].accs[k], ids[i + 1], n) }
-                made[k] = .Some(evaluate_shared(mut accs[k], n)?)
+                let parts: Vec<func.Accumulator> = [accs[k].take_all()]
+                for l in mut rest { parts.push(l.accs[k].take_all()) }
+                made[k] = .Some(evaluate_shared(move parts, ids, n)?)
             }
         }
     }
@@ -123,17 +127,23 @@ priv fn feed_shared(a: func.Accumulator, shares: [func.SetShares], n: u64) -> Ve
     out
 }
 
-/// The results of `n` groups, in pieces with about as many values each.
-priv fn evaluate_shared(mut a: func.Accumulator, n: u64) -> col.Column needs { std.tasks.Tasks } fails { expr.SqlError } {
-    a.resize(n)
-    a.seal()?
-    let cuts = a.cut_groups(32)
-    if cuts.len() == 2 { return a.evaluate(0, n)? }
+/// The results of `n` groups. `parts` has the values of each worker, whose groups have the numbers `ids` here.
+priv fn evaluate_shared(move parts: Vec<func.Accumulator>, ids: [Vec<u32>], n: u64) -> col.Column
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    std.tasks.par_for_chunks_mut(mut parts, 1) { i, mut one => one[0].arrange(ids[i], n) }
+    let cuts = func.cut_arranged(parts, n, WHOLE_PIECES)
     let pieces: Vec<u64> = [i for i in 0..cuts.len() - 1]
-    let done: Vec<Result<col.Column, expr.SqlError>> = std.tasks.par_map_dynamic(pieces, 1, { i => try a.evaluate(cuts[i], cuts[i + 1]) })
+    let done: Vec<Result<col.Column, expr.SqlError>> = std.tasks.par_map_dynamic(pieces, 1, { i =>
+        try evaluate_piece(parts, cuts[i], cuts[i + 1])
+    })
     let columns: Vec<col.Column> = []
     for d in move done { match move d { .Ok(c) => columns.push(c), .Err(e) => { fail e } } }
-    let parts: Vec<view col.Column> = []
-    for i in 0..columns.len() { let c: view col.Column = columns[i]; parts.push(c) }
-    col.concat(columns[0].data_type, parts) catch { e => fail col_error(e) }
+    let views: Vec<view col.Column> = []
+    for i in 0..columns.len() { let c: view col.Column = columns[i]; views.push(c) }
+    col.concat(columns[0].data_type, views) catch { e => fail col_error(e) }
+}
+
+priv fn evaluate_piece(parts: [func.Accumulator], first: u64, end: u64) -> col.Column fails { expr.SqlError } {
+    let a = func.gather(parts, first, end)?
+    a.evaluate(0, end - first)?
 }
