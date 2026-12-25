@@ -162,6 +162,25 @@ Otherwise a final aggregation whose groups come sorted runs apart from its parti
 in between, and a window sorts the rows of all partitions together.
 Until 2026-12-25 these merges were left out, which gave groups twice and wrong windows.
 
+#### Who relies on the order of rows
+
+An error here gives wrong rows and no message, so whoever adds an operator adds a line, and runs `bench/orders.py`.
+
+| Operator | What it needs or promises | What guarantees it |
+|---|---|---|
+| Windows, all modes | Rows sorted by the partition and order keys, as far as the plan says | `is_one_stream`; else the rows are sorted again |
+| Sorted grouping, `clusters.blood` | Groups that lie together | `is_one_stream`; else groups are found by hashing, and sorted if the plan promises that |
+| `SortPreservingMerge`, `PartialSort` | One sorted result | They sort all rows, and are left out only over one stream that is sorted by the same keys |
+| Sort-merge join | Nothing without a memory limit: it runs as a hash join, and its rows follow the streamed side | With a limit, `merge_counted` tests whether the inputs are sorted, and sorts them if not |
+| Hash join | Its rows follow the probe side, and rows of the build side with equal keys keep their order | Pieces keep their numbers, also if sides are swapped, builds run ahead or pages are kept. With a memory limit it is not divided into files if the probe side is sorted; it ends with an error then |
+| ASOF join | The right side sorted by the keys and the match value. The left side only streams | The plan asks for one sorted partition, so a sort or a merge is below. Which of several right rows with the same match value is taken is open |
+| Nested loop, cross, symmetric hash and full joins | They promise no order. Piecewise merge joins run as nested loops | |
+| Union | It gives its inputs one after the other, so it is never one sorted stream | A merge above sorts |
+| Limit, top-k | The first rows of one stream | A top-k sorts by itself; a limit stands above a merge or a sort |
+| `first_value`, `last_value`, `nth_value`, `array_agg`, `string_agg` with `ORDER BY` | Nothing | They sort by themselves. The order of the input only decides which of equal keys `last_value` takes |
+| `INSERT INTO` a table `WITH ORDER`, `COPY` | Files that are sorted | The plan asks for one sorted partition, as for ASOF joins |
+| `Repartition` with `preserve_order` | Sorted partitions | It sorts if it makes one partition of several that are sorted. Else it does nothing, and its rows are one sorted stream only if those of its input are |
+
 With a limit above and no order, the groups can be chosen before any worker starts (`known_groups.blood`).
 They are the first ones that appear in the first rows of the input, just those that a limit takes of the whole result.
 The aggregation then reads the input again from its start and keeps only rows of these groups, so their results are complete.
