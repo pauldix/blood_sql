@@ -1,0 +1,85 @@
+/// `eval_case` against `eval_case_apart`, which moves the rows of each branch.
+namespace exec
+
+priv fn num(x: i64) -> phys.PhysExpr { phys.PhysExpr.lit(col.Scalar.new(.Int64, .Int(x))) }
+
+priv fn op2(l: phys.PhysExpr, op: expr.Operator, r: phys.PhysExpr) -> phys.PhysExpr {
+    phys.PhysExpr {
+        kind: .Binary { op, fail_on_overflow: false }
+        args: [l.clone(), r.clone()]
+        data_type: if op is .Plus | .Multiply | .Divide { l.data_type.clone() } else { .Boolean }
+    }
+}
+
+priv fn case_of(has_base: bool, has_else: bool, move args: Vec<phys.PhysExpr>, t: col.DataType) -> phys.PhysExpr {
+    phys.PhysExpr { kind: .Case { has_base, has_else }, args: move args, data_type: t.clone() }
+}
+
+priv fn some_ints(n: u64, seed: u64, below: u64, null_one_in: u64) -> col.Column fails { expr.SqlError } {
+    let b = col.Builder.new(.Int64, n)
+    for i in 0..n {
+        let x: u64 = col.hash_mix(seed, i)
+        let v: col.Value = if null_one_in > 0 && (x >> 40) % null_one_in == 0 { .Null } else { .Int((x % below).to_i64()) }
+        b.push_scalar(col.Scalar.new(.Int64, v)) catch { e => fail col_error(e) }
+    }
+    b.finish()
+}
+
+priv fn shown(move r: Result<col.Datum, expr.SqlError>, c: Chunk) -> str fails { expr.SqlError } {
+    let show = col.Formatter.new(col.FormatOptions.new())
+    match move r {
+        .Ok(d) => {
+            let x = datum_column(move d, c)?
+            let texts: Vec<str> = [show.text(x, i) for i in 0..x.len]
+            std.text.join(texts, " ")
+        }
+        .Err(e) => "error: $e"
+    }
+}
+
+test "CASE gives the same with and without moving rows" {
+    let config = expr.PlanConfig {}
+    let cx = EvalCx { config, subqueries: [] }
+    let t = col.Schema { fields: [col.Field.new("a", .Int64, true), col.Field.new("b", .Int64, true), col.Field.new("f", .Float64, true)] }
+    let (a, b, f) = (phys.PhysExpr.col(t, 0), phys.PhysExpr.col(t, 1), phys.PhysExpr.col(t, 2))
+    let minus_f = phys.PhysExpr { kind: .Negative, args: [f.clone()], data_type: .Float64 }
+    let zero = phys.PhysExpr.lit(col.Scalar.new(.Float64, .Float(0.0)))
+    let none = phys.PhysExpr.lit(col.Scalar.null(.Float64))
+    let no_f = phys.PhysExpr { kind: .IsNull, args: [f.clone()], data_type: .Boolean, nullable: false }
+    let part = op2(num(100), .Divide, a)
+    let cases: Vec<phys.PhysExpr> = [
+        case_of(false, true, [op2(a, .Lt, num(3)), f.clone(), op2(a, .Lt, num(6)), minus_f.clone(), zero.clone()], .Float64)
+        case_of(false, false, [op2(a, .Lt, num(1)), minus_f.clone(), op2(b, .Eq, num(2)), f.clone()], .Float64)
+        case_of(false, true, [no_f.clone(), none.clone(), op2(op2(f, .Multiply, f), .Plus, f)], .Float64)
+        // The division fails for rows with 0 in `a`, which it must not see, as a condition and as a result.
+        case_of(false, false, [op2(a, .Eq, num(0)), num(0), op2(part, .Gt, num(20)), part.clone()], .Int64)
+        case_of(false, true, [op2(a, .Gt, num(15)), part.clone(), num(-1)], .Int64)
+        // This one does fail, if a row has 0 in `a`.
+        case_of(false, true, [op2(b, .Eq, num(1)), part.clone(), num(-1)], .Int64)
+        // A null as the base goes to `ELSE`, and the conditions do not see it.
+        case_of(true, true, [a.clone(), b.clone(), num(1), num(4), b.clone(), a.clone()], .Int64)
+        case_of(true, false, [a.clone(), op2(num(6), .Divide, num(2)), op2(a, .Gt, b), num(2), op2(b, .Lt, a)], .Boolean)
+        case_of(false, true, [op2(a, .Lt, num(0)), num(1), num(2)], .Int64)
+        case_of(false, true, [op2(a, .GtEq, num(0)), b.clone(), num(2)], .Int64)
+    ]
+    let failed: u64 = 0
+    for null_one_in in [0u64, 5] {
+        for n in [0u64, 1, 64, 700] {
+            let ints = some_ints(n, 1, 20, null_one_in)?
+            let others = some_ints(n, 2, 5, null_one_in)?
+            let whole = some_ints(n, 3, 90, null_one_in)?
+            let floats = func.cast(.Column(whole), .Float64, false) catch { _ => fail expr.SqlError.Internal("cast") }
+            let one: Chunk = Chunk.own([], n)
+            let c = Chunk.own([ints, others, datum_column(move floats, one)?], n)
+            for e in cases {
+                let .Case { has_base, has_else } = e.kind else { continue }
+                let st = EvalState.new()
+                let got = shown(try eval_case(e, has_base, has_else, c, cx, mut st), c)?
+                let want = shown(try eval_case_apart(e, has_base, has_else, c, cx, mut st), c)?
+                assert got == want
+                if want.starts_with("error") { failed += 1 }
+            }
+        }
+    }
+    assert failed > 0 && failed < 12
+}

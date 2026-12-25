@@ -1,0 +1,75 @@
+/// `CASE` whose results are plain copies, such as numbers and dates: every row keeps its place, and masks say which branch
+/// it takes. What cannot fail is computed for all rows, which costs less than moving some of them together and back.
+namespace exec
+
+/// `CASE`. A branch that may fail is evaluated only for the rows that take it, and a condition that may fail only for the
+/// rows that no earlier one took.
+fn eval_case(e: phys.PhysExpr, has_base: bool, has_else: bool, c: Chunk, cx: EvalCx, mut st: EvalState) -> col.Datum
+    fails { expr.SqlError } {
+    let .Some(out) = col.Chooser.new(e.data_type, c.len) else { return eval_case_apart(e, has_base, has_else, c, cx, mut st)? }
+    let first: u64 = if has_base { 1 } else { 0 }
+    let base: Option<col.Column> = if has_base { .Some(eval_column(e.args[0], c, cx, mut st)?) } else { .None }
+    // The rows without a result, and those of them that the conditions may look at. A null equals nothing, so rows with
+    // a null as the base go to `ELSE`.
+    let rest: col.Bits = col.Bits.filled(c.len, true)
+    let open: col.Bits = if base is .Some(b) && b.nulls is .Some(v) { v.clone() } else { rest.clone() }
+    for p in 0..(e.args.len() - first) / 2 {
+        let n: u64 = open.count()
+        if n == 0 { break }
+        let when: view phys.PhysExpr = e.args[first + 2 * p]
+        let hit: col.Bits = if n == c.len || safe_steps(when).is_some() && (n * 4 >= c.len || !reads_text(when)) {
+            case_hits(when, base, c, cx, mut st)?.and(open)
+        } else {
+            hits_of_some(when, base, open, c, cx, mut st)?
+        }
+        put_branch(e.args[first + 2 * p + 1], hit, c, cx, mut st, mut out)?
+        open = open.and_not(hit)
+        rest = rest.and_not(hit)
+    }
+    if has_else { put_branch(e.args[e.args.len() - 1], rest, c, cx, mut st, mut out)? }
+    .Column(out.finish())
+}
+
+/// The rows in `open` for which a condition holds. It is evaluated for no others.
+priv fn hits_of_some(when: phys.PhysExpr, base: Option<col.Column>, open: col.Bits, c: Chunk, cx: EvalCx, mut st: EvalState) -> col.Bits
+    fails { expr.SqlError } {
+    let rows: Vec<u32> = open.indices()
+    let sub = c.take(rows, .None)
+    let b: Option<col.Column> = match base {
+        .Some(x) => .Some(x.take(rows))
+        .None => .None
+    }
+    let hit: col.Bits = case_hits(when, b, sub, cx, mut st)?
+    let out: col.Bits = col.Bits.filled(c.len, false)
+    for k in hit.indices() { out.set(rows[k.to_u64()].to_u64(), true) }
+    out
+}
+
+/// Puts the result of a branch into the rows of `mask`.
+priv fn put_branch(e: phys.PhysExpr, mask: col.Bits, c: Chunk, cx: EvalCx, mut st: EvalState, mut out: col.Chooser)
+    fails { expr.SqlError } {
+    let n: u64 = mask.count()
+    if n == 0 { return }
+    if n == c.len || e.kind is .Column { .. } | .Literal(_) || n * 4 >= c.len && cannot_fail(e) {
+        let d = eval(e, c, cx, mut st)?
+        out.put(mask, c.arg(d)) catch { x => fail col_error(x) }
+        return
+    }
+    let rows: Vec<u32> = mask.indices()
+    let x: col.Column = eval_rows(e, rows, c, cx, mut st)?
+    out.put_rows(rows, x) catch { y => fail col_error(y) }
+}
+
+/// Whether a result is a column, a constant, or arithmetic on floats, which has infinities instead of errors.
+priv fn cannot_fail(e: phys.PhysExpr) -> bool {
+    match e.kind {
+        .Column { .. } | .Literal(_) => return true
+        .Negative => {}
+        .Binary { op, .. } => if !(op is .Plus | .Minus | .Multiply) { return false }
+        .Chain { ops, .. } => for op in ops { if !(op is .Plus | .Minus | .Multiply) { return false } }
+        _ => return false
+    }
+    e.data_type is .Float32 | .Float64 && e.args.all({ a => a.data_type is .Float32 | .Float64 && cannot_fail(a) })
+}
+
+priv fn reads_text(e: phys.PhysExpr) -> bool { e.any({ x => x.kind is .Column { .. } && x.data_type.layout() is .Bytes | .Dict }) }
