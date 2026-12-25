@@ -313,6 +313,8 @@ class Case:
             elif a is not None:
                 # Not all errors of DataFusion are intended.
                 internal = re.search(r"crashed|panic|internal error|to be ordered|sanitycheckplan|not implemented|not supported|invalid comparison operation", a, re.I)
+                # Large windows with small batches take more than the memory that it has here.
+                internal = internal or (self.fuzz.windows and "Resources exhausted" in a) or None
                 internal = internal or mem  # What it does with nested values has more gaps; our two results agree.
                 self.fuzz.unchecked += internal is not None
                 found.append(None if internal else ("no error", "the reference says: " + a))
@@ -394,7 +396,7 @@ class Fuzz:
         os.makedirs(self.temp)
         self.count = self.errors = self.unchecked = self.exhausted = self.limited = self.spilled = self.refused = 0
         self.both = collections.Counter()
-        self.types = opts.types
+        self.types, self.windows = opts.types, opts.windows
         self.ref = Reference(1, 8192)
         self.ours = Mutant(opts.mutate) if opts.mutate else Blood(opts.threads or 4)
 
