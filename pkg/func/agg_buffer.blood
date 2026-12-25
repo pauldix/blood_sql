@@ -130,25 +130,90 @@ priv fn agg_sort_groups(mut rows: Vec<u32>, bounds: [u64], cols: [col.Column], f
         let c: view col.Column = cols[first + k]
         keys.push(c)
     }
+    let words: Option<Vec<u64>> = if order.len() == 1 { agg_order_words(keys[0], order[0]) } else { .None }
     for g in 0..bounds.len() - 1 {
         if bounds[g + 1] - bounds[g] > 1 {
             let part: [u32] = rows.slice_mut(bounds[g], bounds[g + 1])
-            agg_sort_rows(mut part, keys, order)
+            match words {
+                .Some(w) => agg_sort_runs(mut part, { x, y => w[x.to_u64()].cmp(w[y.to_u64()]) })
+                .None => agg_sort_rows(mut part, keys, order)
+            }
         }
+    }
+}
+
+/// Numbers in the order of the values, for whole numbers of at most 64 bits without nulls.
+@overflow(wrap)
+priv fn agg_order_words(c: col.Column, o: col.SortOptions) -> Option<Vec<u64>> {
+    if c.nulls.is_some() { return .None }
+    let turn: u64 = if o.descending { std.u64.MAX } else { 0 }
+    let sign: u64 = 1u64 << 63
+    match c.data {
+        .I16(v) => .Some(agg_map(v, 0u64, { x => (x.to_i64().to_u64() ^ sign) ^ turn }))
+        .I32(v) => .Some(agg_map(v, 0u64, { x => (x.to_i64().to_u64() ^ sign) ^ turn }))
+        .I64(v) => .Some(agg_map(v, 0u64, { x => (x.to_u64() ^ sign) ^ turn }))
+        .U16(v) => .Some(agg_map(v, 0u64, { x => x.to_u64() ^ turn }))
+        .U32(v) => .Some(agg_map(v, 0u64, { x => x.to_u64() ^ turn }))
+        .U64(v) => .Some(agg_map(v, 0u64, { x => x ^ turn }))
+        _ => .None
     }
 }
 
 /// Sort row numbers by several columns, equal rows staying in order.
 priv fn agg_sort_rows(mut rows: [u32], keys: [view col.Column], order: [col.SortOptions]) {
-    let sorted: bool = true
-    for i in 1..rows.len() {
-        if agg_cmp_keys(keys, order, rows[i - 1], rows[i]) is .Greater {
-            sorted = false
-            break
+    agg_sort_runs(mut rows, { x, y => agg_cmp_keys(keys, order, x, y) })
+}
+
+/// So many sorted runs are merged. If there are more, everything is sorted.
+priv const AGG_RUNS: u64 = 64
+
+/// Sort row numbers, equal rows staying in order. Every worker sorts what it has, so often there are only a few runs.
+priv fn agg_sort_runs(mut rows: [u32], cmp: (u32, u32) -> Ordering) {
+    let n: u64 = rows.len()
+    let starts: Vec<u64> = [0]
+    for i in 1..n {
+        if cmp(rows[i - 1], rows[i]) is .Greater {
+            starts.push(i)
+            if starts.len() > AGG_RUNS || starts.len() * 8 > n {
+                rows.sort_by(cmp)
+                return
+            }
         }
     }
-    if sorted { return }
-    rows.sort_by({ x, y => agg_cmp_keys(keys, order, x, y) })
+    if starts.len() == 1 { return }
+    starts.push(n)
+    let from: Vec<u32> = col.copy_vec(rows)
+    let to: Vec<u32> = Vec.filled(n, 0u32)
+    while starts.len() > 2 {
+        let next: Vec<u64> = []
+        let k: u64 = 0
+        while k + 1 < starts.len() {
+            next.push(starts[k])
+            let middle: u64 = starts[k + 1]
+            let end: u64 = if k + 2 < starts.len() { starts[k + 2] } else { middle }
+            let part: [u32] = to.slice_mut(starts[k], end)
+            agg_merge_runs(from.view_of()[starts[k]..middle], from.view_of()[middle..end], mut part, cmp)
+            k += 2
+        }
+        next.push(n)
+        starts = move next
+        std.mem.swap(mut from, mut to)
+    }
+    for i in 0..n { rows[i] = from[i] }
+}
+
+/// Merge two runs. Of equal rows, those of the first come first.
+priv fn agg_merge_runs(a: [u32], b: [u32], mut out: [u32], cmp: (u32, u32) -> Ordering) {
+    let (i, j): (u64, u64) = (0, 0)
+    for k in 0..out.len() {
+        if j >= b.len() || i < a.len() && !(cmp(a[i], b[j]) is .Greater) {
+            out[k] = a[i]
+            i += 1
+        } else {
+            out[k] = b[j]
+            j += 1
+        }
+    }
 }
 
 priv fn agg_cmp_keys(keys: [view col.Column], order: [col.SortOptions], x: u32, y: u32) -> Ordering {
