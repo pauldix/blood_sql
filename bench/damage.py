@@ -136,7 +136,7 @@ def varint(x):
 
 def damage_bytes(b, rng, lo=0, hi=None):
     """One change within b[lo:hi]."""
-    hi = len(b) if hi is None else hi
+    lo, hi = max(lo, 0), len(b) if hi is None else hi
     if hi <= lo:
         return b
     at = rng.randrange(lo, hi)
