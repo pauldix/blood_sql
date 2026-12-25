@@ -447,6 +447,14 @@ timestamps and small decimals.
 8 threads and with little memory.
 It takes 50 seconds; run it after changes to `count_keys.blood` or `agg_set.blood`.
 
+`bench/orders.py --shell PATH` checks 1,169 queries over files that are sorted, with the order declared, which lets the plan leave out
+sorts.
+The reference is DataFusion over the same files without the declaration.
+Every query runs with the default settings on 1 and 8 threads, and samples run under random settings until two minutes are over.
+Run it after changes to `pkg/phys`, or to an operator that is in the table of `docs/execution.md` about the order of rows.
+On 2026-12-25 it found that 2008cad gave wrong rows for a union with a branch that a window had sorted, with
+`prefer_existing_sort`, and without `repartition_aggregations`.
+
 `bench/decimals.py --shell PATH --work DIR` compares sums and products of decimals with exact arithmetic in Python, and
 writes and reads the largest number of every precision. On 2026-12-25 it found that our Parquet writer cut off large
 numbers of 19, 24, 36, 48, 60, 65 or 72 digits, since its first version.
