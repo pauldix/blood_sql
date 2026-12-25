@@ -74,6 +74,12 @@ There are no locks per batch; only an ordered `LIMIT` takes one per morsel.
 - **Lifetimes.** A build side lives in the stack frame of its join and is lent to the workers.
   Workers get an `EvalCx`, not the `Env`: they must not see the registry, which is not `Shareable`.
 
+A `CASE` whose result is a number, a date or the like leaves every row in its place, and masks say which branch a row takes
+(`cases.blood`).
+Conditions that cannot fail, columns, constants and arithmetic on floats are computed for all rows, which costs less than
+moving some of them together and back.
+Everything else is evaluated only for the rows that reach it, so `CASE WHEN x <> 0 THEN 1 / x END` never divides by zero.
+
 ### Hash table
 
 `GroupTable` (`hashtable.blood`) numbers distinct keys; aggregation, joins, `UNION` and recursive queries use it.
@@ -397,6 +403,7 @@ A filter directly above a Parquet scan runs inside it, from the cheapest means t
 2. Conditions on fixed-width columns go before those on text.
    A condition that could fail stays in its place, and no other one passes it.
 3. The columns of the first condition are decoded, and each later column only for the rows that are left.
+   Columns that nothing reads after a condition are dropped there.
    A condition on one text column is decided once for each value of the dictionary (`codes.blood`), and the column's
    values are not looked up at all if nothing else reads them.
 4. If the rows go straight into a top-k, its first key is read before the other columns.
