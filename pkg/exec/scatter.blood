@@ -1,0 +1,85 @@
+/// Dividing rows among the partitions as they come, without looking up their keys.
+///
+/// Each chunk goes straight from its columns to the open parts of all partitions, so a value is copied once on the way. A
+/// chunk is small enough for the cache, where a larger block of rows, put together first, would not be. A part that is
+/// full is closed and has the size of a batch.
+namespace exec
+
+/// Rows from which a part is full.
+const PART_ROWS: u64 = 8192
+
+/// The rows of a chunk by partition: `rows[starts[q]..starts[q + 1]]` are those of partition `q`, in order.
+struct RowsByPart { starts: Vec<u64>, rows: Vec<u32> }
+
+/// Order rows by the first bits of their hashes, with a counting sort.
+fn order_by_part(hashes: [u64]) -> RowsByPart {
+    let n: u64 = hashes.len()
+    let starts: Vec<u64> = Vec.filled(PARTITIONS + 1, 0u64)
+    for h in hashes { starts[(h >> (64 - PARTITION_BITS)) + 1] += 1 }
+    for q in 0..PARTITIONS { starts[q + 1] += starts[q] }
+    let at = starts.clone()
+    let rows: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0..n {
+        let q: u64 = hashes[i] >> (64 - PARTITION_BITS)
+        rows[at[q]] = i.to_u32()
+        at[q] += 1
+    }
+    RowsByPart { starts, rows }
+}
+
+/// Add a chunk's rows to the open parts. `l.accs` is empty before and after.
+fn AggLocal.scatter(
+    mut l: AggLocal, p: AggPlan, keys: [view col.Column], args: [Vec<col.Datum>], filters: [Option<col.Bits>], c: Chunk, at: u64,
+) fails { expr.SqlError } {
+    let n: u64 = c.len
+    let by_block = block_hashes(keys)
+    let keep_blocks = by_block.is_some()
+    let keep_hashes = !keep_blocks && p.has_text_key()
+    let hashes: Vec<u64> = by_block ?? []
+    if hashes.len() != n {
+        hashes = Vec.filled(n, 0u64)
+        col.hash_columns(keys, mut hashes)
+    }
+    l.sample.add_keys(keys, hashes, keep_blocks)
+    let by = order_by_part(hashes)
+    // Each row is a group.
+    add_rows(p, mut l.accs, col.identity(n), n, args, filters, c)?
+    let states: Vec<Vec<col.Column>> = []
+    for a in mut l.accs {
+        a.resize(n)
+        a.seal()?
+        states.push(a.state(0, n)?)
+        a.clear()
+    }
+    if l.open.len() == 0 { for q in 0..PARTITIONS { l.open.push(empty_part(p, q, keys, states)) } }
+    for k in 0..keys.len() {
+        for q in 0..PARTITIONS { append_rows(mut l.open[q].keys[k], keys[k], by.rows.view_of()[by.starts[q]..by.starts[q + 1]])? }
+    }
+    for a in 0..states.len() {
+        for s in 0..states[a].len() {
+            for q in 0..PARTITIONS { append_rows(mut l.open[q].states[a][s], states[a][s], by.rows.view_of()[by.starts[q]..by.starts[q + 1]])? }
+        }
+    }
+    for q in 0..PARTITIONS {
+        let mine: [u32] = by.rows.view_of()[by.starts[q]..by.starts[q + 1]]
+        if keep_hashes { append_gathered(mut l.open[q].hashes, hashes, mine, 0) }
+        if p.keep_order { for r in mine { l.open[q].first.push(at + r.to_u64()) } }
+        l.open[q].len += mine.len()
+        if l.open[q].len >= PART_ROWS { l.divided.push(std.mem.replace(mut l.open[q], empty_part(p, q, keys, states))) }
+    }
+}
+
+priv fn empty_part(p: AggPlan, q: u64, keys: [view col.Column], states: [Vec<col.Column>]) -> AggPart {
+    // Its last rows come with a chunk that is not all for it.
+    let rows: u64 = PART_ROWS + PART_ROWS / 16
+    AggPart {
+        part: q, keys: [roomy_column(p.key_types[k], keys[k], rows) for k in 0..keys.len()]
+        states: [[roomy_column(s.data_type, s, rows) for s in a] for a in states]
+        first: [], hashes: if p.has_text_key() { Vec.with_capacity(rows) } else { [] }, raw: true, len: 0
+    }
+}
+
+/// Close all parts.
+fn AggLocal.close_parts(mut l: AggLocal) {
+    for d in move std.mem.replace(mut l.open, []) { if d.len > 0 { l.divided.push(d) } }
+}

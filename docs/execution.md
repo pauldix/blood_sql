@@ -121,7 +121,14 @@ At the end, one worker merges the tables if they have at most 8192 groups togeth
 Otherwise all are partitioned, and the partitions are merged in parallel.
 Partitions by a single whole number go by the hash of its block, so that a partition's keys stay close together.
 A worker that finds hardly any repeated keys stops looking them up and only partitions.
-A lone worker does not partition as long as its table needs no hashing, and never if a key is text.
+A sample of the keys, chosen by their hashes, shows it when they repeat later on, and then it starts again
+(`key_sample.blood`).
+Without a memory limit it adds the rows of each chunk directly to the open parts of the partitions, so that each value is
+copied once on the way (`scatter.blood`).
+If most rows of a partition came that way, a bitmap of their hashes tells which of them are surely alone, for equal keys have
+equal hashes.
+Those are results as they are, and only the others go through a hash table (`single_rows.blood`).
+A lone worker does not partition as long as its table needs no hashing, nor if a key is text, unless hardly any key repeats.
 The groups of several grouping sets come set by set for each chunk of rows.
 
 If the input arrives as one stream ordered by the group keys, or by some of them, equal ones are neighbours

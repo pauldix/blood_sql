@@ -73,11 +73,12 @@ const PARTITIONS: u64 = 64
 /// Bytes of state above which workers share the last step even if there are few groups.
 const HEAVY_STATE: u64 = 4194304
 
-/// Groups after which one of several workers may find that looking up keys is a waste.
+/// Groups after which a worker may find that looking up keys is a waste.
 const TRIAL_GROUPS: u64 = 32768
 
-/// Rows that one of several workers divides at once if keys are not looked up. For each partition a part of them is picked,
-/// which is slow if they do not fit into the cache of a core. A lone worker gains nothing from smaller blocks.
+/// Rows that one of several workers divides at once if keys are not looked up and there is a memory limit. For each
+/// partition a part of them is picked, which is slow if they do not fit into the cache of a core. A lone worker gains
+/// nothing from smaller blocks. Without a limit, `scatter` does better.
 const SKIP_ROWS: u64 = 32768
 
 /// Groups for which the table of a partition has room from the start.
@@ -93,13 +94,16 @@ pub struct AggLocal {
     rows: u64 = 0
     /// Do not look keys up: every row is a group of its own.
     skip: bool = false
-    /// `skip` was decided after `TRIAL_GROUPS` and ends with the next division. That happens once.
-    trial: bool = false
+    /// Whether keys repeat meanwhile, which ends it.
+    sample: KeySample = KeySample {}
+    /// `skip` was decided after `TRIAL_GROUPS`. That happens once.
     tried: bool = false
-    /// The keys of those rows.
+    /// The keys of those rows, with a memory limit. Without one, `open` has them.
     raw: Vec<col.Column> = []
     raw_len: u64 = 0
     divided: Vec<AggPart> = []
+    /// With `skip` and no memory limit: the parts that rows are added to, one for each partition. See `scatter`.
+    open: Vec<AggPart> = []
     ids: Vec<u32> = []
     /// Bytes taken from the pool, and groups that did not fit.
     held: u64 = 0
@@ -126,10 +130,12 @@ struct AggPart {
     first: Vec<u64>
     /// The hashes of the keys, if they are known, as `GroupTable.assign_hashed` takes them.
     hashes: Vec<u64> = []
+    /// These are single rows: their worker found hardly any key twice.
+    raw: bool = false
     len: u64
 }
 
-priv fn new_accs(specs: [func.AggSpec]) -> Vec<func.Accumulator> fails { expr.SqlError } {
+fn new_accs(specs: [func.AggSpec]) -> Vec<func.Accumulator> fails { expr.SqlError } {
     let accs: Vec<func.Accumulator> = []
     for s in specs { accs.push(func.Accumulator.new(s.clone())?) }
     accs
@@ -253,7 +259,9 @@ fn AggLocal.push_inputs(mut l: AggLocal, p: AggPlan, v: AggInputs, c: Chunk, seq
         }
         if !l.skip && l.numbers.columns.any({ i => !(keys[i].data is .Dict(_)) }) { l.stop_numbers(p)? }
         let numbered = !l.skip && l.numbers.columns.len() > 0
-        if numbered || (coded && (l.skip || !(is_lone_code(keys, p.key_types) || codes_fit(keys)))) {
+        // Codes of texts are no trouble for `scatter`, which takes the texts from the dictionary.
+        let flat = if l.skip { p.pool.is_some() || !only_texts_coded(keys) } else { !(is_lone_code(keys, p.key_types) || codes_fit(keys)) }
+        if numbered || (coded && flat) {
             // Other columns take the place of those in codes.
             let made: Vec<col.Column> = []
             let at: Vec<u64> = []
@@ -289,7 +297,10 @@ priv fn AggLocal.add(
     if ids.len() < n { ids = Vec.filled(n, 0u32) }
     let clock: u64 = p.start()
     let before: u64 = l.groups()
-    if l.skip {
+    let scatters = l.skip && p.pool.is_none()
+    if scatters {
+        l.raw_len += n
+    } else if l.skip {
         for i in 0..n { ids[i] = (before + i).to_u32() }
         if l.raw.len() == 0 { l.raw = [empty_column(k.data_type) for k in keys] }
         for k in 0..keys.len() { append_column(mut l.raw[k], keys[k])? }
@@ -304,25 +315,34 @@ priv fn AggLocal.add(
     let after: u64 = l.groups()
     // Rows are in order, so a new group's first row is the first one with its number.
     let at: u64 = (seq << 40) | l.row_base
-    if p.keep_order || after <= p.one_merges() { note_first(mut l.first, ids, after, at) }
-    add_rows(p, mut l.accs, ids, after, args, filters, c)?
+    if scatters { l.scatter(p, keys, args, filters, c, at)? } else {
+        if p.keep_order || after <= p.one_merges() { note_first(mut l.first, ids, after, at) }
+        add_rows(p, mut l.accs, ids, after, args, filters, c)?
+    }
     l.rows += n
     l.ids = move ids
     // A lone worker has nobody to merge with, close keys come fast from one large array as well, and to divide texts
     // means to copy them.
     let one_table = p.alone && !l.skip && (l.table.is_direct() || p.has_text_key())
-    // Several workers would each look up that many rows first. If hardly any key came twice, they need not see so many.
-    // Keys may still come again later, for example in turns, so the first such decision holds for few rows. Looking up
+    // If hardly any key came twice, a worker need not see so many rows before it stops looking them up.
+    // Keys may still come again later, for example in turns, and this holds only until the sample shows it. Looking up
     // close keys costs too little for that.
-    let clear = !p.alone && !l.tried && !l.skip && after >= TRIAL_GROUPS && after * 100 >= l.rows * 99 && !l.table.is_direct()
-    let most: u64 = if l.trial { p.local_groups / 2 } else if l.skip && !p.alone { std.num.min(p.local_groups, SKIP_ROWS) } else { p.local_groups }
-    if (after >= most || clear) && p.key_types.len() > 0 && !one_table {
+    let clear = !l.tried && !l.skip && after >= TRIAL_GROUPS && after * 100 >= l.rows * 99 && !l.table.is_direct()
+    let most: u64 = if l.skip && !p.alone { std.num.min(p.local_groups, SKIP_ROWS) } else { p.local_groups }
+    if p.key_types.len() > 0 && (clear || (after >= most && !one_table)) {
         // Barely fewer groups than rows: looking them up here is a waste.
         let distinct = after * 10 >= l.rows * 8
+        let skipped = l.skip
         l.divide(p)?
-        l.skip = distinct && !l.trial
-        l.trial = clear
-        l.tried = l.tried || clear
+        if !skipped {
+            l.skip = distinct
+            l.sample.clear()
+            l.tried = l.tried || clear
+        }
+    }
+    if l.skip && l.sample.repeats(p.local_groups) {
+        l.divide(p)?
+        l.skip = false
     }
 }
 
@@ -384,7 +404,7 @@ fn AggLocal.take_keys(mut l: AggLocal) -> Vec<col.Column> {
 /// the workers.
 priv fn AggPlan.one_merges(p: AggPlan) -> u64 { std.num.min(p.local_groups, 8192) }
 
-priv fn AggPlan.has_text_key(p: AggPlan) -> bool {
+fn AggPlan.has_text_key(p: AggPlan) -> bool {
     for t in p.key_types { if t.layout() is .Bytes { return true } }
     false
 }
@@ -407,13 +427,20 @@ priv fn note_first(mut first: Vec<u64>, ids: [u32], groups: u64, at: u64) {
 fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
     let n: u64 = l.groups()
     if n == 0 { return }
+    if l.skip && p.pool.is_none() {
+        // They are where they belong.
+        l.raw_len = 0
+        l.rows = 0
+        return
+    }
     let hashes: Vec<u64> = if l.skip || l.numbers.columns.len() > 0 { [] } else { l.table.take_hashes() }
+    let raw = l.skip
     let keys = if l.skip { std.mem.replace(mut l.raw, []) } else { l.take_keys() }
     l.numbers.trim(p.local_groups)
     // Blocks of keys keep the tables small, but then few groups with much state can all be in one partition. With a
     // memory limit each partition must be a small part of the whole.
     let by_block = false
-    if p.pool.is_none() && block_hashes(keys) is .Some(h) {
+    if p.pool.is_none() && block_hashes(column_refs(keys)) is .Some(h) {
         hashes = h
         by_block = true
     }
@@ -421,6 +448,7 @@ fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
         hashes = Vec.filled(n, 0u64)
         col.hash_columns(column_refs(keys), mut hashes)
     }
+    if raw { l.sample.add_keys(column_refs(keys), hashes, by_block) }
     // Numbers in the table's own slots are hashed in no time.
     let keep_hashes = !by_block && keys.any({ k => k.data is .Bytes(_) })
     l.raw_len = 0
@@ -434,17 +462,7 @@ fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
     let first = std.mem.replace(mut l.first, [])
     // Without an order there is no use for it.
     let has_first = p.keep_order && first.len() == n
-    // Rows by partition, with a counting sort.
-    let starts: Vec<u64> = Vec.filled(PARTITIONS + 1, 0u64)
-    for h in hashes { starts[(h >> (64 - PARTITION_BITS)) + 1] += 1 }
-    for q in 0..PARTITIONS { starts[q + 1] += starts[q] }
-    let at = starts.clone()
-    let rows: Vec<u32> = Vec.filled(n, 0u32)
-    for i in 0..n {
-        let q: u64 = hashes[i] >> (64 - PARTITION_BITS)
-        rows[at[q]] = i.to_u32()
-        at[q] += 1
-    }
+    let RowsByPart { starts, rows } = order_by_part(hashes)
     for q in 0..PARTITIONS {
         let mine: [u32] = rows.view_of()[starts[q]..starts[q + 1]]
         if mine.len() == 0 { continue }
@@ -454,6 +472,7 @@ fn AggLocal.divide(mut l: AggLocal, p: AggPlan) fails { expr.SqlError } {
             states: [[s.take(mine) for s in a] for a in states]
             first: if has_first { [first[r.to_u64()] for r in mine] } else { [] }
             hashes: if keep_hashes { [hashes[r.to_u64()] for r in mine] } else { [] }
+            raw
             len: mine.len()
         })
     }
@@ -586,6 +605,7 @@ priv fn merge_locals(
         if p.keep_order && !with_first { return order_batches(p, move out)? }
         return out
     }
+    for l in mut locals { l.close_parts() }
     let divided = false
     let total: u64 = 0
     for l in locals {
@@ -601,33 +621,49 @@ priv fn merge_locals(
         return [agg_output(p, move done, with_first)?]
     }
     divide_all(p, mut locals, env)?
-    let parts: Vec<Vec<AggPart>> = []
-    for _ in 0..PARTITIONS { parts.push([]) }
+    let samples: Vec<view KeySample> = []
+    for i in 0..locals.len() { let s: view KeySample = locals[i].sample; samples.push(s) }
+    let alone = mostly_alone(samples)
+    let merges: Vec<PartMerge> = []
+    for _ in 0..PARTITIONS { merges.push(PartMerge {}) }
     for l in mut locals {
         for d in move std.mem.replace(mut l.divided, []) {
             let q: u64 = d.part
-            parts[q].push(d)
+            merges[q].parts.push(d)
         }
     }
-    let results: Vec<Result<col.Batch, expr.SqlError>> = if env.workers == 1 {
-        [merge_part(p, ps) for ps in parts]
+    if env.workers == 1 {
+        for m in mut merges { m.run(p, alone) }
     } else {
-        std.tasks.par_map_dynamic(parts, 1, { ps => merge_part(p, ps) })
+        std.tasks.par_for_chunks_mut(mut merges, 1) { _, mut some => for m in mut some { m.run(p, alone) } }
     }
     let out: Vec<col.Batch> = []
-    for r in move results {
-        match move r {
-            .Ok(b) => if b.len > 0 { out.push(b) }
-            .Err(e) => { fail e }
-        }
+    for m in move merges {
+        let PartMerge { made, failed, .. } = move m
+        if failed is .Some(e) { fail e.clone() }
+        for b in move made { if b.len > 0 { out.push(b) } }
     }
     if p.keep_order && !with_first { return order_batches(p, move out)? }
     out
 }
 
-priv fn merge_part(p: AggPlan, parts: [AggPart]) -> Result<col.Batch, expr.SqlError> { .Ok((try merge_part_rows(p, parts))?) }
+/// The parts of one partition, and then its results.
+struct PartMerge {
+    parts: Vec<AggPart> = []
+    made: Vec<col.Batch> = []
+    failed: Option<expr.SqlError> = .None
+}
 
-priv fn merge_part_rows(p: AggPlan, parts: [AggPart]) -> col.Batch fails { expr.SqlError } {
+priv fn PartMerge.run(mut m: PartMerge, p: AggPlan, alone: bool) {
+    match move (try merge_part(p, std.mem.replace(mut m.parts, []), alone)) {
+        .Ok(b) => { m.made = move b }
+        .Err(e) => { m.failed = .Some(e) }
+    }
+}
+
+/// `alone`: most rows that were not looked up are said to have a key of their own.
+priv fn merge_part(p: AggPlan, move parts: Vec<AggPart>, alone: bool) -> Vec<col.Batch> fails { expr.SqlError } {
+    if alone && mostly_raw(parts) && merge_single_rows(p, mut parts)? is .Some(out) { return out }
     let table = GroupTable.for_groups(p.key_types, p.key_nullable)
     let accs = new_accs(p.specs)?
     let first: Vec<u64> = []
@@ -637,11 +673,11 @@ priv fn merge_part_rows(p: AggPlan, parts: [AggPart]) -> col.Batch fails { expr.
     for d in parts { add_part(mut table, mut accs, mut first, d.keys, d.states, d.first, d.hashes, d.len)? }
     let n: u64 = table.len
     let done = AggDone { keys: table.take_keys(), accs, first, len: n }
-    agg_output(p, move done, p.keep_order)?
+    [agg_output(p, move done, p.keep_order)?]
 }
 
 /// Add partial results to a table.
-priv fn add_part(
+fn add_part(
     mut table: GroupTable, mut accs: Vec<func.Accumulator>, mut first: Vec<u64>,
     keys: [col.Column], states: [Vec<col.Column>], from: [u64], hashes: [u64], n: u64,
 ) fails { expr.SqlError } {
@@ -742,7 +778,7 @@ fn results_of(p: AggPlan, mut accs: Vec<func.Accumulator>, n: u64) -> Vec<col.Co
 
 /// The output batch: keys, then results or states. Groups are in order of first appearance if that is known.
 /// `with_first` adds a column that tells where each group first appeared.
-priv fn agg_output(p: AggPlan, move d: AggDone, with_first: bool) -> col.Batch fails { expr.SqlError } {
+fn agg_output(p: AggPlan, move d: AggDone, with_first: bool) -> col.Batch fails { expr.SqlError } {
     let n: u64 = d.len
     let columns: Vec<col.Column> = []
     let AggDone { keys, accs, first, .. } = move d

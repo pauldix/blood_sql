@@ -1,0 +1,165 @@
+/// Merging rows of which hardly any have the same key.
+///
+/// A worker that finds that out stops looking up keys, and only divides its rows among the partitions. To put them into a
+/// hash table now would be the same waste. But only rows with the same hash can have the same key. So a bitmap of the
+/// hashes tells which rows are surely alone, without looking at a key: they are results as they are. Only the few others
+/// go through a table.
+namespace exec
+
+/// Bits per row in the bitmap. One row of so many looks repeated without being so.
+const BITS_PER_ROW: u64 = 16
+
+/// One of this many rows, at most, may look repeated. Otherwise a table does it all.
+const REPEATED_SHARE: u64 = 4
+
+/// The rows whose hash another row may have, in order; the hashes of all others occur once. `None` if there are too many.
+@overflow(wrap)
+fn repeated_rows(hashes: [u64]) -> Option<Vec<u32>> {
+    let n: u64 = hashes.len()
+    let rows = mark_repeated(hashes, col.identity(n), 0)
+    if rows.len() * REPEATED_SHARE > n { return .None }
+    // Those that only share a bit seldom do so again with other bits of the hash.
+    for turn in 1u64..5 {
+        if rows.len() == 0 { break }
+        rows = mark_repeated(hashes, rows, turn * 11)
+    }
+    .Some(rows)
+}
+
+/// Of `rows`, those whose bit in a bitmap another one has as well. `shift` says which bits of the hash choose it.
+@overflow(wrap)
+priv fn mark_repeated(hashes: [u64], rows: [u32], shift: u64) -> Vec<u32> {
+    let size: u64 = 64
+    while size * 64 < rows.len() * BITS_PER_ROW { size *= 2 }
+    let mask: u64 = size - 1
+    // For each word of 64 bits, those that occurred and those that occurred again, side by side.
+    let words: Vec<u64> = Vec.filled(size * 2, 0u64)
+    let bits: [u64] = words.slice_mut(0, size * 2)
+    for r in rows {
+        let h: u64 = hashes[r.to_u64()] >> shift
+        let at: u64 = ((h >> 6) & mask) * 2
+        let bit: u64 = 1u64 << (h & 63)
+        bits[at + 1] |= bits[at] & bit
+        bits[at] |= bit
+    }
+    let out: Vec<u32> = Vec.filled(rows.len(), 0u32)
+    let to: [u32] = out.slice_mut(0, rows.len())
+    let n: u64 = 0
+    for r in rows {
+        let h: u64 = hashes[r.to_u64()] >> shift
+        to[n] = r
+        n += (bits[((h >> 6) & mask) * 2 + 1] >> (h & 63)) & 1
+    }
+    out.truncate(n)
+    out
+}
+
+/// Whether workers did not look up most of these rows. The first ones they always do.
+fn mostly_raw(parts: [AggPart]) -> bool {
+    let (raw, all): (u64, u64) = (0, 0)
+    for d in parts {
+        all += d.len
+        if d.raw { raw += d.len }
+    }
+    raw * 4 > all * 3
+}
+
+/// Parts of fewer rows are put together for one batch of results.
+const LEAST_BATCH: u64 = 4096
+
+/// Merge the parts of one partition. `None`, and the parts are as before, if too many rows may share their key.
+fn merge_single_rows(p: AggPlan, mut parts: Vec<AggPart>) -> Option<Vec<col.Batch>> fails { expr.SqlError } {
+    let total: u64 = 0
+    for d in parts { total += d.len }
+    let hashes: Vec<u64> = Vec.with_capacity(total)
+    for d in parts {
+        if d.hashes.len() == d.len { col.append_slice(mut hashes, d.hashes) } else {
+            let own: Vec<u64> = Vec.filled(d.len, 0u64)
+            col.hash_columns(column_refs(d.keys), mut own)
+            col.append_slice(mut hashes, own)
+        }
+    }
+    let .Some(repeated) = repeated_rows(hashes) else { return .None }
+    let table = GroupTable.for_groups(p.key_types, p.key_nullable)
+    let accs = new_accs(p.specs)?
+    let first: Vec<u64> = []
+    let out: Vec<col.Batch> = []
+    let small: Vec<AggPart> = []
+    let waiting: u64 = 0
+    let (base, at): (u64, u64) = (0, 0)
+    for d in move std.mem.replace(mut parts, []) {
+        let len: u64 = d.len
+        let from: u64 = at
+        while at < repeated.len() && repeated[at].to_u64() < base + len { at += 1 }
+        let alone = if at == from { move d } else {
+            let some: Vec<u32> = [(r.to_u64() - base).to_u32() for r in repeated.view_of()[from..at]]
+            let rest: Vec<u32> = Vec.with_capacity(len)
+            let k: u64 = 0
+            for r in 0..len {
+                if k < some.len() && some[k].to_u64() == r { k += 1 } else { rest.push(r.to_u32()) }
+            }
+            let mine = d.take(some)
+            add_part(mut table, mut accs, mut first, mine.keys, mine.states, mine.first, mine.hashes, mine.len)?
+            d.take(rest)
+        }
+        base += len
+        if alone.len >= LEAST_BATCH {
+            out.push(single_results(p, [alone])?)
+        } else if alone.len > 0 {
+            waiting += alone.len
+            small.push(alone)
+            if waiting >= LEAST_BATCH {
+                out.push(single_results(p, std.mem.replace(mut small, []))?)
+                waiting = 0
+            }
+        }
+    }
+    if small.len() > 0 { out.push(single_results(p, move small)?) }
+    let n: u64 = table.len
+    let few = AggDone { keys: table.take_keys(), accs, first, len: n }
+    out.push(agg_output(p, move few, p.keep_order)?)
+    .Some(out)
+}
+
+/// Some rows of a part.
+priv fn AggPart.take(d: AggPart, rows: [u32]) -> AggPart {
+    AggPart {
+        part: d.part, keys: [k.take(rows) for k in d.keys], states: [[s.take(rows) for s in a] for a in d.states]
+        first: if d.first.len() == d.len { [d.first[r.to_u64()] for r in rows] } else { [] }
+        hashes: if d.hashes.len() == d.len { [d.hashes[r.to_u64()] for r in rows] } else { [] }
+        raw: d.raw, len: rows.len()
+    }
+}
+
+/// The results of parts that have no key in common, nor the same one twice.
+priv fn single_results(p: AggPlan, move parts: Vec<AggPart>) -> col.Batch fails { expr.SqlError } {
+    let n: u64 = 0
+    let first: Vec<u64> = []
+    for d in parts {
+        n += d.len
+        col.append_slice(mut first, d.first)
+    }
+    let accs = new_accs(p.specs)?
+    let ids: Vec<u32> = col.identity(n)
+    for a in 0..accs.len() {
+        if parts.len() == 1 {
+            accs[a].merge(column_refs(parts[0].states[a]), .Ids(ids), n)?
+        } else {
+            let states: Vec<col.Column> = []
+            for s in 0..p.state_len[a] { states.push(end_to_end(parts, { d => d.states[a][s] })?) }
+            accs[a].merge(column_refs(states), .Ids(ids), n)?
+        }
+    }
+    let keys: Vec<col.Column> = []
+    if parts.len() == 1 { keys = std.mem.replace(mut parts[0].keys, []) } else {
+        for k in 0..p.key_types.len() { keys.push(end_to_end(parts, { d => d.keys[k] })?) }
+    }
+    agg_output(p, AggDone { keys, accs, first, len: n }, p.keep_order)?
+}
+
+/// The same column of all parts, one after the other.
+priv fn end_to_end(parts: [AggPart], which: |AggPart| -> view col.Column) -> col.Column fails { expr.SqlError } {
+    let each: Vec<view col.Column> = []
+    for i in 0..parts.len() { let c: view col.Column = which(parts[i]); each.push(c) }
+    col.concat(each[0].data_type, each) catch { e => fail col_error(e) }
+}

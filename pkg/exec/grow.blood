@@ -55,6 +55,151 @@ pub fn append_column(mut dst: col.Column, src: col.Column) fails { expr.SqlError
     dst.len += src.len
 }
 
+/// `append_column` for some rows of `src`.
+fn append_rows(mut dst: col.Column, src: col.Column, rows: [u32]) fails { expr.SqlError } {
+    if rows.len() == 0 { return }
+    if src.data is .Dict(d) && dst.data is .Bytes(_) {
+        let values: view col.Column = d.values.view()
+        if values.data is .Bytes(s) && values.nulls.is_none() && values.len > 0 {
+            append_validity(mut dst, src, rows)
+            let codes: Vec<u32> = [d.keys[r.to_u64()] for r in rows]
+            let old = std.mem.replace(mut dst.data, .Null)
+            if move old is .Bytes(v) {
+                append_texts(mut v, s, codes)
+                dst.data = .Bytes(v)
+            }
+            dst.len += rows.len()
+        } else { append_column(mut dst, src.take(rows).flatten())? }
+        return
+    }
+    let same = match (dst.data, src.data) {
+        (.I8(_), .I8(_)) | (.I16(_), .I16(_)) | (.I32(_), .I32(_)) | (.I64(_), .I64(_)) | (.U8(_), .U8(_)) | (.U16(_), .U16(_)) => true
+        (.U32(_), .U32(_)) | (.U64(_), .U64(_)) | (.F32(_), .F32(_)) | (.F64(_), .F64(_)) | (.I128(_), .I128(_)) | (.Bytes(_), .Bytes(_)) => true
+        _ => false
+    }
+    if !same {
+        append_column(mut dst, src.take(rows))?
+        return
+    }
+    append_validity(mut dst, src, rows)
+    let old = std.mem.replace(mut dst.data, .Null)
+    dst.data = match move old {
+        .I8(v) => { if src.data is .I8(s) { append_gathered(mut v, s, rows, 0) }; .I8(v) }
+        .I16(v) => { if src.data is .I16(s) { append_gathered(mut v, s, rows, 0) }; .I16(v) }
+        .I32(v) => { if src.data is .I32(s) { append_gathered(mut v, s, rows, 0) }; .I32(v) }
+        .I64(v) => { if src.data is .I64(s) { append_gathered(mut v, s, rows, 0) }; .I64(v) }
+        .U8(v) => { if src.data is .U8(s) { append_gathered(mut v, s, rows, 0) }; .U8(v) }
+        .U16(v) => { if src.data is .U16(s) { append_gathered(mut v, s, rows, 0) }; .U16(v) }
+        .U32(v) => { if src.data is .U32(s) { append_gathered(mut v, s, rows, 0) }; .U32(v) }
+        .U64(v) => { if src.data is .U64(s) { append_gathered(mut v, s, rows, 0) }; .U64(v) }
+        .F32(v) => { if src.data is .F32(s) { append_gathered(mut v, s, rows, 0.0) }; .F32(v) }
+        .F64(v) => { if src.data is .F64(s) { append_gathered(mut v, s, rows, 0.0) }; .F64(v) }
+        .I128(v) => { if src.data is .I128(s) { append_gathered(mut v, s, rows, col.I128.ZERO) }; .I128(v) }
+        .Bytes(v) => { if src.data is .Bytes(s) { append_texts(mut v, s, rows) }; .Bytes(v) }
+        other => other
+    }
+    dst.len += rows.len()
+}
+
+priv fn append_validity(mut dst: col.Column, src: col.Column, rows: [u32]) {
+    let some: Option<col.Bits> = if src.nulls is .Some(b) { .Some(b.take(rows)) } else { .None }
+    append_nulls(mut dst.nulls, dst.len, some, rows.len())
+}
+
+/// Bytes of text for which a column gets room at once, at most.
+const MOST_ROOM: u64 = 1048576
+
+/// A column without rows that has room for so many, like those of `src`. Room that is not used costs no memory, only
+/// addresses.
+fn roomy_column(t: col.DataType, src: col.Column, rows: u64) -> col.Column {
+    let c = empty_column(t)
+    let old = std.mem.replace(mut c.data, .Null)
+    c.data = match move old {
+        .I32(v) => { v.reserve(rows); .I32(v) }
+        .I64(v) => { v.reserve(rows); .I64(v) }
+        .U64(v) => { v.reserve(rows); .U64(v) }
+        .F64(v) => { v.reserve(rows); .F64(v) }
+        .I128(v) => { v.reserve(rows); .I128(v) }
+        .Bytes(v) => {
+            v.offsets.reserve(rows)
+            v.bytes.reserve(std.num.min(MOST_ROOM, text_length(src) * rows + 16))
+            .Bytes(v)
+        }
+        other => other
+    }
+    c
+}
+
+/// The average length of the texts, rounded up.
+priv fn text_length(c: col.Column) -> u64 {
+    match c.data {
+        .Dict(d) => text_length(d.values.view())
+        .Bytes(b) => (b.offsets[c.len] - b.offsets[0]) / std.num.max(c.len, 1) + 1
+        _ => 0
+    }
+}
+
+/// Make room for `n` more in steps that double, as single values would.
+priv fn grow_by<T: std.Copy + std.Storable>(mut v: Vec<T>, n: u64) {
+    if v.len() + n > v.cap() { v.reserve(std.num.max(n, v.cap())) }
+}
+
+/// Values that are put together before they go to the end of a vector, which then grows once for all of them.
+const BLOCK: u64 = 128
+
+/// Append `src[r]` for each `r` of `rows`.
+fn append_gathered<T: std.Copy + std.Storable>(mut v: Vec<T>, src: [T], rows: [u32], zero: T) {
+    grow_by(mut v, rows.len())
+    let block: [T; 128] = [zero.clone(); 128]
+    let at: u64 = 0
+    while at < rows.len() {
+        let some: [u32] = rows[at..std.num.min(at + BLOCK, rows.len())]
+        for i in 0..some.len() { block[i] = src[some[i].to_u64()].clone() }
+        col.append_slice(mut v, block[0..some.len()])
+        at += BLOCK
+    }
+}
+
+@overflow(wrap)
+priv fn append_texts(mut v: col.BytesData, s: col.BytesData, rows: [u32]) {
+    let base: u64 = v.offsets[v.offsets.len() - 1]
+    if base != v.bytes.len() { v.bytes.truncate(base) }
+    grow_by(mut v.offsets, rows.len())
+    let offsets: [u64] = s.offsets
+    let end: u64 = base
+    let block: [u64; 128] = [0u64; 128]
+    let done: u64 = 0
+    while done < rows.len() {
+        let some: [u32] = rows[done..std.num.min(done + BLOCK, rows.len())]
+        for i in 0..some.len() {
+            let r: u64 = some[i].to_u64()
+            end += offsets[r + 1] - offsets[r]
+            block[i] = end
+        }
+        col.append_slice(mut v.offsets, block[0..some.len()])
+        done += BLOCK
+    }
+    let more: u64 = end - base
+    if more == 0 { return }
+    // 16 spare bytes let every short text use the fixed-size move.
+    grow_by(mut v.bytes, more + 16)
+    let bytes: [u8] = s.bytes
+    let _ = v.bytes.write_zeroed_u8(more + 16, |out| {
+        let at: u64 = 0
+        for r in rows {
+            let from: u64 = offsets[r.to_u64()]
+            let len: u64 = offsets[r.to_u64() + 1] - from
+            if len <= 16 && from + 16 <= bytes.len() {
+                std.simd.u8x16.store(std.simd.u8x16.load(bytes, from), mut out, at)
+            } else {
+                col.copy_bytes_loose(mut out, at, bytes, from, len)
+            }
+            at += len
+        }
+        more
+    })
+}
+
 priv fn append_nulls(mut dst: Option<col.Bits>, dst_len: u64, src: Option<col.Bits>, src_len: u64) {
     if dst.is_none() && src.is_none() { return }
     let old = std.mem.replace(mut dst, .None)

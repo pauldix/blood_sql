@@ -1,0 +1,105 @@
+/// Whether keys repeat among rows that nobody looks up.
+///
+/// The hash of a key decides whether it belongs to the sample. So of a key in it every row is seen, and the share of keys
+/// that came before is about the same as among all rows, for a small part of the work.
+namespace exec
+
+/// One of `2^SAMPLE_BITS` keys is in the sample. They are bits of the hash that no partition depends on.
+const SAMPLE_BITS: u64 = 6
+const SAMPLE_SHIFT: u64 = 20
+
+/// One of `2^FEWER_BITS` keys of the sample is also in the one of all rows.
+const FEWER_BITS: u64 = 4
+
+/// Rows of the sample before it says anything.
+const SAMPLE_LEAST: u64 = 512
+
+struct KeySample {
+    /// Hashes in an open table, at most half full; 0 is an empty slot.
+    slots: Vec<u64> = []
+    rows: u64 = 0
+    distinct: u64 = 0
+    /// Hashes of a smaller sample, which never starts again: one for each row.
+    few: Vec<u64> = []
+}
+
+fn KeySample.clear(mut s: KeySample) {
+    s.slots = []
+    s.rows = 0
+    s.distinct = 0
+}
+
+/// Add rows by the hashes of their keys. `by_block`: these are hashes of blocks, and the key is one column of whole numbers.
+@overflow(wrap)
+fn KeySample.add_keys(mut s: KeySample, keys: [view col.Column], hashes: [u64], by_block: bool) {
+    if !by_block {
+        for h in hashes { if (h >> SAMPLE_SHIFT) & ((1u64 << SAMPLE_BITS) - 1) == 0 { s.add(h) } }
+        return
+    }
+    let c: view col.Column = keys[0]
+    match c.data {
+        .I32(v) => for x in v[0..c.len] { s.add_number(x.to_i64().to_u64()) }
+        .I64(v) => for x in v[0..c.len] { s.add_number(x.to_u64()) }
+        .U32(v) => for x in v[0..c.len] { s.add_number(x.to_u64()) }
+        .U64(v) => for x in v[0..c.len] { s.add_number(x) }
+        _ => {}
+    }
+}
+
+/// Add this key if it is in the sample. That takes a multiplication, and only few keys are hashed. What a column has in the
+/// place of a null counts as well, which does no harm.
+@inline(always)
+@overflow(wrap)
+priv fn KeySample.add_number(mut s: KeySample, x: u64) {
+    if (x * 0x9e37_79b9_7f4a_7c15) >> (64 - SAMPLE_BITS) == 0 { s.add(col.hash_mix(col.HASH_SEED, x)) }
+}
+
+/// Add a row whose key is in the sample.
+@overflow(wrap)
+fn KeySample.add(mut s: KeySample, h: u64) {
+    if s.distinct * 2 >= s.slots.len() { s.grow() }
+    s.rows += 1
+    if s.put(h | 1) { s.distinct += 1 }
+    if (h >> (SAMPLE_SHIFT + SAMPLE_BITS)) & ((1u64 << FEWER_BITS) - 1) == 0 { s.few.push(h) }
+}
+
+/// Whether `h` is new.
+@overflow(wrap)
+priv fn KeySample.put(mut s: KeySample, h: u64) -> bool {
+    let mask: u64 = s.slots.len() - 1
+    let at: u64 = (h >> 32) & mask
+    while true {
+        if s.slots[at] == h { return false }
+        if s.slots[at] == 0 {
+            s.slots[at] = h
+            return true
+        }
+        at = (at + 1) & mask
+    }
+    false
+}
+
+priv fn KeySample.grow(mut s: KeySample) {
+    let size: u64 = std.num.max(s.slots.len() * 2, 1024)
+    let old = std.mem.replace(mut s.slots, Vec.filled(size, 0u64))
+    for h in old { if h != 0 { let _ = s.put(h) } }
+}
+
+/// Whether at least a fifth of the rows have a key that came before, so that looking them up pays. After `window` rows,
+/// as many as a table would hold, the sample starts again: what lies further apart does not meet in a table either.
+fn KeySample.repeats(mut s: KeySample, window: u64) -> bool {
+    if s.rows < SAMPLE_LEAST { return false }
+    let yes = s.distinct * 10 < s.rows * 8
+    if yes || s.rows << SAMPLE_BITS >= window { s.clear() }
+    yes
+}
+
+/// Whether most rows that were not looked up have a key of their own, among those of all workers.
+fn mostly_alone(samples: [view KeySample]) -> bool {
+    let all: Vec<u64> = []
+    for s in samples { col.append_slice(mut all, s.few) }
+    all.sort_unstable()
+    let distinct: u64 = 0
+    for i in 0..all.len() { if i == 0 || all[i] != all[i - 1] { distinct += 1 } }
+    distinct * 10 >= all.len() * 9
+}
