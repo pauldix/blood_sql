@@ -122,6 +122,11 @@ At the end, one worker merges the tables if they have at most 8192 groups togeth
 Otherwise all are partitioned, and the partitions are merged in parallel.
 Partitions by a single whole number go by the hash of its block, so that a partition's keys stay close together.
 A worker that finds hardly any repeated keys stops looking them up and only partitions.
+A lone worker with a text among the keys does not if the plan expects fewer than 262,144 rows: it would copy the texts, and
+one table that fits the cache costs up to a third less than that.
+If the estimate is far too low, the table grows as large as it must: 2.6 million groups expected to be 236,000 take 453 MB
+instead of 159, and 190 ms instead of 137.
+A memory limit holds there as well; the table is then divided and written to files.
 A sample of the keys, chosen by their hashes, shows it when they repeat later on, and then it starts again
 (`key_sample.blood`).
 The sample also tells how many groups a partition will have, so that its table has the right size from the start.
