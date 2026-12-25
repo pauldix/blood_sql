@@ -9,8 +9,9 @@ namespace parquet_io
 /// The first row of part `k`, if `rows` are read in `parts` equal parts.
 pub fn part_start(rows: u64, parts: u64, k: u64) -> u64 { rows * k / parts }
 
-/// How many pages are kept at once, the largest that is, and the most bytes in all of them.
-priv const SHARED_SLOTS: u64 = 64
+/// At least and at most this many places for pages, the largest page that is kept, and the most bytes in all of them.
+priv const LEAST_SLOTS: u64 = 64
+priv const MOST_SLOTS: u64 = 2048
 const SHARED_BYTES: u64 = 33_554_432
 const SHARED_TOTAL: u64 = 134_217_728
 
@@ -25,7 +26,6 @@ linear struct SharedPage {
     used: u64 = 0
     /// The values, if it is a dictionary. There is no page then.
     values: Vals
-    scratch: CodecScratch
 }
 
 /// Shares pages between the readers of all files that have it in their `Source`.
@@ -39,9 +39,13 @@ pub linear struct SharedPages {
 }
 
 /// Shares nothing if only one reader works at a time, because it keeps its pages anyway.
-pub fn SharedPages.new(readers: u64) -> SharedPages {
+///
+/// Each reader may have a page of each of its `columns` open. A page that loses its place to another one while it is read
+/// has to be decompressed again, so there are twice as many places as that.
+pub fn SharedPages.new(readers: u64, columns: u64) -> SharedPages {
+    let places: u64 = std.num.clamp(readers * columns * 2, LEAST_SLOTS, MOST_SLOTS)
     let slots: Vec<std.sync.Mutex<SharedPage>> = []
-    if readers > 1 { for _ in 0..SHARED_SLOTS { slots.push(std.sync.Mutex.new(SharedPage { values: Vals.new(.Null), scratch: CodecScratch.new() })) } }
+    if readers > 1 { for _ in 0..places { slots.push(std.sync.Mutex.new(SharedPage { values: Vals.new(.Null) })) } }
     SharedPages { slots: move slots, total: Atomic.new(0), clock: Atomic.new(0), races: new_races() }
 }
 
@@ -49,7 +53,7 @@ pub fn SharedPages.new(readers: u64) -> SharedPages {
 pub fn SharedPages.close(move p: SharedPages) {
     let SharedPages { slots, total: _, clock: _, races: _ } = move p
     for s in move slots {
-        let SharedPage { page, file: _, at: _, size: _, used: _, values: _, scratch: _ } = std.sync.Mutex.into_inner(move s)
+        let SharedPage { page, file: _, at: _, size: _, used: _, values: _ } = std.sync.Mutex.into_inner(move s)
         if move page is .Some(h) { std.sync.Shared.release(move h) }
     }
 }
@@ -57,7 +61,7 @@ pub fn SharedPages.close(move p: SharedPages) {
 @overflow(wrap)
 fn SharedPages.slot(p: SharedPages, file: u64, at: u64) -> u64 {
     let h: u64 = (at + file * 0x1_0000_0001) * 0x9e37_79b9_7f4a_7c15
-    (h >> 32) % SHARED_SLOTS
+    (h >> 32) % p.slots.len()
 }
 
 /// Empties the place. Gives back the page's memory, for the next one, if nobody reads it any more.
@@ -118,7 +122,8 @@ priv fn SharedPage.fill(
     x.used = now
     if x.file == file && x.at == at && x.page.is_some() { return }
     let page: Vec<u8> = x.clear(total)
-    decompress(codec, hint, body, size, 0, mut x.scratch, mut page)?
+    let scratch: CodecScratch = CodecScratch.new()
+    decompress(codec, hint, body, size, 0, mut scratch, mut page)?
     x.size = page.len()
     let _ = total.fetch_add(x.size, .Relaxed)
     let before = std.mem.replace(mut x.page, .Some(std.sync.Shared.new(move page)))
@@ -136,23 +141,32 @@ fn SharedPages.lease(p: SharedPages, file: u64, at: u64) -> Option<std.sync.Shar
 }
 
 /// The dictionary that is stored at `at` with the header `h`.
-fn SharedPages.dictionary(p: SharedPages, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec, hint: SnapHint) -> Vals fails { Error } {
+fn SharedPages.dictionary(
+    p: SharedPages, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec, hint: SnapHint,
+) -> Vals fails { Error } {
     let slot: view std.sync.Mutex<SharedPage> = p.slots[p.slot(file, at)]
-    let r: Result<Vals, Error> = slot.with { mut x => try x.dictionary(p.total, file, at, h, body, t, codec, hint) }
+    let now: u64 = p.clock.fetch_add(1, .Relaxed)
+    let r: Result<Vals, Error> = slot.with { mut x => try x.dictionary(p.total, now, file, at, h, body, t, codec, hint) }
+    if p.total.load(.Relaxed) > SHARED_TOTAL { p.make_room(0) }
     r?
 }
 
 /// Puts a dictionary here if it is not here yet, and gives a copy.
 priv fn SharedPage.dictionary(
-    mut x: SharedPage, total: Atomic<u64>, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec, hint: SnapHint,
+    mut x: SharedPage, total: Atomic<u64>, now: u64, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec, hint: SnapHint,
 ) -> Vals fails { Error } {
+    x.used = now
     if x.file == file && x.at == at && x.values.kind == t.kind { return x.values.clone() }
     let page: Vec<u8> = x.clear(total)
-    decompress(codec, hint, body, h.uncompressed, 0, mut x.scratch, mut page)?
+    let scratch: CodecScratch = CodecScratch.new()
+    decompress(codec, hint, body, h.uncompressed, 0, mut scratch, mut page)?
     let values: Vals = Vals.new(t.kind)
     read_dictionary(t, page[0..h.uncompressed], h.num_values, mut values)?
     let out: Vals = values.clone()
     x.values = move values
+    // Texts have offsets of 8 bytes beside them.
+    x.size = h.uncompressed + h.num_values * 8
+    let _ = total.fetch_add(x.size, .Relaxed)
     x.file = file
     x.at = at
     out

@@ -427,6 +427,11 @@ At the end the workers share these prefixes and drop more, and only the rows tha
 `files.blood` maps each file and cuts it into pieces: 131,072 to 262,143 rows of a Parquet row group (or all of a smaller one), or 4 MB of
 whole lines of text, or an Arrow record batch.
 A worker keeps its column readers and decoded dictionaries for the next piece of the same row group.
+Pages and dictionaries that several pieces of a row group need are decompressed once and shared (`parquet_io/shared.blood`).
+There are twice as many places for them as workers times columns, at least 64 and at most 2048.
+If a page loses its place while it is read, its reader decompresses it again for itself.
+Shared pages and dictionaries take up to about 128 MB, which are not part of the memory limit.
+Only very wide scans come near that: with 420 columns and eight threads, the peak was 40 to 160 MB higher than with 64 places.
 
 A scan closes its maps at its end, which takes one thread 3 to 5 ms for the 195 MB of `lineitem`, because the kernel has to
 forget every page that was touched. Four ways around that were measured and dropped:
