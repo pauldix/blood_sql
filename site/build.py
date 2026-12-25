@@ -55,6 +55,25 @@ def natural(s):
     return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", s)]
 
 
+def describe(meta, names):
+    """The texts of the page that come from meta.json."""
+    runs = [meta["suites"][n] for n in names]
+    commits = sorted({r["commit"] for r in runs})
+    versions = sorted({json.dumps(r["versions"]) for r in runs})
+    options = sorted({o for r in runs for o in r["settings"]["datafusion+"]["always"]})
+    if len(commits) != 1 or len(versions) != 1:
+        raise SystemExit("the suites were measured with different versions: %s %s" % (commits, versions))
+    v = json.loads(versions[0])
+    dates = sorted({r["date"] for r in runs})
+    return {
+        "hardware": meta["hardware"],
+        "commit": commits[0],
+        "versions": "DataFusion %s, DuckDB %s, ClickHouse %s" % (v["datafusion"], v["duckdb"], v["clickhouse"]),
+        "date": dates[0] if len(dates) == 1 else dates[0] + " to " + dates[-1],
+        "options": ", ".join(o.split(" = ")[0].replace("datafusion.", "", 1) for o in options),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
@@ -75,6 +94,8 @@ def main():
     data = json.dumps({"engines": engines, "suites": suites}, separators=(",", ":")).replace("</", "<\\/")
     with open(os.path.join(HERE, "page.html")) as f:
         page = f.read()
+    with open(os.path.join(HERE, "facts.json")) as f:
+        meta = dict(json.load(f), **describe(meta, [s["id"] for s in suites]))
     for key in re.findall(r"\{\{(\w+)\}\}", page):
         if key != "DATA":
             page = page.replace("{{%s}}" % key, html.escape(str(meta[key])))
