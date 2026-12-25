@@ -193,9 +193,8 @@ Averages of decimals are floats in DuckDB and ClickHouse, and count as equal if 
 2026-12-25, AWS m7g.4xlarge (Graviton3, 16 cores, 64 GB), Ubuntu 22.04, nothing else running.
 Each cell has the geometric mean of our time divided by the rival's, the same for CPU time in brackets, and the number of
 queries in which we are slower.
-DataFusion counts with the options in `clickbench` and `h2o_groupby`, and with its defaults in the others.
-Still being measured: `h2o_window`, and the whole processes of `h2o_join`.
-Whole processes of `clickbench` were left out.
+DataFusion counts with the options in `clickbench`, `h2o_groupby` and `h2o_window`, and with its defaults in the others.
+Whole processes were measured for `tpch` and `h2o_join` only.
 
 <!-- results -->
 | Suite | Threads | DataFusion | DuckDB | ClickHouse |
@@ -208,14 +207,15 @@ Whole processes of `clickbench` were left out.
 |  | 8 | 0.61 (0.61), 2 | 0.55 (0.54), 0 | 0.52 (0.49), 2 |
 | `h2o_join` | 1 | 0.70 (0.70), 0 | 0.56 (0.57), 0 | 0.49 (0.48), 0 |
 |  | 8 | 0.55 (0.72), 0 of 3 | 0.50 (0.54), 0 | 0.43 (0.50), 0 |
-| `h2o_window` | 1 | 0.86 (0.77), 0 of 1 | 0.36 (0.36), 0 of 1 | 0.33 (0.32), 0 of 1 |
-|  | 8 | 0.58 (0.75), 0 of 1 | 0.08 (0.34), 0 of 1 | 0.11 (0.34), 0 of 1 |
+| `h2o_window` | 1 | 0.23 (0.23), 0 of 28 | 0.11 (0.11), 0 | 0.10 (0.10), 0 |
+|  | 8 | 0.23 (0.27), 0 of 28 | 0.11 (0.13), 0 | 0.11 (0.11), 0 |
 | `micro` | 1 | 0.59 (0.57), 0 | 0.53 (0.57), 0 | 0.49 (0.54), 1 |
 |  | 8 | 0.52 (0.53), 0 | 0.48 (0.53), 0 | 0.46 (0.53), 0 |
 <!-- end of results -->
 
 All results agree, and we failed in no query.
 DataFusion with its defaults needs more than 4000 MB in `h2o_join` q05, on one thread and on eight, and in q01 on eight.
+It also needs more than that in `h2o_window` q03, with and without the options.
 
 First runs, our time divided by theirs, next to the same for the best runs; "longer" is the first run divided by the best one:
 
@@ -239,6 +239,12 @@ First runs, our time divided by theirs, next to the same for the best runs; "lon
 | h2o_join | 8 | datafusion | 3 | 0.77 | 0.55 | 1.66 | 1.18 |
 | h2o_join | 8 | duckdb | 5 | 0.70 | 0.50 | 1.60 | 1.15 |
 | h2o_join | 8 | clickhouse | 5 | 0.52 | 0.43 | 1.60 | 1.32 |
+| h2o_window | 1 | datafusion+ | 28 | 0.26 | 0.23 | 1.14 | 1.01 |
+| h2o_window | 1 | duckdb | 29 | 0.13 | 0.11 | 1.14 | 1.01 |
+| h2o_window | 1 | clickhouse | 29 | 0.11 | 0.10 | 1.14 | 1.05 |
+| h2o_window | 8 | datafusion+ | 28 | 0.30 | 0.23 | 1.41 | 1.05 |
+| h2o_window | 8 | duckdb | 29 | 0.14 | 0.11 | 1.42 | 1.07 |
+| h2o_window | 8 | clickhouse | 29 | 0.14 | 0.11 | 1.42 | 1.09 |
 
 Whole processes, 21 runs less 11, which no clock of an engine touches:
 
@@ -250,6 +256,12 @@ Whole processes, 21 runs less 11, which no clock of an engine touches:
 | tpch | 8 | datafusion | 22 | 0.53 | 0.51 | 0.00 | 0.32 |
 | tpch | 8 | duckdb | 22 | 0.62 | 0.61 | 0.00 | -0.06 |
 | tpch | 8 | clickhouse | 22 | 0.47 | 0.47 | 0.00 | 0.60 |
+| h2o_join | 1 | datafusion | 4 | 0.72 | 0.65 | -0.05 | 6.73 |
+| h2o_join | 1 | duckdb | 5 | 0.56 | 0.57 | -0.27 | -1.39 |
+| h2o_join | 1 | clickhouse | 5 | 0.49 | 0.50 | -0.27 | -6.97 |
+| h2o_join | 8 | datafusion | 3 | 0.55 | 0.48 | -0.48 | 7.25 |
+| h2o_join | 8 | duckdb | 5 | 0.50 | 0.48 | -0.80 | 1.25 |
+| h2o_join | 8 | clickhouse | 5 | 0.43 | 0.43 | -0.80 | -0.70 |
 
 Rivals are ahead mostly here, with our time divided by theirs on one and on eight threads:
 
