@@ -3,6 +3,7 @@
 
   bench/versus.py run NAME SUITE[/QUERY]... [--threads 1,8] [--seconds N] [--limit MB] [--rivals A,B]
   bench/versus.py check NAME SUITE[/QUERY]...   compares the results, and measures nothing
+  bench/versus.py process NAME SUITE[/QUERY]... measures whole processes, see below
   bench/versus.py report NAME [--queries] [--publish]
 
 `report --publish` writes each suite with 3 rounds of every query to bench/results/published/SUITE.tsv, and what is needed to read the
@@ -22,6 +23,9 @@ the other one. `run` adds to bench/results/NAME.json and stops after --seconds (
 - `datafusion` runs with its defaults, `datafusion+` with the options below. Each suite counts from the better of the two.
 - Every rival gets the text of the query in bench/queries. Where its dialect or its meaning differs, there is another text
   in SUITE/duckdb or SUITE/clickhouse, whose first line says why. `check` compares the results with ours.
+- `process` is a second measure that does not depend on what the clock of an engine includes, such as freeing the result or
+  closing files: the time of a whole process with 11 runs, minus that of one with a single run, divided by 10. It is the
+  mean of the later runs, so it is larger than the time of a round. 3 rounds, with the ratio as above.
 - An engine that fails (an error, more memory than --limit, more than 300 s) is recorded as failed and not run again.
 """
 import argparse
@@ -52,18 +56,19 @@ def names_of(suite, start=""):
     return sorted(n[:-4] for n in os.listdir(os.path.join(HERE, "queries", suite)) if n.endswith(".sql") and n[0] != "_" and n.startswith(start))
 
 
-def execute(engine, q, threads, repeat, out=None, limit=4000, sql=None):
+def execute(engine, q, threads, repeat, out=None, limit=4000, sql=None, plain=False):
     """Runs a query in an engine, with the text and the settings that belong to it."""
     base = engine.rstrip("+")
     engines.settings[:] = OPTIONS if engine.endswith("+") else []
     setup, text = engines.load(*q, base)
+    engines.plain = plain
     return engines.run(base, setup, sql or text, threads, repeat, out, limit if threads else WHOLE_MB, SECONDS, pool_mb=0)
 
 
 class Saved:
     def __init__(self, name):
         self.path = os.path.join(HERE, "results", name + ".json")
-        self.rounds, self.checks, self.about = {}, {}, []
+        self.rounds, self.checks, self.about, self.processes = {}, {}, [], {}
         if os.path.exists(self.path):
             with open(self.path) as f:
                 for line in f:
@@ -72,6 +77,8 @@ class Saved:
     def add(self, r):
         if "check" in r:
             self.checks[r["query"], r["engine"]] = r
+        elif "process_ms" in r:
+            self.processes.setdefault((r["query"], r["threads"]), []).append(r)
         elif "ms" in r:
             self.rounds.setdefault((r["query"], r["threads"]), []).append(r)
         else:
@@ -159,6 +166,8 @@ def run(o):
                 print("/".join(q), e, state, why[:200], flush=True)
                 s.write({"query": "/".join(q), "engine": e, "check": state, "why": why[:1500]})
         return 0
+    if o.do == "process":
+        return processes(o, s, todo, start)
     rev = os.environ.get("BLOOD_SQL_REV") or subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     s.write({"when": time.strftime("%Y-%m-%d %H:%M", time.gmtime()), "commit": rev, "cores": os.cpu_count(), "limit_mb": o.limit, "threads": o.threads,
              "versions": {e: engines.version(e) for e in dict.fromkeys(e.rstrip("+") for e in o.rivals)}})
@@ -191,6 +200,53 @@ def run(o):
     left = sum(s.open("/".join(q), t, o.rivals) for q in todo for t in o.threads)
     print("%d queries still need rounds, repeat the command" % left if left else "complete")
     return 3 if left else 0
+
+
+def processes(o, s, todo, start):
+    """Measures the difference between processes with 11 runs and with one."""
+    left = [("/".join(q), q, t, k) for k in range(ROUNDS) for q in todo for t in o.threads]
+    left = [x for x in left if len(s.processes.get((x[0], x[2]), [])) <= x[3]]
+    while left and time.time() - start < o.seconds:
+        name, q, t, k = left.pop(0)
+        who = ["blood"] + [e for e in o.rivals if t or e != "datafusion+"]
+        who = who[k % len(who):] + who[:k % len(who)]
+        r = {"query": name, "threads": t, "process_ms": {}, "clock_ms": {}, "errors": {}}
+        for e in who:
+            wall, x = [], None
+            for repeat in (1, 11):
+                x = execute(e, q, t, repeat, None, o.limit, plain=True)
+                wall.append(engines.wall_ms)
+                if x.error:
+                    break
+            if x.error:
+                r["errors"][e] = x.error[-300:]
+                continue
+            r["process_ms"][e], r["clock_ms"][e] = round((wall[1] - wall[0]) / 10, 3), round(sum(x.ms[1:]) / 10, 3)
+        s.write(r)
+    print("%d rounds left, repeat the command" % len(left) if left else "complete")
+    return 3 if left else 0
+
+
+def report_processes(s, better):
+    """The ratios of whole processes next to those of the clocks, over the queries that have both."""
+    print("\nWhole processes, see `process` above. Outside: the part of a run that the clock of the engine leaves out, median over the queries")
+    print("| Suite | Threads | Rival | Queries | Ratio by clock | Ratio by process | Outside, ours | Outside, rival |\n| ----- | ---: | ----- | ---: | ---: | ---: | ---: | ---: |")
+    for suite in SUITES:
+        for t in sorted({t for q, t in s.processes if q.startswith(suite + "/")}):
+            for e in RIVALS:
+                if suite in better and e.startswith("datafusion") and better[suite][0] != e:
+                    continue
+                a, b, out = [], [], {"blood": [], e: []}
+                for (q, u), rs in s.processes.items():
+                    rs = [r for r in rs if e in r["process_ms"] and "blood" in r["process_ms"]]
+                    if u != t or not q.startswith(suite + "/") or not rs or not s.ratios(q, t, e):
+                        continue
+                    a.append(statistics.median(s.ratios(q, t, e)))
+                    b.append(statistics.median(max(r["process_ms"]["blood"], 0.5) / max(r["process_ms"][e], 0.5) for r in rs))
+                    for x in out:
+                        out[x].append(statistics.median(r["process_ms"][x] - r["clock_ms"][x] for r in rs))
+                if a:
+                    print("| %s | %s | %s | %d | %.2f | %.2f | %.2f ms | %.2f ms |" % (suite, t or "all", e, len(a), mean(a), mean(b), *(statistics.median(out[x]) for x in ("blood", e))))
 
 
 def mean(xs):
@@ -304,6 +360,8 @@ def report(o):
         for e in dict.fromkeys(label.values()):
             xs = sorted((x for x in losses if x[1] == t and x[2] == e), key=lambda x: -x[3])
             print("- %s, %s: %s" % (t or "all", e, ", ".join("%s %.2f (%+.0f ms, %.2f)" % (q, r, d, c) for q, _, _, r, d, c in xs) or "none"))
+    if s.processes:
+        report_processes(s, better)
     bad = [r for r in s.checks.values() if r["check"] != "ok"]
     print("\nResults that differ or are missing: " + ("none" if not bad else ""))
     for r in bad:
@@ -321,7 +379,7 @@ def report(o):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("do", choices=["run", "check", "report"])
+    ap.add_argument("do", choices=["run", "check", "process", "report"])
     ap.add_argument("name")
     ap.add_argument("what", nargs="*")
     ap.add_argument("--threads", type=lambda s: [0 if x == "all" else int(x) for x in s.split(",")], default=[1, 8])

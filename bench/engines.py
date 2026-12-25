@@ -40,12 +40,18 @@ def private_mb(pid):
 # max_threads = 1, because it reads and decodes files in threads that the setting does not count. The others keep to theirs.
 pin = False
 cores = 1
+# Whether `blood` and `clickhouse` leave out the second process that they need to tell the CPU time.
+plain = False
+# The time that the last process took from its start to its end.
+wall_ms = 0.0
 
 
 def spawn(cmd, stdin, env, limit_mb, seconds):
     """Runs a process: (exit status, output, errors, peak MB, CPU seconds, reason if it was stopped)."""
     if pin and cores:
         cmd = ["taskset", "-c", "0-%d" % (cores - 1)] + cmd
+    global wall_ms
+    began = time.perf_counter()
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          env=dict(os.environ, **env))
     state = {"peak": 0, "why": None, "done": False}
@@ -65,6 +71,7 @@ def spawn(cmd, stdin, env, limit_mb, seconds):
     t = threading.Thread(target=watch)
     t.start()
     out, err = p.communicate(stdin)
+    wall_ms = (time.perf_counter() - began) * 1e3
     state["done"] = True
     t.join()
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -99,7 +106,7 @@ def datafusion(setup, sql, threads, repeat, out, limit_mb, seconds, pool_mb):
 
 def blood(setup, sql, threads, repeat, out, limit_mb, seconds, pool_mb):
     r = blood_script(setup, sql, threads, repeat, out, limit_mb, seconds)
-    if not r.error and repeat > 1:
+    if not r.error and repeat > 1 and not plain:
         # Only the whole process can be measured. What it needs beyond one with a single run belongs to the later runs.
         one = blood_script(setup, sql, threads, 1, None, limit_mb, seconds)
         r.cpu_ms = max(r.cpu_ms * repeat - (one.cpu_ms or 0), 0.0) / (repeat - 1)
@@ -137,7 +144,7 @@ def duckdb(setup, sql, threads, repeat, out, limit_mb, seconds, pool_mb):
                      else "" if re.match(r"\s*set ", s, re.I) else s + ";")
     if out:
         lines.append("copy (%s) to '%s' (format parquet);" % (sql, out))
-    lines += [".mode trash", ".timer on"] + ([] if out else [sql + ";"] * repeat)
+    lines += [".mode trash", ".timer on 6"] + ([] if out else [sql + ";"] * repeat)
     code, o, e, peak, _, why = spawn([DUCKDB, "-batch", "-bail", "-no-agent"], "\n".join(lines).encode(), {}, limit_mb, seconds)
     if why or code:
         return Run(why or e.decode(errors="replace")[-500:], peak_mb=peak)
@@ -151,7 +158,7 @@ EXTERNAL = re.compile(r"create external table (\w+) stored as parquet location (
 
 def clickhouse(setup, sql, threads, repeat, out, limit_mb, seconds, pool_mb):
     r = clickhouse_script(setup, sql, threads, repeat, out, limit_mb, seconds)
-    if not r.error and repeat > 1:
+    if not r.error and repeat > 1 and not plain:
         # As in `blood`.
         one = clickhouse_script(setup, sql, threads, 1, None, limit_mb, seconds)
         r.cpu_ms = max(r.cpu_ms * repeat - (one.cpu_ms or 0), 0.0) / (repeat - 1)

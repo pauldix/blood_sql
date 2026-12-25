@@ -47,10 +47,19 @@ Run these on a machine that does nothing else.
 | Memory it knows of | none | none | 3200 MB, 80 % as by default | 3600 MB, 90 % as by default |
 | Other settings | none | none, or the options below | none | `join_use_nulls = 1`, as SQL has it |
 | Time is taken | by the shell, from parsing to the last row | around `ctx.sql(..).collect()` | by `.timer` | by `--time` |
+| The time leaves out | freeing the result | freeing the result and the logical plan | nothing | taking the pipeline apart |
 | Result goes | nowhere, after it is complete | into Arrow batches | nowhere (`.mode trash`) | nowhere (`FORMAT Null`) |
 
 - No time includes the start of a process.
-  DuckDB and ClickHouse print whole milliseconds, so ratios of queries of a few milliseconds are coarse.
+  ClickHouse prints whole milliseconds, so ratios of queries of a few milliseconds are coarse.
+  DuckDB prints them too by default, and did in the results below other than `h2o_window`; `.timer on 6` gives more digits.
+- **What a clock leaves out** matters only for large results.
+  `bench/versus.py process` measures it without any clock of an engine: the time of a process with 11 runs, minus that of a
+  process with one, divided by 10.
+  For `h2o_join` q01 on eight threads, whose result has 9 million rows, that is 9 to 12 ms more than our clock says, 17 more than
+  DataFusion's, 1 to 4 more than ClickHouse's, and the same as DuckDB's, which keeps no result.
+  For `tpch` q01 and `clickbench` q04 the difference is below 1 ms in most rounds, for all four.
+  The files are closed before the clock stops in our case as well.
 - DataFusion is measured with its defaults and with three options: `enable_window_topn`, `pushdown_filters` and
   `reorder_filters`.
   Each suite counts from the configuration in which **DataFusion does better**.
