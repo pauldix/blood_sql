@@ -568,6 +568,19 @@ They found two errors of ours, now fixed: one in the optimizer (58ed0bd) and one
 A query that DataFusion refuses with an internal error, or as not implemented, counts as compared although only we have a
 result; the first two runs did not count those.
 
+## Files that change during a session
+
+```sh
+bench/replaced.py --shell PATH
+```
+
+A session remembers the statistics of Parquet files.
+The script replaces files from outside between the queries of one session and compares its answers with those of a new one.
+It has tables of all formats over a file, a link to it, a directory, a link to that, a directory with a link inside, and
+partitions, and replaces files in place and by rename, once with the old time of modification.
+Up to 40f38c8, statistics were kept by the state of a link and not of its file, so that `count(*)` and `min` of such a table
+stayed what they were, and filters could leave out rows.
+
 ## Damaged files and hostile statements
 
 ```sh
