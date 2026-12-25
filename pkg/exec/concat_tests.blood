@@ -1,0 +1,51 @@
+/// Putting batches together by all workers gives what one worker makes of them.
+namespace exec
+
+test "workers put the same batch together as one" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_concat()? } }
+
+priv fn check_concat() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let cx = ExecContext { registry, config, options, tables: [] }
+    let env = Env { cx, workers: 8, subqueries: [] }
+    // Batches without rows, tiny ones, some that end where a chunk does, and one that is longer than a chunk.
+    let shapes: Vec<Vec<u64>> = [[0, 0, 3, 0], [CONCAT_ROWS, CONCAT_ROWS, 1], [1, CONCAT_ROWS * 2 + 5, 0, 7, CONCAT_ROWS - 13], [70000], [5, 0, 200000]]
+    for sizes in shapes {
+        let batches: Vec<col.Batch> = []
+        let from: u64 = 0
+        for b in 0..sizes.len() {
+            let len: u64 = sizes[b]
+            let text = col.Builder.new(.Utf8, len)
+            for i in from..from + len { text.push_str("t${i % 1000}") catch { e => fail col_error(e) } }
+            let some: Vec<bool> = [i % 3 != 0 for i in from..from + len]
+            batches.push(col.Batch { columns: [
+                col.Column.new(.Int32, .None, .I32([i.to_i32() for i in from..from + len])), col.Column.new(.Int64, .None, .I64([-i.to_i64() for i in from..from + len]))
+                col.Column.new(.UInt64, .None, .U64([i * 3 for i in from..from + len])), col.Column.new(.Float64, .None, .F64([i.to_f64() / 3.0 for i in from..from + len]))
+                // Nulls in some batches only.
+                col.Column.new(.Int64, if b % 2 == 1 { .None } else { .Some(col.Bits.from_bools(some)) }, .I64([i.to_i64() for i in from..from + len]))
+                text.finish()
+                // What a join leaves where it fetches a column late.
+                empty_column(.Int64), empty_column(.Utf8)
+            ], len })
+            from += len
+        }
+        let want = concat_all(batches.clone())?
+        let got = concat_shared(move batches, env)?
+        assert got.len == from && want.len == from && got.columns.len() == want.columns.len()
+        for i in 0..6 { assert got.columns[i].len == from && got.columns[i].same_rows(want.columns[i]) }
+        for i in 6..8 { assert got.columns[i].len == 0 }
+        let back: Vec<u32> = [(from - 1 - i).to_u32() for i in 0..from]
+        for i in 0..6 { assert take_shared(got.columns[i], back).same_rows(want.columns[i].take(back)) }
+        // Parts of an order.
+        let parts: Vec<Vec<u32>> = []
+        let at: u64 = 0
+        for n in sizes {
+            parts.push([(i * 7).to_u32() for i in at..at + n])
+            at += n
+        }
+        let order = join_shared(parts)
+        assert order.len() == from
+        for i in 0..from { assert order[i] == (i * 7).to_u32() }
+    }
+}

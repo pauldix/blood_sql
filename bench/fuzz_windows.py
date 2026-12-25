@@ -34,6 +34,14 @@ def random_layout(r):
             "zone": "UTC", "in_memory": pick([], ["t0"], ["t0", "t1", "t2"]), "settings": ["SET datafusion.%s = %s" % x for x in settings.items()]}
 
 
+class Numbered(Query):
+    """A query whose first column is the number of the row, also when it is made smaller: many rows of nothing but floats
+    take very long to compare if they differ."""
+
+    def smaller(self):
+        return (q for q in super().smaller() if q.items[0].sql() == "a.id")
+
+
 class Gen:
     def __init__(self, r, tables):
         self.r, self.tables = r, tables
@@ -81,7 +89,7 @@ class Gen:
         return E("int" if name == "count" else "float" if name == "avg" else kind, "%s(%s)%s OVER (%s%s%s)" % (name, args, some, part, total, frame))
 
     def window_query(self):
-        r, q = self.r, Query()
+        r, q = self.r, Numbered()
         q.source = (r.choice(["t0", "t1", "t2", "t2"]), "a")
         q.items = [E("int", "a.id")] + [self.call() for _ in range(r.choice([1, 1, 2, 3, 4]))]
         if r.random() < 0.2:
