@@ -273,11 +273,17 @@ The mean of the five ratios is 1.01.
 A guess for q21, not measured: one worker clears a page of 2 MB while others wait for it.
 
 `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` reaches all large buffers, also those of worker threads.
-It was measured at e1933b9, next to other work and so less certain.
-The ratio of the best runs of `h2o_join/q05` was 0.81 on one thread and 0.72 on eight, and that of `h2o_groupby/q10` was
-0.94 and 0.92.
-A change to how this join copies its rows was in the works then, so the gain may be different now.
-Small queries took up to a quarter more memory.
+Best runs of 9f2fade on a machine without other work, the time with the tunable divided by the time without it:
+
+| Query | 1 thread | 8 threads |
+|---|---:|---:|
+| h2o_join/q05 | 0.84 | 0.78 (696 to 542 ms) |
+| h2o_groupby/q10 | 0.89 | 0.99 |
+| nine others of h2o_groupby, clickbench and tpch | 0.96 to 1.00 | 0.99 to 1.02 |
+
+For q01 to q04 of `h2o_join` it was between 0.95 and 0.98.
+The joins have changed since, so the gain may be different now.
+Small queries took up to a quarter more memory with it.
 All published results are measured without the tunable.
 
 ### Extra CPU on eight threads, and what was not done
