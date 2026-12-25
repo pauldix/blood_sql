@@ -108,3 +108,44 @@ test "neighbours of narrow types have different prefixes" {
         }
     }
 }
+
+test "a merge above a projection sorts only if the order is another one" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_merge()? } }
+
+priv fn key_of(s: col.Schema, i: u64, options: phys.SortOptions) -> phys.SortKey {
+    phys.SortKey { expr: phys.PhysExpr.col(s, i), options }
+}
+
+priv fn merge_of(below: phys.PhysicalPlan, move keys: Vec<phys.SortKey>) -> phys.PhysicalPlan {
+    phys.PhysicalPlan.new(.SortPreservingMerge { keys, fetch: .None }, [below.clone()], below.schema.clone())
+}
+
+priv fn check_merge() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    // The first column has few values, the second is the row number.
+    let all = sort_table(20000)
+    let batches: Vec<col.Batch> = [col.Batch { columns: [b.columns[2].clone(), b.columns[5].clone()], len: b.len } for b in all.partitions[0]]
+    let t = MemTable {
+        schema: col.Schema { fields: [all.schema.fields[2].clone(), all.schema.fields[5].clone()] }
+        partitions: [batches]
+    }
+    let up = phys.SortOptions { descending: false, nulls_first: false }
+    let down = phys.SortOptions { descending: true, nulls_first: true }
+    let by: Vec<phys.SortKey> = [key_of(t.schema, 0, down), key_of(t.schema, 1, up)]
+    let sort = phys.PhysicalPlan.new(.Sort(phys.Sort { keys: by, preserve_partitioning: true, fetch: .None }), [scan_of(t)], t.schema.clone())
+    // The columns the other way round.
+    let out = col.Schema { fields: [t.schema.fields[1].clone(), t.schema.fields[0].clone()] }
+    let exprs: Vec<phys.NamedExpr> = [phys.NamedExpr { expr: phys.PhysExpr.col(t.schema, i), name: "x" } for i in [1u64, 0]]
+    let below = phys.PhysicalPlan.new(.Projection { exprs }, [sort], out.clone())
+    let same = merge_of(below, [key_of(out, 1, down), key_of(out, 0, up)])
+    assert passes_on(same) && passes_on(merge_of(below, [key_of(out, 1, down)]))
+    assert !passes_on(merge_of(below, [key_of(out, 1, up)])) && !passes_on(merge_of(below, [key_of(out, 0, up)]))
+    assert !passes_on(merge_of(below, [key_of(out, 1, down), key_of(out, 0, down)]))
+    let a = run_test(same, t)?
+    assert a.len == 20000
+    for i in 1..a.len {
+        let (.Int(x), .Int(y)) = (a.columns[1].value(i - 1), a.columns[1].value(i)) else { assert false; return }
+        let (.Int(p), .Int(q)) = (a.columns[0].value(i - 1), a.columns[0].value(i)) else { assert false; return }
+        assert x > y || (x == y && p < q)
+    }
+    let b = run_test(merge_of(below, [key_of(out, 0, up)]), t)?
+    for i in 0..b.len { assert b.columns[0].value(i) is .Int(v) && v == i.to_i64() }
+}
