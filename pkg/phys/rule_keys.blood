@@ -81,15 +81,17 @@ fn adjust_keys(mut p: PhysicalPlan, want: [PhysExpr]) -> bool {
     regrouped || changed
 }
 
-/// The wanted keys in terms of input `i`; none if they do not all come from there.
+/// The wanted keys in terms of input `i`; none if they do not all come from there. They are only a wish, so that giving none
+/// is never wrong.
 priv fn PhysicalPlan.keys_below(p: PhysicalPlan, i: u64, want: [PhysExpr]) -> Vec<PhysExpr> {
     if want.len() == 0 { return [] }
     match p.node {
         .HashJoin(j) => {
             if i == 0 || !(j.mode is .CollectLeft) { return [] }
+            let made = projected_keys(j.projection, want)
             match j.join_type {
-                .Inner | .Right => right_keys(want, p.inputs)
-                .RightSemi | .RightAnti | .RightMark => want.to_vec()
+                .Inner | .Right => right_keys(made, p.inputs)
+                .RightSemi | .RightAnti | .RightMark => input_keys(made, p.inputs[1])
                 _ => []
             }
         }
@@ -98,22 +100,50 @@ priv fn PhysicalPlan.keys_below(p: PhysicalPlan, i: u64, want: [PhysExpr]) -> Ve
             let out: Vec<PhysExpr> = []
             for w in want {
                 let .Some(c) = w.as_column() else { return [] }
-                if !(exprs[c].expr.kind is .Column { .. }) { return [] }
+                if c >= exprs.len() || !(exprs[c].expr.kind is .Column { .. }) { return [] }
                 out.push(exprs[c].expr.clone())
             }
             out
         }
-        .Aggregate(_) | .Repartition { .. } | .CoalescePartitions { .. } | .WindowAgg { .. } => []
-        _ => want.to_vec()
+        .Filter { projection, .. } => input_keys(projected_keys(projection, want), p.inputs[0])
+        // The plan that reads the rows of the CTE, and the one that uses the subqueries.
+        .MaterializedCte { .. } => if i == 1 { input_keys(want, p.inputs[1]) } else { [] }
+        .ScalarSubquery => if i == 0 { input_keys(want, p.inputs[0]) } else { [] }
+        // The output begins with the columns of the input.
+        .Sort(_) | .PartialSort { .. } | .SortPreservingMerge { .. } | .PartitionedTopK(_) | .GlobalLimit { .. } | .LocalLimit { .. }
+            | .Union | .Interleave | .BoundedWindowAgg { .. } | .AsyncFunc { .. } | .Buffer { .. } | .Cooperative | .OutputRequirement { .. } =>
+            input_keys(want, p.inputs[i])
+        _ => []
     }
 }
 
+/// Keys of a node that chooses columns, in terms of the columns that it chooses from.
+priv fn projected_keys(chosen: Option<Vec<u64>>, want: [PhysExpr]) -> Vec<PhysExpr> {
+    let .Some(from) = chosen else { return want.to_vec() }
+    let out: Vec<PhysExpr> = []
+    for w in want {
+        let .Column { name, index } = w.kind else { return [] }
+        if index >= from.len() { return [] }
+        let e = w.clone()
+        e.kind = .Column { name: name.clone(), index: from[index] }
+        out.push(e)
+    }
+    out
+}
+
+/// The keys if the input has all of them.
+priv fn input_keys(want: [PhysExpr], input: PhysicalPlan) -> Vec<PhysExpr> {
+    for w in want { for c in w.columns() { if c >= input.schema.fields.len() { return [] } } }
+    want.to_vec()
+}
+
+/// Keys of the output of a join in terms of its right input; none if one is not from there.
 priv fn right_keys(want: [PhysExpr], inputs: [PhysicalPlan]) -> Vec<PhysExpr> {
     let n = inputs[0].schema.fields.len()
     let out: Vec<PhysExpr> = []
     for w in want {
         let .Some(c) = w.as_column() else { return [] }
-        if c < n { return [] }
+        if c < n || c - n >= inputs[1].schema.fields.len() { return [] }
         out.push(PhysExpr.col(inputs[1].schema, c - n))
     }
     out
