@@ -700,6 +700,13 @@ ClickBench q31 on eight threads takes 17.6 ms since 4853fc7, and took 16.6 befor
 No worker has as many groups there as it needs to stop looking up keys.
 Tried without effect: that the calling thread, and not the merging one, frees the parts that other workers made.
 
+For `GROUP BY ... ORDER BY count(*) DESC LIMIT k` all groups are formed, although most cannot be among the first `k`.
+ClickHouse leaves such groups out (settings `enable_adaptive_aggregator` and `query_plan_aggregation_bucket_top_k`), and without
+that it is slower than we are on ClickBench q16, q18 and q32 on one thread.
+The branch `top-counts` does the same and halves the time of q32 on one thread, but it is unfinished: q16 is slower there, as are
+five queries on eight threads, and it does nothing with a memory limit.
+Its `docs/top_counts.md` has the design, the numbers and the traps.
+
 The time of a large self join on eight threads scatters, and the cause is open.
 The query is TPC-H `lineitem` at SF 1 joined with itself on `l_orderkey` and `l_suppkey`, where the line number of one side is
 below that of the other:
