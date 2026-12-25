@@ -541,6 +541,9 @@ A filter directly above a Parquet scan runs inside it, from the cheapest means t
    A condition on one text column is decided once for each value of the dictionary (`codes.blood`), and the column's
    values are not looked up at all if nothing else reads them.
 4. If the rows go straight into a top-k, its first key is read before the other columns.
+   Row groups whose best row may be the best of all come first: the one with the greatest maximum for a falling order, and
+   those with nulls if nulls come first.
+   So the limit is soon as tight as it gets, and few rows need their other columns.
    Rows, and whole pages and row groups, that come after the rows it has are left out.
    One worker reads the first 8192 rows before the others begin, so that all of them know a limit from the start.
 
