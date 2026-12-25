@@ -45,6 +45,8 @@ pub struct GroupTable {
     priv block: i64 = 0
     priv hashed: bool = true
     priv null_group: u32
+    // Keys of up to 96 bits, if `packing` is empty.
+    priv pairs: PairKeys = PairKeys {}
     // Other keys.
     priv slots: Vec<u64>
     /// The rows that were looked up since the table was empty.
@@ -233,6 +235,7 @@ pub fn GroupTable.for_groups(types: [col.DataType], nullable: [bool]) -> GroupTa
     }
     let t = GroupTable.with_packing(types, move packing)
     t.hashed = false
+    if types.len() > 1 { t.pairs = PairKeys.new(types) }
     t
 }
 
@@ -245,6 +248,7 @@ pub fn GroupTable.clear(mut t: GroupTable) {
     t.seen = 0
     for s in mut t.int_slots { s = EMPTY_INT }
     t.int_keys.clear()
+    t.pairs.clear()
     // The next keys may lie elsewhere.
     t.direct = []
     t.pages = []
@@ -257,7 +261,7 @@ pub fn GroupTable.clear(mut t: GroupTable) {
 
 /// Bytes in use, about.
 pub fn GroupTable.memory(t: GroupTable) -> u64 {
-    let n: u64 = t.int_slots.len() * 16 + (t.direct.len() + t.pages.len()) * 4 + t.int_keys.len() * 8 + t.slots.len() * 8 + t.hashes.len() * 8
+    let n: u64 = t.int_slots.len() * 16 + (t.direct.len() + t.pages.len()) * 4 + t.int_keys.len() * 8 + t.slots.len() * 8 + t.hashes.len() * 8 + t.pairs.memory()
     for c in t.columns { n += column_bytes(c) }
     for s in t.shorts { n += s.len() * 16 }
     n
@@ -267,6 +271,7 @@ pub fn GroupTable.memory(t: GroupTable) -> u64 {
 pub fn GroupTable.next_growth(t: GroupTable) -> u64 {
     let soon: u64 = t.len + std.num.min(t.len / 8, 8192)
     let bytes: u64 = if soon * 2 > t.int_slots.len() { t.int_slots.len() * 32 } else { 0 }
+    if t.is_paired() { return t.pairs.next_growth(soon) }
     bytes + if soon * 2 > t.slots.len() { t.slots.len() * 16 } else { 0 }
 }
 
@@ -308,22 +313,58 @@ fn GroupTable.assign_hashed(mut t: GroupTable, keys: [view col.Column], hashes: 
         // A null where the plan said there are none, or a value that does not fit: go on with unpacked keys.
         t.unpack()?
     }
+    if t.is_paired() {
+        if t.pairs.assign(keys, mut groups) {
+            t.len = t.pairs.len()
+            return
+        }
+        // They have no place for a null.
+        t.leave_pairs()?
+    }
     t.assign_columns(keys, hashes, mut groups)?
+}
+
+/// Whether the keys are in `pairs`.
+fn GroupTable.is_paired(t: GroupTable) -> bool { t.packing.len() == 0 && t.pairs.used() }
+
+/// Whether it is still open that the keys stay in `pairs`. Says so once.
+fn GroupTable.unsettled(mut t: GroupTable) -> bool {
+    if !t.is_paired() || t.pairs.settled { return false }
+    t.pairs.settled = true
+    true
+}
+
+/// Keep the keys in columns from now on. If most rows have a new key, the large slots of `pairs` save few comparisons, and
+/// take more memory and time.
+fn GroupTable.leave_pairs(mut t: GroupTable) fails { expr.SqlError } {
+    if !t.is_paired() { return }
+    let old = t.pairs.columns(t.types)
+    t.pairs = PairKeys {}
+    t.renew(old)?
 }
 
 /// The hash of each group's key, if the table has them, as `assign_hashed` takes them. To be called before `take_keys`.
 fn GroupTable.take_hashes(mut t: GroupTable) -> Vec<u64> {
-    if t.packing.len() > 0 { return [] }
+    if t.packing.len() > 0 || t.is_paired() { return [] }
     std.mem.replace(mut t.hashes, [])
 }
 
 /// Get ready for so many groups. Only for an empty table; keys that fit in 64 bits need nothing.
-fn GroupTable.expect(mut t: GroupTable, groups: u64) { if t.packing.len() == 0 && t.len == 0 { t.reserve_tagged(groups) } }
+fn GroupTable.expect(mut t: GroupTable, groups: u64) {
+    if t.packing.len() > 0 || t.len > 0 { return }
+    if t.is_paired() { t.pairs.reserve(groups) } else { t.reserve_tagged(groups) }
+}
 
 /// Take the size for `groups` in all at once, instead of growing to it in steps.
 fn GroupTable.make_room(mut t: GroupTable, groups: u64) {
     if t.is_direct() || groups <= t.len { return }
-    if t.packing.len() > 0 { t.reserve_int(groups - t.len) } else { t.resize_tagged(groups * 2) }
+    if t.packing.len() > 0 {
+        t.reserve_int(groups - t.len)
+    } else if t.is_paired() {
+        t.pairs.reserve(groups - t.len)
+    } else {
+        t.resize_tagged(groups * 2)
+    }
 }
 
 /// Give each row the number of its key, or `NO_GROUP`.
@@ -335,6 +376,7 @@ pub fn GroupTable.lookup(t: GroupTable, keys: [view col.Column], mut buffers: Lo
         for g in mut groups { g = NO_GROUP }
         return
     }
+    if t.is_paired() { fail expr.SqlError.Internal("a table for groups was asked for keys") }
     if t.packing.len() > 0 {
         resize_u64(mut buffers.words, n)
         if !pack_keys(t.packing, keys, mut buffers.words) {
@@ -437,6 +479,8 @@ fn GroupTable.key_column(t: GroupTable, i: u64) -> view col.Column { t.columns[i
 pub fn GroupTable.take_keys(mut t: GroupTable) -> Vec<col.Column> {
     let out = if t.packing.len() > 0 {
         t.unpacked_columns()
+    } else if t.is_paired() {
+        t.pairs.columns(t.types)
     } else {
         std.mem.replace(mut t.columns, [empty_column(x) for x in t.types])
     }
@@ -867,6 +911,11 @@ priv fn GroupTable.unpack(mut t: GroupTable) fails { expr.SqlError } {
     t.direct = []
     t.pages = []
     t.null_group = NO_GROUP
+    t.renew(old)?
+}
+
+/// Start again with these keys, which have to get the numbers of their rows.
+priv fn GroupTable.renew(mut t: GroupTable, old: [col.Column]) fails { expr.SqlError } {
     t.slots = Vec.filled(MIN_SLOTS, 0u64)
     t.mask = MIN_SLOTS - 1
     t.columns = [empty_column(x) for x in t.types]
@@ -874,8 +923,7 @@ priv fn GroupTable.unpack(mut t: GroupTable) fails { expr.SqlError } {
     t.len = 0
     if n == 0 { return }
     let ids: Vec<u32> = Vec.filled(n, 0u32)
-    let refs = column_refs(old)
-    t.assign_columns(refs, [], mut ids)?
+    t.assign_hashed(column_refs(old), [], mut ids)?
     expect_in_order(ids)?
 }
 
