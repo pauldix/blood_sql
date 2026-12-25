@@ -186,6 +186,10 @@ DuckDB is faster on text.
 It keeps dictionary text as codes, which is what the "codes" column measures here, and it decodes `l_comment` in
 two thirds of the time; there, snappy takes most of ours.
 
+Since these measurements, a dictionary whose texts have at most 15 bytes gives them out as two whole words each
+(`short_texts.blood`), once twice as many texts are wanted as it has.
+Ten million texts of 3 to 7 bytes then take a quarter to a third less time on one thread.
+
 There are two snappy decoders: the library's, and one of our own (`unsnap.blood`) that hardly has branches.
 Which one is faster depends on the data.
 Ours takes 13 to 25 % less time for comments, titles and search phrases, but up to 45 % more where elements repeat in

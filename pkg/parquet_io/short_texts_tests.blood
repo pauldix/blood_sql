@@ -1,0 +1,96 @@
+namespace parquet_io
+
+/// A PLAIN page with these texts.
+priv fn page_of(texts: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for t in texts {
+        let k: u32 = t.len().to_u32()
+        for i in 0..4u32 { out.push(((k >> (i * 8)) & 255).to_u8()) }
+        for b in std.bytes.of_str(t) { out.push(b) }
+    }
+    out
+}
+
+/// `count` texts of `least` to `most` bytes, the last ones the longest.
+priv fn some_texts(count: u64, least: u64, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count {
+        let k: u64 = if i + 1 == count { most } else { least + i % (most - least + 1) }
+        let t: Vec<u8> = [(97 + (i * 7 + j * 5) % 26).to_u8() for j in 0..k]
+        out.push(std.text.from_utf8(t) ?? "")
+    }
+    out
+}
+
+priv fn text_type() -> LeafType { LeafType { physical: .ByteArray, width: 0, kind: .Bytes, text: true } }
+
+/// Appends the texts at `pos` in several steps, and compares what is there with the dictionary.
+priv fn check_gather(dict: Vals, texts: [str], pos: [u32], step: u64) fails { Error } {
+    let out = Vals.new(.Bytes)
+    out.start(pos.len())
+    let at: u64 = 0
+    while at < pos.len() {
+        let to: u64 = std.num.min(at + step, pos.len())
+        out.append_gather(dict, pos[at..to])?
+        at = to
+    }
+    let want: Vec<u8> = []
+    assert out.len == pos.len() && out.offsets[0] == 0
+    for i in 0..pos.len() {
+        for b in std.bytes.of_str(texts[pos[i].to_u64()]) { want.push(b) }
+        assert out.offsets[i + 1] == want.len()
+    }
+    assert out.used == want.len() && out.bytes[0..out.used] == want.view_of() && out.bytes.len() >= out.used + SLACK
+}
+
+test "short texts of a dictionary are written as words" { check_dictionaries()? }
+
+priv fn check_dictionaries() fails { Error } {
+    let t = text_type()
+    let dict = Vals.new(.Bytes)
+    // The same buffer takes one dictionary after the other, as in a column chunk, with and without short texts.
+    for (count, least, most, short) in [
+        (100u64, 0u64, 15u64, true), (100, 0, 16, false), (1, 15, 15, true), (1, 0, 0, true), (3000, 7, 9, true), (5, 0, 200, false), (17, 0, 15, true)
+        (20, 15, 15, true), (20, 16, 16, false), (40, 0, 1, true)
+    ] {
+        let texts = some_texts(count, least, most)
+        read_dictionary(t, page_of(texts), count, mut dict)?
+        // Not before they are asked for twice as often as there are texts.
+        dict.expect(count * 2 - 1)
+        assert dict.short.len() == 0
+        check_gather(dict, texts, [0, (count - 1).to_u32()], 1)?
+        dict.expect(1)
+        dict.expect(count)
+        assert (dict.short.len() == count * 2) == short && (dict.short.len() == 0) == !short
+        let pos: Vec<u32> = [((i * 7919 + i / 3) % count).to_u32() for i in 0..5000u64]
+        // The last one of the dictionary at the end of the output.
+        pos.push((count - 1).to_u32())
+        for step in [1u64, 1000, 1024, 6000] { check_gather(dict, texts, pos, step)? }
+        check_gather(dict, texts, pos[0..1], 1)?
+        check_gather(dict, texts, [], 1)?
+        // Damaged files can have any index.
+        for bad in [count.to_u32(), std.u32.MAX] {
+            let out = Vals.new(.Bytes)
+            out.start(3)
+            assert (try out.append_gather(dict, [0, bad, 0])) is .Err(_)
+        }
+    }
+    // With the room for all, no block makes the buffer grow.
+    let texts = some_texts(100, 3, 7)
+    read_dictionary(t, page_of(texts), 100, mut dict)?
+    dict.expect(200)
+    let pos: Vec<u32> = [(i % 100).to_u32() for i in 0..INDEX_BLOCK]
+    let full = Vals.new(.Bytes)
+    full.start(INDEX_BLOCK * 8)
+    dict.make_room(INDEX_BLOCK * 8, mut full)
+    let size: u64 = full.bytes.len()
+    for _ in 0..8u64 { full.append_gather(dict, pos)? }
+    assert full.bytes.len() == size && size < INDEX_BLOCK * 8 * 8
+    let none: Vec<str> = []
+    read_dictionary(t, page_of(none), 0, mut dict)?
+    dict.expect(1)
+    assert dict.short.len() == 0
+    let out = Vals.new(.Bytes)
+    out.start(1)
+    assert (try out.append_gather(dict, [0])) is .Err(_)
+}
