@@ -135,6 +135,24 @@ Say so if you did not find the cause.
 - `col.load_short` is slow for the last 16 bytes of a buffer. Load a constant once, not per row.
 - Lengths of short text are unpredictable, so branches on them are slow. `col.load_short` and `col.same_bytes` have none.
 
+**A prefetch function in `std` is missing.**
+A loop that looks keys up in a table larger than the cache waits for each slot, unless it asks for it some rows earlier.
+Measured in a small program with 4 million rows, 16 bytes a slot and tables half full or less, in nanoseconds per row:
+
+| Groups | One row after the other | Slots of 128 rows copied first | Prefetched, 128 rows at a time |
+|---:|---:|---:|---:|
+| 10,000 | 5.0 | 4.9 | 5.4 |
+| 100,000 | 8.2 | 8.4 | 7.5 |
+| 300,000 | 11.8 | 13.8 | 9.6 |
+| 1,000,000 | 20.1 | 19.0 | 17.4 |
+
+The instruction can be reached today: an `extern service` whose C symbol is `"llvm.prefetch.p0"`, with the arguments
+`(@ptr at: [T], write: i32, keep: i32, data: i32)` and constants for the last three, compiles to a bare `prfm` without a call.
+But only the entry of a program or a test may `provide` such a service (`service_wiring`: a package cannot be given `.Unsafe`).
+A library would have to pass it through the `needs` of every function from there down to the loop, hundreds of them here.
+What is needed is a function like `std.mem.prefetch(xs: [T], i: u64)`, for reading and for writing, without a service and
+without a trap if `i` is out of range, since it changes nothing that a program can see.
+
 ## Slow type checking: values from recursive type cycles
 
 If `blood check` takes more than a few seconds of CPU for a package, look for this first
