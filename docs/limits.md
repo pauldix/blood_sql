@@ -68,3 +68,11 @@ build, one run on a busy machine); DataFusion took 4 s and 20 s.
 - CSV, JSON, Arrow and Avro files are not checked for changes between planning and reading.
 
 So replace files by rename, and never overwrite one that a query may read.
+
+## The order that calls see
+
+`array_agg` and `string_agg` without an `ORDER BY` in the call put the values in no certain order if there are several
+threads: that of the rows for each worker, one worker after the other.
+`first_value` and `last_value` then take the first or last value in that order.
+SQL promises no order, and neither does DataFusion with several partitions.
+An `ORDER BY` in the call fixes it, and so does a single thread.

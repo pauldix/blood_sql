@@ -9,6 +9,36 @@ namespace parquet_io
 /// The first row of part `k`, if `rows` are read in `parts` equal parts.
 pub fn part_start(rows: u64, parts: u64, k: u64) -> u64 { rows * k / parts }
 
+/// About how many bytes of a top-level column one reader decompresses while others wait, if several read a row group in
+/// pieces of `rows` rows: the dictionaries, and a page that is longer than a piece. The first page stands for all of them.
+/// Where that cannot be told, it is all of the column.
+pub fn Source.awaited_bytes(s: Source, group: u64, column: u64, rows: u64) -> u64 {
+    let node: view Node = s.info.schema.nodes[column]
+    let n: u64 = 0
+    for i in node.first_leaf..node.first_leaf + node.leaf_count {
+        let c: view ColumnChunkMeta = s.info.meta.row_groups[group].columns[i]
+        let known: Option<u64> = if c.seal == .None && !c.external && s.info.schema.leaves[i].max_rep == 0 { (try first_bytes(s.bytes, c, rows)).ok() } else { .None }
+        n += known ?? c.total_uncompressed_size
+    }
+    n
+}
+
+/// The size of the chunk's dictionary, if it has one, and of the first data page, if that has more than `rows` values.
+priv fn first_bytes(file: [u8], c: ColumnChunkMeta, rows: u64) -> u64 fails { Error } {
+    let at: u64 = c.first_page()
+    if at > file.len() { fail .Truncated("column chunk") }
+    let h: PageHeader = read_page_header(file, mut at)?
+    let size: u64 = 0
+    if h.kind == .Dictionary {
+        size = h.uncompressed
+        if h.compressed > file.len() - at { fail .Truncated("page") }
+        at += h.compressed
+        h = read_page_header(file, mut at)?
+    }
+    if h.num_values > rows { size += h.uncompressed }
+    size
+}
+
 /// At least and at most this many places for pages, the largest page that is kept, and the most bytes in all of them.
 priv const LEAST_SLOTS: u64 = 64
 priv const MOST_SLOTS: u64 = 2048
@@ -25,7 +55,7 @@ linear struct SharedPage {
     size: u64 = 0
     used: u64 = 0
     /// The values, if it is a dictionary. There is no page then.
-    values: Vals
+    values: Option<std.sync.Shared<Vals>> = .None
 }
 
 /// Shares pages between the readers of all files that have it in their `Source`.
@@ -47,7 +77,7 @@ pub linear struct SharedPages {
 pub fn SharedPages.new(readers: u64, columns: u64) -> SharedPages {
     let places: u64 = std.num.clamp(readers * columns * 2, LEAST_SLOTS, MOST_SLOTS)
     let slots: Vec<std.sync.Mutex<SharedPage>> = []
-    if readers > 1 { for _ in 0..places { slots.push(std.sync.Mutex.new(SharedPage { values: Vals.new(.Null) })) } }
+    if readers > 1 { for _ in 0..places { slots.push(std.sync.Mutex.new(SharedPage {})) } }
     SharedPages { slots: move slots, total: Atomic.new(0), clock: Atomic.new(0), limit: Atomic.new(SHARED_TOTAL), races: new_races() }
 }
 
@@ -58,8 +88,9 @@ pub fn SharedPages.leave(p: SharedPages, bytes: u64) { p.limit.store(SHARED_TOTA
 pub fn SharedPages.close(move p: SharedPages) {
     let SharedPages { slots, total: _, clock: _, limit: _, races: _ } = move p
     for s in move slots {
-        let SharedPage { page, file: _, at: _, size: _, used: _, values: _ } = std.sync.Mutex.into_inner(move s)
+        let SharedPage { page, values, file: _, at: _, size: _, used: _ } = std.sync.Mutex.into_inner(move s)
         if move page is .Some(h) { std.sync.Shared.release(move h) }
+        if move values is .Some(h) { std.sync.Shared.release(move h) }
     }
 }
 
@@ -72,7 +103,7 @@ fn SharedPages.slot(p: SharedPages, file: u64, at: u64) -> u64 {
 /// Empties the place. Gives back the page's memory, for the next one, if nobody reads it any more.
 priv fn SharedPage.clear(mut x: SharedPage, total: Atomic<u64>) -> Vec<u8> {
     x.at = std.u64.MAX
-    x.values = Vals.new(.Null)
+    if std.mem.replace(mut x.values, .None) is .Some(h) { std.sync.Shared.release(move h) }
     let _ = total.fetch_sub(x.size, .Relaxed)
     x.size = 0
     let .Some(h) = std.mem.replace(mut x.page, .None) else { return [] }
@@ -151,30 +182,36 @@ fn SharedPages.dictionary(
 ) -> Vals fails { Error } {
     let slot: view std.sync.Mutex<SharedPage> = p.slots[p.slot(file, at)]
     let now: u64 = p.clock.fetch_add(1, .Relaxed)
-    let r: Result<Vals, Error> = slot.with { mut x => try x.dictionary(p.total, now, file, at, h, body, t, codec, hint) }
+    let r: Result<std.sync.Shared<Vals>, Error> = slot.with { mut x => try x.dictionary(p.total, now, file, at, h, body, t, codec, hint) }
     if p.total.load(.Relaxed) > p.limit.load(.Relaxed) { p.make_room(0) }
-    r?
+    // Others can do the same meanwhile: a dictionary may have a megabyte.
+    let h: std.sync.Shared<Vals> = r?
+    let out: Vals = std.sync.Shared.with(h, { v => v.clone() })
+    std.sync.Shared.release(move h)
+    out
 }
 
-/// Puts a dictionary here if it is not here yet, and gives a copy.
+/// Puts a dictionary here if it is not here yet, and gives a handle of it.
 priv fn SharedPage.dictionary(
     mut x: SharedPage, total: Atomic<u64>, now: u64, file: u64, at: u64, h: PageHeader, body: [u8], t: LeafType, codec: Codec, hint: SnapHint,
-) -> Vals fails { Error } {
+) -> std.sync.Shared<Vals> fails { Error } {
     x.used = now
-    if x.file == file && x.at == at && x.values.kind == t.kind { return x.values.clone() }
+    if x.file == file && x.at == at && x.values is .Some(h) { return std.sync.Shared.share(h) }
     let page: Vec<u8> = x.clear(total)
     let scratch: CodecScratch = CodecScratch.new()
     decompress(codec, hint, body, h.uncompressed, 0, mut scratch, mut page)?
     let values: Vals = Vals.new(t.kind)
     read_dictionary(t, page[0..h.uncompressed], h.num_values, mut values)?
-    let out: Vals = values.clone()
-    x.values = move values
+    let kept = std.sync.Shared.new(move values)
+    let out = std.sync.Shared.share(kept)
+    let before = std.mem.replace(mut x.values, .Some(move kept))
+    if move before is .Some(h) { std.sync.Shared.release(move h) }
     // Texts have offsets of 8 bytes beside them.
     x.size = h.uncompressed + h.num_values * 8
     let _ = total.fetch_add(x.size, .Relaxed)
     x.file = file
     x.at = at
-    out
+    move out
 }
 
 /// Decompresses `body`, which is stored at `at`, to `size` bytes: with `shared` into a place that others find too, and

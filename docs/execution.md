@@ -443,12 +443,30 @@ At the end the workers share these prefixes and drop more, and only the rows tha
 
 ### Files
 
-`files.blood` maps each file and cuts it into pieces: 131,072 to 262,143 rows of a Parquet row group (or all of a smaller one), or 4 MB of
-whole lines of text, or an Arrow record batch.
+`files.blood` maps each file and cuts it into pieces: rows of a Parquet row group, or 4 MB of whole lines of text, or an
+Arrow record batch.
+A lone worker reads 131,072 to 262,143 rows of a row group in one piece, or all of a smaller one.
+With several workers there are two pieces for each, counted over the row groups that are left.
+None is cut below 16,384 rows, or below 256 kB of the wanted columns if that takes more rows: to wake a worker for less costs
+more than it gives.
+Rows that pass a condition are often close together: ClickBench q39 finds all of them in two of three row groups, which
+were two pieces before.
+On the build machine ClickBench takes 0.79 of the time before on 8 threads and 0.74 on 16, with 5 and 13 % more CPU time.
+
+Workers in the same row group wait for each other if one of them decompresses a page that all need.
+Therefore the first page headers of the columns are looked at.
+If the dictionaries and one page of each column have more than 8 bytes for each row of the row group and more than a third of
+all its bytes, or more than 48 bytes for each row, there is only one piece for each worker, and the row group stays whole if
+that makes fewer than four.
+These limits come from measurements of our own files, TPC-H as DuckDB writes it and the hits of ClickBench.
+DuckDB writes files like that, with a single page for each column of a row group.
+In TPC-H q11, 80 % of the work is decompression, and with two pieces for each of 8 workers it took 1.3 times as long.
+
 A worker keeps its column readers and decoded dictionaries for the next piece of the same row group.
 For another row group it makes new readers, which take over the buffers of the old ones.
 Pages and dictionaries that several pieces of a row group need are decompressed once and shared (`parquet_io/shared.blood`).
-There are twice as many places for them as workers times columns, at least 64 and at most 2048.
+Each reader has a copy of a dictionary, which it makes without holding up the others.
+There are twice as many places for pages and dictionaries as workers times columns, at least 64 and at most 2048.
 If a page loses its place while it is read, its reader decompresses it again for itself.
 Shared pages and dictionaries take up to about 128 MB, which are not part of the memory limit.
 Only very wide scans come near that: with 420 columns and eight threads, the peak was 40 to 160 MB higher than with 64 places.

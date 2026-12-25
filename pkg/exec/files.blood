@@ -44,6 +44,7 @@ pub struct FileSource {
     table_schema: view col.Schema
     /// Give the rows of each piece from last to first. The pieces are in the wanted order.
     reverse_rows: bool
+    workers: u64
     text: TextFormat
     /// The columns to read from text and Arrow files: positions in the table.
     text_columns: Vec<u64>
@@ -181,10 +182,113 @@ struct Piece {
     cuts: u64 = 1
 }
 
-/// Rows in a piece of a row group, about.
+/// A piece of a row group has at least this many rows, or all.
 const PIECE_ROWS: u64 = 131072
-/// The number of pieces of a row group.
-priv fn piece_count(rows: u64) -> u64 { std.num.max(1, rows / PIECE_ROWS) }
+/// The same if larger pieces would be too few for all workers.
+const LEAST_PIECE_ROWS: u64 = 16384
+/// So many pieces for each worker make up for rows that are not spread evenly. Four are no faster on ClickBench, and take
+/// 17 % more CPU time than large pieces, not 8.
+const PIECES_PER_WORKER: u64 = 2
+
+/// The wanted columns of a piece have at least about this size, unpacked, if it is smaller than `PIECE_ROWS`. To wake a
+/// worker for less costs more than it gives.
+const LEAST_PIECE_BYTES: u64 = 262_144
+/// These limits come from measurements of our own files, TPC-H as DuckDB writes it and the hits of ClickBench, and not from a
+/// model: so many bytes for each row of a row group are many, if workers wait until one of them has decompressed them, and if they
+/// are at least this part of all. So many that each worker has enough to do with its copies of the dictionaries are too many
+/// anyway: those of the 105 columns of ClickBench q23 have 56 bytes.
+const MANY_BYTES: u64 = 8
+const MANY_SHARE: u64 = 3
+const TOO_MANY_BYTES: u64 = 48
+/// Then a row group is read in as many pieces as this, or in one: TPC-H q11 is 80 % decompression, and two workers for each
+/// row group make it slower.
+const LEAST_SHARERS: u64 = 4
+
+/// The least rows of a piece, if row groups with `rows` rows and `bytes` bytes are read: for as many pieces as are good,
+/// and for one per worker.
+priv fn least_rows(rows: u64, bytes: u64, workers: u64) -> (u64, u64) {
+    if workers <= 1 || rows == 0 { return (PIECE_ROWS, PIECE_ROWS) }
+    let pieces: u64 = std.num.clamp(bytes / LEAST_PIECE_BYTES, 1, workers * PIECES_PER_WORKER)
+    (std.num.clamp(rows / pieces, LEAST_PIECE_ROWS, PIECE_ROWS), std.num.clamp(rows / std.num.min(pieces, workers), LEAST_PIECE_ROWS, PIECE_ROWS))
+}
+
+/// Cut whole row groups, each into equal pieces. Rows that pass a condition are often close together, so with few pieces
+/// some workers have all the work and the others none. A lone worker gains nothing from small pieces. Where workers in the
+/// same row group would wait for each other, see `wait_in_groups`, one piece for each worker must do, and that only if many
+/// share the row group.
+/// `sizes` are the `least_rows`.
+priv fn cut_groups(groups: [Piece], sizes: (u64, u64), waits: [bool], from_end: bool) -> Vec<Piece> {
+    let (small, large) = sizes
+    let out: Vec<Piece> = []
+    for i in 0..groups.len() {
+        let g: Piece = groups[i]
+        let cuts: u64 = std.num.max(1, g.to / if waits[i] { large } else { small })
+        if waits[i] && cuts < LEAST_SHARERS { cuts = 1 }
+        for j in 0..cuts {
+            let k: u64 = if from_end { cuts - 1 - j } else { j }
+            out.push(Piece { file: g.file, group: g.group, from: parquet_io.part_start(g.to, cuts, k), to: parquet_io.part_start(g.to, cuts, k + 1), cuts })
+        }
+    }
+    out
+}
+
+/// For each row group, whether workers that read pieces of it would wait for each other for long: DuckDB for one writes a
+/// single page for each column, and then all pieces need the same one.
+priv fn wait_in_groups(groups: [Piece], sizes: (u64, u64), files: [OpenFile], footers: [view parquet_io.ParquetFile], contents: [[u8]], columns: [u64]) -> Vec<bool> {
+    let (small, large) = sizes
+    let out: Vec<bool> = []
+    for g in groups {
+        let bytes: u64 = 0
+        let all: u64 = 0
+        let file: view OpenFile = files[g.file]
+        // The headers of the pages are read only if it matters.
+        if g.to / small > 1 && file.parquet is .Some(at) {
+            let src = footers[at].source(contents[g.file])
+            for c in columns {
+                let .Stored { at: x, .. } = file.columns[c] else { continue }
+                bytes += src.awaited_bytes(g.group, x, small)
+                all += column_size(footers[at], g.group, x).1
+            }
+        }
+        out.push(bytes > g.to * TOO_MANY_BYTES || (bytes > g.to * MANY_BYTES && bytes * MANY_SHARE > all))
+    }
+    out
+}
+
+priv fn whole_group(i: u64, rows: u64) -> Piece { Piece { file: 0, group: i, from: 0, to: rows } }
+
+test "pieces of row groups" {
+    // Few rows: several pieces for each worker, but none of them tiny.
+    let few: Vec<Piece> = [whole_group(0, 62_734), whole_group(1, 344_064), whole_group(2, 1000)]
+    assert cut_groups(few, least_rows(407_798, std.u64.MAX, 1), Vec.filled(few.len(), false), false).len() == 4
+    let v = cut_groups(few, least_rows(407_798, std.u64.MAX, 8), Vec.filled(few.len(), false), false)
+    let sum: u64 = 0
+    assert v.len() == 2 + 13 + 1
+    for i in 0..v.len() {
+        sum += v[i].to - v[i].from
+        assert v[i].to - v[i].from >= LEAST_PIECE_ROWS || v[i].group == 2
+        assert v[i].from == if i > 0 && v[i - 1].group == v[i].group { v[i - 1].to } else { 0 }
+    }
+    assert sum == 407_798
+    // The other way round within each row group.
+    let w = cut_groups(few, least_rows(407_798, std.u64.MAX, 8), Vec.filled(few.len(), false), true)
+    assert w.len() == v.len() && w[0].to == 62_734 && w[1].from == 0 && w[2].to == 344_064
+    // Many rows: large pieces are enough, and row groups may be pieces as they are.
+    let many: Vec<Piece> = [whole_group(i, 1_000_000) for i in 0..40]
+    assert cut_groups(many, least_rows(40_000_000, std.u64.MAX, 8), Vec.filled(many.len(), false), false).len() == 40 * 7
+    let small: Vec<Piece> = [whole_group(i, 120_000) for i in 0..50]
+    assert cut_groups(small, least_rows(6_000_000, std.u64.MAX, 8), Vec.filled(small.len(), false), false).len() == 50
+    assert cut_groups([], least_rows(0, 0, 8), [], false).len() == 0
+    // Where workers wait for each other, they get one piece each, which cuts only what is larger than that.
+    let some: Vec<Piece> = [whole_group(i, 120_000) for i in 0..7]
+    assert cut_groups(some, least_rows(840_000, std.u64.MAX, 8), Vec.filled(some.len(), false), false).len() == 7 * 2
+    assert cut_groups(some, least_rows(840_000, std.u64.MAX, 8), Vec.filled(some.len(), true), false).len() == 7
+    assert cut_groups(some, least_rows(840_000, std.u64.MAX, 16), [false, true, true, true, true, true, true], false).len() == 4 + 6
+    assert cut_groups(some, least_rows(840_000, std.u64.MAX, 32), Vec.filled(some.len(), true), false).len() == 7 * 4
+    // Few bytes are not worth more pieces, but some bytes in few rows are.
+    assert least_rows(1_000_000, 400_000, 8) == (PIECE_ROWS, PIECE_ROWS)
+    assert least_rows(400_000, 2_097_152, 8) == (50_000, 50_000) && least_rows(400_000, 100_000_000, 8) == (25_000, 50_000)
+}
 
 /// Rows that are read before all others if the scan can learn from them.
 const FIRST_ROWS: u64 = 8192
@@ -453,11 +557,9 @@ priv fn scan_mapped(
                 for g in order {
                     if !alive.get(g) || !in_range(parts[i], f.meta.row_groups[g]) { continue }
                     let n: u64 = f.meta.row_groups[g].num_rows
-                    let cuts: u64 = piece_count(n)
-                    for k in 0..cuts {
-                        mine.push(Piece { file: i, group: g, from: parquet_io.part_start(n, cuts, k), to: parquet_io.part_start(n, cuts, k + 1), cuts })
-                        if extremes.len() > 0 || (s.reorder_by.is_some() && !s.reverse_rows) { urgency.push(if ranks.is_empty() { std.u64.MAX } else { ranks[g] }) }
-                    }
+                    // They are cut when all are known.
+                    mine.push(Piece { file: i, group: g, from: 0, to: n })
+                    if extremes.len() > 0 || (s.reorder_by.is_some() && !s.reverse_rows) { urgency.push(if ranks.is_empty() { std.u64.MAX } else { ranks[g] }) }
                 }
                 if s.reverse_rows { mine.reverse() }
                 pieces.append_copy(mine)
@@ -507,6 +609,14 @@ priv fn scan_mapped(
     for c in output_columns { if !stored.contains(c) { stored.push(c) } }
     stored.retain { c => c < s.table_schema.fields.len() - s.n_partition_cols }
     stored.sort()
+    let (packed_bytes, unpacked_bytes) = wanted_bytes(footers, files, pieces, stored)
+    if s.format is .Parquet(_) {
+        let rows: u64 = 0
+        for p in pieces { rows += p.to }
+        let sizes = least_rows(rows, unpacked_bytes, workers)
+        let waits = wait_in_groups(pieces, sizes, files, footers, contents, stored)
+        pieces = cut_groups(pieces, sizes, waits, s.reverse_rows)
+    }
     // Two more for the file's name and the row's number.
     let codes: Vec<bool> = Vec.filled(s.table_schema.fields.len() + 2, false)
     let takes = takes_codes(outputs, ops, sink)
@@ -549,13 +659,13 @@ priv fn scan_mapped(
         }
     }
     if (top.is_some() || extremes.len() > 0) && files.len() > 0 && files[0].parquet.is_some() { cut_first(mut pieces, s.reverse_rows) }
-    if hold && pieces.len() > 1 && pays(wanted_bytes(footers, files, pieces, stored), workers) { map_for_workers(maps, open, workers, mut own_maps) }
+    if hold && pieces.len() > 1 && pays(packed_bytes, workers) { map_for_workers(maps, open, workers, mut own_maps) }
     close_files(mut open)
     let source = FileSource {
         early, codes, lone_key: sink is .Aggregate { spec } && spec.group.exprs.len() == 1, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top, extremes
         text: text_format(s), text_columns: stored
         footers, files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
-        reverse_rows: s.reverse_rows, shared, again: env.again, kept_as, maps: WorkerMaps.new(maps, own_maps, move map_of, workers)
+        reverse_rows: s.reverse_rows, workers, shared, again: env.again, kept_as, maps: WorkerMaps.new(maps, own_maps, move map_of, workers)
     }
     run_source(.Files(source), ops, sink, env, mut run)?
     if counted is .Some(c) && env.meter is .Some(m) {
@@ -568,22 +678,35 @@ priv fn scan_mapped(
     }
 }
 
-/// The stored size of these columns of the table in the row groups that are read.
-priv fn wanted_bytes(footers: [view parquet_io.ParquetFile], files: [OpenFile], pieces: [Piece], columns: [u64]) -> u64 {
+/// The size of a column in a row group, stored and unpacked.
+priv fn column_size(q: parquet_io.ParquetFile, group: u64, column: u64) -> (u64, u64) {
+    let (stored, unpacked): (u64, u64) = (0, 0)
+    let node = q.schema.nodes[column]
+    for k in node.first_leaf..node.first_leaf + node.leaf_count {
+        let m: view parquet_io.ColumnChunkMeta = q.meta.row_groups[group].columns[k]
+        stored += m.total_compressed_size
+        unpacked += m.total_uncompressed_size
+    }
+    (stored, unpacked)
+}
+
+/// The size of these columns of the table in the row groups that are read, stored and unpacked. The pieces are whole ones.
+priv fn wanted_bytes(footers: [view parquet_io.ParquetFile], files: [OpenFile], pieces: [Piece], columns: [u64]) -> (u64, u64) {
     let n: u64 = 0
+    let unpacked: u64 = 0
     for p in pieces {
-        if p.from > 0 { continue }
         let file: view OpenFile = files[p.file]
         let .Some(foot) = file.parquet else { continue }
         let q: view parquet_io.ParquetFile = footers[foot]
         for c in columns {
             if c >= file.columns.len() { continue }
             let .Stored { at, .. } = file.columns[c] else { continue }
-            let node = q.schema.nodes[at]
-            for k in node.first_leaf..node.first_leaf + node.leaf_count { n += q.meta.row_groups[p.group].columns[k].total_compressed_size }
+            let size = column_size(q, p.group, at)
+            n += size.0
+            unpacked += size.1
         }
     }
-    n
+    (n, unpacked)
 }
 
 priv fn has_dynamic(e: phys.PhysExpr) -> bool { e.kind is .DynamicFilter { .. } || e.args.any({ x => has_dynamic(x) }) }
@@ -762,6 +885,8 @@ pub struct PieceReader {
     group: u64
     /// See `Piece.cuts`.
     cuts: u64
+    /// Rows of the row group that one worker reads, about.
+    share: u64
     /// Its number among the readers of this worker, from 1.
     serial: u64
     /// The first row that no reader was asked for.
@@ -825,7 +950,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
     let r = match std.mem.replace(mut l.pieces, .None) {
         .Some(old) if old.file == p.file && old.group == p.group && old.next <= p.from => old
         before => PieceReader {
-            file: p.file, group: p.group, cuts: p.cuts, serial: l.readers, next: 0, readers: [.None for _ in 0..width], spare: if move before is .Some(old) { old.done_readers() } else { [] }
+            file: p.file, group: p.group, cuts: p.cuts, share: q.meta.row_groups[p.group].num_rows / std.num.min(p.cuts, f.workers), serial: l.readers, next: 0, readers: [.None for _ in 0..width], spare: if move before is .Some(old) { old.done_readers() } else { [] }
             dictionaries: [Dictionary.none() for _ in 0..width]
             behind: Vec.filled(width, 0u64), tested: Vec.filled(f.members.len(), 0u64), kept: Vec.filled(f.members.len(), 0u64)
             // Where all rows pass, the page index is not even looked at.
@@ -1020,27 +1145,27 @@ priv fn filter_codes(
     let .Stored { at, cast } = file.columns[x] else { return .None }
     if cast || !(f.table_schema.fields[x].data_type.layout() is .Bytes) || f.filters[k].is_volatile() { return .None }
     let reader = r.reader(src, group, x, at, file.cuts[x], f.codes[x])?
-    let out = codes_of(f, src, x, k, n, src.info.meta.row_groups[group].num_rows / r.cuts, rows, cx, mut reader, mut r.dictionaries[x], mut st)
+    let out = codes_of(f, src, x, k, n, r.share, rows, cx, mut reader, mut r.dictionaries[x], mut st)
     r.readers[x] = .Some(reader)
     out?
 }
 
 priv fn codes_of(
-    f: FileSource, src: parquet_io.Source, x: u64, k: u64, n: u64, piece_rows: u64, rows: Option<Vec<u32>>, cx: EvalCx,
+    f: FileSource, src: parquet_io.Source, x: u64, k: u64, n: u64, share: u64, rows: Option<Vec<u32>>, cx: EvalCx,
     mut reader: parquet_io.ColumnReader, mut d: Dictionary, mut st: EvalState,
 ) -> Result<Option<Coded>, expr.SqlError> {
-    if !(try next_dictionary(src, n, piece_rows, mut reader, mut d))? { return .Ok(.None) }
+    if !(try next_dictionary(src, n, share, mut reader, mut d))? { return .Ok(.None) }
     if d.of != k && !decide(mut d, k, f, x, cx, mut st) { return .Ok(.None) }
     read_codes_of(src, n, rows, mut reader)
 }
 
 /// Whether the next `n` rows are codes of a dictionary that is worth looking at, which is in `d` then.
-fn next_dictionary(src: parquet_io.Source, n: u64, piece_rows: u64, mut reader: parquet_io.ColumnReader, mut d: Dictionary) -> bool
+fn next_dictionary(src: parquet_io.Source, n: u64, share: u64, mut reader: parquet_io.ColumnReader, mut d: Dictionary) -> bool
     fails { expr.SqlError } {
     let id = reader.dictionary_ahead(src, n) catch { e => fail parquet_error(e) }
     let .Some(dict) = id else { return false }
-    // Not worth it if the values are hardly fewer than the rows of a piece.
-    if dict.len * 4 > piece_rows { return false }
+    // Not worth it if the values are hardly fewer than the rows that this worker reads. See `PieceReader.share`.
+    if dict.len * 4 > share { return false }
     if d.id != dict.id {
         d = Dictionary.none()
         d.id = dict.id
