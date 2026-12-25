@@ -497,6 +497,10 @@ Each query below was run in DataFusion 56.0.0 by itself.
     because a column is not found:
     `SELECT x.s, y.id FROM (SELECT s FROM f WHERE id < 3 AND id > 5) AS x RIGHT JOIN f AS y ON x.s['a'] = y.id
     WHERE x.s['b'] IS NULL`
+12. A condition that is NULL after simplification can get lost above an aggregate, if another one stands beside it.
+    With `f` as `CREATE TABLE f AS SELECT * FROM (VALUES (1)) AS t(a)`, this returns one row instead of none:
+    `SELECT 1 AS x FROM (SELECT count(*) AS n FROM f) AS s
+    WHERE n NOT IN (3, 4, 5, 6) AND CASE WHEN false THEN n END NOT IN (1, 2, 5, 6)`
 
 Sums and averages of floats over a frame that slides differ in the last digits, because both engines add and subtract, in
 another order.
