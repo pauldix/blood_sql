@@ -1,0 +1,168 @@
+namespace parquet_io
+
+/// What the library makes of `src`, if it takes it and it has `size` bytes.
+priv fn by_library(src: [u8], size: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.filled(size, 0u8)
+    let n = try snappy.decompress_slice(src, mut out.slice_mut(0, size))
+    match n {
+        .Ok(k) => if k == size { .Some(move out) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn by_us(src: [u8], size: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.filled(size, 0u8)
+    if unsnap(src, mut out.slice_mut(0, size)) { .Some(move out) } else { .None }
+}
+
+priv fn put_length(mut out: Vec<u8>, n: u64) {
+    let v: u64 = n
+    while v >= 128 {
+        out.push(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+/// A literal, with its length in `wide` bytes after the tag, or in the tag for 0.
+priv fn put_literal(mut out: Vec<u8>, bytes: [u8], wide: u64) {
+    if wide == 0 {
+        out.push(((bytes.len() - 1) << 2).to_u8())
+    } else {
+        out.push(((59 + wide) << 2).to_u8())
+        for i: u64 in 0..wide { out.push((((bytes.len() - 1) >> (i * 8)) & 255).to_u8()) }
+    }
+    out.push_bytes(bytes)
+}
+
+/// A copy with an offset of 2 or 4 bytes.
+priv fn put_copy(mut out: Vec<u8>, off: u64, len: u64, wide: u64) {
+    out.push((((len - 1) << 2) | (if wide == 2 { 2 } else { 3 })).to_u8())
+    for i: u64 in 0..wide { out.push(((off >> (i * 8)) & 255).to_u8()) }
+}
+
+priv fn some_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i: u64 in 0..n { out.push(((i * 37 + (i >> 5)) & 255).to_u8()) }
+    out
+}
+
+test "every short distance with every length, on the fast path and near the end" {
+    let first = some_bytes(80)
+    for wide: u64 in [2u64, 4] {
+        for off: u64 in 1..81 {
+            for len: u64 in 1..65 {
+                for after: u64 in [0u64, 300] {
+                    let tail = some_bytes(after)
+                    let size: u64 = 80 + len + after
+                    let src: Vec<u8> = []
+                    put_length(mut src, size)
+                    put_literal(mut src, first, 1)
+                    put_copy(mut src, off, len, wide)
+                    if after > 0 { put_literal(mut src, tail, 2) }
+                    let want = first.clone()
+                    for i: u64 in 0..len { want.push(want[80 + i - off]) }
+                    want.push_bytes(tail)
+                    let got = by_us(src, size)
+                    assert got is .Some(g) && std.slice.eq(g, want)
+                }
+            }
+        }
+    }
+}
+
+test "literals of every length and every way to write it" {
+    for wide: u64 in 0..5 {
+        for len: u64 in [1u64, 15, 16, 17, 32, 33, 59, 60, 61, 64, 65, 200, 256, 257, 70_000] {
+            if wide == 0 && len > 60 { continue }
+            if wide == 1 && len > 256 { continue }
+            if wide == 2 && len > 65_536 { continue }
+            let data = some_bytes(len)
+            let src: Vec<u8> = []
+            put_length(mut src, len * 3)
+            for _: u64 in 0..3 { put_literal(mut src, data, wide) }
+            let want = data.clone()
+            want.push_bytes(data)
+            want.push_bytes(data)
+            let got = by_us(src, len * 3)
+            assert got is .Some(g) && std.slice.eq(g, want)
+        }
+    }
+}
+
+/// Numbers that look random and are the same in each run.
+priv struct Dice { state: u64 }
+
+priv fn Dice.new(seed: u64) -> Dice { Dice { state: seed + 1 } }
+
+@overflow(wrap)
+priv fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    d.state >> 33
+}
+
+/// Data that compresses into a mix of all kinds of elements.
+priv fn mixed(seed: u64, n: u64) -> Vec<u8> {
+    let r: Dice = Dice.new(seed)
+    let out: Vec<u8> = []
+    while out.len() < n {
+        let k: u64 = r.next() % 4
+        let len: u64 = 1 + r.next() % (if k == 0 { 90 } else { 40 })
+        if k < 2 || out.len() < 50 {
+            for _: u64 in 0..len { out.push((r.next() & 255).to_u8()) }
+        } else {
+            let off: u64 = 1 + r.next() % (if k == 2 { 20 } else { out.len() })
+            for _: u64 in 0..len { out.push(out[out.len() - off]) }
+        }
+    }
+    out
+}
+
+test "what the library compressed comes back" {
+    for seed: u64 in 0..60 {
+        let data = mixed(seed, 1 + seed * seed * 40)
+        let src: Vec<u8> = []
+        let scratch = snappy.CompressScratch.new()
+        let _ = snappy.compress_into(data, mut scratch, mut src)?
+        let got = by_us(src, data.len())
+        assert got is .Some(g) && std.slice.eq(g, data)
+    }
+}
+
+test "damaged data is refused where the library refuses it, and gives the same bytes otherwise" {
+    let r: Dice = Dice.new(7)
+    let taken: u64 = 0
+    for seed: u64 in 0..40 {
+        let data = mixed(seed + 1000, 700)
+        let src: Vec<u8> = []
+        let scratch = snappy.CompressScratch.new()
+        let _ = snappy.compress_into(data, mut scratch, mut src)?
+        for _: u64 in 0..100 {
+            let bad = src.clone()
+            for _: u64 in 0..1 + r.next() % 3 { bad[r.next() % bad.len()] = (r.next() & 255).to_u8() }
+            if r.next() % 4 == 0 { bad.truncate(r.next() % bad.len()) }
+            let want = by_library(bad, data.len())
+            let got = by_us(bad, data.len())
+            match want {
+                .Some(w) => {
+                    taken += 1
+                    assert got is .Some(g) && std.slice.eq(g, w)
+                }
+                .None => assert got is .None
+            }
+        }
+    }
+    assert taken > 100
+}
+
+test "a length that does not fit is refused" {
+    let src: Vec<u8> = []
+    put_length(mut src, 10)
+    put_literal(mut src, some_bytes(10), 0)
+    assert by_us(src, 10) is .Some(_)
+    assert by_us(src, 9) is .None
+    assert by_us(src, 11) is .None
+    assert by_us([], 0) is .None
+    assert by_us([0u8], 0) is .Some(_)
+    assert by_us([255u8, 255u8, 255u8, 255u8, 255u8, 1u8], 10) is .None
+}
