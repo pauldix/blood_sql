@@ -7,6 +7,7 @@
 namespace exec
 
 pub struct PackedRows {
+    /// After the last row there is one of zeros.
     words: Vec<u64>
     /// Words in each row.
     stride: u64
@@ -56,7 +57,7 @@ fn pack_build(mut rows: Vec<col.Batch>, spec: JoinSpec, left_keys: [view phys.Ph
     let n: u64 = 0
     for b in rows { n += b.len }
     // With a memory limit, build sides may have to be divided or written to files.
-    if n == 0 || env.pool.is_some() || !(spec.join_type is .Inner | .Left) { return .None }
+    if n == 0 || env.pool.is_some() || !(spec.join_type is .Inner | .Left | .Right | .Full) { return .None }
     let .Some(p) = spec.plan else { return .None }
     let wanted = columns_to_pack(spec, left_keys, rows[0].columns.len())
     if !wanted.any({ i => rows[0].columns[i].data is .Bytes(_) }) { return .None }
@@ -124,10 +125,10 @@ fn PackedRows.new(mut rows: Vec<col.Batch>, wanted: [u64], least: u64) -> Option
     // Rows that begin at a multiple of the size of a cache line, or of half of one.
     if out.stride > 4 { out.stride = 8 } else if out.stride == 3 { out.stride = 4 }
     if texts == 0 || n * out.stride * 8 < least { return .None }
-    let words: Vec<u64> = Vec.filled(n * out.stride, 0u64)
+    let words: Vec<u64> = Vec.filled((n + 1) * out.stride, 0u64)
     let stride: u64 = out.stride
     let places: [Option<PackedAt>] = out.places
-    std.tasks.par_for_chunks_mut(mut words, PACK_ROWS * stride, { k, mut part => pack_rows(rows, starts, places, k * PACK_ROWS, stride, mut part) })
+    std.tasks.par_for_chunks_mut(mut words[..n * stride], PACK_ROWS * stride, { k, mut part => pack_rows(rows, starts, places, k * PACK_ROWS, stride, mut part) })
     out.words = move words
     for b in mut rows { for i in 0..places.len() { if places[i].is_some() { b.columns[i] = col.Column.new_null(.Null, b.len) } } }
     .Some(out)
@@ -146,6 +147,8 @@ priv fn nulls_of(rows: [col.Batch], i: u64, n: u64) -> Option<col.Bits> {
             .None => out.append_filled(true, b.len)
         }
     }
+    // For the row of zeros.
+    out.append_filled(true, 1)
     .Some(out)
 }
 
@@ -225,6 +228,40 @@ fn PackedRows.memory(p: PackedRows) -> u64 {
     let n: u64 = p.words.len() * 8
     for x in p.places { if x is .Some(at) && at.nulls is .Some(b) { n += b.words.len() * 8 } }
     n
+}
+
+/// Rows of the build side for an outer join, in which some may be missing.
+struct FoundRows {
+    /// The number of the row, or of the one after the last if it is missing.
+    rows: Vec<u32>
+    /// Which are there, or nothing if all are.
+    there: Option<col.Bits>
+}
+
+/// `rows`, in which `NULL_ROW` stands for a missing one.
+@overflow(wrap)
+fn PackedRows.found(p: PackedRows, rows: [u32]) -> FoundRows {
+    let after: u32 = (p.words.len() / p.stride - 1).to_u32()
+    let n: u64 = rows.len()
+    let out: Vec<u32> = Vec.filled(n, 0)
+    let there = col.Bits.filled(n, false)
+    for w in 0..there.words.len() {
+        let bits: u64 = 0
+        for i in w * 64..std.num.min(w * 64 + 64, n) {
+            let r: u32 = std.num.min(rows[i], after)
+            out[i] = r
+            bits |= (if r != after { 1u64 } else { 0 }) << (i & 63)
+        }
+        there.words[w] = bits
+    }
+    FoundRows { rows: out, there: there.into_nulls() }
+}
+
+/// `take`, with nulls for missing rows.
+fn PackedRows.take_found(p: PackedRows, i: u64, f: FoundRows) -> Option<col.Column> {
+    let c = p.take(i, f.rows)?
+    if f.there is .Some(b) { c.nulls = (if c.nulls is .Some(x) { x.and(b) } else { b.clone() }).into_nulls() }
+    .Some(c)
 }
 
 /// The rows `rows` of column `i` of the build side, if it was copied.
