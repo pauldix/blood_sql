@@ -62,8 +62,8 @@ repeat took half the time.
 ## What is wrong or missing
 
 1. **q16 is 20 % slower on 1 thread.**
-   With the limit in bytes (`bytes_aside`) the worker gives up; without it the query took 40 ms.
-   It expects 90,000 groups where there are more than 200,000, so the limit is too low.
+   It took 40 ms before the commit that brought the limit in bytes (`bytes_aside`) and the better bound of step 6, and 60 ms since.
+   The limit is the likely cause, so that the worker gives up and has done the work in vain, but that is a guess.
 2. **On 8 threads q12, q15, q16, q31 and q35 lose 12 to 18 %.**
    The cause is not measured for this version.
    Groups carry the position of their first row through dividing and merging, and their results are not sent on by who merges a
@@ -83,7 +83,8 @@ On the last version it found no wrong answer up to a limit of 100,000, in 378 ru
 small constants (`FROZEN_GROUPS` 64, `LEAST_GROUPS` 200, `FROZEN_TRIAL` 4096, `PROBED_ROWS` 1000, `LATEST_GROUPS` 100000), and
 432 of one that also has weak hashes.
 Without the small constants, small tables hardly ever get to the new code on several threads.
-Of six errors put in on purpose, it found five; the sixth changes no result.
+Of six errors put into an earlier version on purpose, it found five.
+The sixth, `<` for `<=` at the `k`-th group itself, changes no result: with one more row that group reaches the limit anyway.
 
 ## Traps
 
