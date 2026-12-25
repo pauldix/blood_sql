@@ -139,7 +139,8 @@ Results carry the number of their piece, so rows come out in the same order with
 <h3>The scan does the filtering</h3>
 <p>A Parquet scan first rules out row groups and pages by their statistics and Bloom filters. It then decodes the columns of the conditions, cheap conditions first, and the other columns only for the rows that are left.
 A condition on a dictionary-encoded text column is decided once for each value of the dictionary instead of once for each row.
-The keys on the build side of a join, and the current limit of an <code>ORDER BY … LIMIT</code>, filter rows in the scan as well.</p>
+The keys on the build side of a join, and the current limit of an <code>ORDER BY … LIMIT</code>, filter rows in the scan as well.
+Pages of a file that several scans of one query need are unpacked once and kept until the last of them has read them.</p>
 <h3>One hash table for everything</h3>
 <p>Grouping, joins, <code>DISTINCT</code> and set operations share one table with several forms, chosen by the keys:</p>
 <ul>
@@ -151,14 +152,14 @@ The keys on the build side of a join, and the current limit of an <code>ORDER BY
 <h3>Joins copy columns into rows</h3>
 <p>The rows that a join finds are spread over the whole build side, so with separate columns nearly every value of a match is a wait for memory.
 Where it pays, the columns that a join needs from its build side are first copied next to each other, row by row, and a match then waits about once.
-This is done only for inner and left joins that take short texts from the build side, if that side is large or many rows come out for each of its rows, and never under a memory limit.</p>
+This is done only for inner and outer joins that take short texts from the build side, if that side is large or many rows come out for each of its rows, and never under a memory limit.</p>
 <h3>Sorting without merging</h3>
 <p>Rows are sorted by a 64-bit prefix of their first key with a radix sort, and only ties look at the rest.
 A large sort is first divided by sampled bounds into ranges, which threads sort independently, so there is nothing to merge.</p>
 <h3>What it is built from</h3>
-<p>The repository has about 131,000 lines of Blood without its tests, and includes the SQL parser and the readers and writers for Parquet, Arrow IPC, Avro, CSV and JSON.
+<p>The repository has about 135,000 lines of Blood without its tests, and includes the SQL parser and the readers and writers for Parquet, Arrow IPC, Avro, CSV and JSON.
 It depends on six packages, all from the Blood project: Arrow, Brotli, LZ4, Snappy, xz and regular expressions.
-Parts of it are derived from DataFusion, sqlparser-rs and arrow-rs, as the <a href="https://github.com/pauldix/blood_sql/blob/main/NOTICE">NOTICE</a> file says.</p>
+Parts of it are derived from DataFusion, sqlparser-rs and arrow-rs, and smaller parts from Snappy, zstd, chrono and other libraries, as the <a href="https://github.com/pauldix/blood_sql/blob/main/NOTICE">NOTICE</a> file says.</p>
 
 <h2 id="datafusion">Differences from DataFusion</h2>
 <p>From the outside the two look alike. blood_sql aims to accept the same SQL, has logical optimizer rules with the same 27 names, and prints plans with DataFusion's operator names, because DataFusion's test files compare that text.
@@ -167,14 +168,14 @@ Below the plan they differ. This table describes DataFusion's development versio
 <thead><tr><th></th><th>blood_sql</th><th>DataFusion</th></tr></thead>
 <tbody>
 <tr><td>Execution</td><td>Source pushes rows through the steps to a sink, on a thread pool. No async code.</td><td>Each operator is an async stream for each partition, polled by its parent on Tokio. Queries can wait for the network without holding a thread, stream their results, and be cancelled.</td></tr>
-<tr><td>Exchange between threads</td><td>None. <code>RepartitionExec</code> is in the plan's text, but is skipped when the query runs. A partial and a final aggregation run as one step.</td><td><code>RepartitionExec</code> moves rows between partitions through channels.</td></tr>
+<tr><td>Exchange between threads</td><td>None. <code>RepartitionExec</code> is in the plan's text, but is skipped when the query runs, unless a sorted order depends on it. A partial and a final aggregation run as one step.</td><td><code>RepartitionExec</code> moves rows between partitions through channels.</td></tr>
 <tr><td>Filtering in the scan</td><td>Always decodes the other columns only for rows that pass.</td><td>Can do this too, but <code>pushdown_filters</code> is off by default. Pruning by row group, page and Bloom filter is on.</td></tr>
 <tr><td>Hash tables</td><td>One structure for grouping and joins. Several integer keys are packed into one word where they fit.</td><td>Specialized structures by key type for grouping, and separate ones for joins. Joins on dense integers use an array as well. Version 56 chains the rows with equal hashes; the development version has a new join index.</td></tr>
 <tr><td>Columns</td><td>A column owns its buffers, and all text has one layout with 64-bit offsets.</td><td>Arrow arrays with shared, reference-counted buffers that can be sliced for free. Parquet text is read as string views.</td></tr>
 <tr><td>Sorting</td><td>Divided into ranges by sampling, radix sort by a 64-bit prefix.</td><td>Sorted runs that are merged.</td></tr>
 <tr><td>Windows</td><td>The whole input is loaded, then partitions are evaluated in parallel.</td><td>Can work on a stream with little memory where the frame allows it.</td></tr>
 <tr><td>Memory limit</td><td>Sorts, aggregations, joins and windows can write to disk.</td><td>Sorts, aggregations, sort-merge joins, nested loop joins and repartitioning can write to disk. We found no such code for hash joins and windows.</td></tr>
-<tr><td>Files</td><td>Local files, mapped into memory.</td><td>Local files and object stores.</td></tr>
+<tr><td>Files</td><td>Local files, mapped into memory, or read if a setting says so.</td><td>Local files and object stores.</td></tr>
 <tr><td>Purpose</td><td>An engine to embed in a program.</td><td>A toolkit: functions, tables, operators and optimizer rules can all be replaced or added.</td></tr>
 </tbody></table></div>
 <p>Several of these are choices with a price. Without async streams there is less machinery between the operators, but also no streaming of results and no reading from object stores.
@@ -186,7 +187,7 @@ Columns that own their buffers are simple, but cannot be sliced without a copy.<
 <li><b>Streaming, cancelling and time limits.</b> A query runs to its end and returns its whole result in memory.</li>
 <li><b>Extension points.</b> A program can supply tables, but no functions, operators or optimizer rules of its own.</li>
 <li><b>Remote data.</b> There are no object stores, no distributed execution, no Substrait and no Python package.</li>
-<li><b>Protection from files that shrink.</b> Files are mapped into memory. If another program shortens one while a query reads it, the system ends the whole process. DataFusion and DuckDB report an error in that case.</li>
+<li><b>Protection from files that shrink.</b> Files are mapped into memory by default. If another program shortens one while a query reads it, the system ends the whole process. DataFusion and DuckDB report an error in that case. blood_sql does too after <code>SET blood_sql.map_files = false</code>, which reads files instead and takes a little longer.</li>
 <li><b>Concurrency.</b> A database object runs one statement at a time.</li>
 <li><b>Large windows.</b> A window function loads its whole input, unless a memory limit makes it use the disk.</li>
 </ul>
@@ -198,8 +199,9 @@ All 5,778,446 records of the SQLite corpus that apply to DataFusion passed as we
 <p>Beyond that, random queries and queries over tables of up to 3 million rows are compared with DataFusion 56, and damaged files are fed to the readers.</p>
 <p>This was needed. On December 24, a comparison on large tables found an error that all test files and hundreds of thousands of random queries had missed: with some 100,000 different keys, two could share the 32-bit tag of their hash, and a join or grouping could then give rows the values of other rows, without any message.
 It is <a href="https://github.com/pauldix/blood_sql/commit/15ec8dc">fixed</a>, and special builds in which tags collide all the time now look for errors of this kind. A day later, a comparison with exact arithmetic found that Parquet files written by blood_sql had cut off large decimals of certain precisions, such as 19 digits. That is fixed too.
-The most serious known error in the version measured here was found on December 25: a <code>GROUP BY</code>, <code>UNION</code> or <code>count(DISTINCT)</code> over several inputs that are each sorted, for example by a window function in one branch of a <code>UNION</code>, can return rows in the wrong order or a group twice, without any message. This happens with default settings: with one thread if such a result is sorted, limited or grouped again, and with several threads if it is grouped again by fewer columns. With <code>prefer_existing_sort</code> on, window functions over several sorted files can be wrong as well. With <code>repartition_sorts</code> off, a <code>LIMIT</code> inside one branch of a <code>UNION ALL</code> over sorted files can take the wrong rows. All three are fixed in the current source, but not in the version measured here. No result of these benchmarks was affected: all of them agree with the other engines, apart from the differences noted under the tables.
-Three other errors concern files that change or are linked. If a table's location is a symbolic link to a file, and that file is replaced while a session is open, the session can go on with the old statistics, and then a count or a filter gives a wrong result. Links to files inside the directory of a table are left out without a message. And if another process replaces a Parquet file in the moment between the planning of a query and the opening of the file, one answer can mix the old and the new file, such as an old row count next to a new sum. All three are fixed in the repository. There is also a crash without a wrong result: planning could fail for a rare form of <code>FULL JOIN</code> on a constant false condition below another join. That is <a href="https://github.com/pauldix/blood_sql/commit/1bd1c12">fixed</a> as well. The data of these benchmarks is not behind links. More errors can exist in a project of this age.</p>
+On December 25, random queries over sorted inputs found that a <code>GROUP BY</code>, <code>UNION</code> or <code>count(DISTINCT)</code> over several inputs that are each sorted could return rows in the wrong order or a group twice, also with default settings. Two rarer errors of this kind needed other settings.
+Other tests found that a file which is replaced while a session or a query uses it could give old statistics or a mix of two versions, and that links to files inside the directory of a table were left out. All of these gave no message, all are fixed in the version measured here, and each has a test of its own now. 
+One error is known in the measured version: with a memory limit, a query with several large groupings can end with an error message although each of them would fit. It gives no wrong rows. More errors can exist in a project of this age.</p>
 <p class="note">Results of a query engine are only as good as their reference: an error that blood_sql shares with DataFusion would not be found this way.</p>
 </main>
 <div id="tip" role="status"></div>

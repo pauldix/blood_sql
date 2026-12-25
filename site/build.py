@@ -117,7 +117,12 @@ def main():
         page = f.read()
     with open(os.path.join(HERE, "facts.json")) as f:
         meta = dict(json.load(f), **describe(meta, files))
+    if not any(x.get("first") for v in json.load(open(os.path.join(a.results, "meta.json")))["suites"].values() for x in v["geometric means and counts"]):
+        missing.append("the first run of each query, and whole processes")
     meta["pending"] = "Still being measured: %s." % "; ".join(missing) if missing else ""
+    if "first run" in meta["pending"]:
+        meta["pending"] += (" All times here are the best of several runs. In the version measured before this one, the lead was smaller in the first run of a query, "
+                            "above all on ClickBench with 8 threads and in the joins, and with one thread DataFusion was ahead in the first run of the joins.")
     for key in re.findall(r"\{\{(\w+)\}\}", page):
         if key != "DATA":
             page = page.replace("{{%s}}" % key, html.escape(str(meta[key])))
