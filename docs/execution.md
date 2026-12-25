@@ -216,6 +216,8 @@ The build side is complete before the probe side opens its files. So a scan ther
    A hash table of few whole numbers gets 16 slots for each, up to 4096 (`GroupTable.spread`): in a table that is half full,
    it is a matter of luck whether a missing key meets another one, and the processor often guesses wrong.
    If that keeps more than three quarters of the first 16,384 rows of a piece, the rest of the piece goes without.
+   With a bitmap, the least and the greatest key of step 1 only rule out row groups and pages: comparing each row with them
+   as well would find nothing more.
 3. The join looks at all rows that are left as if there were no filter, so a filter never decides a result.
 
 If the join is the first step after the scan of a Parquet file, the scan does the lookup of the join itself
