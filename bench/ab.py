@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Compares two shells, A and B, on queries, and both with a rival if one is named.
 
-  bench/ab.py A B QUERY... [--threads 1,8] [--rival datafusion|duckdb|clickhouse] [--rounds N] [--seconds N] [--limit MB]
+  bench/ab.py A B QUERY... [--threads 1,8] [--rival datafusion|duckdb|clickhouse] [--rounds N] [--seconds N] [--limit MB] [--repeat N]
 
 QUERY is SUITE, SUITE/START-OF-NAME, or a file FILE.sql whose last statement is measured; {data} in it is the directory of
 the benchmark data. Each round runs a process of A and one of B right after each other, and which goes first changes. A
-process runs its query 3 to 20 times, the short ones more often. A time is the least of all rounds, a ratio the median of the
+process runs its query 3 to 20 times, the short ones more often, or --repeat times:
+with 1 the first run counts, which finds everything cold but the files. A time is the least of all rounds, a ratio the median of the
 rounds: B divided by A, so below 1 B is faster. "spread" is the least and the largest ratio of a round: a difference that is
 smaller than that means nothing. CPU time leaves out the start of the process and the first run.
 A process gets as many cores as threads. Queries that do not fit into --seconds are named at the end. Results are not compared; bench/run.py does that.
@@ -50,6 +51,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--seconds", type=float, default=570)
     ap.add_argument("--limit", type=int, default=4000)
+    ap.add_argument("--repeat", type=int)
     o = ap.parse_args()
     engines.pin = True
     end, left, ratios = time.time() + o.seconds, [], {}
@@ -72,7 +74,7 @@ def main():
                 left.append("%s on %d" % (label, t))
                 continue
             first = once(0, name, setup, sql, t, 2)
-            repeat = 3 if isinstance(first, str) else max(3, min(20, math.ceil(300 / max(first[0], 0.1))))
+            repeat = o.repeat if o.repeat else 3 if isinstance(first, str) else max(3, min(20, math.ceil(300 / max(first[0], 0.1))))
             rounds, error = [], None
             for k in range(o.rounds):
                 if rounds and time.time() > end:
