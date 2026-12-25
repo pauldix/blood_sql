@@ -1,0 +1,183 @@
+/// Indexing the build side of a hash join by its keys.
+///
+/// A large build side is indexed by all workers. They cut its rows into blocks, and each block lists its rows by the part
+/// they belong to: a range of key values for a `DenseIndex`, or else the first bits of the hash. Then the parts are made at
+/// the same time, each from its lists of all blocks. The result is that of a single worker.
+namespace exec
+
+/// Build rows from which on it pays to wake the other workers.
+const PARALLEL_BUILD_ROWS: u64 = 50000
+
+/// Rows of a block.
+const BUILD_BLOCK: u64 = 32768
+
+/// What it takes to index a build row, about, for keys of eight bytes: two copies of the key, a row number and a slot.
+const BUILD_BYTES: u64 = 28
+
+/// A large build side is divided into two to the power of this many parts by hash.
+const PART_BITS: u64 = 4
+
+/// The first rows of the blocks of `n` rows.
+fn block_starts(n: u64) -> Vec<u64> { [k * BUILD_BLOCK for k in 0..(n + BUILD_BLOCK - 1) / BUILD_BLOCK] }
+
+/// The rows of a column that are in the block from `from`.
+fn rows_of_block(c: col.Column, from: u64) -> col.Column { c.slice(from, std.num.min(BUILD_BLOCK, c.len - from)) }
+
+/// Index the build side by its keys.
+pub fn JoinBuild.new(move batch: col.Batch, left_keys: [view phys.PhysExpr], spec: JoinSpec, env: Env)
+    -> JoinBuild needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let b = index_rows(batch, left_keys, spec, env)?
+    b.batch = move batch
+    b
+}
+
+/// The build side without its batch.
+priv fn index_rows(batch: col.Batch, left_keys: [view phys.PhysExpr], spec: JoinSpec, env: Env) -> JoinBuild
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let c = Chunk.borrow(batch)
+    let made: Vec<col.Datum> = []
+    let cx = env.eval_cx()
+    let st = EvalState.new()
+    for k in left_keys { made.push(eval_plain(k, c, cx, mut st)?) }
+    let keys = datum_views(c, made)
+    let n: u64 = batch.len
+    let large = n >= PARALLEL_BUILD_ROWS && env.workers > 1
+    let valid: Option<col.Bits> = if spec.null_equals_null { .None } else { valid_keys(keys) }
+    let nulls: Option<NullIndex> = if spec.null_aware { .Some(null_index(keys, spec)?) } else { .None }
+    let types: Vec<col.DataType> = [k.data_type.clone() for k in keys]
+    let nullable: Vec<bool> = [k.nulls.is_some() for k in keys]
+    let has_nulls = false
+    for k in keys { if k.null_count() > 0 { has_nulls = true } }
+    // Conditions drop rows with a null, but those count for `NOT IN`.
+    let learns = spec.dynamic_filter.is_some() && !spec.null_aware
+    let out = JoinBuild {
+        batch: col.Batch { columns: [], len: 0 }, parts: [], shift: 0, dense: .None, bits: .None, nulls, learns
+        null_matches: spec.null_equals_null && has_nulls, facts: [], key_types: types.clone()
+    }
+    if learns { out.facts = key_facts(keys, spec.null_equals_null, large) }
+    if keys.len() == 1 && is_whole(keys[0].data_type.layout()) && n > 0 {
+        let may = !spec.null_equals_null || !has_nulls
+        let made: WholeIndex = if large { index_blocks(keys[0], may, learns) } else {
+            WholeIndex { dense: if may { build_dense(keys[0]) } else { .None }, bits: if learns { key_bits(keys[0]) } else { .None } }
+        }
+        out.bits = made.bits
+        if made.dense is .Some(found) {
+            let (dense, part) = found
+            out.dense = .Some(dense)
+            out.parts = [part]
+            return out
+        }
+    }
+    if !large {
+        out.parts = [build_part(types, packing_for(types, nullable, keys), keys, valid, .None)?]
+        return out
+    }
+    // Divide the rows by hash, then index each part on its own. All parts pack alike, so that one hash finds the part
+    // and the slot.
+    let starts = block_starts(n)
+    let packing = plan_packing(types, nullable)
+    if packing.len() == 0 && types.len() > 1 {
+        let blocks: Vec<Vec<u64>> = std.tasks.par_map_dynamic(starts, 1, { from => [bits_needed(rows_of_block(k, from)) for k in keys] })
+        let bits: Vec<u64> = Vec.filled(types.len(), 0u64)
+        for b in blocks { for i in 0..bits.len() { bits[i] = std.num.max(bits[i], b[i]) } }
+        packing = pack_narrow(types, nullable, bits)
+    }
+    out.shift = 64 - PART_BITS
+    let model = GroupTable.with_packing(types, packing.clone())
+    let lists: Vec<Vec<Vec<u32>>> = std.tasks.par_map_dynamic(starts, 1, { from => rows_by_part(model, keys, valid, from) })
+    let numbers: Vec<u64> = [p for p in 0..1u64 << PART_BITS]
+    let done: Vec<Result<BuildPart, expr.SqlError>> = std.tasks.par_map_dynamic(numbers, 1, { p =>
+        let rows: Vec<u32> = []
+        for b in lists { rows.append_copy(b[p]) }
+        build_rows(types, packing, keys, rows)
+    })
+    for d in move done {
+        match move d {
+            .Ok(p) => out.parts.push(p)
+            .Err(e) => { fail e }
+        }
+    }
+    out
+}
+
+/// The hash that decides about the part of each row.
+priv fn part_hashes(t: GroupTable, keys: [view col.Column], n: u64) -> Vec<u64> {
+    let hashes: Vec<u64> = Vec.filled(n, 0u64)
+    if !t.hash_packed(keys, mut hashes) { col.hash_columns(keys, mut hashes) }
+    hashes
+}
+
+/// The rows of the block from `from` by their part. Those without a valid key are in none.
+priv fn rows_by_part(t: GroupTable, keys: [view col.Column], valid: Option<col.Bits>, from: u64) -> Vec<Vec<u32>> {
+    let mine: Vec<col.Column> = [rows_of_block(k, from) for k in keys]
+    let hashes = part_hashes(t, column_refs(mine), mine[0].len)
+    let out: Vec<Vec<u32>> = []
+    for _ in 0..1u64 << PART_BITS { out.push(Vec.with_capacity((hashes.len() >> PART_BITS) + (hashes.len() >> (PART_BITS + 3)))) }
+    for i in 0..hashes.len() {
+        if valid is .Some(v) && !v.get(from + i) { continue }
+        out[hashes[i] >> (64 - PART_BITS)].push((from + i).to_u32())
+    }
+    out
+}
+
+priv fn null_index(keys: [view col.Column], spec: JoinSpec) -> NullIndex fails { expr.SqlError } {
+    let scope: Option<BuildPart> = .None
+    if keys.len() > spec.value_keys {
+        let rest: Vec<view col.Column> = []
+        for i in spec.value_keys..keys.len() { let k: view col.Column = keys[i]; rest.push(k) }
+        let types: Vec<col.DataType> = [keys[i].data_type.clone() for i in spec.value_keys..keys.len()]
+        let nullable: Vec<bool> = [true for _ in types]
+        scope = .Some(build_part(types, packing_for(types, nullable, rest), rest, valid_keys(rest), .None)?)
+    }
+    NullIndex {
+        simple: keys.len() == 1 && spec.filter.is_none()
+        null_keys: match keys[0].nulls {
+            .Some(v) => if v.all() { .None } else { .Some(v.not()) }
+            .None => .None
+        }
+        values: [keys[i].to_owned() for i in 0..spec.value_keys]
+        scope
+    }
+}
+
+priv fn build_rows(types: [col.DataType], packing: [PackedKey], keys: [view col.Column], rows: [u32])
+    -> Result<BuildPart, expr.SqlError> {
+    let mine: Vec<col.Column> = [k.take(rows) for k in keys]
+    .Ok((try build_part(types, packing.to_vec(), column_refs(mine), .None, .Some(rows)))?)
+}
+
+/// Index some rows. `rows` are their positions in the build batch, if not 0, 1, 2, ..
+priv fn build_part(
+    types: [col.DataType], move packing: Vec<PackedKey>, keys: [view col.Column], valid: Option<col.Bits>, rows: Option<[u32]>,
+) -> BuildPart fails { expr.SqlError } {
+    let table = GroupTable.with_packing(types, move packing)
+    let n: u64 = if keys.len() > 0 { keys[0].len } else { 0 }
+    let ids: Vec<u32> = Vec.filled(n, NO_GROUP)
+    let positions: Vec<u32> = []
+    if valid is .Some(v) {
+        // Null keys match nothing: index the others only.
+        let some = v.indices()
+        let kept: Vec<col.Column> = [k.take(some) for k in keys]
+        let got: Vec<u32> = Vec.filled(some.len(), 0u32)
+        table.assign(column_refs(kept), mut got)?
+        ids = got
+        positions = some
+    } else {
+        table.assign(keys, mut ids)?
+        if rows is .Some(r) { positions = r.to_vec() }
+    }
+    let identity = positions.len() == 0
+    if table.len == ids.len() && (identity || table.renumber(positions)) { return BuildPart { table, starts: [], rows: [] } }
+    // Counting sort of the rows by group, which keeps their order within a group.
+    let starts: Vec<u32> = Vec.filled(table.len + 1, 0u32)
+    for g in ids { starts[g.to_u64() + 1] += 1 }
+    for g in 0..table.len { starts[g + 1] += starts[g] }
+    let at = starts.clone()
+    let sorted: Vec<u32> = Vec.filled(ids.len(), 0u32)
+    for i in 0..ids.len() {
+        let g: u64 = ids[i].to_u64()
+        sorted[at[g].to_u64()] = if identity { i.to_u32() } else { positions[i] }
+        at[g] += 1
+    }
+    BuildPart { table, starts, rows: sorted }
+}

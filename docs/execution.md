@@ -134,8 +134,11 @@ worker: then one worker does it all in the order of the input, and all groups ar
 The left input is the build side.
 A single key of whole numbers whose range is at most 16 times the number of rows needs no hash table: the key minus the
 least key is a position in an array (`dense.blood`).
-Otherwise there is a hash table, and above 100,000 rows 16 of them by hash: one thread divides the rows, then the tables
-are built in parallel. Keys that fit into
+Otherwise there is a hash table.
+From 50,000 build rows on all workers index them (`build.blood`): each lists the rows of its blocks by part, and then the
+parts are made at the same time.
+The parts are ranges of key values for an array or a bitmap, and 16 hash tables otherwise.
+Keys that fit into
 64 bits are looked up in all 16 in one loop, others by first dividing the probe rows.
 Rows with equal keys are a range in one array; with unique keys the array is left out.
 A probe row can match any number of build rows, so pairs are never made all at once (`pairs.blood`).

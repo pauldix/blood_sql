@@ -173,3 +173,136 @@ priv fn build_dense(key: col.Column) -> Option<(DenseIndex, BuildPart)> {
     for g in 0..range + 1 { if slots[g] != NO_GROUP { slots[g] = g.to_u32() } }
     .Some((DenseIndex { min, slots }, BuildPart { table: GroupTable.new(none, []), starts, rows }))
 }
+
+/// The indexes of a key of whole numbers, as far as its range is small enough for them.
+struct WholeIndex {
+    dense: Option<(DenseIndex, BuildPart)>
+    bits: Option<KeyBits>
+}
+
+/// Some keys of a build side, from row `from` on.
+struct KeyBlock {
+    from: u64
+    words: Vec<u64>
+    range: Option<(u64, u64)>
+}
+
+/// The most ranges of keys that are indexed on their own.
+const KEY_RANGES: u64 = 32
+
+/// What `build_dense` and `key_bits` give, by all workers: they divide the range of the keys.
+@overflow(wrap)
+fn index_blocks(key: col.Column, wants_dense: bool, wants_bits: bool) -> WholeIndex needs { std.tasks.Tasks } {
+    let blocks: Vec<KeyBlock> = std.tasks.par_map_dynamic(block_starts(key.len), 1, { from =>
+        let c = rows_of_block(key, from)
+        let words = key_words(c)
+        KeyBlock { from, range: word_range(words, c.nulls), words }
+    })
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    for b in blocks {
+        if b.range is .Some(r) {
+            lo = std.num.min(lo, r.0.to_i64())
+            hi = std.num.max(hi, (r.0 + r.1).to_i64())
+        }
+    }
+    let out = WholeIndex { dense: .None, bits: .None }
+    if lo > hi { return out }
+    let min: u64 = lo.to_u64()
+    let range: u64 = hi.to_u64() - min
+    let dense = wants_dense && range < DENSE_MAX && range < std.num.max(1024, key.len * DENSE_FACTOR)
+    let bits = wants_bits && range < BITS_MAX && range < std.num.max(65536, key.len * BITS_FACTOR)
+    if !dense && !bits { return out }
+    // Each range of keys has whole words of the bitmap.
+    let shift: u64 = 6
+    while range >> shift >= KEY_RANGES { shift += 1 }
+    let ranges: u64 = (range >> shift) + 1
+    // By block and range the rows, counted from the start of the block.
+    let lists: Vec<Vec<Vec<u32>>> = std.tasks.par_map_dynamic(blocks, 1, { b =>
+        let mine: Vec<Vec<u32>> = []
+        for _ in 0..ranges { mine.push([]) }
+        for i in 0..b.words.len() {
+            if key.nulls is .Some(v) && !v.get(b.from + i) { continue }
+            mine[(b.words[i] - min) >> shift].push(i.to_u32())
+        }
+        mine
+    })
+    if bits {
+        let words: Vec<u64> = Vec.filled((range >> 6) + 2, 0u64)
+        std.tasks.par_for_chunks_mut(mut words, 1u64 << (shift - 6), { k, mut part =>
+            if k < ranges {
+                let first: u64 = min + (k << shift)
+                for b in 0..blocks.len() {
+                    for r in lists[b][k] {
+                        let at: u64 = blocks[b].words[r.to_u64()] - first
+                        part[at >> 6] |= 1u64 << (at & 63)
+                    }
+                }
+            }
+        })
+        out.bits = .Some(KeyBits { min, words })
+    }
+    if dense { out.dense = .Some(dense_by_range(blocks, lists, min, range, shift)) }
+    out
+}
+
+@overflow(wrap)
+priv fn dense_by_range(blocks: [KeyBlock], lists: [Vec<Vec<u32>>], min: u64, range: u64, shift: u64) -> (DenseIndex, BuildPart)
+    needs { std.tasks.Tasks } {
+    let ranges: u64 = (range >> shift) + 1
+    let slots: Vec<u32> = Vec.filled(range + 2, 0u32)
+    let twice = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut(mut slots, 1u64 << shift, { k, mut part =>
+        for s in mut part { s = NO_GROUP }
+        if k < ranges {
+            let first: u64 = min + (k << shift)
+            let again = false
+            for b in 0..blocks.len() {
+                for r in lists[b][k] {
+                    let at: u64 = blocks[b].words[r.to_u64()] - first
+                    if part[at] != NO_GROUP { again = true }
+                    part[at] = (blocks[b].from + r.to_u64()).to_u32()
+                }
+            }
+            if again { twice.store(true, .Relaxed) }
+        }
+    })
+    let none: Vec<col.DataType> = []
+    if !twice.load(.Relaxed) { return (DenseIndex { min, slots }, BuildPart { table: GroupTable.new(none, []), starts: [], rows: [] }) }
+    // The rows of each key, in order, with a counting sort for each range.
+    let numbers: Vec<u64> = [k for k in 0..ranges]
+    let sorted: Vec<(Vec<u32>, Vec<u32>)> = std.tasks.par_map_dynamic(numbers, 1, { k =>
+        let first: u64 = min + (k << shift)
+        let starts: Vec<u32> = Vec.filled(std.num.min(1u64 << shift, range + 1 - (k << shift)) + 1, 0u32)
+        let n: u64 = 0
+        for b in 0..blocks.len() {
+            n += lists[b][k].len()
+            for r in lists[b][k] { starts[blocks[b].words[r.to_u64()] - first + 1] += 1 }
+        }
+        for g in 1..starts.len() { starts[g] += starts[g - 1] }
+        let at = starts.clone()
+        let rows: Vec<u32> = Vec.filled(n, 0u32)
+        for b in 0..blocks.len() {
+            for r in lists[b][k] {
+                let g: u64 = blocks[b].words[r.to_u64()] - first
+                rows[at[g].to_u64()] = (blocks[b].from + r.to_u64()).to_u32()
+                at[g] += 1
+            }
+        }
+        (starts, rows)
+    })
+    let before: Vec<u32> = [0]
+    let rows: Vec<u32> = []
+    for s in sorted {
+        rows.append_copy(s.1)
+        before.push(rows.len().to_u32())
+    }
+    let starts: Vec<u32> = Vec.filled(range + 2, 0u32)
+    std.tasks.par_for_chunks_mut(mut starts, 1u64 << shift, { k, mut part =>
+        for i in 0..part.len() { part[i] = before[k] + if k < ranges { sorted[k].0[i] } else { 0 } }
+    })
+    std.tasks.par_for_chunks_mut(mut slots, 1u64 << shift, { k, mut part =>
+        for i in 0..part.len() { if part[i] != NO_GROUP { part[i] = ((k << shift) + i).to_u32() } }
+    })
+    (DenseIndex { min, slots }, BuildPart { table: GroupTable.new(none, []), starts, rows })
+}
