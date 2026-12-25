@@ -117,12 +117,14 @@ priv fn filters_files(p: phys.PhysicalPlan) -> bool {
     p.inputs[0].node is .Scan(s) && s is .Files(f) && f.limit is .None && f.format is .Parquet(_)
 }
 
-/// Whether a node only gives the rows of its input: there is one stream of rows for all partitions.
+/// Whether a node only gives the rows of its input: there is one stream of rows for all partitions. But a merge that keeps an
+/// order has work to do, unless a sort of all partitions is right below.
 fn passes_on(p: phys.PhysicalPlan) -> bool {
     match p.node {
-        .Repartition { .. } | .Buffer { .. } | .Cooperative => true
+        .Repartition { .. } => !merges_partitions(p) || is_one_stream(p.inputs[0])
+        .Buffer { .. } | .Cooperative => true
         .CoalescePartitions { fetch } | .OutputRequirement { fetch, .. } => fetch is .None
-        .SortPreservingMerge { keys, fetch } => fetch is .None && is_sorted_by(p.inputs[0], keys)
+        .SortPreservingMerge { keys, fetch } => fetch is .None && sorts_by(p.inputs[0], keys)
         // A limit of each partition of several cannot be applied here, and need not be: such a limit only saves work
         // for one above, which counts.
         .LocalLimit { .. } => p.partitions() > 1
@@ -132,9 +134,13 @@ fn passes_on(p: phys.PhysicalPlan) -> bool {
 
 /// Whether the rows come out of a sort by these keys, or by more. There may be projections in between, which keep the order
 /// of the rows.
-priv fn is_sorted_by(p: phys.PhysicalPlan, keys: [phys.SortKey]) -> bool {
+priv fn sorts_by(p: phys.PhysicalPlan, keys: [phys.SortKey]) -> bool {
     match p.node {
-        .Sort(_) => true
+        .Sort(s) => {
+            if keys.len() > s.keys.len() { return false }
+            for i in 0..keys.len() { if s.keys[i] != keys[i] { return false } }
+            true
+        }
         .Projection { exprs } => {
             let below: Vec<phys.SortKey> = []
             for k in keys {
@@ -144,18 +150,6 @@ priv fn is_sorted_by(p: phys.PhysicalPlan, keys: [phys.SortKey]) -> bool {
             }
             sorts_by(p.inputs[0], below)
         }
-        _ => false
-    }
-}
-
-priv fn sorts_by(p: phys.PhysicalPlan, keys: [phys.SortKey]) -> bool {
-    match p.node {
-        .Sort(s) => {
-            if keys.len() > s.keys.len() { return false }
-            for i in 0..keys.len() { if s.keys[i] != keys[i] { return false } }
-            true
-        }
-        .Projection { .. } => is_sorted_by(p, keys)
         _ => false
     }
 }
@@ -249,6 +243,8 @@ priv fn drive_other(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mu
         }
         .Sort(_) | .Aggregate(_) | .GlobalLimit { .. } => give(rows_of(plan, env, passed_need(ops, sink, env))?, env, ops, sink, mut run)?
         .SortPreservingMerge { keys, fetch } => give(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
+        // One that merges all partitions in order.
+        .Repartition { .. } => give(sort_node(plan, plan.output_order(), .None, env)?, env, ops, sink, mut run)?
         .CoalescePartitions { fetch } | .OutputRequirement { fetch, .. } =>
             give(rows_of(plan.inputs[0], env, fetch)?, env, ops, sink, mut run)?
         .LocalLimit { fetch } => give(rows_of(plan.inputs[0], env, .Some(fetch))?, env, ops, sink, mut run)?
@@ -672,12 +668,16 @@ fn learn_keys(node: u64, build: col.Batch, left_keys: [view phys.PhysExpr], env:
     env.learn(node, col.Batch { columns, len: build.len })
 }
 
-/// The partial aggregation that a final one completes, if only exchanges are between them.
-priv fn partial_below(p: view phys.PhysicalPlan) -> Option<view phys.PhysicalPlan> from { p } {
+/// The partial aggregation that a final one completes, if only exchanges are between them. If the final one is `ordered`,
+/// what is above it may rely on the order of its groups. Then nothing that puts rows in order may be left out.
+priv fn partial_below(p: view phys.PhysicalPlan, ordered: bool) -> Option<view phys.PhysicalPlan> from { p } {
     match p.node {
         .Aggregate(a) => if a.mode is .Partial { .Some(p) } else { .None }
+        .Sort(_) if ordered => .None
+        .SortPreservingMerge { .. } if ordered && !is_one_stream(p.inputs[0]) => .None
+        .Repartition { .. } if ordered && !passes_on(p) => .None
         .Repartition { .. } | .CoalescePartitions { .. } | .SortPreservingMerge { .. } | .Sort(_) | .Cooperative =>
-            partial_below(p.inputs[0])
+            partial_below(p.inputs[0], ordered)
         _ => .None
     }
 }
@@ -690,7 +690,7 @@ priv fn aggregate_node(
     let is_final = a.mode is .Final | .FinalPartitioned
     let ordered = !(a.order_mode is .Linear)
     if is_final && env.meter.is_none() {
-        if partial_below(plan.inputs[0]) is .Some(below) && below.node is .Aggregate(part) {
+        if partial_below(plan.inputs[0], ordered) is .Some(below) && below.node is .Aggregate(part) {
             if env.pool.is_none() && counted_key(part, below.inputs[0]) is .Some((key, rows)) {
                 return [count_keys(part, key, rows, plan.schema, env)?]
             }

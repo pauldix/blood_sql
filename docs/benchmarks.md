@@ -350,6 +350,7 @@ In a test in C it read number columns up to 18 % faster and most text no faster,
 ```sh
 bench/fuzz.py --seed 1 --seconds 50
 bench/fuzz.py --nested --seed 1 --seconds 50    # structs, lists and maps
+bench/fuzz.py --orders --seed 1 --seconds 50    # plans that rely on the order of rows
 bench/fuzz.py --replay CASE.json...
 bench/fuzz.py --replay bench/fuzz_cases/*.json
 ```
@@ -398,6 +399,12 @@ With an error put into the reading of the files, which left out rows of one part
 With `--groups`, the tables have 270,000 to 700,000 rows, most of them with keys that hardly ever repeat
 (`bench/fuzz_groups.py`), and we use 4 or 8 threads.
 Half of the queries have more than 262,144 groups and come to the point where our workers stop looking up keys.
+
+With `--orders`, unions, groupings, windows, merge joins, limits and sorts lie on top of each other, over tables with
+several files that are each sorted, over windows and over other sorts (`bench/fuzz_orders.py`).
+The planner then leaves out sorts, and settings such as `prefer_existing_sort` and the number of partitions vary.
+Before the errors of 2026-12-25 were repaired, it found four kinds of wrong results within 29 seeds.
+If our rows are sorted as the query asks and those of DataFusion are not, that counts as an error of the reference.
 
 A seed always makes the same tables and queries, and the output names the seeds that ran.
 The binary is `target/bench_cli`, or the one that `BLOOD_SQL_CLI` names.
@@ -534,6 +541,11 @@ Each query below was run in DataFusion 56.0.0 by itself.
 13. `ORDER BY` can be left out of a plan with two joins, a constant from a subquery and `GROUP BY`; the cause is not known.
     With `t` as `SELECT column1 AS d, column2 AS s FROM (VALUES (1, 0), (1, -33))`, this returns 0 before -33:
     `SELECT x.s AS c0, CAST(z.c0 AS TIMESTAMP WITH TIME ZONE) AS c1 FROM t AS x JOIN t AS y ON x.s = x.s JOIN (SELECT 5 AS c0, d AS c2 FROM t) AS z ON x.d = z.c2 GROUP BY x.s, CAST(z.c0 AS TIMESTAMP WITH TIME ZONE) ORDER BY 1`
+14. `ORDER BY` is left out above a window whose result the planner takes for one that only grows, but does not.
+    With `t` as `SELECT * FROM (VALUES (1, 1, NULL), (1, 2, 5), (2, 1, 6)) AS v(a, b, x)`, a count over a sliding frame comes
+    as 1, 2, 1, and a maximum that begins with NULL as NULL, 6, 6 instead of 6, 6, NULL:
+    `SELECT count(*) OVER (PARTITION BY a ORDER BY b ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM t ORDER BY n`
+    `SELECT max(x) OVER (ORDER BY b, a) AS m FROM t ORDER BY m`
 
 Sums and averages of floats over a frame that slides differ in the last digits, because both engines add and subtract, in
 another order.

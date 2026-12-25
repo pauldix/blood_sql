@@ -23,9 +23,11 @@ one. Exit status 1 if there were any.
   --joins          only joins with many matches for a key, see fuzz_joins.py. Settings choose the kind of join and limit memory
   --spill          only joins with less memory than they want, so that most write their rows to files. DataFusion has no limit
   --groups         only groupings with many different keys over 270,000 rows and more, on 4 or 8 threads, see fuzz_groups.py
+  --orders         only unions, groupings, windows, joins and limits over inputs that come sorted, see fuzz_orders.py
   --scans          only scans with filters, the kind of query that loses rows if a file is pruned wrongly
 """
 import argparse
+import collections
 import json
 import os
 import random
@@ -49,6 +51,7 @@ import fuzz_gen as gen  # noqa: E402
 import fuzz_groups  # noqa: E402
 import fuzz_joins  # noqa: E402
 import fuzz_nested as nest  # noqa: E402
+import fuzz_orders  # noqa: E402
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 import results_cmp  # noqa: E402
@@ -187,7 +190,13 @@ class Case:
                 whole = "CREATE EXTERNAL TABLE from_%s STORED AS PARQUET LOCATION '%s'" % (name, path)
                 why = fuzz.ours.run([whole], [copy_sql("from_" + name, ours, layout)], [ours + ".copy"])[0]
                 self.broken = why and ("writer", why)
-            self.setup.append("CREATE EXTERNAL TABLE %s STORED AS PARQUET LOCATION '%s'" % (name, ours))
+            order = ""
+            if name in layout.get("sorted", {}) and isinstance(fuzz.ours, Blood):
+                ours, order = self.sorted_files(name, cols, rows, layout)
+            copied = name in layout.get("in_memory", [])
+            self.setup.append("CREATE EXTERNAL TABLE %s STORED AS PARQUET %sLOCATION '%s'" % ("file_" * copied + name, order, ours))
+            if copied:
+                self.setup.append("CREATE TABLE %s AS SELECT * FROM file_%s" % (name, name))
             if self.memory:
                 self.memory += ["CREATE EXTERNAL TABLE file_%s STORED AS PARQUET LOCATION '%s'" % (name, path),
                                 "CREATE TABLE %s AS SELECT * FROM file_%s" % (name, name)]
@@ -197,7 +206,31 @@ class Case:
         if isinstance(fuzz.ours, Mutant) and any(nest.nested(k) for cols, _ in tables.values() for _, k in cols):
             self.setup = self.ref_setup  # DataFusion's scans fail on many nested columns, which is not what is tested.
 
+    def sorted_files(self, name, cols, rows, layout):
+        """The same rows in several files, each sorted, and what says so in the statement for the table."""
+        by, files = layout["sorted"][name]
+        names, keys = [c for c, _ in cols], []
+        # A smaller table may not have all columns.
+        while any(x.split(" ")[0] not in names for x in by):
+            by = by[:-1]
+        for x in by:
+            c, _, how = x.partition(" ")
+            down = how.startswith("DESC")
+            keys.append((names.index(c), down, "FIRST" in how or down))
+        rows = list(rows)
+        for i, down, first in keys[::-1]:
+            rows.sort(key=lambda x: (0, 0) if x[i] is None else (1, x[i]), reverse=down)
+            rows.sort(key=lambda x: (x[i] is None) != first)
+        at = "%s/%s_files" % (self.dir, name)
+        os.makedirs(at)
+        for k in range(files):
+            some = [x for i, x in enumerate(rows) if (i * 7919 >> 3) % files == k]
+            pq.write_table(pa.table({c: pa.array([x[i] for x in some], nest.arrow_type(t)) for i, (c, t) in enumerate(cols)}), "%s/%d.parquet" % (at, k), row_group_size=layout["group"])
+        return at + "/", "WITH ORDER (%s) " % ", ".join(by) if by else ""
+
     def close(self):
+        for name in self.layout.get("sorted", {}):
+            shutil.rmtree("%s/%s_files" % (self.dir, name), ignore_errors=True)
         if os.path.isdir(self.dir + "/spill"):
             os.rmdir(self.dir + "/spill")
         for f in os.listdir(self.dir):
@@ -255,7 +288,14 @@ class Case:
                 self.fuzz.exhausted += 1
                 found.append(None)
                 continue
-            self.fuzz.errors += a is not None and b is not None
+            if a is not None and b is not None:
+                self.fuzz.errors += 1
+                self.fuzz.both["%s | %s" % (a[:200], b[:200])] += 1
+            if b and "SanityCheckPlan" in b and "sorted" in self.layout:
+                # DataFusion refuses the same plans, but not on one partition.
+                self.fuzz.refused += 1
+                found.append(None)
+                continue
             if b == "trap: more than %d MB" % MEMORY:
                 mb, why = self.fuzz.ref.peak(self.ref_setup, sql, o + ".ref")
                 much = why is None and mb * 4 >= MEMORY
@@ -269,13 +309,15 @@ class Case:
                 found.append(("error", b))
             elif a is not None:
                 # Not all errors of DataFusion are intended.
-                internal = re.search(r"crashed|panic|internal error|sanitycheckplan|not implemented|not supported|invalid comparison operation", a, re.I)
+                internal = re.search(r"crashed|panic|internal error|to be ordered|sanitycheckplan|not implemented|not supported|invalid comparison operation", a, re.I)
                 internal = internal or mem  # What it does with nested values has more gaps; our two results agree.
                 self.fuzz.unchecked += internal is not None
                 found.append(None if internal else ("no error", "the reference says: " + a))
             else:
                 x, y = results_cmp.Result(o + ".ours"), results_cmp.Result(o + ".ref")
                 wrong, note = results_cmp.compare(x, y, sql)
+                if wrong and wrong.startswith("order differs") and self.reference_unsorted(o, sql):
+                    self.fuzz.unchecked, wrong = self.fuzz.unchecked + 1, None
                 if not wrong and self.fuzz.types and " is " in note:
                     wrong = "type: " + note
                 # Is it the scan, or what comes after it?
@@ -286,6 +328,35 @@ class Case:
                 if os.path.exists(o + end):
                     os.unlink(o + end)
         return found
+
+    def reference_unsorted(self, out, sql):
+        """Whether our rows are those of DataFusion, sorted as the query asks, and only DataFusion's order is wrong: it takes a
+        count over a frame of a few rows for one that only grows, and does not sort by it. With a LIMIT, which would then take
+        other rows, its result without the limit is sorted and cut here."""
+        keys = re.search(r" ORDER BY (\d+(?: DESC| ASC)?(?: NULLS (?:FIRST|LAST))?(?:, \d+(?: DESC| ASC)?(?: NULLS (?:FIRST|LAST))?)*)(?: LIMIT (\d+))?(?: OFFSET (\d+))?$", sql)
+        if not keys:
+            return False
+
+        def rows(path):
+            with pa.OSFile(path) as f:
+                t = pa.ipc.open_stream(f).read_all()
+            return list(zip(*[c.to_pylist() for c in t.columns])) if t.num_columns else []
+
+        ours, ref = rows(out + ".ours"), rows(out + ".ref")
+        if keys.group(2) or keys.group(3):
+            if self.fuzz.ref.run(self.ref_setup, [sql[:keys.end(1)]], [out + ".ref"])[0]:
+                return False
+            ref = rows(out + ".ref")
+        want = list(ref)
+        for k in keys.group(1).split(", ")[::-1]:
+            i, _, how = k.partition(" ")
+            i, down = int(i) - 1, how.startswith("DESC")
+            first = "FIRST" in how or down and "LAST" not in how
+            want.sort(key=lambda x: (0, 0) if x[i] is None else (1, x[i]), reverse=down)
+            want.sort(key=lambda x: (x[i] is None) != first)
+        at = int(keys.group(3) or 0)
+        # All columns are keys, or rows with equal keys could come in any order.
+        return want != ref and ours == want[at:at + int(keys.group(2) or len(want))]
 
     def scan_difference(self, sql, file, memory, out):
         """What a scan of the files makes different from the same rows in memory. An error of both is for the comparison with DataFusion."""
@@ -317,7 +388,8 @@ class Fuzz:
         self.out = opts.out or engines.DATA + "/fuzz"
         self.temp = "%s/tmp_%d" % (self.out, os.getpid())
         os.makedirs(self.temp)
-        self.count = self.errors = self.unchecked = self.exhausted = self.limited = self.spilled = 0
+        self.count = self.errors = self.unchecked = self.exhausted = self.limited = self.spilled = self.refused = 0
+        self.both = collections.Counter()
         self.types = opts.types
         self.ref = Reference(1, 8192)
         self.ours = Mutant(opts.mutate) if opts.mutate else Blood(opts.threads or 4)
@@ -432,6 +504,11 @@ def random_case(opts, seed):
         layout["split"] = split
         g = fuzz_groups.Gen(r, tables)
         return tables, layout, [g.group_query() for _ in range(opts.queries)]
+    if opts.orders:
+        tables, layout = fuzz_orders.random_tables(r), fuzz_orders.random_layout(r)
+        layout["split"] = split
+        g = fuzz_orders.Gen(r, tables)
+        return tables, layout, [g.ordered_query() for _ in range(opts.queries)]
     if opts.spill:
         tables, layout = fuzz_joins.large_tables(r), fuzz_joins.spill_layout(r)
         layout["split"] = split
@@ -465,6 +542,7 @@ def main():
     ap.add_argument("--joins", action="store_true", help="only joins with many matches for a key")
     ap.add_argument("--spill", action="store_true", help="only joins with less memory than they want")
     ap.add_argument("--groups", action="store_true", help="only groupings of many rows with many different keys")
+    ap.add_argument("--orders", action="store_true", help="only queries whose plans rely on the order of rows")
     ap.add_argument("--show", action="store_true", help="only print the queries of the seed")
     opts = ap.parse_args()
     if opts.show:
@@ -502,7 +580,9 @@ def main():
                 if d[0] == "error" and any(k[0] == error_class(d) for k in seen):
                     seen[next(k for k in seen if k[0] == error_class(d))] += 1
                     continue
+                errors, both = f.errors, f.both.copy()
                 small, sql, d = f.shrink(tables, layout, q, d)
+                f.errors, f.both = errors, both  # Many of the smaller queries are not valid.
                 key = (error_class(d), "" if d[0] == "error" else shape(sql))
                 seen[key] = seen.get(key, 0) + 1
                 if seen[key] > 1:
@@ -517,8 +597,10 @@ def main():
             seed += 1
     finally:
         f.finish()
-    print("%d queries, %d failed in both engines, %d only in the reference by an internal error, %s%d kinds of differences (%s); seeds %d to %d; %.0f s" % (
-        n, f.errors, f.unchecked, "%d refused for the memory limit, " % f.exhausted + "%d wrote files, " % f.spilled * opts.spill if opts.joins or opts.spill else "", len(seen), ", ".join("%s ×%d" % (k[0][0], c) for k, c in seen.items()) or "none", opts.seed, seed - 1, time.time() - start))
+    print("%d queries, %d failed in both engines, %d only in the reference by an internal error, %s%s%d kinds of differences (%s); seeds %d to %d; %.0f s" % (
+        n, f.errors, f.unchecked, "%d refused by the check of the plan, " % f.refused if opts.orders else "", "%d refused for the memory limit, " % f.exhausted + "%d wrote files, " % f.spilled * opts.spill if opts.joins or opts.spill else "", len(seen), ", ".join("%s ×%d" % (k[0][0], c) for k, c in seen.items()) or "none", opts.seed, seed - 1, time.time() - start))
+    if f.errors * 20 > n:
+        print("so many failed that something else may be wrong, most often with: " + f.both.most_common(1)[0][0].replace("\n", " "))
     return 1 if seen else 0
 
 

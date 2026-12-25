@@ -1,0 +1,103 @@
+/// What relies on the order of its input, over inputs that are each sorted, but not all together.
+namespace exec
+
+priv fn by_first(s: col.Schema, columns: u64) -> Vec<phys.SortKey> {
+    [phys.SortKey { expr: phys.PhysExpr.col(s, i), options: phys.SortOptions { descending: false, nulls_first: false } } for i in 0..columns]
+}
+
+/// The rows of `t`, those with the larger `v` first, and each half sorted.
+priv fn two_sorted(t: MemTable, half: i64) -> phys.PhysicalPlan {
+    let v = phys.PhysExpr.col(t.schema, 1)
+    let a = sorted_by_two(filtered(scan_of(t), phys.PhysExpr.predicate(v.clone(), .GtEq, int(half))))
+    let b = sorted_by_two(filtered(scan_of(t), phys.PhysExpr.predicate(v, .Lt, int(half))))
+    phys.PhysicalPlan.new(.Union, [a, b], t.schema.clone())
+}
+
+/// `sum(v), count(v)` by `k` in two steps with a merge between them, and what the second step expects of its input.
+priv fn merged_groups(move input: phys.PhysicalPlan, registry: expr.Registry) -> (phys.PhysicalPlan, bool) {
+    let s = input.schema.clone()
+    let single = grouped(input.clone(), registry)
+    let .Aggregate(a) = single.node else { return (single, false) }
+    let half = phys.PhysicalPlan.new(
+        .Aggregate(phys.Aggregate { mode: .Partial, group: a.group.clone(), aggs: a.aggs.clone(), input_schema: s.clone() }), [input], single.schema.clone(),
+    )
+    let keys = by_first(half.schema, 1)
+    let both = phys.PhysicalPlan.new(.SortPreservingMerge { keys, fetch: .None }, [half], single.schema.clone())
+    let p = phys.PhysicalPlan.new(
+        .Aggregate(phys.Aggregate { mode: .Final, group: a.group.clone(), aggs: a.aggs.clone(), input_schema: s }), [both], single.schema.clone(),
+    )
+    let ordered: bool = p.node is .Aggregate(f) && !(f.order_mode is .Linear)
+    (p, ordered)
+}
+
+test "a grouping of two sorted inputs is sorted" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_merged_groups()? } }
+
+priv fn check_merged_groups() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    for (n, groups) in [(20u64, 7u64), (5000, 13), (200000, 90000)] {
+        let t = numbers(n, groups, 640)
+        let want = run_test(sorted_by(grouped(scan_of(t), registry), 0, false, .None), t)?
+        let (p, ordered) = merged_groups(two_sorted(t, (n / 2).to_i64()), registry)
+        assert ordered
+        let got = run_test(p.clone(), t)?
+        assert same_values(got, want)
+        // The next one finishes a group as soon as another key comes.
+        let again = run_test(grouped(p.clone(), registry), t)?
+        assert again.len == want.len && values_of(again.columns[1]) == values_of(want.columns[1])
+        // A limit takes the first ones.
+        let s = p.schema.clone()
+        let few = run_test(phys.PhysicalPlan.new(.GlobalLimit { skip: 0, fetch: .Some(3) }, [p], s), t)?
+        assert few.len == 3 && values_of(few.columns[0]) == values_of(want.columns[0].slice(0, 3))
+    }
+}
+
+test "a window over sorted partitions has the rows of a group together" { provide { std.tasks.PoolTasks, std.sys.SystemFs } { check_merged_window()? } }
+
+priv fn check_merged_window() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let registry = func.registry()
+    let .Some(f) = registry.window("row_number") else { assert false; return }
+    for (n, groups) in [(20u64, 7u64), (5000, 13), (100000, 300)] {
+        let t = numbers(n, groups, 640)
+        let k = phys.PhysExpr.col(t.schema, 0)
+        let w = phys.WindowExpr {
+            call: .Function { func: f.clone(), args: [], ignore_nulls: false, reversed: false, facts: phys.window_facts(registry, f, false) }
+            name: "n", field: col.Field.new("n", .UInt64, false), partition_by: [k.clone()]
+            order_by: [phys.SortKey { expr: phys.PhysExpr.col(t.schema, 1), options: phys.SortOptions { descending: false, nulls_first: false } }]
+            frame: expr.WindowFrame.default_for(.Some(false))
+        }
+        let s = t.schema.clone()
+        s.fields.push(w.field.clone())
+        let both = two_sorted(t, (n / 2).to_i64())
+        let parts = phys.PhysicalPlan.new(
+            .Repartition { partitioning: .Hash { exprs: [k.clone()], n: 4 }, preserve_order: true }, [both], t.schema.clone(),
+        )
+        let got = run_test(phys.PhysicalPlan.new(.BoundedWindowAgg { exprs: [w], mode: .Sorted, partition_keys: [k] }, [parts], s), t)?
+        assert got.len == n
+        let (keys, v) = (values_of(got.columns[0]), values_of(got.columns[1]))
+        let seen: u64 = 0
+        for i in 0..n {
+            let more: bool = i > 0 && keys[i] == keys[i - 1]
+            seen = if more { seen + 1 } else { 1 }
+            assert got.columns[2].value(i) is .UInt(x) && x == seen
+            assert !more || (v[i - 1] ?? 0) < (v[i] ?? 0)
+        }
+    }
+}
+
+test "only what is surely one sorted stream counts as such" {
+    let t = numbers(100, 7, 10)
+    let one = sorted_by(scan_of(t), 0, false, .None)
+    assert is_one_stream(one) && is_one_stream(scan_of(t))
+    let both = two_sorted(t, 50)
+    assert !is_one_stream(both)
+    let s = t.schema.clone()
+    for n in [1u64, 4] {
+        let p = phys.PhysicalPlan.new(.Repartition { partitioning: .Hash { exprs: [phys.PhysExpr.col(s, 0)], n }, preserve_order: true }, [both.clone()], s.clone())
+        // One partition of several is made by merging them.
+        assert is_one_stream(p) == (n == 1) && passes_on(p) == (n == 4)
+    }
+    let more = phys.PhysicalPlan.new(.SortPreservingMerge { keys: by_first(s, 2), fetch: .None }, [one.clone()], s.clone())
+    let same = phys.PhysicalPlan.new(.SortPreservingMerge { keys: by_first(s, 1), fetch: .None }, [one], s.clone())
+    assert !passes_on(more) && passes_on(same)
+    assert !passes_on(phys.PhysicalPlan.new(.SortPreservingMerge { keys: by_first(s, 1), fetch: .None }, [both], s.clone()))
+}

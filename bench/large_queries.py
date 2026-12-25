@@ -261,5 +261,33 @@ def files():
     return out
 
 
+def orders():
+    """Plans without a sort where one is expected, because all inputs come sorted: files, windows and other sorts. Their rows have to be merged."""
+    keep = ["SET datafusion.optimizer.prefer_existing_sort = true"]
+    one = keep + ["SET datafusion.optimizer.repartition_aggregations = false"]
+    write = ["COPY (SELECT c, day, id, u, v, t FROM b WHERE id % 5 = {0} ORDER BY c, day, id) TO '{{tmp}}/runs/{0}.parquet'".format(k) for k in range(5)]
+    write.append("CREATE EXTERNAL TABLE runs STORED AS PARQUET WITH ORDER (c, day, id) LOCATION '{tmp}/runs/'")
+    runs = {
+        "window": ("SELECT id, row_number() OVER (PARTITION BY c ORDER BY day, id), sum(v) OVER (PARTITION BY c, day ORDER BY id) FROM runs", keep),
+        "window_unordered": ("SELECT id, sum(v) OVER (PARTITION BY c) FROM runs", keep),
+        "window_all": ("SELECT id, sum(v) OVER (ORDER BY c, day, id) FROM runs", keep),
+        "groups": ("SELECT c, day, count(*), sum(v), min(t) FROM runs GROUP BY c, day ORDER BY c, day", one),
+        "groups_twice": ("SELECT c, count(*), sum(n) FROM (SELECT c, day, count(*) AS n FROM runs GROUP BY c, day) GROUP BY c ORDER BY c", one),
+        "distinct_calls": ("SELECT c, count(DISTINCT day), count(DISTINCT u) FROM runs GROUP BY c ORDER BY c", one),
+        "limit": ("SELECT c, day, count(*) FROM runs GROUP BY c, day ORDER BY c, day LIMIT 700", one),
+        "window_over_groups": ("SELECT c, day, n, sum(n) OVER (PARTITION BY c ORDER BY day) FROM (SELECT c, day, count(*) AS n FROM runs GROUP BY c, day)", one),
+        "merge_join": ("SELECT x.id, row_number() OVER (PARTITION BY x.c ORDER BY x.day, x.id) FROM runs x JOIN runs y ON x.c = y.c AND x.day = y.day AND x.id = y.id", keep + MERGE),
+        "union": ("SELECT c, day, sum(id) OVER (PARTITION BY c ORDER BY day, id) FROM (SELECT c, day, id FROM runs UNION ALL SELECT c, day, id + 1000000 FROM runs)", keep),
+    }
+    out = [Q("files_" + k, sql, "ORDER BY" in sql[-30:], settings, write, ref=sql.replace("FROM runs", "FROM b").replace("JOIN runs", "JOIN b")) for k, (sql, settings) in runs.items()]
+    # Sorted by a window and by a sort. On several threads a second grouping by fewer keys is enough.
+    two = "SELECT row_number() OVER (ORDER BY t) AS n, skew AS k FROM b UNION SELECT * FROM (SELECT third, v FROM a ORDER BY third, v LIMIT 200000)"
+    out.append(Q("branches", two + " ORDER BY 1, 2", True))
+    out.append(Q("branches_groups", "SELECT n, count(*) FROM (%s) GROUP BY n" % two))
+    out.append(Q("branches_limit", "SELECT n, count(*), max(k) FROM (%s) GROUP BY n ORDER BY n LIMIT 1000" % two, True))
+    out.append(Q("branches_window", "SELECT n, sum(n) OVER (ORDER BY n) FROM (SELECT DISTINCT n FROM (%s))" % two))
+    return out
+
+
 PARTS = {"joins": joins(), "merge_joins": merge_joins(), "groups": groups(), "distinct": distinct(), "limits": limits(), "sets": sets(), "windows": windows(), "sorts": sorts(),
-         "recursion": recursion(), "subqueries": subqueries(), "files": files()}
+         "recursion": recursion(), "subqueries": subqueries(), "files": files(), "orders": orders()}

@@ -154,6 +154,14 @@ A limit above stops the input as soon as enough groups are finished.
 Runs of the ordered keys that are longer than a chunk gain nothing, except with a memory limit of less than 64 MB for each
 worker: then one worker does it all in the order of the input, and all groups are finished when the ordered keys change.
 
+A plan says for each partition in which order its rows come, but here all partitions are one stream, one after the other.
+So a node that merges sorted partitions may only be left out if the rows surely come as one sorted stream
+(`is_one_stream`): out of a sort, a merge or a scan of one partition, through nodes that keep the order.
+A union of sorted inputs is none, nor is a table of several sorted files.
+Otherwise a final aggregation whose groups come sorted runs apart from its partial one, with the merge or the sort of the plan
+in between, and a window sorts the rows of all partitions together.
+Until 2026-12-25 these merges were left out, which gave groups twice and wrong windows.
+
 With a limit above and no order, the groups can be chosen before any worker starts (`known_groups.blood`).
 They are the first ones that appear in the first rows of the input, just those that a limit takes of the whole result.
 The aggregation then reads the input again from its start and keeps only rows of these groups, so their results are complete.
