@@ -171,7 +171,8 @@ The build side is complete before the probe side opens its files. So a scan ther
 1. The least and the greatest key, or a list of all keys if there are at most 20, become ordinary conditions of the
    scan. They also rule out row groups by their bounds.
 2. Rows that pass are looked up in the join's own index, before any other column is decoded. For a single whole number
-   whose range is at most 256 times the number of rows there is a bitmap instead, which stays in the cache.
+   whose range is at most 256 times the number of rows, or below two million, there is a bitmap instead, which stays in
+   the cache.
    If that keeps more than three quarters of the first 16,384 rows of a piece, the rest of the piece goes without.
 3. The join looks at all rows that are left as if there were no filter, so a filter never decides a result.
 
