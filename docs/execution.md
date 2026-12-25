@@ -120,8 +120,10 @@ Every worker groups its rows in a table of at most 262,144 groups (`ExecContext.
 A worker with more moves its partial states to 64 partitions by hash and starts again.
 At the end, one worker merges the tables if they have at most 8192 groups together.
 Otherwise all are partitioned, and the partitions are merged in parallel.
-If few groups count many distinct values, one worker merges everything but the sets of these values.
-The pairs of group and value in all sets are divided by hash, and the parts are counted in parallel (`merge_sets.blood`).
+If few groups have sets of many distinct values, one worker merges everything but these sets.
+The pairs of group and value in all sets are divided by hash, and the parts are merged in parallel (`merge_sets.blood`).
+Aggregates that keep all values, as `median` does, take over what the workers have as it is.
+Then the workers share the evaluation, each for some groups with about as many values as others.
 With more groups that only happens if one of them has so many of the values that it would keep a worker busy to the end.
 Partitions by a single whole number go by the hash of its block, so that a partition's keys stay close together.
 A worker that finds hardly any repeated keys stops looking them up and only partitions.

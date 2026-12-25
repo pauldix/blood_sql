@@ -152,6 +152,15 @@ def distinct():
     out += [Q("each_" + k, "SELECT %s%s, %s FROM %s GROUP BY %s" % ("" if k == "sets" else by + ", ", x, more, table, by)) for k, (by, x, table) in many.items()]
     # One large group beside many small ones.
     out.append(Q("each_large", "SELECT CASE WHEN id % 3 = 0 THEN u % 20000 ELSE -1 END AS g, count(DISTINCT w1), count(DISTINCT wn), min(t), " + more + " FROM b GROUP BY g"))
+    # Aggregates that keep all values, sets of texts, and sums of sets go the same ways.
+    # Not 0.9: DataFusion cuts the place between two values to a millionth, so its `percentile_cont` can be a little too low.
+    keeps = {"median": "median(w1), median(v), percentile_cont(0.75) WITHIN GROUP (ORDER BY u), count(DISTINCT wn)",
+             "sums": "sum(DISTINCT u), sum(DISTINCT -v), bit_xor(DISTINCT w1), avg(DISTINCT u)", "texts": "count(DISTINCT t), count(DISTINCT tn), count(DISTINCT w1), min(tl)",
+             "lists": "md5(array_to_string(array_agg(u ORDER BY u), ',')), md5(array_to_string(array_agg(t ORDER BY v DESC, id), ',')), nth_value(w1, 5 ORDER BY w2, id)"}
+    for k, x in keeps.items():
+        out.append(Q("each_%s" % k, "SELECT c, yes, %s, %s FROM b GROUP BY c, yes" % (x, more)))
+        out.append(Q("each_%s_large" % k, "SELECT CASE WHEN id % 3 = 0 THEN u % 90000 ELSE -1 END AS g, " + x + ", " + more + " FROM b GROUP BY g"))
+        out.append(Q("each_%s_all" % k, "SELECT %s, %s FROM b" % (x, more)))
     out.append(Q("each_none", "SELECT count(DISTINCT w1), count(DISTINCT wn), count(DISTINCT CASE WHEN id < 0 THEN u END), %s FROM b" % more))
     out.append(Q("each_big", "SELECT few % 3, count(DISTINCT id), count(DISTINCT k), count(*) FROM big GROUP BY few % 3"))
     out.append(Q("count_big", "SELECT count(DISTINCT id), count(*) FROM big", memory="12M"))

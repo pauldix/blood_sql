@@ -9,13 +9,15 @@ priv fn counting(name: str, t: col.DataType, distinct: bool) -> Accumulator fail
     Accumulator.new(AggSpec { code: d.code, name: name.clone(), arg_fields: move fields, return_field: move out, distinct })?
 }
 
-/// The counts of `workers` sets that number the groups differently: merged one after another, and by shares.
-priv fn check_shares(t: col.DataType, workers: u64, groups: u64, values: u64, rows: u64) fails { expr.SqlError } {
+/// Results of `workers` accumulators that number the groups differently: merged through partial states, and by shares of
+/// their sets or by taking what they keep.
+priv fn check_shares(name: str, t: col.DataType, distinct: bool, workers: u64, groups: u64, values: u64, rows: u64)
+    fails { expr.SqlError } {
     let x: u64 = 88172645463325252
-    let sets: Vec<Accumulator> = []
+    let some: Vec<Accumulator> = []
     let numbers: Vec<Vec<u32>> = []
     for w in 0..workers {
-        let a = counting("count", t, true)?
+        let a = counting(name, t, distinct)?
         // Some workers miss the last groups, and one has no rows at all.
         let own: u64 = if w % 3 == 1 { std.num.max(groups / 2, 1) } else { groups }
         numbers.push([((g + w * 7) % groups).to_u32() for g in 0..own])
@@ -35,58 +37,101 @@ priv fn check_shares(t: col.DataType, workers: u64, groups: u64, values: u64, ro
             let args: Vec<col.Arg> = [.Column(c)]
             a.update(AggInput { args, from: 0, to: n, groups: .Ids(ids) }, own)?
         }
-        assert a.counts_pairs()
-        sets.push(a)
+        some.push(a)
     }
-    let pairs: Vec<PairShares> = [sets[w].share_pairs(numbers[w]) for w in 0..workers]
-    let counts: Vec<i64> = Vec.filled(groups, 0i64)
-    for q in 0..SET_SHARES {
-        let some = count_pairs(pairs, q, groups)
-        for g in 0..groups { counts[g] += some[g].to_i64() }
-    }
-    let merged = counting("count", t, true)?
+    let merged = counting(name, t, distinct)?
     for w in 0..workers {
         let n: u64 = numbers[w].len()
-        sets[w].resize(n)
-        sets[w].seal()?
-        assert !sets[w].counts_pairs() || rows == 0 || w == 2
-        let states = sets[w].state(0, n)?
-        let some: Vec<view col.Column> = []
-        for i in 0..states.len() { let c: view col.Column = states[i]; some.push(c) }
-        merged.merge(some, .Ids(numbers[w]), groups)?
+        let a = some[w].clone()
+        a.resize(n)
+        a.seal()?
+        merged.merge(agg_views(a.state(0, n)?), .Ids(numbers[w]), groups)?
     }
     merged.seal()?
-    let want = merged.evaluate(0, groups)?
-    let done = counting("count", t, true)?
-    done.set_counts(move counts)
+    let want = test_show(merged.evaluate(0, groups)?)
+    let done = counting(name, t, distinct)?
+    if distinct {
+        for w in 0..workers { assert some[w].shares_set() }
+        let shares: Vec<SetShares> = [some[w].share_set(numbers[w]) for w in 0..workers]
+        assert some[0].counts_set() == (name == "count")
+        if name == "count" {
+            let counts: Vec<i64> = Vec.filled(groups, 0i64)
+            for q in 0..SET_SHARES {
+                let part = count_share(shares, q, groups)
+                for g in 0..groups { counts[g] += part[g].to_i64() }
+            }
+            done.set_counts(move counts)
+        } else {
+            let fed: Vec<Accumulator> = []
+            for q in 0..SET_SHARES { fed.push(some[0].feed_share(shares, q, groups)?) }
+            done.set_fed(move fed, groups)?
+        }
+    } else {
+        for w in 0..workers {
+            assert some[w].takes_whole()
+            done.take_whole(mut some[w], numbers[w], groups)
+        }
+    }
     done.resize(groups)
     done.seal()?
-    let got = done.evaluate(0, groups)?
-    assert got.data is .I64(a) && want.data is .I64(b) && a.view_of()[0..groups] == b.view_of()[0..groups]
+    assert test_show(done.evaluate(0, groups)?) == want
+    // In pieces it is the same.
+    if !distinct {
+        for parts in [1u64, 2, 32] {
+            let cuts = done.cut_groups(parts)
+            assert cuts.len() <= parts + 1 && cuts[0] == 0 && cuts[cuts.len() - 1] == groups
+            let all: str = ""
+            for i in 0..cuts.len() - 1 {
+                if i > 0 { all.push(" ") }
+                all.push(test_show(done.evaluate(cuts[i], cuts[i + 1])?))
+            }
+            assert all == want
+        }
+    }
 }
 
-test "sets that are counted by shares have as many values as merged ones" {
-    for t in [col.DataType.Int64, .UInt8, .Int32, .Float64] {
+test "sets that are merged by shares have the results of merged states" {
+    for t in [col.DataType.Int64, .UInt8, .Int32, .Float64, .Utf8] {
         for groups in [1u64, 5, 700] {
             let most: u64 = if t is .UInt8 { 200 } else { 100000 }
             for values in [1u64, 3, most] {
-                for workers in [2u64, 5] { check_shares(t, workers, groups, values, 5000)? }
+                for workers in [2u64, 5] { check_shares("count", t, true, workers, groups, values, 3000)? }
             }
         }
     }
 }
 
-test "only counts of values in pairs are shared" {
-    assert counting("count", .Int64, true)?.counts_pairs()
-    assert !counting("count", .Int64, false)?.counts_pairs()
-    assert !counting("sum", .Int64, true)?.counts_pairs()
-    let a = counting("count", .Utf8, true)?
-    let b = col.Builder.new(.Utf8, 1)
-    let _ = try b.push_str("a")
-    let c = b.finish()
-    let args: Vec<col.Arg> = [.Column(c)]
-    a.update(AggInput { args, from: 0, to: 1, groups: .One }, 1)?
-    assert !a.counts_pairs()
+test "sums of sets that are merged by shares have the results of merged states" {
+    for name in ["sum", "bit_xor"] {
+        for t in [col.DataType.Int64, .UInt64, .Int32, .Int16, .UInt32] {
+            // The planner casts narrow numbers before it sums them.
+            if name == "sum" && !(t is .Int64 | .UInt64) { continue }
+            for groups in [1u64, 5, 700] {
+                for values in [1u64, 3, 30000] { check_shares(name, t, true, 4, groups, values, 3000)? }
+            }
+        }
+    }
+}
+
+test "what is taken whole has the results of merged states" {
+    for name in ["median", "array_agg"] {
+        for t in [col.DataType.Int64, .Float64, .Float32] {
+            for groups in [1u64, 5, 700] {
+                for values in [1u64, 3, 30000] {
+                    for workers in [2u64, 5] { check_shares(name, t, false, workers, groups, values, 3000)? }
+                }
+            }
+        }
+    }
+}
+
+test "only sets that can be are shared" {
+    assert !counting("count", .Int64, false)?.shares_set()
+    assert !counting("sum", .Float64, true)?.shares_set()
+    assert !counting("avg", .Float64, true)?.shares_set()
+    assert !counting("array_agg", .Int64, true)?.shares_set()
+    assert !counting("array_agg", .Int64, true)?.takes_whole()
+    assert !counting("sum", .Int64, false)?.takes_whole()
 }
 
 test "a group with many of the values is seen" {
@@ -102,4 +147,35 @@ test "a group with many of the values is seen" {
         }
     }
     assert !counting("count", .Int64, true)?.has_large_group()
+}
+
+test "runs are merged as a stable sort orders them" {
+    let x: u64 = 88172645463325252
+    for n in [0u64, 1, 2, 3, 17, 1000, 5000] {
+        for runs in [1u64, 2, 3, 5, 64, 65, 5000] {
+            for values in [2u64, 50, 1000000] {
+                let keys: Vec<u64> = []
+                for i in 0..n {
+                    x = x ^ (x << 13)
+                    x = x ^ (x >> 7)
+                    x = x ^ (x << 17)
+                    keys.push(x % values)
+                }
+                let each: u64 = n / runs + 1
+                for r in 0..runs {
+                    if r * each >= n { break }
+                    let run: [u64] = keys.slice_mut(r * each, std.num.min(n, (r + 1) * each))
+                    run.sort()
+                }
+                let got: Vec<u32> = col.identity(n)
+                let want: Vec<u32> = col.identity(n)
+                want.sort_by({ a, b => keys[a.to_u64()].cmp(keys[b.to_u64()]) })
+                if n > 0 {
+                    let all: [u32] = got.slice_mut(0, n)
+                    agg_sort_runs(mut all, { a, b => keys[a.to_u64()].cmp(keys[b.to_u64()]) })
+                }
+                assert got == want
+            }
+        }
+    }
 }

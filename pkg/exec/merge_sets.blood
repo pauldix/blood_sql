@@ -6,8 +6,8 @@ namespace exec
 enum MergeWay {
     /// One worker's partial results after another's.
     States
-    /// It counts what is in sets. Each worker merges a share of the values.
-    Counted
+    /// It only sees different values, which are in sets. Each worker merges a share of the values.
+    Distinct
     /// It keeps the values themselves. They are put together as they are, and the workers share the evaluation.
     Whole
 }
@@ -32,9 +32,9 @@ fn merge_ways(p: AggPlan, locals: [AggLocal], workers: u64) -> Vec<MergeWay> {
         groups += l.groups()
         used += 1
         for k in 0..ways.len() {
-            let way: MergeWay = if l.accs[k].counts_pairs() { .Counted } else if l.accs[k].takes_whole() { .Whole } else { .States }
+            let way: MergeWay = if l.accs[k].shares_set() { .Distinct } else if l.accs[k].takes_whole() { .Whole } else { .States }
             // All workers have to agree.
-            ways[k] = if used == 1 || (ways[k] is .Counted) == (way is .Counted) && (ways[k] is .Whole) == (way is .Whole) { way } else { .States }
+            ways[k] = if used == 1 || (ways[k] is .Distinct) == (way is .Distinct) && (ways[k] is .Whole) == (way is .Whole) { way } else { .States }
         }
     }
     if used < 2 || groups > SHARED_WITH_LARGE || ways.all({ w => w is .States }) { return [] }
@@ -80,13 +80,20 @@ fn merge_shared(p: AggPlan, move h: AggLocal, move rest: Vec<AggLocal>, ways: [M
     for k in 0..ways.len() {
         match ways[k] {
             .States => {}
-            .Counted => {
+            .Distinct => {
                 let sets: Vec<view func.Accumulator> = []
                 let own: view func.Accumulator = accs[k]
                 sets.push(own)
                 for i in 0..rest.len() { let a: view func.Accumulator = rest[i].accs[k]; sets.push(a) }
-                let counts = count_shared(sets, ids, n)
-                accs[k].set_counts(move counts)
+                let shares: Vec<func.SetShares> = [func.SetShares {} for _ in 0..sets.len()]
+                std.tasks.par_for_chunks_mut(mut shares, 1) { i, mut one => one[0] = sets[i].share_set(ids[i]) }
+                if own.counts_set() {
+                    let counts = count_shared(shares, n)
+                    accs[k].set_counts(move counts)
+                } else {
+                    let fed = feed_shared(own, shares, n)?
+                    accs[k].set_fed(move fed, n)?
+                }
             }
             .Whole => {
                 for i in 0..rest.len() { accs[k].take_whole(mut rest[i].accs[k], ids[i + 1], n) }
@@ -98,14 +105,22 @@ fn merge_shared(p: AggPlan, move h: AggLocal, move rest: Vec<AggLocal>, ways: [M
 }
 
 /// How many different values each group has in all sets together.
-priv fn count_shared(sets: [view func.Accumulator], ids: [Vec<u32>], n: u64) -> Vec<i64> needs { std.tasks.Tasks } {
-    let pairs: Vec<func.PairShares> = [func.PairShares {} for _ in 0..sets.len()]
-    std.tasks.par_for_chunks_mut(mut pairs, 1) { i, mut one => one[0] = sets[i].share_pairs(ids[i]) }
+priv fn count_shared(shares: [func.SetShares], n: u64) -> Vec<i64> needs { std.tasks.Tasks } {
     let made: Vec<Vec<u32>> = [[] for _ in 0..func.SET_SHARES]
-    std.tasks.par_for_chunks_mut(mut made, 1) { q, mut one => one[0] = func.count_pairs(pairs, q, n) }
+    std.tasks.par_for_chunks_mut(mut made, 1) { q, mut one => one[0] = func.count_share(shares, q, n) }
     let counts: Vec<i64> = Vec.filled(n, 0i64)
     for m in made { for g in 0..n { counts[g] += m[g].to_i64() } }
     counts
+}
+
+/// The states of the function over the different values, one for each part of them.
+priv fn feed_shared(a: func.Accumulator, shares: [func.SetShares], n: u64) -> Vec<func.Accumulator>
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let parts: Vec<u64> = [q for q in 0..func.SET_SHARES]
+    let done: Vec<Result<func.Accumulator, expr.SqlError>> = std.tasks.par_map_dynamic(parts, 1, { q => try a.feed_share(shares, q, n) })
+    let out: Vec<func.Accumulator> = []
+    for d in move done { match move d { .Ok(x) => out.push(x), .Err(e) => { fail e } } }
+    out
 }
 
 /// The results of `n` groups, in pieces with about as many values each.

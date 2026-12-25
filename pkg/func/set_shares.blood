@@ -1,28 +1,55 @@
-/// Several workers count distinct values together.
+/// Several workers merge their sets of distinct values together.
 ///
 /// Each worker has a set of pairs of a group and a value, and its own numbers for the groups. The pairs of every set go into
-/// parts by their hash. All pairs that are equal are then in the same part, so each part is counted on its own.
+/// parts by their hash. All pairs that are equal are then in the same part, so each part is merged on its own.
 namespace func
 
 priv const SHARE_BITS: u64 = 5
 /// Into how many parts the pairs go.
 pub const SET_SHARES: u64 = 32
 
-/// The pairs of one worker by part, with the group numbers of the merged result.
-pub struct PairShares { parts: Vec<Vec<AggOwned>> = [] }
-
-/// Whether only the number of distinct values is wanted, and they are in a set of pairs.
-pub fn Accumulator.counts_pairs(a: Accumulator) -> bool {
-    let .Distinct(d) = a.state else { return false }
-    if d.fed > 0 || !(d.inner.view().state is .Count(_)) { return false }
-    let .Some(s) = d.seen.set else { return false }
-    s.slots.len() == 0
+/// What one worker has, by part, with the group numbers of the merged result: pairs, or, if values do not fit into 64 bits,
+/// rows of `values`.
+pub struct SetShares {
+    pairs: Vec<Vec<AggOwned>> = []
+    rows: Vec<Vec<AggKept>> = []
+    values: Option<col.Column> = .None
 }
 
-/// Whether one group has at least about a sixteenth of the distinct values, by a sample of them.
-pub fn Accumulator.has_large_group(a: Accumulator) -> bool {
+/// A kept row and the hash of its value and group.
+@derive(Copy)
+struct AggKept { hash: u64, row: u32, group: u32 }
+
+/// Whether the sets of this call can be merged by parts: values are counted, or whole numbers are given to a function that
+/// does not mind their order.
+pub fn Accumulator.shares_set(a: Accumulator) -> bool {
     let .Distinct(d) = a.state else { return false }
-    let groups: [u32] = d.seen.groups
+    if d.fed > 0 || d.seen.set.is_none() || d.seen.order.len() > 0 { return false }
+    d.counts() || (a.spec.code == AGG_SUM || a.spec.code == AGG_BIT_XOR) && agg_whole_number(a.spec.arg_fields[0].data_type)
+}
+
+/// Whether only the number of values is wanted.
+priv fn AggDistinct.counts(d: AggDistinct) -> bool { d.inner.view().state is .Count(_) }
+
+pub fn Accumulator.counts_set(a: Accumulator) -> bool { a.state is .Distinct(d) && d.counts() }
+
+priv fn agg_whole_number(t: col.DataType) -> bool {
+    match t.layout() {
+        .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 => true
+        _ => false
+    }
+}
+
+/// Whether one group has at least about a sixteenth of the values that are kept, by a sample of them.
+pub fn Accumulator.has_large_group(a: Accumulator) -> bool {
+    match a.state {
+        .Distinct(d) => agg_large_group(d.seen.groups)
+        .Buffer(b) => agg_large_group(b.groups)
+        _ => false
+    }
+}
+
+priv fn agg_large_group(groups: [u32]) -> bool {
     let step: u64 = groups.len() / 1024 + 1
     let some: Vec<u32> = [groups[i * step] for i in 0..groups.len() / step]
     some.sort()
@@ -34,33 +61,95 @@ pub fn Accumulator.has_large_group(a: Accumulator) -> bool {
     false
 }
 
-/// Divide the pairs. Group `i` of this accumulator has the number `ids[i]` in the result.
+/// Divide the set. Group `i` of this accumulator has the number `ids[i]` in the result.
 @overflow(wrap)
-pub fn Accumulator.share_pairs(a: Accumulator, ids: [u32]) -> PairShares {
-    let parts: Vec<Vec<AggOwned>> = []
-    let .Distinct(d) = a.state else { return PairShares {} }
-    let .Some(s) = d.seen.set else { return PairShares {} }
-    let room: u64 = s.held / SET_SHARES + s.held / (SET_SHARES * 4) + 16
-    for _ in 0..SET_SHARES { parts.push(Vec.with_capacity(room)) }
+pub fn Accumulator.share_set(a: Accumulator, ids: [u32]) -> SetShares {
+    let .Distinct(d) = a.state else { return SetShares {} }
+    let .Some(s) = d.seen.set else { return SetShares {} }
+    if s.hashes.len() > 0 { return agg_share_rows(d.seen, ids) }
+    let parts: Vec<Vec<AggOwned>> = agg_parts(s.held)
     for e in s.pairs {
         if e.owner == 0 { continue }
         let p = AggOwned { value: e.value, owner: ids[e.owner - 1].to_u64() + 1 }
         parts[agg_pair_hash(p) >> (64 - SHARE_BITS)].push(p)
     }
-    PairShares { parts }
+    SetShares { pairs: move parts }
 }
 
-/// How many different pairs of part `part` each of the `groups` groups has.
+/// Empty parts for `n` entries in all.
+priv fn agg_parts<T>(n: u64) -> Vec<Vec<T>> {
+    let parts: Vec<Vec<T>> = []
+    for _ in 0..SET_SHARES { parts.push(Vec.with_capacity(n / SET_SHARES + n / (SET_SHARES * 4) + 16)) }
+    parts
+}
+
 @overflow(wrap)
-pub fn count_pairs(from: [PairShares], part: u64, groups: u64) -> Vec<u32> {
+priv fn agg_share_rows(b: AggBuffer, ids: [u32]) -> SetShares {
+    let values: col.Column = agg_concat(b.chunks, 0)
+    let hashes: Vec<u64> = Vec.filled(values.len, 0x517c_c1b7_2722_0a95)
+    values.hash_into(mut hashes)
+    let parts: Vec<Vec<AggKept>> = agg_parts(values.len)
+    for i in 0..values.len {
+        let g: u32 = ids[b.groups[i]]
+        let h: u64 = col.hash_mix(col.hash_mix(0x9216_d5d9_8979_fb1b, hashes[i]), g.to_u64())
+        parts[h >> (64 - SHARE_BITS)].push(AggKept { hash: h, row: i.to_u32(), group: g })
+    }
+    SetShares { rows: move parts, values: .Some(values) }
+}
+
+/// How many different values each of the `groups` groups has in part `part`.
+pub fn count_share(from: [SetShares], part: u64, groups: u64) -> Vec<u32> {
     let counts: Vec<u32> = Vec.filled(groups, 0u32)
+    agg_unique_pairs(from, part, { p => counts[p.owner - 1] += 1 })
+    agg_unique_rows(from, part, { r => counts[r.group] += 1 })
+    counts
+}
+
+/// The state of the function, without `DISTINCT`, over the different values of part `part`.
+pub fn Accumulator.feed_share(a: Accumulator, from: [SetShares], part: u64, groups: u64) -> Accumulator fails { expr.SqlError } {
+    let plain: AggSpec = a.spec.clone()
+    plain.distinct = false
+    let out: Accumulator = Accumulator { state: agg_new_state(plain)?, keep: [0], spec: move plain }
+    let ids: Vec<u32> = []
+    let words: Vec<u64> = []
+    agg_unique_pairs(from, part, { p =>
+        ids.push((p.owner - 1).to_u32())
+        words.push(p.value)
+    })
+    let n: u64 = ids.len()
+    let c: col.Column = agg_of_words(a.spec.arg_fields[0].data_type, words)
+    let args: Vec<col.Arg> = [.Column(c)]
+    out.update(AggInput { args, from: 0, to: n, groups: .Ids(ids) }, groups)?
+    out
+}
+
+/// The column of which `agg_bits` gives these.
+@overflow(wrap)
+priv fn agg_of_words(t: col.DataType, w: [u64]) -> col.Column {
+    let data: col.ColumnData = match t.layout() {
+        .I8 => .I8(agg_map(w, 0i8, { x => x.to_i8() }))
+        .I16 => .I16(agg_map(w, 0i16, { x => x.to_i16() }))
+        .I32 => .I32(agg_map(w, 0i32, { x => x.to_i32() }))
+        .I64 => .I64(agg_map(w, 0i64, { x => x.to_i64() }))
+        .U8 => .U8(agg_map(w, 0u8, { x => x.to_u8() }))
+        .U16 => .U16(agg_map(w, 0u16, { x => x.to_u16() }))
+        .U32 => .U32(agg_map(w, 0u32, { x => x.to_u32() }))
+        _ => .U64(col.copy_vec(w))
+    }
+    col.Column.new(t.clone(), .None, move data)
+}
+
+/// Call `f` with each different pair of part `part`.
+@overflow(wrap)
+priv fn agg_unique_pairs(from: [SetShares], part: u64, f: (AggOwned) -> ()) {
     let most: u64 = 0
-    for f in from { if f.parts.len() > 0 { most = std.num.max(most, f.parts[part].len()) } }
+    for s in from { if s.pairs.len() > 0 { most = std.num.max(most, s.pairs[part].len()) } }
+    if most == 0 { return }
     let s = AggSet {}
     agg_pairs_reserve(mut s, most)
-    for f in from {
-        if f.parts.len() == 0 { continue }
-        let pairs: [AggOwned] = f.parts[part]
+    for one in from {
+        if one.pairs.len() == 0 { continue }
+        let pairs: [AggOwned] = one.pairs[part]
         let done: u64 = 0
         while done < pairs.len() {
             let m: u64 = std.num.min(AGG_AHEAD, pairs.len() - done)
@@ -76,7 +165,7 @@ pub fn count_pairs(from: [PairShares], part: u64, groups: u64) -> Vec<u32> {
                     if e.owner == 0 {
                         slots[at] = p
                         s.held += 1
-                        counts[p.owner - 1] += 1
+                        f(p)
                         break
                     }
                     at = (at + 1) & mask
@@ -85,17 +174,71 @@ pub fn count_pairs(from: [PairShares], part: u64, groups: u64) -> Vec<u32> {
             done += m
         }
     }
-    counts
+}
+
+/// Call `f` with one row for each different value and group of part `part`.
+@overflow(wrap)
+priv fn agg_unique_rows(from: [SetShares], part: u64, f: (AggKept) -> ()) {
+    let n: u64 = 0
+    for s in from { if s.rows.len() > 0 { n += s.rows[part].len() } }
+    if n == 0 { return }
+    let size: u64 = 256
+    while size < n * 2 { size *= 2 }
+    let mask: u64 = size - 1
+    // Which set a row is in, plus 1, and which entry of the part.
+    let slots: Vec<(u32, u32)> = Vec.filled(size, (0u32, 0u32))
+    for i in 0..from.len() {
+        if from[i].rows.len() == 0 { continue }
+        let .Some(own) = from[i].values else { continue }
+        let mine: [AggKept] = from[i].rows[part]
+        for k in 0..mine.len() {
+            let r: AggKept = mine[k]
+            let at: u64 = r.hash & mask
+            loop {
+                let (set, entry): (u32, u32) = slots[at]
+                if set == 0 {
+                    slots[at] = (i.to_u32() + 1, k.to_u32())
+                    f(r)
+                    break
+                }
+                let j: u64 = set.to_u64() - 1
+                let e: AggKept = from[j].rows[part][entry]
+                if e.hash == r.hash && e.group == r.group && from[j].values is .Some(other)
+                    && own.eq_rows(r.row.to_u64(), other, e.row.to_u64()) { break }
+                at = (at + 1) & mask
+            }
+        }
+    }
 }
 
 /// Forget the values. These are the results of `counts.len()` groups; nothing can be merged into them any more.
 pub fn Accumulator.set_counts(mut a: Accumulator, move counts: Vec<i64>) {
     let n: u64 = counts.len()
+    let inner: Accumulator = Accumulator { state: .Count(move counts), keep: [0], spec: a.spec.clone(), groups: n }
+    agg_replace_inner(mut a, move inner, n)
+}
+
+/// Forget the values. `fed` has the states of the function over all parts of them, for `n` groups.
+pub fn Accumulator.set_fed(mut a: Accumulator, move fed: Vec<Accumulator>, n: u64) fails { expr.SqlError } {
+    let all: Vec<u32> = col.identity(n)
+    let first: Option<Accumulator> = .None
+    for f in move fed {
+        f.resize(n)
+        if move first is .Some(x) {
+            let states: Vec<col.Column> = f.state(0, n)?
+            x.merge(agg_views(states), .Ids(all), n)?
+            first = .Some(x)
+        } else { first = .Some(f) }
+    }
+    if move first is .Some(x) { agg_replace_inner(mut a, move x, n) }
+}
+
+priv fn agg_replace_inner(mut a: Accumulator, move inner: Accumulator, n: u64) {
     a.state = match move std.mem.replace(mut a.state, .Null) {
         .Distinct(d) => {
-            let inner: Accumulator = d.inner.take()
-            inner.state = .Count(move counts)
-            inner.groups = n
+            // `evaluate` asks the inner function, whose result has the type of the old one's.
+            let old: Accumulator = d.inner.take()
+            inner.spec = old.spec.clone()
             d.inner.set(move inner)
             d.seen = AggBuffer { skip_nulls: true, set: .Some(AggSet {}) }
             d.fed = 0

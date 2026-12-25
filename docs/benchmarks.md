@@ -461,6 +461,10 @@ How a worker groups depends on a guess of how many groups there will be, and a w
 numbers of groups: on 2026-12-25, 300,000 to 500,000 random keys took up to 1.5 times as long as needed, and no suite showed it.
 Run it on a quiet machine after changes to `agg.blood`, `growth.blood` or `hashtable.blood`.
 
+`bench/scaling.py --shell PATH` checks that no aggregate takes longer on 8 threads than on 1, for 17 aggregates, also with
+one group that has 90 % of the rows.
+It takes a minute, and until 2026-12-25 it would have found `median`, `array_agg`, `nth_value` and `sum(DISTINCT x)`.
+
 `bench/decimals.py --shell PATH --work DIR` compares sums and products of decimals with exact arithmetic in Python, and
 writes and reads the largest number of every precision. On 2026-12-25 it found that our Parquet writer cut off large
 numbers of 19, 24, 36, 48, 60, 65 or 72 digits, since its first version.
