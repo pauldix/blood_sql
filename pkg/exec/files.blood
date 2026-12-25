@@ -55,6 +55,8 @@ pub struct FileSource {
     bytes: Tally
     /// Pages that the workers share.
     shared: view parquet_io.SharedPages
+    /// The mapped files. Parquet is read from these and not from `contents`.
+    maps: WorkerMaps
 }
 
 struct GroupTally { read: Tally, passed: Tally }
@@ -207,17 +209,21 @@ pub fn file_scan(
     s: phys.FileScan, node: u64, only: Option<u64>, filter: Option<view phys.PhysExpr>, keep: Option<[u64]>, env: Env, ops: [Op], sink: Sink, mut run: Run,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let maps: Vec<std.ReadMap> = []
+    let own: Vec<std.ReadMap> = []
+    let open: Vec<std.os.Fd> = []
     // The maps must be closed whatever happens.
     let shared = parquet_io.SharedPages.new(env.workers, s.projection.len())
-    let done = try scan_mapped(s, node, only, filter, keep, env, ops, sink, mut run, mut maps, shared)
+    let done = try scan_mapped(s, node, only, filter, keep, env, ops, sink, mut run, mut maps, mut own, mut open, shared)
     parquet_io.SharedPages.close(move shared)
+    for m in move own { let _ = try m.close() }
     for m in move maps { let _ = try m.close() }
+    for fd in move open { let _ = try std.sys.Fs.close(move fd) }
     done?
 }
 
 priv fn scan_mapped(
     s: phys.FileScan, node: u64, only: Option<u64>, filter: Option<view phys.PhysExpr>, keep: Option<[u64]>, env: Env, ops: [Op], sink: Sink, mut run: Run,
-    mut maps: Vec<std.ReadMap>, shared: parquet_io.SharedPages,
+    mut maps: Vec<std.ReadMap>, mut own_maps: Vec<std.ReadMap>, mut open: Vec<std.os.Fd>, shared: parquet_io.SharedPages,
 ) needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
     let parts: Vec<view phys.FilePart> = []
     let locations: Vec<str> = []
@@ -232,17 +238,21 @@ priv fn scan_mapped(
     // One map for each file, although several parts may be ranges of it.
     let map_of: Vec<u64> = []
     let paths: Map<str, u64> = Map.new()
+    let workers: u64 = run.locals.len()
+    let firsts: Vec<u64> = []
     for i in 0..parts.len() {
-        let known: u64 = paths.get(parts[i].path) ?? maps.len()
-        if known < maps.len() {
-            map_of.push(known)
-            continue
+        let at: u64 = paths.get(parts[i].path) ?? firsts.len()
+        map_of.push(at)
+        if at == firsts.len() {
+            let _ = paths.insert(parts[i].path.clone(), at)
+            firsts.push(i)
         }
-        let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(parts[i].path)) catch {
+    }
+    let hold = env.cx.maps_for_workers && s.format is .Parquet(_) && may_own(firsts.len(), workers)
+    for i in firsts {
+        let m = map_file(parts[i].path, hold, mut open) catch {
             e => fail expr.SqlError.ObjectStore("Object at location ${parts[i].path} not found: $e")
         }
-        let _ = paths.insert(parts[i].path.clone(), maps.len())
-        map_of.push(maps.len())
         maps.push(m)
     }
     let filters: Vec<phys.PhysExpr> = []
@@ -493,11 +503,13 @@ priv fn scan_mapped(
         }
     }
     if (top.is_some() || extremes.len() > 0) && files.len() > 0 && files[0].parquet.is_some() { cut_first(mut pieces, s.reverse_rows) }
+    if hold && pieces.len() > 1 && pays(wanted_bytes(files, pieces, stored), workers) { map_for_workers(maps, open, workers, mut own_maps) }
+    close_files(mut open)
     let source = FileSource {
         early, codes, lone_key: sink is .Aggregate { spec } && spec.group.exprs.len() == 1, given, met, judged: Tally.new(), bytes: Tally.new(), fields, top, extremes
         text: text_format(s), text_columns: stored
         files, contents, partition_values, locations, pieces, filter_columns: [f.columns() for f in filters], members, filters, outputs, output_columns, table_schema: s.table_schema
-        reverse_rows: s.reverse_rows, shared
+        reverse_rows: s.reverse_rows, shared, maps: WorkerMaps.new(maps, own_maps, move map_of, workers)
     }
     run_source(.Files(source), ops, sink, env, mut run)?
     if counted is .Some(c) && env.meter is .Some(m) {
@@ -508,6 +520,23 @@ priv fn scan_mapped(
         all.partition_rows = partition_rows(s, only, source.given)
         m.keep_scan(node, all)
     }
+}
+
+/// The stored size of these columns of the table in the row groups that are read.
+priv fn wanted_bytes(files: [OpenFile], pieces: [Piece], columns: [u64]) -> u64 {
+    let n: u64 = 0
+    for p in pieces {
+        if p.from > 0 { continue }
+        let file: view OpenFile = files[p.file]
+        let .Some(q) = file.parquet else { continue }
+        for c in columns {
+            if c >= file.columns.len() { continue }
+            let .Stored { at, .. } = file.columns[c] else { continue }
+            let node = q.schema.nodes[at]
+            for k in node.first_leaf..node.first_leaf + node.leaf_count { n += q.meta.row_groups[p.group].columns[k].total_compressed_size }
+        }
+    }
+    n
 }
 
 priv fn has_dynamic(e: phys.PhysExpr) -> bool { e.kind is .DynamicFilter { .. } || e.args.any({ x => has_dynamic(x) }) }
@@ -576,6 +605,9 @@ test "the first piece is cut from the side that is read first" {
         assert v.len() == 3
     }
 }
+
+/// Worker `w` reads no more.
+fn FileSource.give_back(f: FileSource, w: u64) { f.maps.give_back(w) }
 
 /// Pieces that a worker takes in one go. Small row groups go together: waking a worker for each costs more than reading
 /// it, and what a top-k learns from one may make the next one unnecessary.
@@ -728,7 +760,7 @@ pub fn read_piece(f: FileSource, i: u64, ops: [Op], sink: Sink, cx: EvalCx, mut 
         read_text(f, file, p, ops, sink, cx, mut l)?
         return
     }
-    let src = q.source(f.contents[p.file]).sharing(f.shared, p.file)
+    let src = q.source(f.maps.of(p.file, l.worker)).sharing(f.shared, p.file)
     if f.filters.len() == 0 && f.output_columns.len() == 0 {
         // Only the number of rows counts.
         f.gave(p.file, p.to - p.from)

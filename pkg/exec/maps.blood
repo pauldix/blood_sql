@@ -1,0 +1,99 @@
+/// Mapped files, and a map of its own for each worker.
+///
+/// When a map is closed, the kernel has to forget every page of it that was touched. One thread does that while all others
+/// wait: 5 ms for 130 MB, a third of the time of a simple query on eight threads. If a scan reads much of a few files, each
+/// worker therefore reads from a map of its own, and gives its pages back when it runs out of work. That goes on side by
+/// side, nobody else reads from the map, and closing the empty maps takes no time.
+namespace exec
+
+/// Scans of more files than this have one map for each.
+priv const OWN_FILES: u64 = 8
+
+/// A scan that reads fewer bytes than this has one map for each file, and also one that reads fewer for each worker.
+priv const OWN_BYTES: u64 = 4_194_304
+priv const OWN_WORKER_BYTES: u64 = 1_048_576
+
+/// Maps a file. With `keep` it stays open in `open`, so that `map_for_workers` maps the same file, whatever the path means
+/// by then. If no more files can be open, those that are kept are closed: then the workers will share their maps.
+fn map_file(path: str, keep: bool, mut open: Vec<std.os.Fd>) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    if keep {
+        let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, 0)
+        if move opened is .Ok(fd) {
+            let m = try std.sys.Fs.mmap_ro_fd(fd)
+            open.push(move fd)
+            if move m is .Ok(x) { return x }
+        } else {
+            close_files(mut open)
+        }
+    }
+    // The error of this call names the file.
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+}
+
+/// Whether the files of a scan with this many should stay open.
+fn may_own(files: u64, workers: u64) -> bool { files <= OWN_FILES && workers > 1 }
+
+/// Whether maps for each worker save more than they cost if a scan reads this many bytes.
+fn pays(bytes: u64, workers: u64) -> bool { bytes >= OWN_BYTES && bytes / OWN_WORKER_BYTES >= workers }
+
+/// Maps all files again for each worker but the first, which has `maps`. If that fails, all share `maps`.
+fn map_for_workers(maps: [std.ReadMap], open: [std.os.Fd], workers: u64, mut own: Vec<std.ReadMap>) needs { std.sys.Fs } {
+    if open.len() != maps.len() { return }
+    for k in 0..(workers - 1) * maps.len() {
+        let i: u64 = k % maps.len()
+        let m = try std.sys.Fs.mmap_ro_fd(open[i])
+        let good: bool = false
+        if move m is .Ok(x) {
+            good = x.len() == maps[i].len()
+            own.push(x)
+        }
+        if !good {
+            while own.try_pop() is .Some(x) { let _ = try x.close() }
+            return
+        }
+    }
+}
+
+/// Whether the address space of this process is limited (`ulimit -v`). Without a file that says so, it is not.
+pub fn has_space_limit() -> bool needs { std.sys.Fs } { names_space_limit((try std.sys.Fs.read_text("/proc/self/limits")).ok() ?? "") }
+
+/// Whether this text of `/proc/self/limits` sets a limit to the address space.
+fn names_space_limit(limits: str) -> bool {
+    for line in limits.split("\n") {
+        if line.starts_with("Max address space") { return !line["Max address space".len()..].trim().starts_with("unlimited") }
+    }
+    false
+}
+
+/// Closes files that need not be mapped again.
+fn close_files(mut open: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    while open.try_pop() is .Some(fd) { let _ = try std.sys.Fs.close(move fd) }
+}
+
+/// The maps of a scan, as its workers see them.
+struct WorkerMaps {
+    maps: [std.ReadMap]
+    /// Those of the second worker, of the third, and so on, or empty if there is one map for all.
+    own: [std.ReadMap]
+    /// The map of each file of the scan.
+    map_of: Vec<u64>
+}
+
+fn WorkerMaps.new(maps: [std.ReadMap], own: [std.ReadMap], move map_of: Vec<u64>, workers: u64) -> WorkerMaps {
+    WorkerMaps { maps, own: if own.len() == maps.len() * (workers - 1) { own } else { own[0..0] }, map_of }
+}
+
+/// The map from which worker `w` reads file `i`.
+fn WorkerMaps.of(m: WorkerMaps, i: u64, w: u64) -> [u8] {
+    let at: u64 = m.map_of[i]
+    if w == 0 || m.own.len() == 0 { m.maps[at].view_of() } else { m.own[(w - 1) * m.maps.len() + at].view_of() }
+}
+
+/// Worker `w` is done. A later read would only bring the pages back.
+fn WorkerMaps.give_back(m: WorkerMaps, w: u64) {
+    if m.own.len() == 0 { return }
+    let n: u64 = m.maps.len()
+    for i in 0..n {
+        let _ = if w == 0 { try m.maps[i].advise(.DontNeed) } else { try m.own[(w - 1) * n + i].advise(.DontNeed) }
+    }
+}

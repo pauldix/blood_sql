@@ -368,6 +368,7 @@ DataFusion does not count the memory of windows, and its aggregations take much 
 more than twice the limit and 20 MB for each thread.
 Joins with 200 million pairs must stay within that without a limit too.
 It also fails if a repeated query needs new pages instead of the memory that the query before it freed.
+Last, it reads eight files with few open files (`ulimit -n`) and with little address space (`ulimit -v`).
 
 Without a limit nothing is counted.
 Files with spilled rows are not synced to the disk, as nobody reads them after the query.
@@ -427,34 +428,46 @@ At the end the workers share these prefixes and drop more, and only the rows tha
 `files.blood` maps each file and cuts it into pieces: 131,072 to 262,143 rows of a Parquet row group (or all of a smaller one), or 4 MB of
 whole lines of text, or an Arrow record batch.
 A worker keeps its column readers and decoded dictionaries for the next piece of the same row group.
+For another row group it makes new readers, which take over the buffers of the old ones.
 Pages and dictionaries that several pieces of a row group need are decompressed once and shared (`parquet_io/shared.blood`).
 There are twice as many places for them as workers times columns, at least 64 and at most 2048.
 If a page loses its place while it is read, its reader decompresses it again for itself.
 Shared pages and dictionaries take up to about 128 MB, which are not part of the memory limit.
 Only very wide scans come near that: with 420 columns and eight threads, the peak was 40 to 160 MB higher than with 64 places.
 
-A scan closes its maps at its end, which takes one thread 3 to 5 ms for the 195 MB of `lineitem`, because the kernel has to
-forget every page that was touched. Four ways around that were measured and dropped:
+When a map is closed, the kernel has to forget every page of it that was touched, which takes one thread 3 to 5 ms for the
+195 MB of `lineitem`.
+All others would have to wait for that, so a scan that reads much gives each worker a map of its own (`maps.blood`).
+A worker without further work gives its pages back at once with `madvise(MADV_DONTNEED)`, side by side with the others, and
+closing the empty maps takes no time.
+Nobody else reads from that map, and a late reader would only fault its pages in again.
+All maps of a file come from the same open file, so a file that is replaced under its path in the middle of a query does no
+harm: all workers go on with the one whose footer was read.
+All workers share one map for each file, as in any other scan, if the system refuses another map or another open file, or if
+the address space is limited (`ulimit -v`).
+That is done for Parquet with several workers, at most 8 files, and at least 4 MB to read and 1 MB for each worker.
+Resident memory does not grow, because each page is mapped by the worker that reads it.
+
+On eight threads of the build machine a sum over 16, 78 and 160 MB took 0.9, 0.7 and 0.6 of the time, with the same CPU time.
+
+Other ways were measured and dropped:
 
 - Reading pages with `pread` instead: 1 to 3 % less time on eight threads, 2 % more on one.
 - A map for each piece, closed by the worker that read it: 3 to 19 % more on eight threads.
-- A map for each worker, closed by all at the same time: no gain, in a C program.
+- A map for each worker, and all call `munmap` at the same time: no gain, in a C program, because `munmap` locks the address
+  space of the process and `madvise` does not.
 - Closing them when the result is there, while the next query runs: 41 runs of a query in one process took 4 to 7 % less time,
   but a single query ends no sooner, and as files stay mapped until its end, its resident memory grew by up to 84 %.
 
-Not tried in the engine yet: all workers give back the pages at the end of the scan, each 32 MB at a time with
-`madvise(MADV_DONTNEED)`, and only then is the map closed.
 `bench/unmap.c` compares the ways for a file of 2.2 GB (`lineitem` of SF 10) of which a quarter is read, as in TPC-H q06.
 Milliseconds until the map is closed, and CPU time with 16 threads:
 
 | | 1 thread | 8 threads | 16 threads | CPU |
 |---|---:|---:|---:|---:|
-| one `munmap`, as today | 103 | 32 to 37 | 30 to 32 | 115 |
+| one `munmap` | 103 | 32 to 37 | 30 to 32 | 115 |
 | `madvise` after each piece | 126 | 45 | 39 | 540 |
 | `pread` | 117 | 15 | 8 | 123 |
-| `madvise` by all threads at the end | 105 | 15 | 8 | 110 |
-
-In q06 of SF 10 with 16 threads the `munmap` takes about 22 ms, in which all other threads wait.
+| one map, `madvise` by all threads at the end | 105 | 15 | 8 | 110 |
 
 Parts of the same file share what its bounds and bloom filters say about its row groups (`OpenFile.alive`).
 `group_ranks` and `extreme_ranks`, for a top-k or for `min` and `max`, still read the bounds again for each part, which has not
@@ -475,6 +488,9 @@ A filter directly above a Parquet scan runs inside it, from the cheapest means t
 4. If the rows go straight into a top-k, its first key is read before the other columns.
    Rows, and whole pages and row groups, that come after the rows it has are left out.
    One worker reads the first 8192 rows before the others begin, so that all of them know a limit from the start.
+
+Snappy stores numbers that do not compress as they are, 64 KB at a time.
+A page of such numbers is not decompressed: its values are read where they are in the file (`parquet_io/strips.blood`).
 
 Text keys of an aggregation above a scan stay in dictionary codes.
 Each combination of codes in a batch is looked up in the hash table once, so grouping by a few short texts costs about

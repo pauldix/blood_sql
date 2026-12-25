@@ -6,7 +6,7 @@
 
 `--check` needs no benchmark data: it makes a file, runs all queries under 50 MB with four threads, and fails if one takes
 more than twice the limit and 20 MB for each thread, or gives another result than without a limit. Joins with many matches
-must stay within that without a limit as well.
+must stay within that without a limit as well. It also reads several files under limits of open files and of address space.
 
 Memory is the peak of RssAnon in /proc/PID/status, sampled: what the process allocated itself, without mapped files, which
 the system can drop at any time. For DataFusion, which runs inside Python, the memory before the query is subtracted.
@@ -15,6 +15,8 @@ import argparse
 import json
 import os
 import re
+import resource
+import shutil
 import statistics
 import subprocess
 import sys
@@ -144,6 +146,46 @@ def keeps_memory(shell, scratch):
     return fine
 
 
+def limited(shell, threads, folder, sql, kind=None, limit=0, times=1):
+    """The result of a query over the files of a folder, `None` if it fails, and the most maps of these files at a time."""
+    p = subprocess.Popen([shell, "--format", "csv", "--repeat", str(times),
+                          f"CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '{folder}/'; {sql}"],
+                         env=dict(os.environ, BLOOD_THREADS=str(threads)), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         text=True, preexec_fn=lambda: kind is not None and resource.setrlimit(kind, (limit, limit)))
+    maps = 0
+    while times > 1 and p.poll() is None:
+        try:
+            with open(f"/proc/{p.pid}/maps") as f:
+                maps = max(maps, sum(folder in line for line in f))
+        except OSError:
+            pass
+        time.sleep(0.0005)
+    out = p.communicate()[0]
+    return out if p.returncode == 0 else None, maps
+
+
+def keeps_limits(shell, scratch, path):
+    """Scans whose workers have maps of their own still run where the system allows only few files or little space."""
+    folder = os.path.abspath(os.path.join(scratch, "memory_limits"))
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    sql, threads, files = "SELECT count(*), sum(id3), sum(id2) FROM t", 12, 8
+    for i in range(files):
+        os.link(path, os.path.join(folder, f"{i}.parquet"))
+    want, maps = limited(shell, threads, folder, sql, times=10)
+    fine = want is not None and maps == files * threads
+    print(f"{'ok  ' if fine else 'FAIL'} maps of {files} files for {threads} workers: {maps}", flush=True)
+    failed = [n for n in range(4, 24) if limited(shell, threads, folder, sql, resource.RLIMIT_NOFILE, n)[0] != want]
+    print(f"{'FAIL' if failed else 'ok  '} from 4 to 23 open files" + (f": fails with {failed}" if failed else ""), flush=True)
+    fine = fine and not failed
+    # Below about 1250 MB it is chance whether this query runs, also if all workers share one map. A map for each worker takes
+    # 3.1 GB, and only near that would too little be left for the rest, so the steps are small.
+    failed = [n for n in range(1500, 5000, 50) if limited(shell, threads, folder, sql, resource.RLIMIT_AS, n << 20)[0] != want]
+    print(f"{'FAIL' if failed else 'ok  '} from 1.5 to 5 GB of address space" + (f": fails with {failed} MB" if failed else ""), flush=True)
+    shutil.rmtree(folder)
+    return fine and not failed
+
+
 def check(shell, scratch):
     path = os.path.join(scratch, "memory_check.parquet")
     make = (f"COPY (SELECT (value * 7919) % {CHECK_ROWS} AS id3, value % 10007 AS id2, value * 0.5 AS v1, value * 0.25 AS v2 "
@@ -160,6 +202,7 @@ def check(shell, scratch):
         print(f"{'ok  ' if fine else 'FAIL'} {name}: {most:.0f} MB of {allowed} MB, without a limit {free:.0f} MB"
               + ("" if fine else f": {got} instead of {want}"), flush=True)
     bad += not keeps_memory(shell, scratch)
+    bad += not keeps_limits(shell, scratch, path)
     os.remove(path)
     sys.exit(1 if bad else 0)
 
