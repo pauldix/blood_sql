@@ -38,7 +38,8 @@ What to know before you use it:
   joins; more is an error unless you raise the limit. See [docs/limits.md](docs/limits.md).
 - **Damaged files** give an error where the file shows the damage; Parquet page checksums are checked if there are any.
   A changed value in a file without checksums cannot be noticed.
-- **Speed** compared with DataFusion's is the subject of [docs/benchmarks.md](docs/benchmarks.md).
+- **Speed:** [pauldix.github.io/blood_sql](https://pauldix.github.io/blood_sql/) compares it with DataFusion, DuckDB and ClickHouse, query by query,
+  and explains the design. [docs/benchmarks.md](docs/benchmarks.md) has the method.
 
 ## Build
 
