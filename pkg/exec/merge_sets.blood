@@ -1,0 +1,79 @@
+/// The last step of an aggregation with few groups that counts distinct values: all workers do it together.
+namespace exec
+
+/// Bytes in the sets of all workers above which that is worth it.
+priv const SHARED_SETS: u64 = 1048576
+
+/// More groups than this, counted in every worker, are divided as groups, for here one worker merges everything but the sets.
+/// Unless one group is so large that it would keep a worker busy when all others are done.
+priv const SHARED_GROUPS: u64 = 65536
+priv const SHARED_WITH_LARGE: u64 = 1048576
+
+/// The aggregates that count what is in sets, if the sets are large and everything else is small.
+fn counted_sets(p: AggPlan, locals: [AggLocal], workers: u64) -> Vec<bool> {
+    let counted: Vec<bool> = Vec.filled(p.specs.len(), true)
+    if workers == 1 || p.to_state || p.pool.is_some() { return [] }
+    let groups: u64 = 0
+    let used: u64 = 0
+    for l in locals {
+        if l.divided.len() > 0 || l.skip { return [] }
+        if l.groups() == 0 { continue }
+        groups += l.groups()
+        used += 1
+        for k in 0..counted.len() { if !l.accs[k].counts_pairs() { counted[k] = false } }
+    }
+    if used < 2 || groups > SHARED_WITH_LARGE || !counted.any({ c => c }) { return [] }
+    let sets: u64 = 0
+    let others: u64 = 0
+    for l in locals {
+        for k in 0..counted.len() { if counted[k] { sets += l.accs[k].size() } else { others += l.accs[k].size() } }
+    }
+    // Each part has a count of 4 bytes for each group.
+    if sets < SHARED_SETS + groups * 128 || others >= HEAVY_STATE + groups * 64 { return [] }
+    if groups <= SHARED_GROUPS || locals.any({ l => l.has_large_set(counted) }) { return counted }
+    []
+}
+
+priv fn AggLocal.has_large_set(l: AggLocal, counted: [bool]) -> bool {
+    for k in 0..counted.len() { if counted[k] && l.accs[k].has_large_group() { return true } }
+    false
+}
+
+/// `merge_small` where all workers merge the sets of the aggregates in `counted`. `h` has the first row.
+fn merge_sets(p: AggPlan, move h: AggLocal, move rest: Vec<AggLocal>, counted: [bool]) -> AggDone
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let AggLocal { table, accs, first, .. } = move h
+    // For each worker: its groups' numbers in `table`.
+    let ids: Vec<Vec<u32>> = [col.identity(table.len)]
+    for l in mut rest {
+        let n: u64 = l.table.len
+        let hashes: Vec<u64> = if l.numbers.columns.len() > 0 { [] } else { l.table.take_hashes() }
+        let keys = l.take_keys()
+        let states: Vec<Vec<col.Column>> = []
+        for k in 0..l.accs.len() {
+            if counted[k] {
+                states.push([])
+                continue
+            }
+            l.accs[k].seal()?
+            states.push(l.accs[k].state(0, n)?)
+        }
+        ids.push(add_states(mut table, mut accs, mut first, keys, states, l.first, hashes, n)?)
+    }
+    let n: u64 = table.len
+    for k in 0..counted.len() {
+        if !counted[k] { continue }
+        let sets: Vec<view func.Accumulator> = []
+        let own: view func.Accumulator = accs[k]
+        sets.push(own)
+        for i in 0..rest.len() { let a: view func.Accumulator = rest[i].accs[k]; sets.push(a) }
+        let pairs: Vec<func.PairShares> = [func.PairShares {} for _ in 0..sets.len()]
+        std.tasks.par_for_chunks_mut(mut pairs, 1) { i, mut one => one[0] = sets[i].share_pairs(ids[i]) }
+        let made: Vec<Vec<u32>> = [[] for _ in 0..func.SET_SHARES]
+        std.tasks.par_for_chunks_mut(mut made, 1) { q, mut one => one[0] = func.count_pairs(pairs, q, n) }
+        let counts: Vec<i64> = Vec.filled(n, 0i64)
+        for m in made { for g in 0..n { counts[g] += m[g].to_i64() } }
+        accs[k].set_counts(move counts)
+    }
+    AggDone { keys: table.take_keys(), accs, first, len: n }
+}

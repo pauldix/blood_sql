@@ -1,0 +1,107 @@
+/// Several workers count distinct values together.
+///
+/// Each worker has a set of pairs of a group and a value, and its own numbers for the groups. The pairs of every set go into
+/// parts by their hash. All pairs that are equal are then in the same part, so each part is counted on its own.
+namespace func
+
+priv const SHARE_BITS: u64 = 5
+/// Into how many parts the pairs go.
+pub const SET_SHARES: u64 = 32
+
+/// The pairs of one worker by part, with the group numbers of the merged result.
+pub struct PairShares { parts: Vec<Vec<AggOwned>> = [] }
+
+/// Whether only the number of distinct values is wanted, and they are in a set of pairs.
+pub fn Accumulator.counts_pairs(a: Accumulator) -> bool {
+    let .Distinct(d) = a.state else { return false }
+    if d.fed > 0 || !(d.inner.view().state is .Count(_)) { return false }
+    let .Some(s) = d.seen.set else { return false }
+    s.slots.len() == 0
+}
+
+/// Whether one group has at least about a sixteenth of the distinct values, by a sample of them.
+pub fn Accumulator.has_large_group(a: Accumulator) -> bool {
+    let .Distinct(d) = a.state else { return false }
+    let groups: [u32] = d.seen.groups
+    let step: u64 = groups.len() / 1024 + 1
+    let some: Vec<u32> = [groups[i * step] for i in 0..groups.len() / step]
+    some.sort()
+    let run: u64 = 0
+    for i in 0..some.len() {
+        run = if i > 0 && some[i] == some[i - 1] { run + 1 } else { 1 }
+        if run >= 8 && run * 16 >= some.len() { return true }
+    }
+    false
+}
+
+/// Divide the pairs. Group `i` of this accumulator has the number `ids[i]` in the result.
+@overflow(wrap)
+pub fn Accumulator.share_pairs(a: Accumulator, ids: [u32]) -> PairShares {
+    let parts: Vec<Vec<AggOwned>> = []
+    let .Distinct(d) = a.state else { return PairShares {} }
+    let .Some(s) = d.seen.set else { return PairShares {} }
+    let room: u64 = s.held / SET_SHARES + s.held / (SET_SHARES * 4) + 16
+    for _ in 0..SET_SHARES { parts.push(Vec.with_capacity(room)) }
+    for e in s.pairs {
+        if e.owner == 0 { continue }
+        let p = AggOwned { value: e.value, owner: ids[e.owner - 1].to_u64() + 1 }
+        parts[agg_pair_hash(p) >> (64 - SHARE_BITS)].push(p)
+    }
+    PairShares { parts }
+}
+
+/// How many different pairs of part `part` each of the `groups` groups has.
+@overflow(wrap)
+pub fn count_pairs(from: [PairShares], part: u64, groups: u64) -> Vec<u32> {
+    let counts: Vec<u32> = Vec.filled(groups, 0u32)
+    let most: u64 = 0
+    for f in from { if f.parts.len() > 0 { most = std.num.max(most, f.parts[part].len()) } }
+    let s = AggSet {}
+    agg_pairs_reserve(mut s, most)
+    for f in from {
+        if f.parts.len() == 0 { continue }
+        let pairs: [AggOwned] = f.parts[part]
+        let done: u64 = 0
+        while done < pairs.len() {
+            let m: u64 = std.num.min(AGG_AHEAD, pairs.len() - done)
+            agg_pairs_reserve(mut s, m)
+            let size: u64 = s.pairs.len()
+            let mask: u64 = size - 1
+            let slots: [AggOwned] = s.pairs.slice_mut(0, size)
+            for p in pairs[done..done + m] {
+                let at: u64 = agg_pair_hash(p) & mask
+                loop {
+                    let e: AggOwned = slots[at]
+                    if e.value == p.value && e.owner == p.owner { break }
+                    if e.owner == 0 {
+                        slots[at] = p
+                        s.held += 1
+                        counts[p.owner - 1] += 1
+                        break
+                    }
+                    at = (at + 1) & mask
+                }
+            }
+            done += m
+        }
+    }
+    counts
+}
+
+/// Forget the values. These are the results of `counts.len()` groups; nothing can be merged into them any more.
+pub fn Accumulator.set_counts(mut a: Accumulator, move counts: Vec<i64>) {
+    let n: u64 = counts.len()
+    a.state = match move std.mem.replace(mut a.state, .Null) {
+        .Distinct(d) => {
+            let inner: Accumulator = d.inner.take()
+            inner.state = .Count(move counts)
+            inner.groups = n
+            d.inner.set(move inner)
+            d.seen = AggBuffer { skip_nulls: true, set: .Some(AggSet {}) }
+            d.fed = 0
+            .Distinct(move d)
+        }
+        other => other
+    }
+    a.groups = n
+}

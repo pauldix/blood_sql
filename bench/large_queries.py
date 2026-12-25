@@ -143,6 +143,17 @@ def distinct():
     one = {"near": "near", "wide": "w1", "null_wide": "wn", "small": "v", "late": "CASE WHEN id < 100000 THEN u ELSE w1 END",
            "turns": "CASE WHEN id < 300000 THEN w1 ELSE (id % 5000) * 1000000007 END", "zero": "CASE WHEN id = 590000 THEN 0 ELSE w1 END"}
     out += [Q("count_" + k, "SELECT count(DISTINCT %s) FROM b" % x, memory="8M") for k, x in one.items()]
+    # Few groups with many values each: all workers merge the sets together.
+    more = "count(*) AS n, avg(v) AS a, min(id) AS lo"
+    many = {"few": ("c", "count(DISTINCT w1)", "b"), "nulls": ("c, yes", "count(DISTINCT wn), count(DISTINCT tn)", "b"), "skew": ("skew", "count(DISTINCT u)", "b"),
+            "two": ("day", "count(DISTINCT near), count(DISTINCT w2), count(DISTINCT v)", "a"), "sorted": ("third % 1000", "count(DISTINCT w1)", "sorted"),
+            "filter": ("late", "count(DISTINCT w1) FILTER (WHERE v > 0), count(DISTINCT wn) FILTER (WHERE yes), sum(DISTINCT u)", "b"),
+            "sets": ("GROUPING SETS ((c), (yes), ())", "count(DISTINCT w1), count(DISTINCT dec), count(DISTINCT at)", "b")}
+    out += [Q("each_" + k, "SELECT %s%s, %s FROM %s GROUP BY %s" % ("" if k == "sets" else by + ", ", x, more, table, by)) for k, (by, x, table) in many.items()]
+    # One large group beside many small ones.
+    out.append(Q("each_large", "SELECT CASE WHEN id % 3 = 0 THEN u % 20000 ELSE -1 END AS g, count(DISTINCT w1), count(DISTINCT wn), min(t), " + more + " FROM b GROUP BY g"))
+    out.append(Q("each_none", "SELECT count(DISTINCT w1), count(DISTINCT wn), count(DISTINCT CASE WHEN id < 0 THEN u END), %s FROM b" % more))
+    out.append(Q("each_big", "SELECT few % 3, count(DISTINCT id), count(DISTINCT k), count(*) FROM big GROUP BY few % 3"))
     out.append(Q("count_big", "SELECT count(DISTINCT id), count(*) FROM big", memory="12M"))
     out.append(Q("count_groups", "SELECT count(*), count(x) FROM (SELECT wn AS x FROM b GROUP BY wn)", memory="8M"))
     return out
