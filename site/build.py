@@ -80,7 +80,7 @@ def main():
     ap.add_argument("--results", default=os.path.join(HERE, "..", "bench", "results", "published"))
     a = ap.parse_args()
     with open(os.path.join(a.results, "meta.json")) as f:
-        meta = json.load(f)
+        run = meta = json.load(f)
     suites, engines, missing = [], [], []
     for name in ORDER:
         path = os.path.join(a.results, name + ".tsv")
@@ -92,7 +92,11 @@ def main():
         rows.sort(key=lambda r: (natural(r["q"]), r["t"]))
         title, about = TITLES[name]
         suites.append({"id": name, "title": title, "about": about, "rows": rows})
-    data = json.dumps({"engines": engines, "suites": suites}, separators=(",", ":")).replace("</", "<\\/")
+    process = [
+        {"suite": s["title"], "t": x["threads"], "e": x["engine"], "clock": 1 / float(x["process"]["time ratio by clock"]),
+         "process": 1 / float(x["process"]["time ratio by process"])}
+        for s in suites for x in run["suites"][s["id"]].get("geometric means and counts", []) if x.get("process")]
+    data = json.dumps({"engines": engines, "suites": suites, "process": process}, separators=(",", ":")).replace("</", "<\\/")
     with open(os.path.join(HERE, "page.html")) as f:
         page = f.read()
     with open(os.path.join(HERE, "facts.json")) as f:
