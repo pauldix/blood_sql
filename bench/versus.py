@@ -112,7 +112,7 @@ class Saved:
     def open(self, q, t, rivals):
         """Whether the query needs another round."""
         n = len(self.rounds.get((q, t), []))
-        if n < ROUNDS or n >= MORE_ROUNDS or q.startswith("h2o_window/"):
+        if n < ROUNDS or n >= MORE_ROUNDS or ROUNDS < 3 or q.startswith("h2o_window/"):
             return n < ROUNDS
         for e in rivals:
             rs = self.ratios(q, t, e)
@@ -416,7 +416,10 @@ def main():
     ap.add_argument("--queries", action="store_true")
     ap.add_argument("--missing", action="store_true", help="check: only what has not been compared")
     ap.add_argument("--publish", action="store_true")
+    ap.add_argument("--rounds", type=int, default=3, help="with 1, a quick look: nothing gets more rounds")
     o = ap.parse_args()
+    global ROUNDS
+    ROUNDS = o.rounds
     return report(o) if o.do == "report" else run(o)
 
 
