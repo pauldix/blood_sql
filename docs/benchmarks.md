@@ -456,7 +456,8 @@ On 2026-12-25 it found that 2008cad gave wrong rows for a union with a branch th
 `prefer_existing_sort`, and without `repartition_aggregations`.
 
 `bench/groups.py --shell PATH --against OLDER_PATH` times groupings by 1,000 to 4 million keys that come at random, sorted, in
-cycles, with some very frequent, or mostly in the second half of the file, and compares each result with the right one.
+cycles, with some very frequent, mostly in the second half of the file, or with several rows of a key in a row, and compares
+each result with the right one.
 How a worker groups depends on a guess of how many groups there will be, and a wrong guess costs time only between certain
 numbers of groups: on 2026-12-25, 300,000 to 500,000 random keys took up to 1.5 times as long as needed, and no suite showed it.
 Run it on a quiet machine after changes to `agg.blood`, `growth.blood` or `hashtable.blood`.

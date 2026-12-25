@@ -100,6 +100,12 @@ New groups get their numbers in the order of the rows, always, and joins, aggreg
 That was once wrong for a key with the tag of another one. By chance that happens in 1 of 100 tables with 10,000 keys, and
 in most tables with more than 100,000.
 
+Rows with the key of the row before are not looked up (`key_runs.blood`).
+In the table of clickbench, `UserID` is that of the row before in 80 % of the rows, and q08, q15 and q35 took 15 to 20 % less
+time.
+That is decided for each chunk: at most half of its rows may begin a run, and mostly the first 1,024 already tell.
+This is for whole numbers; numbers that stand for texts are among them.
+
 **Weak tags.** Code that takes keys with equal hashes for equal, or that relies on how rarely that happens, is found by
 builds that keep few bits of each hash:
 

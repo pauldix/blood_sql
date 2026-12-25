@@ -41,10 +41,29 @@ def late(g, n):
     return np.where(np.arange(n) < n // 2, g.integers(0, 40_000, n), g.integers(0, 2_000_000, n))
 
 
+
+def runs(g, n):
+    """Up to 11 rows with the same key in a row, and most keys come back later."""
+    return np.repeat(g.integers(0, 200_000, n), g.integers(1, 12, n))[:n]
+
+
+def runs_first(g, n):
+    return np.where(np.arange(n) < n // 2, runs(g, n), g.integers(0, 200_000, n))
+
+
+def runs_last(g, n):
+    return np.where(np.arange(n) < n // 2, g.integers(0, 200_000, n), runs(g, n))
+
+
+def runs_begin(g, n):
+    """Only the first rows of each piece that a worker reads have the same key, which is what it goes by."""
+    return np.where(np.arange(n) % 16384 < 1500, 7, g.integers(0, 200_000, n))
+
+
 CASES = {"random_%dk" % (k // 1000): (lambda g, n, k=k: g.integers(0, k, n)) for k in RANDOM}
 CASES.update({"sorted_%dk" % (k // 1000): (lambda g, n, k=k: np.arange(n) * k // n) for k in (100_000, 1_000_000)})
 CASES.update({"cyclic_%dk" % (k // 1000): (lambda g, n, k=k: np.arange(n) % k) for k in (300_000, 1_500_000)})
-CASES.update({"skewed": skewed, "late": late})
+CASES.update({f.__name__: f for f in (skewed, late, runs, runs_first, runs_last, runs_begin)})
 COLUMNS = {"one": ["i"], "two": ["i", "q"]}
 
 
