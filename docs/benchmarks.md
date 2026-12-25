@@ -253,6 +253,33 @@ This is a setting of the program, not of the library: see [execution.md](executi
 for programs that embed the engine.
 DataFusion runs with the allocator that its Python package comes with.
 
+### Huge pages were not made a setting
+
+A variant of the shell asked the kernel with `madvise` for pages of 2 MB in 768 MB of its heap.
+It had to be 3 % faster on several queries and slower on none, and it was slower on one.
+
+First runs at e1933b9 on eight threads, on a machine without other work, 7 rounds; the ratio is the time with huge pages
+divided by the time without:
+
+| Query | Without, ms | With, ms | Ratio | Lowest and highest | Ratio of CPU time |
+|---|---:|---:|---:|---:|---:|
+| tpch/q21 | 59.5 | 63.6 | 1.06 | 1.05 to 1.10 | 0.98 |
+| tpch/q09 | 78.0 | 79.2 | 1.02 | 1.00 to 1.04 | 0.97 |
+| clickbench/q33 | 83.5 | 86.0 | 1.01 | 0.99 to 1.05 | 1.00 |
+| clickbench/q18 | 45.2 | 43.2 | 1.00 | 0.95 to 1.06 | 1.01 |
+| h2o_groupby/q10 | 598.7 | 584.1 | 0.97 | 0.96 to 0.99 | 0.95 |
+
+The mean of the five ratios is 1.01.
+A guess for q21, not measured: one worker clears a page of 2 MB while others wait for it.
+
+`GLIBC_TUNABLES=glibc.malloc.hugetlb=1` reaches all large buffers, also those of worker threads.
+It was measured at e1933b9, next to other work and so less certain.
+The ratio of the best runs of `h2o_join/q05` was 0.81 on one thread and 0.72 on eight, and that of `h2o_groupby/q10` was
+0.94 and 0.92.
+A change to how this join copies its rows was in the works then, so the gain may be different now.
+Small queries took up to a quarter more memory.
+All published results are measured without the tunable.
+
 ### Extra CPU on eight threads, and what was not done
 
 On eight threads a query takes more CPU than on one, mostly because groups are built twice: by each worker, and again when
@@ -279,6 +306,9 @@ All copies of text after the scan take 10 % of the CPU of ClickBench q34 on one 
 eight.
 On eight threads most of that is copying groups into partitions and into the merged table.
 Partitions that refer to the workers' own tables would save that part without keeping any page.
+
+**Tried, not built: decoding up to four Snappy pages at once in one loop.**
+In a test in C it read number columns up to 18 % faster and most text no faster, for four page buffers of about 1 MB.
 
 ## Searching for wrong results
 

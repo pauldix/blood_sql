@@ -375,6 +375,12 @@ A program that embeds the engine can do so in two ways, both only with glibc:
 The process then holds up to that much memory that no query uses.
 The limit on memory does not count it, so with a limit choose a small part of it.
 
+With glibc 2.35 or later, `glibc.malloc.hugetlb=1` in `GLIBC_TUNABLES` also asks the kernel for pages of 2 MB instead of
+4 KB.
+It does something only if `/sys/kernel/mm/transparent_hugepage/enabled` says `madvise`.
+Neither the engine nor the shell sets it: it can help one thread and slow down several
+([benchmarks.md](benchmarks.md#huge-pages-were-not-made-a-setting)), so measure it with your own queries.
+
 ### Scalar subqueries and materialized CTEs
 
 A `ScalarSubquery` node runs its subqueries once, before the plan that uses their values.
