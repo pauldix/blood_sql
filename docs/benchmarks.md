@@ -134,7 +134,7 @@ Averages of decimals are floats in DuckDB and ClickHouse, and count as equal if 
 Each cell has the geometric mean of our time divided by the rival's, the same for CPU time in brackets, and the number of
 queries in which we are slower.
 DataFusion counts with the options in `clickbench` and `h2o_groupby`, and with its defaults in the others.
-`h2o_window` and the larger data are still being measured.
+`h2o_window` and the larger data were not finished for this version; the next measurement has them again.
 
 <!-- results -->
 | Suite | Threads | DataFusion | DuckDB | ClickHouse |
