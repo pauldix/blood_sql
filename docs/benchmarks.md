@@ -455,6 +455,12 @@ Run it after changes to `pkg/phys`, or to an operator that is in the table of `d
 On 2026-12-25 it found that 2008cad gave wrong rows for a union with a branch that a window had sorted, with
 `prefer_existing_sort`, and without `repartition_aggregations`.
 
+`bench/groups.py --shell PATH --against OLDER_PATH` times groupings by 1,000 to 4 million keys that come at random, sorted, in
+cycles, with some very frequent, or mostly in the second half of the file, and compares each result with the right one.
+How a worker groups depends on a guess of how many groups there will be, and a wrong guess costs time only between certain
+numbers of groups: on 2026-12-25, 300,000 to 500,000 random keys took up to 1.5 times as long as needed, and no suite showed it.
+Run it on a quiet machine after changes to `agg.blood`, `growth.blood` or `hashtable.blood`.
+
 `bench/decimals.py --shell PATH --work DIR` compares sums and products of decimals with exact arithmetic in Python, and
 writes and reads the largest number of every precision. On 2026-12-25 it found that our Parquet writer cut off large
 numbers of 19, 24, 36, 48, 60, 65 or 72 digits, since its first version.
