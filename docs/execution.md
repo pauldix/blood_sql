@@ -503,6 +503,14 @@ Among them are sums and averages of floats, which carry rounding errors along th
 
 `DISTINCT ON` needs no operator: the optimizer turns it into `first_value` with an order.
 
+A worker decides after 32,768 groups whether it goes on looking up keys, without knowing how many rows are still to come.
+If they are few, one table would have been cheaper than dividing the rest.
+ClickBench q31 groups 131,600 rows by two numbers, nearly all different, and has lost by that since 4853fc7: 28.8 to 33.2 ms on
+one thread, and 16.6 to 17.6 ms on eight, where the cause has not been looked for.
+The estimate of the plan does not help, as it expects 800,000 rows after the filter.
+Not tried yet: at that moment the scan knows how much of its input is done, and a quarter of the file read means about 131,000
+groups in the end.
+
 ### Known differences
 
 SQL leaves open which of several equal rows `ORDER BY .. LIMIT` keeps, and in what order.
