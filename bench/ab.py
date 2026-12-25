@@ -33,7 +33,7 @@ def queries(wanted):
             out.append((os.path.basename(w), None, parts[:-1], parts[-1]))
             continue
         suite, _, start = w.partition("/")
-        d = os.path.join(HERE, "queries", suite)
+        d = os.path.join(HERE, "queries", engines.LARGER.get(suite, (suite,))[0])
         names = sorted(n[:-4] for n in os.listdir(d) if n.endswith(".sql") and n[0] != "_" and n.startswith(start)) if os.path.isdir(d) else []
         if not names:
             sys.exit("no query " + w)
