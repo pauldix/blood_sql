@@ -453,6 +453,23 @@ If a page loses its place while it is read, its reader decompresses it again for
 Shared pages and dictionaries take up to about 128 MB, which are not part of the memory limit.
 Only very wide scans come near that: with 420 columns and eight threads, the peak was 40 to 160 MB higher than with 64 places.
 
+A query can also read a column in more than one scan, for example in a self join or in a subquery over a table of the query.
+Before it starts, `again.blood` counts in the plan how many scans read each column of each file.
+If it is more than one, the decompressed pages of the column stay in memory until the last of these scans is done
+(`parquet_io/kept.blood`):
+
+- A column is kept as a whole or not at all.
+  That is decided before its first page is read, from the sizes in the footer.
+  At SF 10 of TPC-H the large columns do not fit, and are read as before.
+- Kept columns take at most 96 MB, and together with the shared pages of the current scan at most 128 MB.
+- Columns that hardly got smaller are left out, because their pages are read where they are in the file.
+- No scan waits for another one.
+  Two readers that need the same page at the same moment both decompress it, and the first to finish leaves it for the rest.
+- The pages are for the file that the query opened first.
+  A scan that finds another one under the same path, or one that changed within the last second, reads it for itself.
+- What is left when the query ends goes with it, also after an error or a `LIMIT`.
+- With a memory limit nothing is kept, nor for `EXPLAIN ANALYZE`.
+
 When a map is closed, the kernel has to forget every page of it that was touched, which takes one thread 3 to 5 ms for the
 195 MB of `lineitem`.
 All others would have to wait for that, so a scan that reads much gives each worker a map of its own (`maps.blood`).
@@ -569,6 +586,21 @@ one thread, and 16.6 to 17.6 ms on eight, where the cause has not been looked fo
 The estimate of the plan does not help, as it expects 800,000 rows after the filter.
 Not tried yet: at that moment the scan knows how much of its input is done, and a quarter of the file read means about 131,000
 groups in the end.
+
+The time of a large self join on eight threads scatters, and the cause is open.
+The query is TPC-H `lineitem` at SF 1 joined with itself on `l_orderkey` and `l_suppkey`, where the line number of one side is
+below that of the other:
+
+```sql
+SELECT count(*), sum(a.l_quantity) FROM lineitem a JOIN lineitem b
+ON a.l_orderkey = b.l_orderkey AND a.l_suppkey = b.l_suppkey WHERE a.l_linenumber < b.l_linenumber;
+```
+
+On the benchmark machine the same shell compared with itself gave ratios from 0.77 to 1.37 at about 107 ms, with equal CPU time.
+
+- The pages kept between scans are not the cause: the scatter is there without them.
+- Fewer arenas of glibc (`MALLOC_ARENA_MAX=1` or `2`) did not end it, on a machine with other load, so that is only a hint.
+- Not looked at yet: the maps that each worker has of the files, and how the workers divide the build of the hash table.
 
 ### Known differences
 

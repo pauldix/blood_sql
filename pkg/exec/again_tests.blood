@@ -1,0 +1,55 @@
+namespace exec
+
+const AGAIN_NOW: i64 = 100_000_000_000
+
+test "columns that several scans read are kept" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_again()? }
+}
+
+priv fn check_again() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    write_text("/again.parquet", 0, 1000, 500)?
+    write_text("/other.parquet", 0, 1000, 500)?
+    let bytes = std.sys.Fs.read("/again.parquet") catch { e => fail expr.SqlError.Io("$e") }
+    let f = open_with(bytes, parquet_io.SchemaOptions {}, .None) catch { e => fail parquet_error(e) }
+    // The scan has the columns that it reads and those of its condition.
+    let one = file_plan(["/again.parquet"], [2])
+    let both = file_plan(["/again.parquet", "/other.parquet"], [2, 0])
+    let none = file_plan(["/other.parquet"], [0])
+    let plan = joined(one.clone(), joined(both.clone(), none.clone(), .Inner, ["a", "b", "c"]), .Inner, ["a", "b", "c", "d"])
+    let said = found(ReadAgain.of(plan, false))
+    assert said == ["/again.parquet\n${both.schema.fields[0].name}", "/other.parquet\n${both.schema.fields[1].name}"]
+    // Not with a limit on memory, nor if each file is read once.
+    assert found(ReadAgain.of(plan, true)).is_empty()
+    assert found(ReadAgain.of(joined(one.clone(), none, .Inner, ["a", "b"]), false)).is_empty()
+
+    // Pages count for the file as the query first saw it.
+    let footers = Footers.new()
+    footers.begin(AGAIN_NOW, 0)
+    let old = std.sys.Stat { kind: .File, len: 9, modified: std.time.Timestamp { ns: 1_000_000_000 }, inode: 7 }
+    let s = files_of(["/again.parquet"], [2])
+    let a = ReadAgain.of(plan, false)
+    let changed = old
+    changed.inode = 8
+    let young = old
+    young.modified = std.time.Timestamp { ns: AGAIN_NOW - 1 }
+    let first: Vec<u64> = a.begin(s, "/again.parquet", .Some(old), .Some(footers), f)
+    let ok = [
+        first.len() == f.schema.leaves.len() && first[3] > 0 && first[0] == 0
+        a.begin(s, "/again.parquet", .Some(changed), .Some(footers), f).is_empty()
+        a.begin(s, "/again.parquet", .Some(young), .Some(footers), f).is_empty()
+        a.begin(s, "/again.parquet", .None, .Some(footers), f).is_empty()
+        a.begin(s, "/again.parquet", .Some(old), .None, f).is_empty()
+        a.begin(s, "/again.parquet", .Some(old), .Some(footers), f) == first
+    ]
+    ReadAgain.close(move a)
+    for b in ok { assert b }
+}
+
+/// The files and columns that are read again.
+priv fn found(move a: ReadAgain) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in a.columns.keys() { out.push(name.clone()) }
+    ReadAgain.close(move a)
+    out.sort()
+    out
+}

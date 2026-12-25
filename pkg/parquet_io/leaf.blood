@@ -50,6 +50,8 @@ struct Leaf {
 
     /// The page is in its place in `Source.shared` and not in `buf`, and where it is packed in the file.
     is_held: bool = false
+    /// The page is in `Source.kept`, in the column with this number less one.
+    kept_in: u64 = 0
     packed: u64 = 0
     packed_len: u64 = 0
     page_len: u64 = 0
@@ -239,6 +241,17 @@ priv fn v1_levels(
 
 /// Runs one step on the open page, with its decompressed bytes if it has any.
 fn Leaf.on_page(mut l: Leaf, s: Source, step: |mut Leaf, [u8]| -> Result<(), Error>) fails { Error } {
+    if l.kept_in > 0 {
+        if s.kept is .Some(k) && k.lease(l.kept_in - 1, l.packed) is .Some(h) {
+            let r = std.sync.Shared.with(h, { page => step(mut l, page) })
+            std.sync.Shared.release(move h)
+            r?
+            return
+        }
+        // It cannot go before this scan is done, but if it did, this reader could go on alone.
+        l.kept_in = 0
+        decompress(l.codec, l.hint(s), s.bytes[l.packed..l.packed + l.packed_len], l.page_len, 0, mut l.scratch, mut l.buf.page)?
+    }
     if l.is_held {
         if s.shared is .Some(p) && p.lease(s.file, l.packed) is .Some(h) {
             let r = std.sync.Shared.with(h, { page => step(mut l, page) })
@@ -278,6 +291,7 @@ fn Leaf.open_ahead(mut l: Leaf, s: Source) fails { Error } {
     let .Some(p) = s.shared else { return }
     if p.slots.len() == 0 || l.is_open || (l.left == 0 && !l.next_page(s)?) { return }
     if !l.crosses_parts() || !l.find_packed() || l.page_len > SHARED_BYTES || l.has_strips(s.bytes) { return }
+    if s.kept is .Some(k) && l.kept_column(s) > 0 && k.has(l.kept_column(s) - 1, l.packed) { return }
     let body: [u8] = s.bytes[l.packed..l.packed + l.packed_len]
     if l.check_crc { check_crc(l.head, s.bytes[l.body..l.body + l.head.compressed])? }
     p.open(s.file, l.packed, l.codec, l.hint(s), body, l.page_len, false)?
@@ -300,13 +314,15 @@ fn Leaf.open_page(mut l: Leaf, s: Source) fails { Error } {
     let levels: u64 = if v2 { h.rep_len + h.def_len } else { 0 }
     let plain: bool = !l.find_packed()
     l.is_held = false
+    l.kept_in = 0
     if !plain && l.has_strips(file) {
         l.open_strips(file)?
         return
     }
-    if !plain {
+    if !plain && !l.open_kept(s, body[levels..])? {
         let shared: bool = l.crosses_parts()
         l.is_held = unpack(s, shared, l.packed, l.codec, l.hint(s), body[levels..], l.page_len, mut l.scratch, mut l.buf.page)?
+        if l.is_held { l.keep_held(s) }
     }
     if v2 {
         l.legacy_levels = false
@@ -353,6 +369,38 @@ priv fn Leaf.open_strips(mut l: Leaf, file: [u8]) fails { Error } {
         l.owed = 0
         l.pass(file, [], k)?
     }
+}
+
+/// The number of this column in `Source.kept` plus one, or 0 if its pages are not kept.
+@inline
+priv fn Leaf.kept_column(l: Leaf, s: Source) -> u64 {
+    let .Some(as) = s.kept_as else { return 0 }
+    if l.leaf >= as.len() || l.lock.is_some() { return 0 }
+    let c: u64 = as[l.leaf]
+    if c > 0 && s.kept is .Some(k) && k.keeps(c - 1) { c } else { 0 }
+}
+
+/// Finds the current page in `Source.kept`, or decompresses it and leaves it there if a later scan reads it again. False if
+/// it did neither: then nobody needs it again, or it is a page that readers of this scan share, see `keep_held`.
+priv fn Leaf.open_kept(mut l: Leaf, s: Source, body: [u8]) -> bool fails { Error } {
+    let c: u64 = l.kept_column(s)
+    if c == 0 { return false }
+    let .Some(k) = s.kept else { return false }
+    if !k.has(c - 1, l.packed) {
+        if !k.is_awaited(c - 1) || (s.shares() && l.crosses_parts()) { return false }
+        let page: Vec<u8> = []
+        decompress(l.codec, l.hint(s), body, l.page_len, 0, mut l.scratch, mut page)?
+        k.put(c - 1, l.packed, std.sync.Shared.new(move page))
+    }
+    l.kept_in = c
+    true
+}
+
+/// Leaves the current page, which has a place in `Source.shared`, in `Source.kept` as well if a later scan reads it again.
+priv fn Leaf.keep_held(l: Leaf, s: Source) {
+    let c: u64 = l.kept_column(s)
+    if c == 0 { return }
+    if s.kept is .Some(k) && k.is_awaited(c - 1) && s.shared is .Some(p) && p.lease(s.file, l.packed) is .Some(h) { k.put(c - 1, l.packed, move h) }
 }
 
 /// Finds the levels of a version 1 page and the values in bytes `at..end` of `place`, and passes over `owed` entries.

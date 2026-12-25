@@ -1,0 +1,159 @@
+/// Columns of files that a query reads more than once, see `parquet_io.KeptPages`.
+///
+/// The plan says how many scans read which column of which file. That is only a guess at what happens: a scan may never
+/// start, or start more than once. A wrong guess costs memory or time, but not a wrong result, as pages are found by their
+/// place in a file that is known to be the same.
+namespace exec
+
+/// Queries that read more files than this are not looked at, as that would take longer than it saves.
+priv const AGAIN_FILES: u64 = 1000
+
+pub linear struct ReadAgain {
+    pages: parquet_io.KeptPages
+    /// The number of a column in `pages`, by the path of the file and the name of the column.
+    columns: Map<str, u64>
+    /// Which state each file had when it was first opened.
+    states: std.sync.Mutex<Map<str, std.sys.Stat>>
+}
+
+/// Looks for columns that several scans of `plan` read. With a limit on memory (`limited`) there are none.
+fn ReadAgain.of(plan: phys.PhysicalPlan, limited: bool) -> ReadAgain {
+    let columns: Map<str, u64> = Map.new()
+    let counts: Vec<u64> = []
+    let scans: Vec<view phys.PhysicalPlan> = if limited { [] } else { parquet_scans(plan) }
+    // Most queries read each file once.
+    let readers: Map<str, u64> = Map.new()
+    let some = false
+    if scans.len() > 1 {
+        for i in 0..scans.len() {
+            let .Scan(s) = scans[i].node else { continue }
+            let .Files(f) = s else { continue }
+            for path in paths_of(f) {
+                let n: u64 = (readers.get(path) ?? 0) + 1
+                some = some || n > 1
+                let _ = readers.insert(path.clone(), n)
+            }
+        }
+    }
+    if some {
+        let uses: Map<str, u64> = Map.new()
+        for round in 0..2 {
+            for i in 0..scans.len() {
+                let .Scan(s) = scans[i].node else { continue }
+                let .Files(f) = s else { continue }
+                let read = columns_read(f)
+                for path in paths_of(f) {
+                    if (readers.get(path) ?? 0) < 2 { continue }
+                    for c in read {
+                        let name = name_of(path, f.table_schema.fields[c].name)
+                        let n: u64 = uses.get(name) ?? 0
+                        if round == 0 {
+                            let _ = uses.insert(name, n + 1)
+                        } else if n > 1 && !columns.contains_str(name) {
+                            let _ = columns.insert(name, counts.len())
+                            counts.push(n)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ReadAgain { pages: parquet_io.KeptPages.new(counts), columns, states: std.sync.Mutex.new(Map.new()) }
+}
+
+/// Gives the memory back.
+fn ReadAgain.close(move a: ReadAgain) {
+    let ReadAgain { pages, columns: _, states } = move a
+    let _ = std.sync.Mutex.into_inner(move states)
+    parquet_io.KeptPages.close(move pages)
+}
+
+priv fn name_of(path: str, column: str) -> str { "${path}\n${column}" }
+
+/// The scans of Parquet files in a plan.
+priv fn parquet_scans(plan: view phys.PhysicalPlan) -> Vec<view phys.PhysicalPlan> from { plan } {
+    let out: Vec<view phys.PhysicalPlan> = []
+    if plan.node is .Scan(s) && s is .Files(f) && f.format is .Parquet(o) && o.keys.is_none() {
+        let me: view phys.PhysicalPlan = plan
+        out.push(me)
+    }
+    for i in 0..plan.inputs.len() {
+        let below = parquet_scans(plan.inputs[i])
+        for k in 0..below.len() {
+            let p: view phys.PhysicalPlan = below[k]
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// The files of a scan, each once, or none if they are too many.
+priv fn paths_of(s: phys.FileScan) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = 0
+    for g in s.groups { n += g.len() }
+    if n > AGAIN_FILES { return out }
+    let seen: Map<str, u64> = Map.new()
+    for g in s.groups {
+        for p in g {
+            if seen.contains_str(p.path) { continue }
+            let _ = seen.insert(p.path.clone(), 0)
+            out.push(p.path.clone())
+        }
+    }
+    out
+}
+
+/// The columns of the table that a scan reads from its files.
+priv fn columns_read(s: phys.FileScan) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for x in s.projection { x.expr.push_columns(mut all) }
+    if s.predicate is .Some(p) { p.push_columns(mut all) }
+    let out: Vec<u64> = []
+    for c in all { if c < s.table_schema.fields.len() - s.n_partition_cols && !out.contains(c) { out.push(c) } }
+    out
+}
+
+/// Whether the file has the same state as when the query first opened it. Not if that is unknown, or if the file changed so
+/// recently that another change would not show, see `is_settled`.
+priv fn ReadAgain.is_same(a: ReadAgain, path: str, state: Option<std.sys.Stat>, footers: Option<view Footers>) -> bool {
+    let .Some(now) = state else { return false }
+    let .Some(c) = footers else { return false }
+    if !c.is_certain(now) { return false }
+    a.states.with { mut known =>
+        if !known.contains_str(path) { let _ = known.insert(path.clone(), now) }
+        (known.get(path) ?? now) == now
+    }
+}
+
+/// A scan opens a file. Says for each leaf which column of `pages` it is, plus one, or 0; nothing if there is none.
+fn ReadAgain.begin(
+    a: ReadAgain, s: phys.FileScan, path: str, state: Option<std.sys.Stat>, footers: Option<view Footers>, f: parquet_io.ParquetFile,
+) -> Vec<u64> {
+    if a.columns.len() == 0 || !a.is_same(path, state, footers) { return [] }
+    let out: Vec<u64> = Vec.filled(f.schema.leaves.len(), 0u64)
+    for c in columns_read(s) {
+        let name: view str = s.table_schema.fields[c].name
+        let k: u64 = a.columns.get(name_of(path, name)) ?? std.u64.MAX
+        if k == std.u64.MAX { continue }
+        for x in f.schema.nodes {
+            if x.field.name != name || x.leaf_count != 1 { continue }
+            a.pages.begin(k, f, x.first_leaf)
+            out[x.first_leaf] = k + 1
+            break
+        }
+    }
+    out
+}
+
+/// A scan has read all it wanted.
+fn ReadAgain.finish(a: ReadAgain, s: phys.FileScan) {
+    if a.columns.len() == 0 || !(s.format is .Parquet(_)) { return }
+    let read = columns_read(s)
+    for path in paths_of(s) {
+        for c in read {
+            let k: u64 = a.columns.get(name_of(path, s.table_schema.fields[c].name)) ?? std.u64.MAX
+            if k < std.u64.MAX { a.pages.finish(k) }
+        }
+    }
+}

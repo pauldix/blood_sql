@@ -1,0 +1,143 @@
+/// Unpacked pages that several scans of one query read.
+///
+/// A query may read a column more than once: a self join, or a subquery over the table of the query itself. Decompressing
+/// is most of the work of such a scan. So the pages of a column that a later scan reads again are kept as they are after
+/// decompressing, until the last of these scans is done.
+///
+/// A column is kept as a whole or not at all, which is decided before its first page is read. If only a part of the pages
+/// had room, each would push out another one before somebody reads it again.
+///
+/// Nobody waits here for work of others: two readers that need the same page at the same time both decompress it, and the
+/// first one to finish leaves it here. Pages are entered and handed out under a lock of their column.
+namespace parquet_io
+
+/// The most bytes of all kept columns together. The rest of `SHARED_TOTAL` is for the pages that the readers of a scan share.
+const KEPT_BYTES: u64 = 100_663_296
+
+/// Whether a column is kept.
+priv const OPEN: u64 = 0
+priv const KEPT: u64 = 1
+priv const REFUSED: u64 = 2
+
+priv const NOWHERE: u64 = std.u64.MAX
+
+/// The pages of a column of a file, in the order in which they came.
+linear struct ColumnPages {
+    /// Where in `pages` the page is that is stored at this place of the file.
+    index: Map<u64, u64> = Map.new()
+    pages: Vec<std.sync.Shared<Vec<u8>>> = []
+    /// The room that is reserved for all pages.
+    size: u64 = 0
+}
+
+/// What the scans of a query want of a column.
+struct ColumnUse {
+    /// The scans that are not done with it.
+    left: Atomic<u64>
+    state: Atomic<u64>
+}
+
+fn ColumnUse.still(u: ColumnUse) -> u64 { u.left.load(.Relaxed) }
+
+/// Counts a scan that is done. Says whether it was the last one. More scans than the plan has can only be repetitions.
+fn ColumnUse.done(u: ColumnUse) -> bool { u.left.load(.Relaxed) > 0 && u.left.fetch_sub(1, .Relaxed) == 1 }
+
+fn ColumnUse.is(u: ColumnUse, state: u64) -> bool { u.state.load(.Acquire) == state }
+
+fn ColumnUse.turn(u: ColumnUse, state: u64) { u.state.store(state, .Release) }
+
+/// The columns that a query reads more than once.
+pub linear struct KeptPages {
+    priv columns: Vec<std.sync.Mutex<ColumnPages>>
+    priv uses: Vec<ColumnUse>
+    /// The bytes that are reserved.
+    priv total: Atomic<u64>
+}
+
+/// `scans` says for each column how many scans read it.
+pub fn KeptPages.new(scans: [u64]) -> KeptPages {
+    let columns: Vec<std.sync.Mutex<ColumnPages>> = []
+    let uses: Vec<ColumnUse> = []
+    for n in scans {
+        columns.push(std.sync.Mutex.new(ColumnPages {}))
+        uses.push(ColumnUse { left: Atomic.new(n), state: Atomic.new(OPEN) })
+    }
+    KeptPages { columns: move columns, uses, total: Atomic.new(0) }
+}
+
+/// Gives the memory back. That is needed however the query ends.
+pub fn KeptPages.close(move k: KeptPages) {
+    let KeptPages { columns, uses: _, total: _ } = move k
+    for c in move columns {
+        let ColumnPages { pages: all, index: _, size: _ } = std.sync.Mutex.into_inner(move c)
+        for p in move all { std.sync.Shared.release(move p) }
+    }
+}
+
+/// The bytes that are reserved for kept columns.
+pub fn KeptPages.reserved(k: KeptPages) -> u64 { k.total.load(.Relaxed) }
+
+/// A scan is about to read column `c`, which is this leaf of the file `f`. Keeps its pages if somebody reads them later and all of
+/// them fit. Only for the thread that runs the query and opens its scans: two at once could both reserve room.
+pub fn KeptPages.begin(k: KeptPages, c: u64, f: ParquetFile, leaf: u64) {
+    if k.uses[c].still() < 2 || !k.uses[c].is(OPEN) { return }
+    let size: u64 = 0
+    let stored: u64 = 0
+    for g in f.meta.row_groups {
+        size += g.columns[leaf].total_uncompressed_size
+        stored += g.columns[leaf].total_compressed_size
+    }
+    // What hardly got smaller is read from the file as it is, see `strips.blood`.
+    let fits = stored / 19 * 20 < size && k.total.fetch_add(size, .Relaxed) + size <= KEPT_BYTES
+    if !fits {
+        if stored / 19 * 20 < size { let _ = k.total.fetch_sub(size, .Relaxed) }
+        k.uses[c].turn(REFUSED)
+        return
+    }
+    k.columns[c].with { mut p => p.size = size }
+    k.uses[c].turn(KEPT)
+}
+
+/// A scan is done with column `c`. After the last one the pages go.
+pub fn KeptPages.finish(k: KeptPages, c: u64) {
+    if !k.uses[c].done() { return }
+    let gone: Vec<std.sync.Shared<Vec<u8>>> = k.columns[c].with { mut p =>
+        k.uses[c].turn(REFUSED)
+        let _ = k.total.fetch_sub(p.size, .Relaxed)
+        p.size = 0
+        p.index = Map.new()
+        std.mem.take(mut p.pages)
+    }
+    for h in move gone { std.sync.Shared.release(move h) }
+}
+
+/// Whether column `c` is kept.
+@inline
+fn KeptPages.keeps(k: KeptPages, c: u64) -> bool { k.uses[c].is(KEPT) }
+
+/// Whether a later scan reads column `c` too, so that a page is worth keeping.
+@inline
+fn KeptPages.is_awaited(k: KeptPages, c: u64) -> bool { k.uses[c].still() > 1 }
+
+/// A handle of the page of column `c` that is stored at `at`, if it is here.
+fn KeptPages.lease(k: KeptPages, c: u64, at: u64) -> Option<std.sync.Shared<Vec<u8>>> {
+    k.columns[c].with { mut p =>
+        let i: u64 = p.index.get(at) ?? NOWHERE
+        if i < p.pages.len() { .Some(std.sync.Shared.share(p.pages[i])) } else { .None }
+    }
+}
+
+/// Whether the page is here.
+fn KeptPages.has(k: KeptPages, c: u64, at: u64) -> bool { k.columns[c].with { mut p => p.index.contains(at) } }
+
+/// Leaves a page here, unless another reader was faster or the column is no longer kept.
+fn KeptPages.put(k: KeptPages, c: u64, at: u64, move page: std.sync.Shared<Vec<u8>>) {
+    k.columns[c].with { mut p =>
+        if p.index.contains(at) || !k.uses[c].is(KEPT) {
+            std.sync.Shared.release(move page)
+        } else {
+            let _ = p.index.insert(at, p.pages.len())
+            p.pages.push(move page)
+        }
+    }
+}

@@ -1,0 +1,93 @@
+namespace parquet_io
+
+/// Pages that take less room in the file: a column of 1,000 rows, some of them null.
+priv fn repetitive() -> Vec<u8> needs { std.tasks.Tasks } fails { Error, col.Error } {
+    let t: Rows = everything(3000)?
+    encode(t, WriteOptions { compression: Compression { codec: .Snappy }, data_page_rows: 700, write_batch_size: 50, dictionary_page_size: 4000 }, 3000)?
+}
+
+test "pages stay until the last scan is done" {
+    provide { std.tasks.PoolTasks } {
+        let t: Rows = everything(3000)?
+        for v2 in [false, true] {
+            let o: WriteOptions = WriteOptions {
+                version_2: v2, compression: Compression { codec: .Snappy }, data_page_rows: 700, write_batch_size: 50, dictionary_page_size: 4000,
+            }
+            let file: Vec<u8> = encode(t, move o, 3000)?
+            let f: ParquetFile = open(file, plain_views())?
+            let leaves: u64 = f.schema.leaves.len()
+            // The number of the column plus one.
+            let as: Vec<u64> = [i + 1 for i in 0..leaves]
+            for readers in [1u64, 4] {
+                let kept: KeptPages = KeptPages.new(Vec.filled(leaves, 3u64))
+                let done = try {
+                    let before: u64 = 0
+                    for scan in 0..3u64 {
+                        let pages: SharedPages = SharedPages.new(readers, 1)
+                        for i in 0..leaves { kept.begin(i, f, i) }
+                        pages.leave(kept.reserved())
+                        assert kept.reserved() > 0 && pages.limit.load(.Relaxed) == SHARED_TOTAL - kept.reserved()
+                        let read = try read_in_parts(f.source(file).sharing(pages, scan).keeping(kept, as), t, 4)
+                        SharedPages.close(move pages)
+                        read?
+                        let n: u64 = 0
+                        for i in 0..leaves { n += kept.count(i) }
+                        // Later scans find all of them.
+                        if scan == 0 {
+                            assert n > 20
+                            before = n
+                        }
+                        assert n == before
+                        for i in 0..leaves { kept.finish(i) }
+                    }
+                    assert kept.reserved() == 0
+                    for i in 0..leaves {
+                        assert kept.count(i) == 0 && !kept.keeps(i)
+                        // Scans that nobody counted change nothing.
+                        kept.begin(i, f, i)
+                        kept.finish(i)
+                        assert !kept.keeps(i)
+                    }
+                    assert kept.reserved() == 0
+                }
+                KeptPages.close(move kept)
+                done?
+            }
+        }
+    }
+}
+
+/// How many pages of column `c` are here.
+fn KeptPages.count(k: KeptPages, c: u64) -> u64 { k.columns[c].with { mut p => p.pages.len() + 0 } }
+
+test "a column is kept only if all of it fits and somebody reads it again" {
+    provide { std.tasks.PoolTasks } {
+        let file: Vec<u8> = repetitive()?
+        let f: ParquetFile = open(file, plain_views())?
+        for g in mut f.meta.row_groups {
+            for i in 0..4 {
+                g.columns[i].total_uncompressed_size = KEPT_BYTES / 2
+                g.columns[i].total_compressed_size = KEPT_BYTES / 4
+            }
+            // Hardly smaller than its contents.
+            g.columns[3].total_compressed_size = KEPT_BYTES / 2
+        }
+        let kept: KeptPages = KeptPages.new([1, 2, 2, 2, 2])
+        kept.begin(0, f, 0)
+        let once: bool = kept.keeps(0)
+        kept.begin(3, f, 3)
+        let plain: bool = kept.keeps(3)
+        kept.begin(1, f, 1)
+        kept.begin(2, f, 2)
+        let two: bool = kept.keeps(1) && kept.keeps(2) && kept.reserved() == KEPT_BYTES
+        kept.begin(4, f, 4)
+        let more: bool = kept.keeps(4)
+        // What was refused once stays out: some of its pages have been read already.
+        kept.finish(1)
+        kept.finish(1)
+        kept.begin(4, f, 4)
+        let later: bool = kept.keeps(4) || kept.reserved() != KEPT_BYTES / 2
+        KeptPages.close(move kept)
+        assert !once && !plain && two && !more && !later
+    }
+}
