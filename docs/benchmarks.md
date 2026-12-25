@@ -176,7 +176,8 @@ In q04 and q05 ClickHouse divides the values by their hash and counts each part 
 With `optimize_uniq_exact_radix_partitioning` off it is slower than we are in both.
 For texts, as in q05, its `count(DISTINCT)` keeps a SipHash of 128 bits and not the text, as its source says
 (`AggregateFunctionUniq.h`), so that two texts with the same hash would count as one.
-We compare the texts themselves whenever their hashes are equal, which is part of the difference.
+We compare the texts themselves whenever their hashes are equal.
+How much of the difference that makes was not measured.
 
 The same machine measured 40f38c8 some hours earlier, with the same versions of the rivals.
 Our time went down to these shares of that:
