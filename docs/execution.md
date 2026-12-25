@@ -510,7 +510,9 @@ Pages and dictionaries that several pieces of a row group need are decompressed 
 Readers of flat columns look values up where the dictionary is shared.
 A reader whose dictionary has lost its place to something else loads a copy for itself.
 Readers of nested columns always have a copy.
-There are twice as many places for pages and dictionaries as workers times columns, at least 64 and at most 2048.
+A page goes when the readers together have read all of its rows, and its buffer serves the next page that is opened.
+Pages that some reader passed over stay until something else takes their place.
+There are twice as many places for pages as workers times columns, at least 64 and at most 2048, and as many for dictionaries.
 If a page loses its place while it is read, its reader decompresses it again for itself.
 Shared pages and dictionaries take up to about 128 MB, which are not part of the memory limit.
 Only very wide scans come near that: with 420 columns and eight threads, the peak was 40 to 160 MB higher than with 64 places.

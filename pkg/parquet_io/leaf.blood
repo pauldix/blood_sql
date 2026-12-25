@@ -52,6 +52,10 @@ struct Leaf {
 
     /// The page is in its place in `Source.shared` and not in `buf`, and where it is packed in the file.
     is_held: bool = false
+    /// Rows of the current page that this reader has read or passed over since it last said so, but only those that no other
+    /// reader has to read, which it knows in `read_flat`.
+    seen: u64 = 0
+    counts: bool = false
     /// The page is in `Source.kept`, in the column with this number less one.
     kept_in: u64 = 0
     packed: u64 = 0
@@ -173,6 +177,8 @@ priv fn Leaf.parse_header(mut l: Leaf, file: [u8], mut at: u64, start: u64, page
 
 /// Moves to the header of the next data page that has values. False at the end of the chunk.
 fn Leaf.next_page(mut l: Leaf, s: Source) -> bool needs { RangeReader } fails { Error } {
+    l.tell_seen(s)
+    l.is_held = false
     l.is_open = false
     l.owed = 0
     l.win_at = 0
@@ -305,9 +311,9 @@ fn Leaf.on_page(mut l: Leaf, s: Source, step: |mut Leaf, [u8]| -> Result<(), Err
         decompress(l.codec, l.hint(s), l.window.of(s, l.packed, l.packed_len), l.page_len, 0, mut l.scratch, mut l.buf.page)?
     }
     if l.is_held {
-        if s.shared is .Some(p) && p.lease(s.file, l.packed) is .Some(h) {
+        if s.shared is .Some(p) && p.lease(s.file, l.packed, std.mem.replace(mut l.seen, 0)) is .Some(h) {
             let r = std.sync.Shared.with(h, { page => step(mut l, page) })
-            std.sync.Shared.release(move h)
+            p.done(move h)
             r?
             return
         }
@@ -320,6 +326,12 @@ fn Leaf.on_page(mut l: Leaf, s: Source, step: |mut Leaf, [u8]| -> Result<(), Err
     let r = step(mut l, page)
     l.buf.page = move page
     r?
+}
+
+/// Lets go of a page that has its place in `Source.shared` if all of its rows have been read.
+fn Leaf.tell_seen(mut l: Leaf, s: Source) {
+    let n: u64 = std.mem.replace(mut l.seen, 0)
+    if n > 0 && l.is_held && s.shared is .Some(p) && p.lease(s.file, l.packed, n) is .Some(h) { p.done(move h) }
 }
 
 /// Like `on_page`, for a step that takes `n` rows' values, with the dictionary if the step looks at it.
@@ -384,7 +396,7 @@ fn Leaf.open_ahead(mut l: Leaf, s: Source) needs { RangeReader } fails { Error }
     l.window.fetch(s, l.body, l.stored, read_ahead(l.stored), l.end, "page")?
     let body: [u8] = l.window.of(s, l.packed, l.packed_len)
     if l.check_crc { check_crc(l.head, l.window.of(s, l.body, l.head.compressed))? }
-    p.open(s.file, l.packed, l.codec, l.hint(s), body, l.page_len, false)?
+    p.open(s.file, l.packed, l.head.num_values, l.codec, l.hint(s), body, l.page_len, false)?
 }
 
 /// Opens the current page: decompresses it, finds its levels and values, and passes over `owed` entries.
@@ -441,7 +453,7 @@ priv fn Leaf.open_bytes(mut l: Leaf, s: Source, stored: [u8], whole: [u8], start
     }
     if l.find_packed() && !l.open_kept(s, stored[levels..])? {
         let shared: bool = l.crosses_parts()
-        l.is_held = unpack(s, shared, l.packed, l.codec, l.hint(s), stored[levels..], l.page_len, mut l.scratch, mut l.buf.page)?
+        l.is_held = unpack(s, shared, l.packed, h.num_values, l.codec, l.hint(s), stored[levels..], l.page_len, mut l.scratch, mut l.buf.page)?
         if l.is_held { l.keep_held(s) }
     }
     if v2 {
@@ -516,7 +528,7 @@ priv fn Leaf.open_kept(mut l: Leaf, s: Source, body: [u8]) -> bool fails { Error
 priv fn Leaf.keep_held(l: Leaf, s: Source) {
     let c: u64 = l.kept_column(s)
     if c == 0 { return }
-    if s.kept is .Some(k) && k.is_awaited(c - 1) && s.shared is .Some(p) && p.lease(s.file, l.packed) is .Some(h) { k.put(c - 1, l.packed, move h) }
+    if s.kept is .Some(k) && k.is_awaited(c - 1) && s.shared is .Some(p) && p.lease(s.file, l.packed, 0) is .Some(h) { k.put(c - 1, l.packed, move h) }
 }
 
 /// Finds the levels of a version 1 page and the values in bytes `at..end` of `place`, and passes over `owed` entries.
@@ -601,6 +613,7 @@ fn Leaf.skip_flat(mut l: Leaf, s: Source, n: u64) needs { RangeReader } fails { 
         let k: u64 = std.num.min(todo, if ready > 0 { ready } else { l.left })
         l.left -= k
         todo -= k
+        if l.counts { l.seen += k }
         if ready > 0 {
             let dense: u64 = count_equal(l.win_def.view_of()[l.win_at..l.win_at + k], l.max_def.to_u8())
             l.win_at += k
@@ -683,7 +696,9 @@ fn Leaf.read_flat(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool) 
             let to: u64 = if s < m { rows[s].to_u64() } else { n }
             if to >= n { to = n }
             if to > done {
+                l.counts = true
                 l.skip_flat(from, to - done)?
+                l.counts = false
                 done = to
                 continue
             }
@@ -699,12 +714,14 @@ fn Leaf.read_flat(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool) 
             k = rows[s1 - 1].to_u64() + 1 - done
         }
         let wanted: u64 = if picked { s1 - s } else { k }
+        l.seen += k
         l.on_values(from, wanted, { mut l, page, d => try l.take_rows(file, page, d, rows, picked, done, k, s, s1, mut kept) })?
         l.left -= k
         if l.left == 0 { l.is_open = false }
         done += k
         s = s1
     }
+    l.tell_seen(from)
     l.check_text()?
     if !optional || l.taken() == m { return .None }
     let bits: Vec<u64> = if picked { move kept } else {
