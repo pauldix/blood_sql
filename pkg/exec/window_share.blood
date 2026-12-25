@@ -107,9 +107,9 @@ struct SharedRange { rows: col.Batch, made: Vec<func.WindowRows>, error: Option<
 ///
 /// `all` can be a part of the partition if no call has to see it whole. It then begins with as many rows before `start` as
 /// the calls look back, `first` is the first row of the partition, and `totals` has what the rows before `start` add to
-/// each call, to which this adds its own rows.
+/// each call, to which this adds its own rows. Only the columns to `read` have values in the result.
 fn one_partition(
-    exprs: [phys.WindowExpr], specs: [func.WindowSpec], all: view col.Batch, order: Option<[u32]>, start: u64, end: u64,
+    exprs: [phys.WindowExpr], specs: [func.WindowSpec], all: view col.Batch, read: [bool], order: Option<[u32]>, start: u64, end: u64,
     first: view col.Batch, mut totals: Vec<Option<u64>>, cx: EvalCx, env: Env,
 ) -> Vec<col.Batch> needs { std.tasks.Tasks } fails { expr.SqlError } {
     let rows: u64 = if order is .Some(o) { o.len() } else { all.len }
@@ -163,8 +163,10 @@ fn one_partition(
         next += 1
     }
     let before: Vec<Option<u64>> = totals.clone()
+    // Some columns are in order already.
+    let fetch: Vec<bool> = [read[k] && (sorted.is_none() || seen.columns[k].len == 0) for k in 0..read.len()]
     let done: Vec<Result<SharedRange, expr.SqlError>> = std.tasks.par_map_dynamic(ranges, 1, { r =>
-        try shared_range(exprs, specs, shares, rolling, whole, before, all, order, seen, start, r, first, cx)
+        try shared_range(exprs, specs, shares, rolling, whole, before, all, fetch, read, order, seen, start, r, first, cx)
     })
     let out: Vec<SharedRange> = []
     for d in move done { match move d { .Ok(x) => out.push(x), .Err(e) => { fail e } } }
@@ -198,23 +200,11 @@ fn one_partition(
 /// The columns that the calls which are `Whole` or `Rolling` read, in this order. The others have nothing in them.
 priv fn read_in_order(exprs: [phys.WindowExpr], shares: [Share], all: view col.Batch, order: [u32]) -> col.Batch
     needs { std.tasks.Tasks } fails { expr.SqlError } {
-    let read: Vec<u64> = []
-    for i in 0..exprs.len() {
-        if !(shares[i] is .Whole | .Rolling) { continue }
-        match exprs[i].call {
-            .Aggregate(a) => {
-                for e in a.args { e.push_columns(mut read) }
-                for k in a.order_by { k.expr.push_columns(mut read) }
-                if a.filter is .Some(f) { f.push_columns(mut read) }
-            }
-            .Function { args, .. } => for e in args { e.push_columns(mut read) }
-        }
-        if needs_peers(exprs[i]) { for k in exprs[0].order_by { k.expr.push_columns(mut read) } }
-    }
+    let which: Vec<u64> = []
+    for i in 0..exprs.len() { if shares[i] is .Whole | .Rolling { which.push(i) } }
+    let read = call_columns(exprs, which, all.columns.len())
     let columns: Vec<col.Column> = []
-    for i in 0..all.columns.len() {
-        columns.push(if read.contains(i) { take_shared(all.columns[i], order) } else { col.Column.new_null(.Null, order.len()) })
-    }
+    for i in 0..all.columns.len() { columns.push(if read[i] { take_shared(all.columns[i], order) } else { col.Column.new_null(.Null, 0) }) }
     col.Batch { columns, len: order.len() }
 }
 
@@ -302,10 +292,11 @@ priv fn whole_call(exprs: [phys.WindowExpr], specs: [func.WindowSpec], i: u64, s
     } catch { e => .Err(e) }
 }
 
-/// The rows of a range, and the results of all calls as far as they follow from it.
+/// The rows of a range, and the results of all calls as far as they follow from it. The columns to `read` have values: those to
+/// `fetch` come from `all`, the others from `seen`.
 priv fn shared_range(
     exprs: [phys.WindowExpr], specs: [func.WindowSpec], shares: [Share], rolling: [RollingCall], whole: [Option<col.Column>], totals: [Option<u64>],
-    all: view col.Batch, order: Option<[u32]>, seen: view col.Batch, start: u64, r: WindowRange, first: view col.Batch, cx: EvalCx,
+    all: view col.Batch, fetch: [bool], read: [bool], order: Option<[u32]>, seen: view col.Batch, start: u64, r: WindowRange, first: view col.Batch, cx: EvalCx,
 ) -> SharedRange fails { expr.SqlError } {
     let near: Vec<u64> = []
     let own: Vec<u64> = []
@@ -329,7 +320,8 @@ priv fn shared_range(
     let low: u64 = r.from - std.num.min(r.from, before)
     let high: u64 = std.num.min(r.to + after, count)
     // The rows come from anywhere, so those around the range are fetched along with it.
-    let around = rows_at(all, order, low, high)
+    let around = rows_at(all, fetch, order, low, high)
+    for k in 0..read.len() { if read[k] && !fetch[k] { around.columns[k] = seen.columns[k].slice(low, high - low) } }
     let made: Vec<Option<func.WindowRows>> = []
     for w in whole { made.push(if w is .Some(c) { .Some(.Ready(c.slice(r.from - start, r.to - r.from))) } else { .None }) }
     if near.len() > 0 {
@@ -339,7 +331,10 @@ priv fn shared_range(
             next += 1
         }
     }
-    let rows = if high - low == r.to - r.from { around } else { around.slice(r.from - low, r.to - r.from) }
+    let rows = if high - low == r.to - r.from { around } else {
+        let none: Vec<bool> = [c.len > 0 for c in around.columns]
+        rows_at(around, none, .None, r.from - low, r.to - low)
+    }
     if own.len() > 0 {
         let next: u64 = 0
         for m in move window_columns(exprs, specs, own, rows, true, cx)? {

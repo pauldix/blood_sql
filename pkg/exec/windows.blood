@@ -103,20 +103,22 @@ priv fn window_ordered(exprs: [phys.WindowExpr], specs: [func.WindowSpec], move 
         return [all]
     }
     let ranges: Vec<WindowRange> = if alone { [WindowRange { from: 0, to: n, large: true }] } else { window_ranges(exprs[0].partition_by, all, order, env)? }
+    // The calls get the columns that they read. The others follow when that is done.
+    let read = call_columns(exprs, every(exprs), all.columns.len())
     let out: Vec<col.Batch> = []
     let next: u64 = 0
     while next < ranges.len() {
         if ranges[next].large && (alone || can_share(exprs, specs)) {
             let r: WindowRange = ranges[next]
             let totals: Vec<Option<u64>> = [.None for _ in exprs]
-            let first = rows_at(all, order, r.from, r.from + 1)
+            let first = rows_at(all, read, order, r.from, r.from + 1)
             let made = if order is .Some(o) {
-                one_partition(exprs, specs, all, .Some(o[r.from..r.to]), 0, r.to - r.from, first, mut totals, cx, env)?
+                one_partition(exprs, specs, all, read, .Some(o[r.from..r.to]), 0, r.to - r.from, first, mut totals, cx, env)?
             } else if alone {
-                one_partition(exprs, specs, all, .None, 0, n, first, mut totals, cx, env)?
+                one_partition(exprs, specs, all, read, .None, 0, n, first, mut totals, cx, env)?
             } else {
-                let own = all.slice(r.from, r.to - r.from)
-                one_partition(exprs, specs, own, .None, 0, own.len, first, mut totals, cx, env)?
+                let own = rows_at(all, read, .None, r.from, r.to)
+                one_partition(exprs, specs, own, read, .None, 0, own.len, first, mut totals, cx, env)?
             }
             for b in move made { out.push(b) }
             next += 1
@@ -128,19 +130,43 @@ priv fn window_ordered(exprs: [phys.WindowExpr], specs: [func.WindowSpec], move 
             next += 1
         }
         let done: Vec<Result<col.Batch, expr.SqlError>> = std.tasks.par_map_dynamic(some, 1, { r =>
-            window_piece(exprs, specs, rows_at(all, order, r.from, r.to), true, cx)
+            window_piece(exprs, specs, rows_at(all, read, order, r.from, r.to), true, cx)
         })
         for b in move complete(move done)? { out.push(b) }
     }
+    let rest: Vec<u64> = []
+    for k in 0..read.len() { if read[k] { all.columns[k] = col.Column.new_null(.Null, 0) } else { rest.push(k) } }
+    move_columns(mut all, rest, order, mut out)
     out
 }
 
-/// The rows `from..to` in this order.
-fn rows_at(all: view col.Batch, order: Option<[u32]>, from: u64, to: u64) -> col.Batch {
-    match order {
-        .Some(o) => all.take(o[from..to])
-        .None => all.slice(from, to - from)
+/// The rows `from..to` in this order. Only the columns to `read` have values.
+fn rows_at(all: view col.Batch, read: [bool], order: Option<[u32]>, from: u64, to: u64) -> col.Batch {
+    let columns: Vec<col.Column> = []
+    for k in 0..all.columns.len() {
+        columns.push(if read[k] { rows_of_column(all.columns[k], order, from, to - from) } else { col.Column.new_null(.Null, 0) })
     }
+    col.Batch { columns, len: to - from }
+}
+
+/// Which of so many columns these calls read, and the keys of their window.
+fn call_columns(exprs: [phys.WindowExpr], which: [u64], columns: u64) -> Vec<bool> {
+    let read: Vec<u64> = []
+    for e in exprs[0].partition_by { e.push_columns(mut read) }
+    for i in which {
+        match exprs[i].call {
+            .Aggregate(a) => {
+                for e in a.args { e.push_columns(mut read) }
+                for k in a.order_by { k.expr.push_columns(mut read) }
+                if a.filter is .Some(f) { f.push_columns(mut read) }
+            }
+            .Function { args, .. } => for e in args { e.push_columns(mut read) }
+        }
+        if needs_peers(exprs[i]) { for k in exprs[0].order_by { k.expr.push_columns(mut read) } }
+    }
+    let out: Vec<bool> = Vec.filled(columns, false)
+    for c in read { out[c] = true }
+    out
 }
 
 /// The rows with a column for each call, if each has the same value for all rows. The rows stay where they are, and only the

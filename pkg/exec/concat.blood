@@ -70,7 +70,8 @@ priv fn pick_rows<T: std.Copy + std.Storable>(v: [T], rows: [u32], from: u64, mu
     for i in 0..mine.len() { out[i] = v[mine[i].to_u64()] }
 }
 
-/// `concat_all`, but workers copy the rows if there are many.
+/// `concat_all`, but workers copy the rows if there are many. The batches lose each column as soon as it is copied, so that
+/// most rows are not in memory twice.
 fn concat_shared(move bs: Vec<col.Batch>, env: Env) -> col.Batch needs { std.tasks.Tasks } fails { expr.SqlError } {
     let n: u64 = 0
     for b in bs { n += b.len }
@@ -79,7 +80,7 @@ fn concat_shared(move bs: Vec<col.Batch>, env: Env) -> col.Batch needs { std.tas
     let others: Vec<u64> = []
     for k in 0..bs[0].columns.len() {
         columns.push(concat_plain(bs, k))
-        if columns[k].is_none() { others.push(k) }
+        if columns[k].is_none() { others.push(k) } else { drop_column(mut bs, k) }
     }
     // Texts, nested values, and columns with nulls.
     let done: Vec<Result<col.Column, expr.SqlError>> = std.tasks.par_map_dynamic(others, 1, { k => concat_column(bs, k) })
@@ -91,6 +92,36 @@ fn concat_shared(move bs: Vec<col.Batch>, env: Env) -> col.Batch needs { std.tas
     let out: Vec<col.Column> = []
     for c in move columns { if move c is .Some(x) { out.push(x) } }
     col.Batch { columns: out, len: n }
+}
+
+/// Free a column of all batches.
+priv fn drop_column(mut bs: [col.Batch], k: u64) {
+    for b in mut bs { b.columns[k] = col.Column.new_null(.Null, 0) }
+}
+
+/// The rows from `at` on, as many as each batch of `out` has, one batch after the other: fill in those columns that have no
+/// values yet, and free them in `all`. `order` says which rows these are, if it is given. One column goes after the other, so
+/// that only one is in memory twice.
+fn move_columns(mut all: col.Batch, which: [u64], order: Option<[u32]>, mut out: [col.Batch]) needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = [0]
+    for b in out { starts.push(starts[starts.len() - 1] + b.len) }
+    for k in which {
+        let c = std.mem.replace(mut all.columns[k], col.Column.new_null(.Null, 0))
+        std.tasks.par_for_chunks_mut(mut out, 1, { i, mut some => for b in mut some { b.columns[k] = rows_of_column(c, order, starts[i], b.len) } })
+    }
+}
+
+/// A batch whose columns are still to come.
+fn without_columns(columns: u64, len: u64) -> col.Batch {
+    col.Batch { columns: [col.Column.new_null(.Null, 0) for _ in 0..columns], len }
+}
+
+/// `len` rows of the column from place `from` on.
+fn rows_of_column(c: col.Column, order: Option<[u32]>, from: u64, len: u64) -> col.Column {
+    match order {
+        .Some(o) => c.take(o[from..from + len])
+        .None => c.slice(from, len)
+    }
 }
 
 /// Column `k` of all batches, if it has numbers of the usual types and no nulls. A join that fetches a column late leaves an
