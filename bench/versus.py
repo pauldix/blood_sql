@@ -49,6 +49,8 @@ SUITES = ["tpch", "clickbench", "h2o_groupby", "h2o_join", "h2o_window", "micro"
 RIVALS = ["datafusion", "datafusion+", "duckdb", "clickhouse"]
 OPTIONS = ["datafusion.optimizer.enable_window_topn = true", "datafusion.execution.parquet.pushdown_filters = true",
            "datafusion.execution.parquet.reorder_filters = true"]
+# Suites whose queries are of two kinds, which one mean would mix: name, what it is, first and last query.
+PARTS = {"h2o_window": [("q01 to q12", "plain windows", "q01", "q12"), ("q13 to q29", "top rows of each partition", "q13", "q29")]}
 ROUNDS, MORE_ROUNDS, SECONDS = 3, 7, 300
 WHOLE_MB = 56000  # The limit of a process with the number of threads `all`, which only keeps the machine alive.
 
@@ -292,7 +294,7 @@ def used_settings(e, limit):
     return {"with N threads": n, "always": always}
 
 
-def publish(s, suite, names, threads, who, counts):
+def publish(s, suite, names, threads, who, counts, parts):
     """Writes the table of a suite, and its entry in meta.json."""
     os.makedirs(PUBLISHED, exist_ok=True)
     rivals = who[1:]
@@ -330,6 +332,8 @@ def publish(s, suite, names, threads, who, counts):
     meta["suites"][suite] = {
         "commit": about["commit"], "versions": about["versions"], "date": about["when"][:10], "threads": [t or "all" for t in threads], "limit_mb": about["limit_mb"],
         "settings": {e: used_settings(e, about["limit_mb"]) for e in who}, "queries": len(names), "rounds": len(rounds), "geometric means and counts": counts}
+    if parts:
+        meta["suites"][suite]["parts"] = parts
     with open(path, "w") as f:
         json.dump(meta, f, indent=1)
         f.write("\n")
@@ -357,9 +361,17 @@ def report(o):
             both = [(q, t) for q in names for t in threads if s.ratios(q, t, "datafusion") and s.ratios(q, t, "datafusion+")]
             a, b = (mean([statistics.median(s.ratios(q, t, e)) for q, t in both]) or 0 for e in ("datafusion", "datafusion+"))
             better[suite] = ("datafusion+" if b > a else "datafusion", a, b)
-        counts = []
+        counts, parts = [], {}
         for t in threads:
             for e in rivals:
+                for part, about, first, last in PARTS.get(suite, []):
+                    some = {q: statistics.median(x) for q in names if first <= q.split("/")[1] <= last and (x := s.ratios(q, t, e))}
+                    if some:
+                        cpu = [statistics.median(s.ratios(q, t, e, "cpu_ms")) for q in some]
+                        parts.setdefault(part, {"about": about, "geometric means and counts": []})["geometric means and counts"].append(
+                            {"threads": t or "all", "engine": e, "time ratio": num(mean(list(some.values()))), "cpu ratio": num(mean(cpu)), "queries": len(some),
+                             "blood slower in": sum(x > 1 for x in some.values()),
+                             "failed": [q.split("/")[1] for q in names if first <= q.split("/")[1] <= last and s.failure(q, t, e)]})
                 rs = {q: statistics.median(x) for q in names if (x := s.ratios(q, t, e))}
                 cpu = [statistics.median(x) for q in rs if min(s.median(q, t, "blood", "cpu_ms"), s.median(q, t, e, "cpu_ms")) >= 5 and (x := s.ratios(q, t, e, "cpu_ms"))]
                 failed = [[q.split("/")[1] for q in names if s.failure(q, t, x)] for x in (e, "blood")]
@@ -374,12 +386,17 @@ def report(o):
                 print("| %s | %s | %s | %d of %d | %s | %s | %d | %d | %s |" % (suite, t or "all", label[e], len(rs), len(names), num(mean(list(rs.values()))), num(mean(cpu)),
                       sum(r > 1 for r in rs.values()), sum(r > 1.1 for r in rs.values()), ", ".join(" ".join(f) or "none" for f in failed)))
                 losses += [(q, t, label[e], r, s.median(q, t, "blood") - s.median(q, t, e), statistics.median(s.ratios(q, t, e, "cpu_ms"))) for q, r in rs.items() if r > 1]
+        for part, x in parts.items():
+            for c in x["geometric means and counts"]:
+                if not c["engine"].startswith("datafusion") or suite not in better or better[suite][0] == c["engine"]:
+                    print("| %s, %s (%s) | %s | %s | %d | %s | %s | %d | | %s |" % (suite, part, x["about"], c["threads"], label[c["engine"]], c["queries"],
+                          c["time ratio"], c["cpu ratio"], c["blood slower in"], " ".join(c["failed"]) or "none"))
         done = {t for q, t in s.rounds if q in names}
         took = [r["took_s"] for (q, t), rs in s.rounds.items() if q in names for r in rs if "took_s" in r]
         if took:
             print("%s took %.0f minutes for %d rounds" % (suite, sum(took) / 60, len(took)), file=sys.stderr)
         if o.publish and not any(len(s.rounds.get((q, t), [])) < ROUNDS for q in names for t in done):
-            publish(s, suite, names, [t for t in threads if t in done], ["blood"] + rivals, counts)
+            publish(s, suite, names, [t for t in threads if t in done], ["blood"] + rivals, counts, parts)
     for suite, (e, a, b) in better.items():
         print("\n%s: DataFusion counts with %s; the ratio is %.2f with its defaults and %.2f with the options." % (suite, "the options" if e[-1] == "+" else "its defaults", a, b), end="")
     print("\n\nSlower than a rival: time ratio, difference in ms, CPU ratio")
