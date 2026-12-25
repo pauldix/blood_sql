@@ -1,0 +1,527 @@
+/// `count(DISTINCT x)` of all rows, for whole numbers: how many keys there are, not which.
+///
+/// The plan groups by `x` and counts the groups. A table of groups numbers its keys and hands them out in order, and here
+/// nobody asks for either. A set of the keys alone takes half of the memory, and a bitmap an eighth of a byte for each
+/// number in their range.
+namespace exec
+
+/// Words of a bitmap that a worker may have from the start: 256 KB, which fit in a core's cache.
+const FREE_BITMAP: u64 = 32768
+
+/// Above that, one word for this many rows.
+const ROWS_PER_WORD: u64 = 8
+
+const MOST_BITMAP: u64 = 2097152
+
+/// Keys for one partition that are put together before they are appended to it.
+const PART_BUFFER: u64 = 256
+
+/// The keys that one worker found.
+struct KeyCounter {
+    null: bool = false
+    /// 0 marks an empty slot, so the key 0 is not in the table. It goes to the partitions like the others.
+    zero: bool = false
+    /// One bit for each number from `base` on, a multiple of 64. Not used any more with `hashed`.
+    bits: Vec<u64> = []
+    base: u64 = 0
+    hashed: bool = false
+    /// Without a bitmap, the first `TRIAL_GROUPS` keys are only collected, until it is known whether a table is worth it.
+    undecided: bool = false
+    first: Vec<u64> = []
+    /// Keys in an open table, at most half full.
+    slots: Vec<u64> = []
+    len: u64 = 0
+    /// Rows since the table was last empty.
+    rows: u64 = 0
+    /// Nothing is looked up any more: hardly any key came twice.
+    skip: bool = false
+    tried: bool = false
+    sample: KeySample = KeySample {}
+    /// Keys by partition, any of them more than once, and those not yet appended: `used[q]` in `buffer` from `q * PART_BUFFER` on.
+    parts: Vec<Vec<u64>> = []
+    buffer: Vec<u64> = []
+    used: Vec<u64> = []
+    words: Vec<u64> = []
+}
+
+/// Add the keys of a chunk. A worker keeps up to `most` of them in its table.
+fn KeyCounter.push(mut k: KeyCounter, key: phys.PhysExpr, most: u64, c: Chunk, cx: EvalCx, mut st: EvalState) fails { expr.SqlError } {
+    let d = eval(key, c, cx, mut st)?
+    match c.arg(d) {
+        .Scalar(s) => k.add_column(repeated(s, 1)?, most)?
+        .Column(x) => if x.data is .Dict(_) | .Run(_) { k.add_column(x.flatten(), most)? } else { k.add_column(x, most)? }
+    }
+}
+
+fn KeyCounter.add_column(mut k: KeyCounter, c: col.Column, most: u64) fails { expr.SqlError } {
+    let words = std.mem.replace(mut k.words, [])
+    if !valid_words(c, mut words) { fail expr.SqlError.Internal("keys of the type ${c.data_type} cannot be counted this way") }
+    if words.len() < c.len { k.null = true }
+    k.add(words, most)
+    k.words = move words
+}
+
+/// Whether keys of this type can be counted here.
+fn counts_keys(t: col.DataType) -> bool {
+    match t.layout() {
+        .I32 | .I64 | .U32 | .U64 => true
+        _ => false
+    }
+}
+
+/// The values that are not null, in 64 bits.
+priv fn valid_words(c: col.Column, mut out: Vec<u64>) -> bool {
+    out.clear()
+    let valid: Option<col.Bits> = if c.nulls is .Some(b) && !b.all() { .Some(b.clone()) } else { .None }
+    match c.data {
+        .I32(v) => take_words(v, c.len, valid, mut out) { x => x.to_i64().to_u64() }
+        .I64(v) => take_words(v, c.len, valid, mut out) { x => x.to_u64() }
+        .U32(v) => take_words(v, c.len, valid, mut out) { x => x.to_u64() }
+        .U64(v) => take_words(v, c.len, valid, mut out) { x => x }
+        .Null => {}
+        _ => { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn take_words<T: std.Copy + std.Storable>(v: [T], n: u64, valid: Option<col.Bits>, mut out: Vec<u64>, f: T -> u64) {
+    let block: [u64; 128] = [0u64; 128]
+    let at: u64 = 0
+    while at < n {
+        let end: u64 = std.num.min(at + 128, n)
+        let used: u64 = 0
+        for i in at..end {
+            // The next value takes the place of one that does not count.
+            block[used] = f(v[i])
+            used += if valid is .Some(b) && !b.get(i) { 0 } else { 1 }
+        }
+        col.append_slice(mut out, block[0..used])
+        at = end
+    }
+}
+
+fn KeyCounter.add(mut k: KeyCounter, keys: [u64], most: u64) {
+    if keys.len() == 0 { return }
+    if !k.hashed {
+        k.rows += keys.len()
+        if k.cover(keys) {
+            mark_bits(mut k.bits, k.base, keys)
+            return
+        }
+        // They are counted below.
+        k.rows -= keys.len()
+        k.leave_bitmap()
+    }
+    if k.skip {
+        k.sample.add_numbers(keys)
+        k.scatter(keys)
+        // As many rows as a table would hold tell whether it is worth one.
+        if k.sample.repeats(most) { k.skip = false }
+        return
+    }
+    k.rows += keys.len()
+    if k.undecided {
+        col.append_slice(mut k.first, keys)
+        if k.first.len() >= TRIAL_GROUPS { k.decide(most) }
+        return
+    }
+    k.insert(keys)
+    let clear = !k.tried && k.len >= TRIAL_GROUPS && few_again(k.len, k.rows, most)
+    if k.len >= most || clear {
+        k.skip = k.len * 10 >= k.rows * 8
+        k.tried = k.tried || clear
+        k.sample.clear()
+        // The next keys need a table as large as this one, if they need one.
+        k.empty_table(if k.skip { 1024 } else { k.slots.len() })
+    }
+}
+
+/// Look up the first keys only if there are enough among them that come again.
+priv fn KeyCounter.decide(mut k: KeyCounter, most: u64) {
+    let first = std.mem.replace(mut k.first, [])
+    k.undecided = false
+    if count_single([first], first.len()) is .Some(n) && few_again(n, k.rows, most) {
+        k.skip = true
+        k.tried = true
+        k.rows = 0
+        k.scatter(first)
+        return
+    }
+    k.slots = Vec.filled(1024, 0u64)
+    k.insert(first)
+}
+
+/// Whether the bitmap has a place for all these keys, perhaps after it has grown.
+@overflow(wrap)
+priv fn KeyCounter.cover(mut k: KeyCounter, keys: [u64]) -> bool {
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    for w in keys {
+        let x: i64 = w.to_i64()
+        lo = if x < lo { x } else { lo }
+        hi = if x > hi { x } else { hi }
+    }
+    let old: u64 = k.bits.len()
+    let end: i64 = k.base.to_i64() + (old * 64).to_i64()
+    if old > 0 && lo >= k.base.to_i64() && hi < end { return true }
+    // So that the arithmetic cannot overflow.
+    if lo < -DIRECT_BOUND || hi > DIRECT_BOUND { return false }
+    let from: i64 = lo & -64
+    let to: i64 = (hi | 63) + 1
+    if old > 0 {
+        from = std.num.min(from, k.base.to_i64())
+        to = std.num.max(to, end)
+    }
+    let need: u64 = (to - from).to_u64() / 64
+    let room: u64 = std.num.min(MOST_BITMAP, std.num.max(FREE_BITMAP, k.rows / ROWS_PER_WORD))
+    if need > room { return false }
+    // Room for more in the direction in which the keys go.
+    let size: u64 = std.num.max(need, std.num.min(room, old * 2))
+    let base: i64 = if old > 0 && from < k.base.to_i64() { to - (size * 64).to_i64() } else { from }
+    let made: Vec<u64> = Vec.filled(size, 0u64)
+    if old > 0 {
+        let shift: u64 = (k.base - base.to_u64()) / 64
+        for i in 0..old { made[shift + i] = k.bits[i] }
+    }
+    k.bits = move made
+    k.base = base.to_u64()
+    true
+}
+
+@overflow(wrap)
+priv fn mark_bits(mut bits: Vec<u64>, base: u64, keys: [u64]) {
+    let to: [u64] = bits.slice_mut(0, bits.len())
+    for x in keys {
+        let at: u64 = x - base
+        to[at >> 6] |= 1u64 << (at & 63)
+    }
+}
+
+/// Go on without a bitmap. Its keys are the first ones.
+priv fn KeyCounter.leave_bitmap(mut k: KeyCounter) {
+    let bits = std.mem.replace(mut k.bits, [])
+    k.hashed = true
+    k.undecided = true
+    for i in 0..bits.len() { if bits[i] != 0 { push_bits(mut k.first, k.base, i, bits[i]) } }
+}
+
+/// The numbers whose bits are set in word `i` of a bitmap.
+@overflow(wrap)
+priv fn push_bits(mut out: Vec<u64>, base: u64, i: u64, bits: u64) {
+    let rest: u64 = bits
+    while rest != 0 {
+        out.push(base + i * 64 + rest.trailing_zeros())
+        rest &= rest - 1
+    }
+}
+
+@inline(always)
+priv fn key_hash(x: u64) -> u64 { col.hash_mix(col.HASH_SEED, x) }
+
+/// Put keys into the table.
+priv fn KeyCounter.insert(mut k: KeyCounter, keys: [u64]) {
+    let from: u64 = 0
+    while from < keys.len() {
+        let some: [u64] = keys[from..std.num.min(from + AHEAD, keys.len())]
+        reserve_keys(mut k.slots, k.len, some.len())
+        let size: u64 = k.slots.len()
+        k.len += insert_keys(mut k.slots.slice_mut(0, size), some, mut k.zero)
+        from += AHEAD
+    }
+}
+
+/// Room for `more` keys beside `len`, with at most half of the slots taken.
+@overflow(wrap)
+priv fn reserve_keys(mut slots: Vec<u64>, len: u64, more: u64) {
+    let need: u64 = (len + more) * 2
+    if need <= slots.len() { return }
+    let size: u64 = std.num.max(slots.len(), 1024)
+    while size < need { size *= 2 }
+    // Small tables are filled anew in no time, but often.
+    if len > 0 && size <= 65536 { size *= 2 }
+    let old = std.mem.replace(mut slots, Vec.filled(size, 0u64))
+    let to: [u64] = slots.slice_mut(0, size)
+    let mask: u64 = size - 1
+    // A key's place in both tables has the same low bits, so this goes through both from the start to the end.
+    for x in old {
+        if x == 0 { continue }
+        let at: u64 = key_hash(x) & mask
+        while to[at] != 0 { at = (at + 1) & mask }
+        to[at] = x
+    }
+}
+
+/// Put at most `AHEAD` keys into a table with room for them. Returns how many are new, without the key 0.
+@overflow(wrap)
+priv fn insert_keys(mut slots: [u64], keys: [u64], mut zero: bool) -> u64 {
+    let mask: u64 = slots.len() - 1
+    let place: [u64; 128] = [0u64; 128]
+    let there: [u64; 128] = [0u64; 128]
+    let n: u64 = std.num.min(keys.len(), AHEAD)
+    let none: bool = false
+    // A loop that only loads waits for many slots at the same time.
+    for i in 0..n {
+        let at: u64 = key_hash(keys[i]) & mask
+        place[i] = at
+        there[i] = slots[at]
+        none = none || keys[i] == 0
+    }
+    if none { zero = true }
+    let made: u64 = 0
+    for i in 0..n {
+        let x: u64 = keys[i]
+        // A slot that is taken stays as it is. The key 0 looks like an empty one, and is noted above.
+        if there[i] == x || x == 0 { continue }
+        let at: u64 = place[i]
+        loop {
+            let e: u64 = slots[at]
+            if e == x { break }
+            if e == 0 {
+                slots[at] = x
+                made += 1
+                break
+            }
+            at = (at + 1) & mask
+        }
+    }
+    made
+}
+
+/// Move the keys of the table to the partitions, and start one with `size` slots.
+priv fn KeyCounter.empty_table(mut k: KeyCounter, size: u64) {
+    let slots = std.mem.replace(mut k.slots, [])
+    let block: Vec<u64> = Vec.with_capacity(PART_BUFFER + 1)
+    for x in slots {
+        if x == 0 { continue }
+        block.push(x)
+        if block.len() == PART_BUFFER {
+            k.scatter(block)
+            block.clear()
+        }
+    }
+    if k.zero {
+        block.push(0)
+        k.zero = false
+    }
+    k.scatter(block)
+    k.slots = Vec.filled(size, 0u64)
+    k.len = 0
+    k.rows = 0
+}
+
+@overflow(wrap)
+priv fn KeyCounter.scatter(mut k: KeyCounter, keys: [u64]) {
+    if k.parts.len() == 0 {
+        for _ in 0..PARTITIONS { k.parts.push([]) }
+        k.buffer = Vec.filled(PARTITIONS * PART_BUFFER, 0u64)
+        k.used = Vec.filled(PARTITIONS, 0u64)
+    }
+    let buffer: [u64] = k.buffer.slice_mut(0, PARTITIONS * PART_BUFFER)
+    let used: [u64] = k.used.slice_mut(0, PARTITIONS)
+    for x in keys {
+        let q: u64 = key_hash(x) >> (64 - PARTITION_BITS)
+        let n: u64 = used[q]
+        buffer[q * PART_BUFFER + n] = x
+        if n + 1 == PART_BUFFER {
+            append_block(mut k.parts[q], buffer[q * PART_BUFFER..(q + 1) * PART_BUFFER])
+            used[q] = 0
+        } else {
+            used[q] = n + 1
+        }
+    }
+}
+
+priv fn append_block(mut to: Vec<u64>, keys: [u64]) {
+    if to.len() + keys.len() > to.cap() { to.reserve(std.num.max(to.cap(), PART_ROWS)) }
+    col.append_slice(mut to, keys)
+}
+
+/// Move all keys to the partitions.
+fn KeyCounter.finish(mut k: KeyCounter) {
+    if !k.hashed { k.leave_bitmap() }
+    if k.undecided {
+        let first = std.mem.replace(mut k.first, [])
+        k.scatter(first)
+    } else { k.empty_table(0) }
+    if k.parts.len() == 0 { return }
+    for q in 0..PARTITIONS {
+        let n: u64 = k.used[q]
+        if n > 0 { append_block(mut k.parts[q], k.buffer[q * PART_BUFFER..q * PART_BUFFER + n]) }
+        k.used[q] = 0
+    }
+}
+
+/// How many keys all workers found together, without nulls.
+fn count_found(mut all: Vec<KeyCounter>) -> u64 needs { std.tasks.Tasks } {
+    if all.len() == 0 { return 0 }
+    if all.all({ k => !k.hashed }) && common_bits(all) is .Some(n) { return n }
+    if all.len() == 1 && all[0].hashed && all[0].parts.len() == 0 {
+        if all[0].undecided { return count_all([all[0].first], all[0].first.len(), true, .None) }
+        return all[0].len + (if all[0].zero { 1 } else { 0 })
+    }
+    std.tasks.par_for_chunks_mut(mut all, 1) { _, mut some => for k in mut some { k.finish() } }
+    let samples: Vec<view KeySample> = []
+    for i in 0..all.len() { let s: view KeySample = all[i].sample; samples.push(s) }
+    let share = key_share(samples)
+    let numbers: Vec<u64> = [q for q in 0..PARTITIONS]
+    let counts: Vec<u64> = std.tasks.par_map_dynamic(numbers, 1, { q => count_part(all, q, share) })
+    let found: u64 = 0
+    for n in counts { found += n }
+    found
+}
+
+/// How many keys the workers' bitmaps have together, unless one for all would be far larger than they are.
+@overflow(wrap)
+priv fn common_bits(all: [KeyCounter]) -> Option<u64> {
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    let sum: u64 = 0
+    for k in all {
+        if k.bits.len() == 0 { continue }
+        lo = std.num.min(lo, k.base.to_i64())
+        hi = std.num.max(hi, k.base.to_i64() + (k.bits.len() * 64).to_i64())
+        sum += k.bits.len()
+    }
+    if sum == 0 { return .Some(0) }
+    let size: u64 = (hi - lo).to_u64() / 64
+    if size > FREE_BITMAP + sum * 2 { return .None }
+    let one: Vec<u64> = Vec.filled(size, 0u64)
+    let to: [u64] = one.slice_mut(0, size)
+    for k in all {
+        let from: u64 = (k.base.to_i64() - lo).to_u64() / 64
+        for i in 0..k.bits.len() { to[from + i] |= k.bits[i] }
+    }
+    let n: u64 = 0
+    for w in one { n += w.popcount() }
+    .Some(n)
+}
+
+/// How many keys one partition has.
+priv fn count_part(all: [KeyCounter], q: u64, share: KeyShare) -> u64 {
+    let parts: Vec<[u64]> = []
+    let rows: u64 = 0
+    for i in 0..all.len() {
+        if all[i].parts.len() == 0 { continue }
+        let part: [u64] = all[i].parts[q]
+        rows += part.len()
+        parts.push(part)
+    }
+    if rows == 0 { return 0 }
+    count_all(parts, rows, share.alone(), share.keys_of(rows))
+}
+
+/// How many different keys these are. With `alone`, most of them are said to come once.
+priv fn count_all(parts: [[u64]], rows: u64, alone: bool, expected: Option<u64>) -> u64 {
+    if alone && count_single(parts, rows) is .Some(n) { return n }
+    count_distinct(parts, expected ?? rows / 2)
+}
+
+/// How many different keys these are, unless too many come again. As in `repeated_rows`, whoever has a bit of the bitmap
+/// for himself needs no table.
+priv fn count_single(parts: [[u64]], rows: u64) -> Option<u64> {
+    let again = shared_keys(parts, rows)
+    if again.len() * 4 > rows { return .None }
+    .Some(rows - again.len() + count_distinct([again], again.len()))
+}
+
+/// How many different keys there are, about `expected`.
+priv fn count_distinct(parts: [[u64]], expected: u64) -> u64 {
+    let slots: Vec<u64> = []
+    reserve_keys(mut slots, 0, expected)
+    let (len, zero): (u64, bool) = (0, false)
+    for i in 0..parts.len() {
+        let keys: [u64] = parts[i]
+        let from: u64 = 0
+        while from < keys.len() {
+            let some: [u64] = keys[from..std.num.min(from + AHEAD, keys.len())]
+            reserve_keys(mut slots, len, some.len())
+            let size: u64 = slots.len()
+            len += insert_keys(mut slots.slice_mut(0, size), some, mut zero)
+            from += AHEAD
+        }
+    }
+    len + (if zero { 1 } else { 0 })
+}
+
+/// The keys whose bit in a bitmap another one has as well. Equal keys always do, and one in 16 others or fewer.
+@overflow(wrap)
+priv fn shared_keys(parts: [[u64]], rows: u64) -> Vec<u64> {
+    let size: u64 = 64
+    while size * 4 < rows { size *= 2 }
+    let mask: u64 = size - 1
+    // For each word of 64 bits, those that occurred and those that occurred again, side by side.
+    let words: Vec<u64> = Vec.filled(size * 2, 0u64)
+    let bits: [u64] = words.slice_mut(0, size * 2)
+    for i in 0..parts.len() {
+        let keys: [u64] = parts[i]
+        for x in keys {
+            let h: u64 = key_hash(x)
+            let at: u64 = ((h >> 6) & mask) * 2
+            let bit: u64 = 1u64 << (h & 63)
+            bits[at + 1] |= bits[at] & bit
+            bits[at] |= bit
+        }
+    }
+    let out: Vec<u64> = []
+    let block: [u64; 128] = [0u64; 128]
+    let n: u64 = 0
+    for i in 0..parts.len() {
+        let keys: [u64] = parts[i]
+        for x in keys {
+            let h: u64 = key_hash(x)
+            block[n & 127] = x
+            n += (bits[((h >> 6) & mask) * 2 + 1] >> (h & 63)) & 1
+            if n == 128 {
+                col.append_slice(mut out, block)
+                n = 0
+            }
+        }
+    }
+    col.append_slice(mut out, block[0..n])
+    out
+}
+
+/// If an aggregation only counts the groups of another one, whose only key is a whole number: that key, and the rows below.
+fn counted_key(a: view phys.Aggregate, input: view phys.PhysicalPlan) -> Option<(view phys.PhysExpr, view phys.PhysicalPlan)> from { a, input } {
+    if a.group.exprs.len() > 0 || a.group.has_grouping_set || a.aggs.len() == 0 || a.limit.is_some() { return .None }
+    for x in a.aggs {
+        if x.func.name != "count" || x.distinct || x.filter.is_some() || x.args.len() != 1 { return .None }
+        let plain = match x.args[0].kind {
+            .Column { index, .. } => index == 0
+            .Literal(l) => !l.value.is_null()
+            _ => false
+        }
+        if !plain { return .None }
+    }
+    let .Aggregate(g) = input.node else { return .None }
+    let below: view phys.PhysicalPlan = input
+    if g.mode is .Final | .FinalPartitioned {
+        let .Some(p) = partial_below(input.inputs[0]) else { return .None }
+        below = p
+    } else if !(g.mode is .Single | .SinglePartitioned) { return .None }
+    let .Aggregate(own) = below.node else { return .None }
+    if g.limit.is_some() || own.limit.is_some() || g.aggs.len() > 0 || own.aggs.len() > 0 { return .None }
+    if own.group.has_grouping_set || own.group.exprs.len() != 1 || !counts_keys(own.group.exprs[0].expr.data_type) { return .None }
+    .Some((own.group.exprs[0].expr, below.inputs[0]))
+}
+
+/// Count the keys, and give the only row of the aggregation above.
+fn count_keys(a: phys.Aggregate, key: view phys.PhysExpr, input: phys.PhysicalPlan, schema: col.Schema, env: Env) -> col.Batch
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let sink: Sink = .Keys { key, most: env.cx.local_groups }
+    let run = Run.new(env, sink)?
+    drive(input, env, [], sink, mut run)?
+    let all: Vec<KeyCounter> = []
+    for l in mut run.locals { if l.keys.try_pop() is .Some(k) { all.push(k) } }
+    let null = all.any({ k => k.null })
+    let n: u64 = count_found(mut all)
+    let columns: Vec<col.Column> = []
+    for i in 0..a.aggs.len() {
+        // A group of nulls is one that `count(*)` counts.
+        let whole = a.aggs[i].args[0].kind is .Literal(_)
+        let one: Vec<i64> = [(if whole && null { n + 1 } else { n }).to_i64()]
+        columns.push(col.Column.new(schema.fields[i].data_type.clone(), .None, .I64(one)))
+    }
+    col.Batch { columns, len: 1 }
+}

@@ -2,15 +2,115 @@
 namespace func
 
 /// An open-addressing hash table over the rows that an `AggBuffer` keeps.
+///
+/// Values of at most 64 bits are in `pairs`, with their groups. Of others, `slots` has the number of the kept row.
 struct AggSet {
-    /// The number of a kept row plus 1, or 0 for a free slot. The length is a power of two.
-    slots: Vec<u32> = Vec.filled(1024, 0)
+    pairs: Vec<AggOwned> = []
+    /// How many slots of `pairs` are taken.
+    held: u64 = 0
+    /// The number of a kept row plus 1, or 0 for a free slot. The length is a power of two, or 0.
+    slots: Vec<u32> = []
     /// The hash of each kept row.
     hashes: Vec<u64> = []
-    /// The value of each kept row, when it is a single one of at most 64 bits.
-    bits: Vec<u64> = []
-    /// Which of those are null; empty as long as none is.
-    null_rows: Vec<bool> = []
+}
+
+/// A value of a group. `owner` is the group plus 1, with `AGG_NULL` if the value is null, or 0 for a free slot.
+@derive(Copy)
+struct AggOwned { value: u64, owner: u64 }
+
+const AGG_NULL: u64 = 1u64 << 32
+
+/// Rows whose slots are loaded together. A large table is not in the cache, and a loop that only loads waits for many
+/// slots at the same time.
+const AGG_AHEAD: u64 = 128
+
+/// Bytes in use.
+priv fn agg_set_size(s: AggSet) -> u64 { s.pairs.len() * 16 + s.slots.len() * 4 + s.hashes.cap() * 8 }
+
+@inline(always)
+priv fn agg_pair_hash(p: AggOwned) -> u64 { col.hash_mix(col.hash_mix(0x9216_d5d9_8979_fb1b, p.value), p.owner) }
+
+/// Room for `more` pairs with at most half of the slots taken.
+@overflow(wrap)
+priv fn agg_pairs_reserve(mut s: AggSet, more: u64) {
+    let need: u64 = (s.held + more) * 2
+    if need <= s.pairs.len() { return }
+    let size: u64 = std.num.max(s.pairs.len(), 256)
+    while size < need { size *= 2 }
+    // Small tables are filled anew often. Larger ones take 32 to 64 bytes for each value, and not more.
+    if s.pairs.len() > 0 && size <= 1024 { size *= 2 }
+    let old = std.mem.replace(mut s.pairs, Vec.filled(size, AggOwned { value: 0, owner: 0 }))
+    let mask: u64 = size - 1
+    let slots: [AggOwned] = s.pairs.slice_mut(0, size)
+    // A pair's place in both tables has the same low bits, so this goes through both from the start to the end.
+    for e in old {
+        if e.owner == 0 { continue }
+        let at: u64 = agg_pair_hash(e) & mask
+        while slots[at].owner != 0 { at = (at + 1) & mask }
+        slots[at] = e
+    }
+}
+
+/// Make room before the `rows` values of another set come. They may be the same ones as here, so the only certain thing
+/// is that there will be as many as in the larger set. More room could exceed a memory limit for nothing.
+priv fn agg_set_expect(mut s: AggSet, c: col.Column, rows: u64) {
+    if c.data is .I32(_) | .I64(_) | .U32(_) | .U64(_) | .F32(_) | .F64(_) {
+        if rows > s.held { agg_pairs_reserve(mut s, rows - s.held) }
+    }
+}
+
+/// `agg_set_insert` for values of at most 64 bits.
+@overflow(wrap)
+priv fn agg_pairs_insert(mut s: AggSet, c: col.Column, values: [u64], rows: [u32], groups: [u32], mut kept: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n: u64 = rows.len()
+    let none = AggOwned { value: 0, owner: 0 }
+    let own: [AggOwned; 128] = [none; 128]
+    let there: [AggOwned; 128] = [none; 128]
+    let place: [u64; 128] = [0u64; 128]
+    let from: u64 = 0
+    while from < n {
+        let m: u64 = std.num.min(AGG_AHEAD, n - from)
+        agg_pairs_reserve(mut s, m)
+        let size: u64 = s.pairs.len()
+        let mask: u64 = size - 1
+        let slots: [AggOwned] = s.pairs.slice_mut(0, size)
+        let mine: [u32] = rows[from..from + m]
+        let of: [u32] = groups[from..from + m]
+        for k in 0..m { own[k & (AGG_AHEAD - 1)] = AggOwned { value: values[mine[k].to_u64()], owner: of[k].to_u64() + 1 } }
+        if c.nulls is .Some(valid) {
+            // The place of a null can hold anything.
+            for k in 0..m {
+                if !valid.get(mine[k].to_u64()) { own[k & (AGG_AHEAD - 1)] = AggOwned { value: 0, owner: (of[k].to_u64() + 1) | AGG_NULL } }
+            }
+        }
+        for k in 0..m {
+            let at: u64 = agg_pair_hash(own[k & (AGG_AHEAD - 1)]) & mask
+            place[k & (AGG_AHEAD - 1)] = at
+            there[k & (AGG_AHEAD - 1)] = slots[at]
+        }
+        for k in 0..m {
+            let p: AggOwned = own[k & (AGG_AHEAD - 1)]
+            let e: AggOwned = there[k & (AGG_AHEAD - 1)]
+            // A slot that is taken stays as it is.
+            if e.value == p.value && e.owner == p.owner { continue }
+            let at: u64 = place[k & (AGG_AHEAD - 1)]
+            loop {
+                let e: AggOwned = slots[at]
+                if e.owner == 0 {
+                    slots[at] = p
+                    s.held += 1
+                    kept.push(of[k])
+                    out.push(mine[k])
+                    break
+                }
+                if e.value == p.value && e.owner == p.owner { break }
+                at = (at + 1) & mask
+            }
+        }
+        from += m
+    }
+    out
 }
 
 /// The values as 64-bit patterns, if they fit. Equal floats have equal patterns: the two zeros are the same
@@ -40,20 +140,16 @@ priv fn agg_set_insert(mut s: AggSet, c: col.Column, rows: [u32], groups: [u32],
     let out: Vec<u32> = []
     let n: u64 = rows.len()
     if n == 0 { return out }
-    let small: Vec<u64> = agg_bits(c) ?? []
-    let use_bits: bool = small.len() > 0
-    let hashes: Vec<u64> = Vec.filled(c.len, 0)
-    if use_bits {
-        // Cheaper than hashing the column: null rows are told apart below.
-        for i in 0..c.len { hashes[i] = small[i] }
-    } else {
-        for h in mut hashes { h = 0x517c_c1b7_2722_0a95 }
-        c.hash_into(mut hashes)
-    }
+    if agg_bits(c) is .Some(values) { return agg_pairs_insert(mut s, c, values, rows, groups, mut kept) }
+    let hashes: Vec<u64> = Vec.filled(c.len, 0x517c_c1b7_2722_0a95)
+    c.hash_into(mut hashes)
     // Where each kept row of an earlier batch is.
     let base: Vec<u64> = []
     let before: u64 = 0
-    if !use_bits { for k in chunks { base.push(before); before += k[0].len } }
+    for k in chunks {
+        base.push(before)
+        before += k[0].len
+    }
     before = kept.len()
     for k in 0..n {
         let row: u64 = rows[k].to_u64()
@@ -67,10 +163,7 @@ priv fn agg_set_insert(mut s: AggSet, c: col.Column, rows: [u32], groups: [u32],
         while s.slots[at] != 0 {
             let old: u64 = s.slots[at].to_u64() - 1
             if s.hashes[old] == h && kept[old] == g {
-                let same: bool = if use_bits {
-                    let old_null: bool = old < s.null_rows.len() && s.null_rows[old]
-                    if null || old_null { null && old_null } else { s.bits[old] == small[row] }
-                } else if old >= before {
+                let same: bool = if old >= before {
                     c.eq_rows(row, c, out[old - before].to_u64())
                 } else {
                     let chunk: u64 = agg_find_chunk(base, old)
@@ -85,13 +178,6 @@ priv fn agg_set_insert(mut s: AggSet, c: col.Column, rows: [u32], groups: [u32],
         }
         if found { continue }
         s.slots[at] = s.hashes.len().to_u32() + 1
-        if use_bits {
-            if null {
-                agg_grow(mut s.null_rows, s.bits.len(), false)
-                s.null_rows.push(true)
-            }
-            s.bits.push(small[row])
-        }
         s.hashes.push(h)
         kept.push(g)
         out.push(rows[k])
@@ -113,7 +199,7 @@ priv fn agg_find_chunk(base: [u64], row: u64) -> u64 {
 
 @overflow(wrap)
 priv fn agg_set_grow(mut s: AggSet) {
-    let slots: Vec<u32> = Vec.filled(s.slots.len() * 4, 0)
+    let slots: Vec<u32> = Vec.filled(std.num.max(s.slots.len() * 4, 1024), 0)
     let mask: u64 = slots.len() - 1
     for i in 0..s.hashes.len() {
         let at: u64 = s.hashes[i] & mask

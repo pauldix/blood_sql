@@ -1,0 +1,134 @@
+namespace exec
+
+/// The keys of `workers` workers, `n` rows each, in chunks of 1000 rows.
+priv fn counted(workers: u64, n: u64, most: u64, key: (u64, u64) -> u64) -> u64 needs { std.tasks.Tasks } {
+    let all: Vec<KeyCounter> = []
+    for w in 0..workers {
+        let k = KeyCounter {}
+        let at: u64 = 0
+        while at < n {
+            let some: Vec<u64> = [key(w, i) for i in at..std.num.min(at + 1000, n)]
+            k.add(some, most)
+            at += 1000
+        }
+        all.push(k)
+    }
+    count_found(mut all)
+}
+
+priv fn counted_plainly(workers: u64, n: u64, key: (u64, u64) -> u64) -> u64 {
+    let all: Vec<u64> = []
+    for w in 0..workers { for i in 0..n { all.push(key(w, i)) } }
+    all.sort_unstable()
+    let found: u64 = 0
+    for i in 0..all.len() { if i == 0 || all[i] != all[i - 1] { found += 1 } }
+    found
+}
+
+@overflow(wrap)
+priv fn check_counts(key: (u64, u64) -> u64) needs { std.tasks.Tasks } {
+    for workers in [1u64, 3] {
+        for n in [0u64, 1, 5000, 90000] {
+            let want: u64 = counted_plainly(workers, n, key)
+            // With a small table its keys go to the partitions several times.
+            for most in [3000u64, 40000, 1000000] { assert counted(workers, n, most, key) == want }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn mixed(x: u64) -> u64 { col.hash_mix(7, x) }
+
+test "close keys are counted in a bitmap" {
+    provide { std.tasks.PoolTasks } {
+        check_counts({ w, i => i })
+        check_counts({ w, i => (w * 5000 + i * 7) % 60000 })
+        // Below zero as well, downwards, and upwards from far away.
+        check_counts({ w, i => (1000 - i.to_i64()).to_u64() })
+        check_counts({ w, i => (i * 3 + 1000000007) })
+    }
+}
+
+test "far keys are counted in a table" {
+    provide { std.tasks.PoolTasks } {
+        check_counts({ w, i => mixed(i + w * 1000) })
+        check_counts({ w, i => mixed(i % 500) })
+        check_counts({ w, i => mixed((i * 31 + w) % 20000) })
+        // Zero comes first when no key is looked up any more.
+        check_counts({ w, i => if i == 60000 { 0 } else { mixed(i + 8) } })
+        // Zero, and the ends of the range.
+        check_counts({ w, i => if i % 100 == 0 { 0 } else if i % 100 == 1 { std.u64.MAX } else if i % 100 == 2 { 1 << 63 } else { mixed(i) } })
+    }
+}
+
+test "keys that are close only at first move from the bitmap to a table" {
+    provide { std.tasks.PoolTasks } {
+        check_counts({ w, i => if i < 3000 { i } else { mixed(i) } })
+        // One worker keeps its bitmap, and the others do not. Zero is in either.
+        check_counts({ w, i => if w == 0 { i } else { mixed(i % 7000) } })
+        check_counts({ w, i => if w == 0 { mixed(i) } else { i } })
+        // Bitmaps far apart from each other.
+        check_counts({ w, i => i + (w << 50) })
+    }
+}
+
+test "keys that first are all different and then repeat" {
+    provide { std.tasks.PoolTasks } {
+        check_counts({ w, i => if i < 50000 { mixed(i) } else { mixed(i % 100) } })
+    }
+}
+
+test "nulls are noted but not counted as keys" {
+    provide { std.tasks.PoolTasks } {
+        let k = KeyCounter {}
+        let c = ints([5, 0, 5, 9])
+        k.add_column(c, 1000)?
+        assert !k.null
+        c.nulls = .Some(col.Bits.from_bools([true, false, true, true]))
+        k.add_column(c, 1000)?
+        assert k.null
+        let all: Vec<KeyCounter> = [move k]
+        assert count_found(mut all) == 3
+    }
+}
+
+/// A worker that got `n` keys in chunks of 8192.
+priv fn worker_of(n: u64, key: u64 -> u64) -> KeyCounter {
+    let k = KeyCounter {}
+    let at: u64 = 0
+    while at < n {
+        let some: Vec<u64> = [key(i) for i in at..std.num.min(at + 8192, n)]
+        k.add(some, 262144)
+        at += 8192
+    }
+    k
+}
+
+test "a worker builds no table for keys that hardly ever repeat" {
+    // The first chunk ends the bitmap. Its rows once counted twice, which looked like repeats and only cost time.
+    let k = worker_of(40960, { i => mixed(i) })
+    assert k.skip && k.slots.len() == 0
+    assert worker_of(24576, { i => mixed(i) }).undecided
+    let again = worker_of(40960, { i => mixed(i % 20000) })
+    // One of them is 0, which has no slot.
+    assert !again.skip && !again.undecided && again.zero && again.len == 19999
+    // Close at first.
+    let k = worker_of(65536, { i => if i < 8192 { i } else { mixed(i) } })
+    assert k.skip && k.slots.len() == 0
+    // They repeat later, which the sample shows.
+    let k = worker_of(400000, { i => mixed(if i < 50000 { i } else { i % 1000 }) })
+    assert !k.skip && k.len >= 999
+}
+
+test "the workers' samples say how many keys to expect" {
+    provide { std.tasks.PoolTasks } {
+        let a = worker_of(300000, { i => mixed(i) })
+        let b = worker_of(300000, { i => mixed(i + 300000) })
+        a.finish()
+        b.finish()
+        let share = key_share([a.sample, b.sample])
+        assert share.alone()
+        let n: u64 = share.keys_of(600000) ?? 0
+        assert n >= 540000 && n <= 840000
+    }
+}

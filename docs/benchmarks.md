@@ -410,6 +410,12 @@ bench/large.py groups/late_last --seed 2 --shell PATH
 
 Some errors only show at size: two of 400,000 keys share 32 bits of their hash, or a table of groups is divided among
 workers.
+`bench/distinct.py --shell PATH` compares `count(DISTINCT x)` with DataFusion for all types of whole numbers, dates, times,
+timestamps and small decimals.
+0, -1 and the least and greatest value of the type come early, late or in one row group only, and each query runs on 1, 4 and
+8 threads and with little memory.
+It takes 50 seconds; run it after changes to `count_keys.blood` or `agg_set.blood`.
+
 `bench/decimals.py --shell PATH --work DIR` compares sums and products of decimals with exact arithmetic in Python, and
 writes and reads the largest number of every precision. On 2026-12-25 it found that our Parquet writer cut off large
 numbers of 19, 24, 36, 48, 60, 65 or 72 digits, since its first version.

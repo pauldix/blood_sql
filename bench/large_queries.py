@@ -127,6 +127,12 @@ def distinct():
     out = [Q(k, "SELECT DISTINCT %s FROM b" % c if c else "SELECT DISTINCT t, few FROM big", memory="12M") for k, c in cols.items()]
     out.append(Q("on", "SELECT DISTINCT ON (near) near, id, t FROM b ORDER BY near, id"))
     out.append(Q("counted", "SELECT count(*), count(DISTINCT t), count(DISTINCT near), sum(DISTINCT u) FROM b"))
+    # One column of whole numbers alone is only counted. Its values: close, far apart, close only at first, repeated only later, or zero late.
+    one = {"near": "near", "wide": "w1", "null_wide": "wn", "small": "v", "late": "CASE WHEN id < 100000 THEN u ELSE w1 END",
+           "turns": "CASE WHEN id < 300000 THEN w1 ELSE (id % 5000) * 1000000007 END", "zero": "CASE WHEN id = 590000 THEN 0 ELSE w1 END"}
+    out += [Q("count_" + k, "SELECT count(DISTINCT %s) FROM b" % x, memory="8M") for k, x in one.items()]
+    out.append(Q("count_big", "SELECT count(DISTINCT id), count(*) FROM big", memory="12M"))
+    out.append(Q("count_groups", "SELECT count(*), count(x) FROM (SELECT wn AS x FROM b GROUP BY wn)", memory="8M"))
     return out
 
 

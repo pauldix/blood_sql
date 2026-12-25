@@ -136,6 +136,11 @@ If most rows of a partition came that way, a bitmap of their hashes tells which 
 equal hashes.
 Those are results as they are, and only the others go through a hash table (`single_rows.blood`).
 A lone worker does not partition as long as its table needs no hashing, nor if a key is text, unless hardly any key repeats.
+`count(DISTINCT x)` of all rows counts the groups of an aggregation by `x`.
+For whole numbers and without a memory limit, workers then only collect the numbers (`count_keys.blood`): close ones in a
+bitmap, others in a table of keys alone, or, if hardly any repeat, only in the partitions.
+A bitmap of hashes, as above, tells for the first 32,768 far keys whether they repeat, and at the end which keys of a
+partition are surely alone.
 The groups of several grouping sets come set by set for each chunk of rows.
 
 If the input arrives as one stream ordered by the group keys, or by some of them, equal ones are neighbours
