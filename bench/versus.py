@@ -43,6 +43,7 @@ RIVALS = ["datafusion", "datafusion+", "duckdb", "clickhouse"]
 OPTIONS = ["datafusion.optimizer.enable_window_topn = true", "datafusion.execution.parquet.pushdown_filters = true",
            "datafusion.execution.parquet.reorder_filters = true"]
 ROUNDS, MORE_ROUNDS, SECONDS = 3, 7, 300
+WHOLE_MB = 56000  # The limit of a process with the number of threads `all`, which only keeps the machine alive.
 
 
 def names_of(suite, start=""):
@@ -55,7 +56,7 @@ def execute(engine, q, threads, repeat, out=None, limit=4000, sql=None):
     base = engine.rstrip("+")
     engines.settings[:] = OPTIONS if engine.endswith("+") else []
     setup, text = engines.load(*q, base)
-    return engines.run(base, setup, sql or text, threads, repeat, out, limit, SECONDS, pool_mb=0)
+    return engines.run(base, setup, sql or text, threads, repeat, out, limit if threads else WHOLE_MB, SECONDS, pool_mb=0)
 
 
 class Saved:
@@ -151,7 +152,7 @@ def run(o):
         todo += [q for q in found if q not in todo]
     if o.do == "check":
         for q in todo:
-            for e, state, why in check(q, o.rivals, max(o.threads), o.limit):
+            for e, state, why in check(q, o.rivals, max(o.threads) or 16, o.limit):
                 print("/".join(q), e, state, why[:200])
                 s.write({"query": "/".join(q), "engine": e, "check": state, "why": why[:1500]})
         return 0
@@ -166,7 +167,7 @@ def run(o):
         q, t = min(left, key=lambda x: len(s.rounds.get(("/".join(x[0]), x[1]), [])))
         name, began = "/".join(q), time.time()
         if any((name, e) not in s.checks for e in o.rivals):
-            for e, state, why in check(q, [e for e in o.rivals if (name, e) not in s.checks], max(o.threads), o.limit):
+            for e, state, why in check(q, [e for e in o.rivals if (name, e) not in s.checks], max(o.threads) or 16, o.limit):
                 s.write({"query": name, "engine": e, "check": state, "why": why[:1500]})
         first = execute("blood", q, t, 2, None, o.limit)
         repeat = 3 if first.error else 2 if min(first.ms) > 2000 else max(3, min(10, math.ceil(1000 / max(min(first.ms), 0.1))))
@@ -238,7 +239,7 @@ def publish(s, suite, names, threads, who, counts):
         "blood": "blood_sql, release build of the commit of the suite", "datafusion": "DataFusion with its defaults", "datafusion+": "DataFusion with the options under settings",
         "duckdb": "DuckDB, command line shell", "clickhouse": "ClickHouse, clickhouse local"}
     meta["columns"] = {
-        "threads": "the setting of each engine, and the number of cores that its process gets; all: 16 cores, not pinned, no setting for threads or memory",
+        "threads": "the setting of each engine, and the number of cores that its process gets; all: 16 cores, not pinned, no setting for threads or memory, and a limit of %d MB" % WHOLE_MB,
         "rounds": "a round is one process of each engine, right after each other, in an order that changes",
         "ms": "median over the rounds; the time of a round is the best of its 2 to 10 runs, without the start of the process",
         "least ms, largest ms": "the same for the best and the worst round", "cpu_ms": "CPU time of a run, all threads, without the first run",
