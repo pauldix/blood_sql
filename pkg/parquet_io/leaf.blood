@@ -4,6 +4,9 @@ namespace parquet_io
 /// Level entries decoded at once for nested columns.
 priv const LEVEL_BLOCK: u64 = 4096
 
+/// The largest dictionary that is shared. Each reader copies it.
+priv const DICTIONARY_BYTES: u64 = 2_097_152
+
 /// The reading state of one column chunk. The file's bytes are passed to each call: Blood's ownership
 /// checker does not see that a slice kept in a field is independent of the struct's other fields.
 struct Leaf {
@@ -42,6 +45,12 @@ struct Leaf {
     level_place: Place = .File
     legacy_levels: bool = false
     vals: PageValues = PageValues {}
+
+    /// The page is in its place in `Source.shared` and not in `buf`, and where it is packed in the file.
+    is_held: bool = false
+    packed: u64 = 0
+    packed_len: u64 = 0
+    page_len: u64 = 0
 
     dict: Vals
     has_dict: bool = false
@@ -145,7 +154,7 @@ priv fn check_crc(h: PageHeader, body: [u8]) fails { Error } {
 /// Loads a dictionary, or copies the one that another reader of the row group has loaded.
 @cold
 priv fn load_dictionary(mut l: Leaf, s: Source, h: PageHeader, at: u64) fails { Error } {
-    let shared: bool = l.parts > 1 && l.lock.is_none() && l.codec != .Uncompressed && h.uncompressed <= SHARED_BYTES
+    let shared: bool = l.parts > 1 && l.lock.is_none() && l.codec != .Uncompressed && h.uncompressed <= DICTIONARY_BYTES
     if shared && s.shared is .Some(p) && p.slots.len() > 0 {
         if h.encoding != .Plain && h.encoding != .PlainDictionary { fail .Malformed("dictionary page encoding") }
         let body: [u8] = s.bytes[at..at + h.compressed]
@@ -212,6 +221,47 @@ priv fn v1_levels(
     }
 }
 
+/// Runs one step on the open page, with its decompressed bytes if it has any.
+fn Leaf.on_page(mut l: Leaf, s: Source, step: |mut Leaf, [u8]| -> Result<(), Error>) fails { Error } {
+    if l.is_held {
+        if s.shared is .Some(p) && p.lease(s.file, l.packed) is .Some(h) {
+            let r = std.sync.Shared.with(h, { page => step(mut l, page) })
+            std.sync.Shared.release(move h)
+            r?
+            return
+        }
+        // Another page has taken the place. This reader goes on alone, so that two pages cannot chase each other.
+        l.is_held = false
+        decompress(l.codec, s.bytes[l.packed..l.packed + l.packed_len], l.page_len, 0, mut l.scratch, mut l.buf.page)?
+    }
+    let page: Vec<u8> = std.mem.take(mut l.buf.page)
+    let r = step(mut l, page)
+    l.buf.page = move page
+    r?
+}
+
+/// Finds what is compressed in the current page: all of it, or in version 2 what follows the levels. False if nothing is.
+priv fn Leaf.find_packed(mut l: Leaf) -> bool {
+    let h: PageHeader = l.head
+    let v2: bool = h.kind == .DataV2
+    let levels: u64 = if v2 { h.rep_len + h.def_len } else { 0 }
+    if l.codec == .Uncompressed || (v2 && (!(h.is_compressed || l.v2_compressed) || h.compressed == levels)) { return false }
+    l.packed = l.body + levels
+    l.packed_len = h.compressed - levels
+    l.page_len = h.uncompressed - levels
+    true
+}
+
+/// Decompresses the page that is read next into its shared place, unless it is there or another reader is at it.
+fn Leaf.open_ahead(mut l: Leaf, s: Source) fails { Error } {
+    let .Some(p) = s.shared else { return }
+    if p.slots.len() == 0 || l.is_open || (l.left == 0 && !l.next_page(s)?) { return }
+    if !l.crosses_parts() || !l.find_packed() || l.page_len > SHARED_BYTES { return }
+    let body: [u8] = s.bytes[l.packed..l.packed + l.packed_len]
+    if l.check_crc { check_crc(l.head, s.bytes[l.body..l.body + l.head.compressed])? }
+    p.open(s.file, l.packed, l.codec, body, l.page_len, false)?
+}
+
 /// Opens the current page: decompresses it, finds its levels and values, and passes over `owed` entries.
 fn Leaf.open_page(mut l: Leaf, s: Source) fails { Error } {
     let h: PageHeader = l.head
@@ -225,71 +275,73 @@ fn Leaf.open_page(mut l: Leaf, s: Source) fails { Error } {
     let stored: [u8] = if sealed { l.buf.opened.view_of() } else { file }
     let body: [u8] = stored[start..start + h.compressed]
     if l.check_crc && !sealed { check_crc(h, body)? }
-    let place: Place = raw
-    let at: u64 = 0
-    let end: u64 = 0
-    l.legacy_levels = false
-    let shared: bool = l.crosses_parts()
-    if h.kind == .DataV2 {
-        let levels: u64 = h.rep_len + h.def_len
+    let v2: bool = h.kind == .DataV2
+    let levels: u64 = if v2 { h.rep_len + h.def_len } else { 0 }
+    let plain: bool = !l.find_packed()
+    l.is_held = false
+    if !plain {
+        let shared: bool = l.crosses_parts()
+        l.is_held = unpack(s, shared, l.packed, l.codec, body[levels..], l.page_len, mut l.scratch, mut l.buf.page)?
+    }
+    if v2 {
+        l.legacy_levels = false
         l.rep = Rle.new(start, start + h.rep_len, level_bits(l.max_rep))
         l.def = Rle.new(start + h.rep_len, start + levels, level_bits(l.max_def))
         l.level_place = raw
-        if l.codec == .Uncompressed || !(h.is_compressed || l.v2_compressed) || h.compressed == levels {
-            at = start + levels
-            end = start + h.compressed
-        } else {
-            unpack(s, shared, l.body, l.codec, body[levels..], h.uncompressed - levels, mut l.scratch, mut l.buf.page)?
-            place = .Page
-            end = h.uncompressed - levels
-        }
-    } else {
-        if l.codec == .Uncompressed {
-            at = start
-            end = start + h.compressed
-        } else {
-            unpack(s, shared, l.body, l.codec, body, h.uncompressed, mut l.scratch, mut l.buf.page)?
-            place = .Page
-            end = h.uncompressed
-        }
+    }
+    let place: Place = if plain { raw } else { .Page }
+    let from: u64 = if plain { start + levels } else { 0 }
+    let to: u64 = if plain { start + h.compressed } else { l.page_len }
+    l.on_page(s, { mut l, page => try l.open_body(file, page, place, from, to) })?
+}
+
+/// Finds the levels of a version 1 page and the values in bytes `at..end` of `place`, and passes over `owed` entries.
+priv fn Leaf.open_body(mut l: Leaf, file: [u8], page: [u8], place: Place, at: u64, end: u64) fails { Error } {
+    let h: PageHeader = l.head
+    let src: [u8] = bytes_at(file, page, [], l.buf.opened.view_of(), place)
+    let from: u64 = at
+    if h.kind != .DataV2 {
         l.level_place = place
-        let src: [u8] = if place == raw { stored } else { l.buf.page.view_of() }
         let rep_legacy: bool = false
         let def_legacy: bool = false
         l.buf.levels.clear()
         if l.max_rep > 0 {
-            l.rep = v1_levels(src, mut at, end, h.rep_encoding, l.max_rep, h.num_values, mut l.buf.levels, mut rep_legacy)?
+            l.rep = v1_levels(src, mut from, end, h.rep_encoding, l.max_rep, h.num_values, mut l.buf.levels, mut rep_legacy)?
         }
         if l.max_def > 0 {
-            l.def = v1_levels(src, mut at, end, h.def_encoding, l.max_def, h.num_values, mut l.buf.levels, mut def_legacy)?
+            l.def = v1_levels(src, mut from, end, h.def_encoding, l.max_def, h.num_values, mut l.buf.levels, mut def_legacy)?
         }
         if (l.max_rep > 0 && l.max_def > 0 && rep_legacy != def_legacy) { fail .Unsupported("mixed level encodings") }
         l.legacy_levels = rep_legacy || def_legacy
     }
-    let src: [u8] = if place == raw { stored } else { l.buf.page.view_of() }
     l.vals = open_values(
-        l.t, h.encoding, place, src, at, end, h.num_values, l.has_dict, mut l.buf.side, mut l.buf.offsets, mut l.buf.nums,
+        l.t, h.encoding, place, src, from, end, h.num_values, l.has_dict, mut l.buf.side, mut l.buf.offsets, mut l.buf.nums,
     )?
     l.is_open = true
     if l.owed > 0 {
         let k: u64 = l.owed
         l.owed = 0
-        let dense: u64 = k
-        if l.max_def > 0 { dense = count_present(mut l, file, k)? }
-        l.drop_values(file, dense)?
+        l.pass(file, page, k)?
     }
+}
+
+/// Passes over `k` entries of the open page.
+priv fn Leaf.pass(mut l: Leaf, file: [u8], page: [u8], k: u64) fails { Error } {
+    let dense: u64 = k
+    if l.max_def > 0 { dense = count_present(mut l, file, page, k)? }
+    l.drop_values(file, page, dense)?
 }
 
 /// The bytes that hold the levels of the open page.
 @inline
-fn level_bytes(file: [u8], buf: Buffers, legacy: bool, place: Place) -> [u8] {
+fn level_bytes(file: [u8], page: [u8], buf: Buffers, legacy: bool, place: Place) -> [u8] {
     if legacy { return buf.levels.view_of() }
-    bytes_at(file, buf.page, buf.side, buf.opened.view_of(), place)
+    bytes_at(file, page, buf.side, buf.opened.view_of(), place)
 }
 
 /// Reads `n` definition levels of a column without lists and counts the present values.
-priv fn count_present(mut l: Leaf, file: [u8], n: u64) -> u64 fails { Error } {
-    let src: [u8] = level_bytes(file, l.buf, l.legacy_levels, l.level_place)
+priv fn count_present(mut l: Leaf, file: [u8], page: [u8], n: u64) -> u64 fails { Error } {
+    let src: [u8] = level_bytes(file, page, l.buf, l.legacy_levels, l.level_place)
     if l.max_def == 1 {
         size_to(mut l.kept, (n + 63) / 64, 0)
         std.slice.fill(mut l.kept.slice_mut(0, (n + 63) / 64), 0)
@@ -308,9 +360,9 @@ priv fn count_present(mut l: Leaf, file: [u8], n: u64) -> u64 fails { Error } {
 }
 
 /// Passes over `n` present values of the open page.
-fn Leaf.drop_values(mut l: Leaf, file: [u8], n: u64) fails { Error } {
+fn Leaf.drop_values(mut l: Leaf, file: [u8], page: [u8], n: u64) fails { Error } {
     if n == 0 { return }
-    let src: [u8] = bytes_at(file, l.buf.page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
+    let src: [u8] = bytes_at(file, page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
     skip_values(mut l.vals, src, n)?
 }
 
@@ -328,15 +380,15 @@ fn Leaf.skip_flat(mut l: Leaf, s: Source, n: u64) fails { Error } {
         if ready > 0 {
             let dense: u64 = count_equal(l.win_def.view_of()[l.win_at..l.win_at + k], l.max_def.to_u8())
             l.win_at += k
-            if l.left == 0 { l.is_open = false } else { l.drop_values(file, dense)? }
+            if l.left == 0 { l.is_open = false } else {
+                l.on_page(s, { mut l, page => try l.drop_values(file, page, dense) })?
+            }
         } else if l.left == 0 {
             l.is_open = false
         } else if !l.is_open {
             l.owed += k
         } else {
-            let dense: u64 = k
-            if l.max_def > 0 { dense = count_present(mut l, file, k)? }
-            l.drop_values(file, dense)?
+            l.on_page(s, { mut l, page => try l.pass(file, page, k) })?
         }
     }
 }
@@ -422,42 +474,7 @@ fn Leaf.read_flat(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool) 
             // End at the last wanted row, so that the skip above can pass over the rest.
             k = rows[s1 - 1].to_u64() + 1 - done
         }
-        let dense: u64 = k
-        if optional {
-            let src: [u8] = level_bytes(file, l.buf, l.legacy_levels, l.level_place)
-            dense = l.def.read_bits(src, mut l.valid.view_of_mut(), done, k)?
-        }
-        if picked && dense == k {
-            // No nulls, so that rows and values have the same positions.
-            if optional { set_ones(mut kept, s, s1) }
-            if s1 - s == k { l.take(file, k, 0, false)? } else {
-                size_to(mut l.pos_buf, s1 - s, 0)
-                positions(rows[s..s1], done.to_u32(), mut l.pos_buf.slice_mut(0, s1 - s))
-                l.take(file, k, s1 - s, true)?
-            }
-        } else if picked {
-            size_to(mut l.pos_buf, s1 - s, 0)
-            let p: [u32] = l.pos_buf.view_of_mut()
-            let count: u64 = 0
-            let rank: u64 = 0
-            let seen: u64 = done
-            for j in s..s1 {
-                let r: u64 = rows[j].to_u64()
-                if !optional {
-                    p[count] = (r - done).to_u32()
-                    count += 1
-                } else if (l.valid[r >> 6] >> (r & 63)) & 1 == 1 {
-                    rank += count_ones(l.valid, seen, r)
-                    seen = r
-                    p[count] = rank.to_u32()
-                    count += 1
-                    kept[j >> 6] |= 1u64 << (j & 63)
-                }
-            }
-            l.take(file, dense, count, true)?
-        } else {
-            l.take(file, dense, 0, false)?
-        }
+        l.on_page(from, { mut l, page => try l.take_rows(file, page, rows, picked, done, k, s, s1, mut kept) })?
         l.left -= k
         if l.left == 0 { l.is_open = false }
         done += k
@@ -471,6 +488,51 @@ fn Leaf.read_flat(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool) 
     }
     if l.in_codes { l.codes.spread(bits, m) } else { l.out.spread(bits, m) }
     .Some(col.Bits { words: move bits, len: m })
+}
+
+/// Takes the next `k` rows of the open page, which start at row `done` of the batch, or with `picked` those of them that
+/// are in `rows[s..s1]`.
+@overflow(wrap)
+priv fn Leaf.take_rows(
+    mut l: Leaf, file: [u8], page: [u8], rows: [u32], picked: bool, done: u64, k: u64, s: u64, s1: u64, mut kept: Vec<u64>,
+) fails { Error } {
+    let optional: bool = l.max_def == 1
+    let dense: u64 = k
+    if optional {
+        let src: [u8] = level_bytes(file, page, l.buf, l.legacy_levels, l.level_place)
+        dense = l.def.read_bits(src, mut l.valid.view_of_mut(), done, k)?
+    }
+    if picked && dense == k {
+        // No nulls, so that rows and values have the same positions.
+        if optional { set_ones(mut kept, s, s1) }
+        if s1 - s == k { l.take(file, page, k, 0, false)? } else {
+            size_to(mut l.pos_buf, s1 - s, 0)
+            positions(rows[s..s1], done.to_u32(), mut l.pos_buf.slice_mut(0, s1 - s))
+            l.take(file, page, k, s1 - s, true)?
+        }
+    } else if picked {
+        size_to(mut l.pos_buf, s1 - s, 0)
+        let p: [u32] = l.pos_buf.view_of_mut()
+        let count: u64 = 0
+        let rank: u64 = 0
+        let seen: u64 = done
+        for j in s..s1 {
+            let r: u64 = rows[j].to_u64()
+            if !optional {
+                p[count] = (r - done).to_u32()
+                count += 1
+            } else if (l.valid[r >> 6] >> (r & 63)) & 1 == 1 {
+                rank += count_ones(l.valid, seen, r)
+                seen = r
+                p[count] = rank.to_u32()
+                count += 1
+                kept[j >> 6] |= 1u64 << (j & 63)
+            }
+        }
+        l.take(file, page, dense, count, true)?
+    } else {
+        l.take(file, page, dense, 0, false)?
+    }
 }
 
 fn Leaf.start_batch(mut l: Leaf, n: u64) {
@@ -500,7 +562,7 @@ fn Leaf.leave_codes(mut l: Leaf) fails { Error } {
 
 /// Takes the next `n` present values, or with `picked` those at the first `count` positions of `pos_buf`.
 @inline
-fn Leaf.take(mut l: Leaf, file: [u8], n: u64, count: u64, picked: bool) fails { Error } {
+fn Leaf.take(mut l: Leaf, file: [u8], page: [u8], n: u64, count: u64, picked: bool) fails { Error } {
     let m: u64 = if picked { count } else { n }
     if l.vals.form != .Indexes {
         l.unchecked = true
@@ -513,11 +575,11 @@ fn Leaf.take(mut l: Leaf, file: [u8], n: u64, count: u64, picked: bool) fails { 
         if l.codes.len > 0 && l.codes_from != l.dict_pages { fail .Unsupported("several dictionaries in a column chunk") }
         l.codes_from = l.dict_pages
         let pos: [u32] = l.pos_buf.view_of()[0..count]
-        let src: [u8] = bytes_at(file, l.buf.page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
+        let src: [u8] = bytes_at(file, page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
         take_codes(mut l.vals, src, l.dict.len, mut l.buf.index, n, pos, picked, mut l.codes)?
         return
     }
-    let src: [u8] = bytes_at(file, l.buf.page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
+    let src: [u8] = bytes_at(file, page, l.buf.side, l.buf.opened.view_of(), l.vals.place)
     let pos: [u32] = l.pos_buf.view_of()[0..count]
     take_values(l.t, mut l.vals, src, l.buf.offsets, l.buf.nums, l.dict, mut l.buf.index, n, pos, picked, mut l.out)?
 }
@@ -539,11 +601,11 @@ priv fn count_equal(xs: [u8], x: u8) -> u64 {
 }
 
 /// Decodes the next levels of the open page into the window.
-priv fn fill_window(mut l: Leaf, file: [u8]) fails { Error } {
+priv fn fill_window(mut l: Leaf, file: [u8], page: [u8]) fails { Error } {
     let n: u64 = std.num.min(l.left, LEVEL_BLOCK)
     size_to(mut l.win_def, LEVEL_BLOCK, 0)
     size_to(mut l.win_rep, LEVEL_BLOCK, 0)
-    let src: [u8] = level_bytes(file, l.buf, l.legacy_levels, l.level_place)
+    let src: [u8] = level_bytes(file, page, l.buf, l.legacy_levels, l.level_place)
     read_levels(mut l.def, src, l.max_def, mut l.win_def.slice_mut(0, n))?
     read_levels(mut l.rep, src, l.max_rep, mut l.win_rep.slice_mut(0, n))?
     l.win_at = 0
@@ -609,7 +671,7 @@ fn Leaf.read_nested(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool
             }
         }
         if !l.is_open { l.open_page(from)? }
-        if l.win_at == l.win_len { fill_window(mut l, file)? }
+        if l.win_at == l.win_len { l.on_page(from, { mut l, page => try fill_window(mut l, file, page) })? }
         // Entries up to the start of row `n`.
         let a: u64 = l.win_at
         let b: u64 = a
@@ -670,7 +732,7 @@ fn Leaf.read_nested(mut l: Leaf, from: Source, n: u64, rows: [u32], picked: bool
         let at_end: bool = b < l.win_len
         if l.in_codes { l.codes.more(if picked { count } else { dense }) }
         else { l.out.more(if picked { count } else { dense }) }
-        l.take(file, dense, count, picked)?
+        l.on_page(from, { mut l, page => try l.take(file, page, dense, count, picked) })?
         l.left -= b - a
         l.win_at = b
         if l.left == 0 { l.is_open = false }
