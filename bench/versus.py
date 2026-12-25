@@ -164,7 +164,7 @@ def run(o):
             break
         # Those with the fewest rounds first, so that the rounds of one query lie apart.
         q, t = min(left, key=lambda x: len(s.rounds.get(("/".join(x[0]), x[1]), [])))
-        name = "/".join(q)
+        name, began = "/".join(q), time.time()
         if any((name, e) not in s.checks for e in o.rivals):
             for e, state, why in check(q, [e for e in o.rivals if (name, e) not in s.checks], max(o.threads), o.limit):
                 s.write({"query": name, "engine": e, "check": state, "why": why[:1500]})
@@ -185,6 +185,7 @@ def run(o):
                 r["errors"][e] = old or (x.error or "no time")[-500:]
                 continue
             r["ms"][e], r["cpu_ms"][e], r["mb"][e] = round(min(x.ms), 3), round(x.cpu_ms, 3), round(x.peak_mb)
+        r["took_s"] = round(time.time() - began, 1)
         s.write(r)
     left = sum(s.open("/".join(q), t, o.rivals) for q in todo for t in o.threads)
     print("%d queries still need rounds, repeat the command" % left if left else "complete")
@@ -290,6 +291,9 @@ def report(o):
                       sum(r > 1 for r in rs.values()), sum(r > 1.1 for r in rs.values()), ", ".join(" ".join(f) or "none" for f in failed)))
                 losses += [(q, t, label[e], r, s.median(q, t, "blood") - s.median(q, t, e), statistics.median(s.ratios(q, t, e, "cpu_ms"))) for q, r in rs.items() if r > 1]
         done = {t for q, t in s.rounds if q in names}
+        took = [r["took_s"] for (q, t), rs in s.rounds.items() if q in names for r in rs if "took_s" in r]
+        if took:
+            print("%s took %.0f minutes for %d rounds" % (suite, sum(took) / 60, len(took)), file=sys.stderr)
         if o.publish and not any(len(s.rounds.get((q, t), [])) < ROUNDS for q in names for t in done):
             publish(s, suite, names, [t for t in threads if t in done], ["blood"] + rivals, counts)
     for suite, (e, a, b) in better.items():
