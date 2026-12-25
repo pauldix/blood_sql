@@ -72,28 +72,42 @@ priv fn agg_buffer_size(b: AggBuffer) -> u64 {
     set + b.bytes + b.groups.cap() * 4 + b.rows.cap() * 4 + b.bounds.cap() * 8
 }
 
-/// Keep rows. Row `from` of `cols` is row 0 of `r`, whose mask has the filter.
+/// The rows of `c` that count, and their groups. Row `from` of `c` is row 0 of `r`.
 @overflow(wrap)
-priv fn agg_buffer_update(mut b: AggBuffer, cols: [view col.Column], from: u64, r: AggRows) {
+priv fn agg_counted_rows(c: col.Column, skip_nulls: bool, from: u64, r: AggRows) -> (Vec<u32>, Vec<u32>) {
     let rows: Vec<u32> = []
     let groups: Vec<u32> = []
-    let skip: bool = b.skip_nulls && cols[0].nulls.is_some()
+    let skip: bool = skip_nulls && c.nulls.is_some()
     for i in 0..r.len {
         if !window_counts(r.mask, i) { continue }
-        if skip && cols[0].is_null(from + i) { continue }
+        if skip && c.is_null(from + i) { continue }
         rows.push((from + i).to_u32())
         groups.push(if r.ids is .Some(ids) { ids[i] } else { 0 })
     }
-    if rows.len() == 0 { return }
-    match std.mem.replace(mut b.set, .None) {
-        .None => col.append_slice(mut b.groups, groups)
+    (rows, groups)
+}
+
+/// Keep rows. Row `from` of `cols` is row 0 of `r`, whose mask has the filter.
+@overflow(wrap)
+priv fn agg_buffer_update(mut b: AggBuffer, cols: [view col.Column], from: u64, r: AggRows) {
+    let rows: Vec<u32> = match std.mem.replace(mut b.set, .None) {
+        .None => {
+            let (rows, groups) = agg_counted_rows(cols[0], b.skip_nulls, from, r)
+            col.append_slice(mut b.groups, groups)
+            rows
+        }
         .Some(s) => {
-            let new_rows: Vec<u32> = agg_set_insert(mut s, cols[0], rows, groups, mut b.groups, b.chunks)
+            let new_rows: Vec<u32> = if agg_bits(cols[0]) is .Some(values) {
+                agg_pairs_insert(mut s, cols[0], values, from, r, b.skip_nulls, mut b.groups)
+            } else {
+                let (rows, groups) = agg_counted_rows(cols[0], b.skip_nulls, from, r)
+                agg_set_insert(mut s, cols[0], rows, groups, mut b.groups, b.chunks)
+            }
             b.set = .Some(s)
-            rows = new_rows
-            if rows.len() == 0 { return }
+            new_rows
         }
     }
+    if rows.len() == 0 { return }
     let kept: Vec<col.Column> = []
     for c in cols { kept.push(if rows.len() == c.len { c.to_owned() } else { c.take(rows) }) }
     b.bytes += agg_columns_size(kept)
@@ -283,6 +297,14 @@ priv fn agg_buffer_keys(b: AggBuffer, fields: [col.Field], from: u64, to: u64) -
     agg_list_column(col.DataType.list_of(t.clone()), col.Column.with_len(t.clone(), n, .None, .Struct(move children)), move offsets, false)
 }
 
+/// The group of each item of the lists that begin at `offsets`.
+priv fn agg_list_groups(offsets: [u64], ids: Option<[u32]>) -> Vec<u32> {
+    let first: u64 = offsets[0]
+    let of: Vec<u32> = Vec.filled(offsets[offsets.len() - 1] - first, 0)
+    if ids is .Some(g) { for i in 0..offsets.len() - 1 { for k in offsets[i]..offsets[i + 1] { of[k - first] = g[i] } } }
+    of
+}
+
 /// Add partial results: `states[0]` has the lists of values, and with sort keys `states[1]` those of keys.
 priv fn agg_buffer_merge(mut b: AggBuffer, states: [view col.Column], ids: Option<[u32]>, mut ok: bool) {
     // `median(NULL)` has no values.
@@ -293,10 +315,7 @@ priv fn agg_buffer_merge(mut b: AggBuffer, states: [view col.Column], ids: Optio
     }
     let first: u64 = l.offsets[0]
     let rows: u64 = l.offsets[states[0].len] - first
-    let of: Vec<u32> = Vec.filled(rows, 0)
-    if ids is .Some(g) {
-        for i in 0..states[0].len { for k in l.offsets[i]..l.offsets[i + 1] { of[k - first] = g[i] } }
-    }
+    let of: Vec<u32> = agg_list_groups(l.offsets[0..states[0].len + 1], ids)
     let cols: Vec<view col.Column> = []
     let items: view col.Column = l.items.view()
     cols.push(items)

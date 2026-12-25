@@ -59,56 +59,101 @@ priv fn agg_set_expect(mut s: AggSet, c: col.Column, rows: u64) {
     }
 }
 
-/// `agg_set_insert` for values of at most 64 bits.
+/// Rows `done` to `done + m` of `r` as pairs in `own`, and their rows in `row`: at most `AGG_AHEAD`. Row `from` of `values`, the
+/// bits of `c`, is row 0 of `r`. With `skip`, nulls do not count. Returns how many pairs there are.
+///
+/// One of several equal pairs in a row is enough: data often comes in an order that has to do with its values. `last` is the
+/// pair before, at first one with the owner 0.
 @overflow(wrap)
-priv fn agg_pairs_insert(mut s: AggSet, c: col.Column, values: [u64], rows: [u32], groups: [u32], mut kept: Vec<u32>) -> Vec<u32> {
+priv fn agg_pair_block(
+    c: col.Column, values: [u64], from: u64, r: AggRows, done: u64, m: u64, skip: bool, mut last: AggOwned, mut own: [AggOwned],
+    mut row: [u32],
+) -> u64 {
+    let none = AggOwned { value: 0, owner: 0 }
+    let mine: [u64] = values[from + done..from + done + m]
+    if r.ids is .Some(ids) {
+        let of: [u32] = ids[done..done + m]
+        for k in 0..m { own[k] = AggOwned { value: mine[k], owner: of[k].to_u64() + 1 } }
+    } else {
+        for k in 0..m { own[k] = AggOwned { value: mine[k], owner: 1 } }
+    }
+    // Pairs with the owner 0 do not count.
+    if r.mask.is_some() { for k in 0..m { if !window_counts(r.mask, done + k) { own[k] = none } } }
+    if c.nulls is .Some(valid) {
+        // The place of a null can hold anything.
+        for k in 0..m {
+            if valid.get(from + done + k) { continue }
+            own[k] = if skip || own[k].owner == 0 { none } else { AggOwned { value: 0, owner: own[k].owner | AGG_NULL } }
+        }
+    }
+    let before: AggOwned = last
+    let used: u64 = 0
+    for k in 0..m {
+        // The next pair takes the place of one that does not count.
+        let p: AggOwned = own[k]
+        own[used] = p
+        row[used] = (from + done + k).to_u32()
+        used += if p.owner != 0 && (p.value != before.value || p.owner != before.owner) { 1 } else { 0 }
+        before = if p.owner != 0 { p } else { before }
+    }
+    last = before
+    used
+}
+
+/// Put at most `AGG_AHEAD` pairs into the table. Calls `f` with the position of each one that is new.
+@inline(always) @overflow(wrap)
+priv fn agg_pairs_put(mut s: AggSet, pairs: [AggOwned], f: (u64) -> ()) {
+    let there: [AggOwned; 128] = [AggOwned { value: 0, owner: 0 }; 128]
+    let place: [u64; 128] = [0u64; 128]
+    let n: u64 = std.num.min(pairs.len(), AGG_AHEAD)
+    agg_pairs_reserve(mut s, n)
+    let size: u64 = s.pairs.len()
+    let mask: u64 = size - 1
+    let slots: [AggOwned] = s.pairs.slice_mut(0, size)
+    for k in 0..n {
+        let at: u64 = agg_pair_hash(pairs[k]) & mask
+        place[k & (AGG_AHEAD - 1)] = at
+        there[k & (AGG_AHEAD - 1)] = slots[at]
+    }
+    let made: u64 = 0
+    for k in 0..n {
+        let p: AggOwned = pairs[k]
+        let e: AggOwned = there[k & (AGG_AHEAD - 1)]
+        // A slot that is taken stays as it is.
+        if e.value == p.value && e.owner == p.owner { continue }
+        let at: u64 = place[k & (AGG_AHEAD - 1)]
+        loop {
+            let e: AggOwned = slots[at]
+            if e.owner == 0 {
+                slots[at] = p
+                made += 1
+                f(k)
+                break
+            }
+            if e.value == p.value && e.owner == p.owner { break }
+            at = (at + 1) & mask
+        }
+    }
+    s.held += made
+}
+
+/// `agg_set_insert` for values of at most 64 bits. Row `from` of `values` is row 0 of `r`. With `skip`, nulls do not count.
+@overflow(wrap)
+priv fn agg_pairs_insert(mut s: AggSet, c: col.Column, values: [u64], from: u64, r: AggRows, skip: bool, mut kept: Vec<u32>) -> Vec<u32> {
     let out: Vec<u32> = []
-    let n: u64 = rows.len()
     let none = AggOwned { value: 0, owner: 0 }
     let own: [AggOwned; 128] = [none; 128]
-    let there: [AggOwned; 128] = [none; 128]
-    let place: [u64; 128] = [0u64; 128]
-    let from: u64 = 0
-    while from < n {
-        let m: u64 = std.num.min(AGG_AHEAD, n - from)
-        agg_pairs_reserve(mut s, m)
-        let size: u64 = s.pairs.len()
-        let mask: u64 = size - 1
-        let slots: [AggOwned] = s.pairs.slice_mut(0, size)
-        let mine: [u32] = rows[from..from + m]
-        let of: [u32] = groups[from..from + m]
-        for k in 0..m { own[k & (AGG_AHEAD - 1)] = AggOwned { value: values[mine[k].to_u64()], owner: of[k].to_u64() + 1 } }
-        if c.nulls is .Some(valid) {
-            // The place of a null can hold anything.
-            for k in 0..m {
-                if !valid.get(mine[k].to_u64()) { own[k & (AGG_AHEAD - 1)] = AggOwned { value: 0, owner: (of[k].to_u64() + 1) | AGG_NULL } }
-            }
-        }
-        for k in 0..m {
-            let at: u64 = agg_pair_hash(own[k & (AGG_AHEAD - 1)]) & mask
-            place[k & (AGG_AHEAD - 1)] = at
-            there[k & (AGG_AHEAD - 1)] = slots[at]
-        }
-        for k in 0..m {
-            let p: AggOwned = own[k & (AGG_AHEAD - 1)]
-            let e: AggOwned = there[k & (AGG_AHEAD - 1)]
-            // A slot that is taken stays as it is.
-            if e.value == p.value && e.owner == p.owner { continue }
-            let at: u64 = place[k & (AGG_AHEAD - 1)]
-            loop {
-                let e: AggOwned = slots[at]
-                if e.owner == 0 {
-                    slots[at] = p
-                    s.held += 1
-                    kept.push(of[k])
-                    out.push(mine[k])
-                    break
-                }
-                if e.value == p.value && e.owner == p.owner { break }
-                at = (at + 1) & mask
-            }
-        }
-        from += m
+    let row: [u32; 128] = [0u32; 128]
+    let last: AggOwned = none
+    let done: u64 = 0
+    while done < r.len {
+        let m: u64 = std.num.min(AGG_AHEAD, r.len - done)
+        let used: u64 = agg_pair_block(c, values, from, r, done, m, skip, mut last, mut own, mut row)
+        done += m
+        agg_pairs_put(mut s, own[0..used], { k =>
+            kept.push(((own[k].owner & (AGG_NULL - 1)) - 1).to_u32())
+            out.push(row[k])
+        })
     }
     out
 }
@@ -140,7 +185,12 @@ priv fn agg_set_insert(mut s: AggSet, c: col.Column, rows: [u32], groups: [u32],
     let out: Vec<u32> = []
     let n: u64 = rows.len()
     if n == 0 { return out }
-    if agg_bits(c) is .Some(values) { return agg_pairs_insert(mut s, c, values, rows, groups, mut kept) }
+    if agg_bits(c) is .Some(_) {
+        let some: col.Column = c.take(rows)
+        let .Some(values) = agg_bits(some) else { return out }
+        let made: Vec<u32> = agg_pairs_insert(mut s, some, values, 0, AggRows { len: n, ids: .Some(groups), mask: .None }, false, mut kept)
+        return [rows[i] for i in made]
+    }
     let hashes: Vec<u64> = Vec.filled(c.len, 0x517c_c1b7_2722_0a95)
     c.hash_into(mut hashes)
     // Where each kept row of an earlier batch is.

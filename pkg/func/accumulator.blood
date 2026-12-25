@@ -108,6 +108,10 @@ enum AggState {
 
 /// The distinct values, and the function over them.
 struct AggDistinct {
+    /// Whole numbers that are only counted. `seen` then only has what the last `seal` made of them.
+    pairs: Option<AggPairCounter> = .None
+    /// The function has its results, and the values are gone.
+    done: bool = false
     seen: AggBuffer
     inner: Box<Accumulator>
     /// How many of the values the function has been given.
@@ -174,6 +178,9 @@ priv fn agg_new_distinct(s: AggSpec) -> AggState fails { expr.SqlError } {
     plain.distinct = false
     if s.code == AGG_APPROX_DISTINCT { plain.code = AGG_COUNT }
     let inner: Accumulator = Accumulator { state: agg_new_state(plain)?, keep: [0], spec: move plain }
+    if (s.code == AGG_COUNT || s.code == AGG_APPROX_DISTINCT) && s.arg_fields.len() == 1 && agg_whole_number(t) {
+        return .Distinct(AggDistinct { pairs: .Some(AggPairCounter {}), seen: AggBuffer { skip_nulls: true }, inner: Box.new(inner) })
+    }
     .Distinct(AggDistinct { seen: AggBuffer { skip_nulls: true, set: .Some(AggSet {}) }, inner: Box.new(inner) })
 }
 
@@ -582,7 +589,10 @@ priv fn agg_state_update(move st: AggState, code: u32, cols: [view col.Column], 
             .Buffer(move p)
         }
         .Distinct(p) => {
-            agg_buffer_update(mut p.seen, cols, from, r)
+            if move std.mem.replace(mut p.pairs, .None) is .Some(c) {
+                ok = agg_counter_update(mut c, cols[0], from, r)
+                p.pairs = .Some(move c)
+            } else { agg_buffer_update(mut p.seen, cols, from, r) }
             .Distinct(move p)
         }
         .Hll(p) => {
@@ -723,7 +733,14 @@ pub fn Accumulator.merge(mut a: Accumulator, states: [view col.Column], groups: 
             .Buffer(move p)
         }
         .Distinct(p) => {
-            agg_buffer_merge(mut p.seen, states, ids, mut ok)
+            if move std.mem.replace(mut p.pairs, .None) is .Some(c) {
+                if states[0].data is .List(l) {
+                    let first: u64 = l.offsets[0]
+                    let of: Vec<u32> = agg_list_groups(l.offsets[0..states[0].len + 1], ids)
+                    ok = agg_counter_update(mut c, l.items.view(), first, AggRows { len: of.len(), ids: .Some(of), mask: .None })
+                } else { ok = states[0].data is .Null }
+                p.pairs = .Some(move c)
+            } else { agg_buffer_merge(mut p.seen, states, ids, mut ok) }
             .Distinct(move p)
         }
         .Hll(p) => {
@@ -770,7 +787,7 @@ pub fn Accumulator.seal(mut a: Accumulator) fails { expr.SqlError } {
             .Buffer(move p)
         }
         .Distinct(p) => {
-            failed = agg_distinct_seal(mut p, n)
+            failed = agg_distinct_seal(mut p, a.spec.arg_fields[0].data_type, n)
             .Distinct(move p)
         }
         other => other
@@ -779,7 +796,17 @@ pub fn Accumulator.seal(mut a: Accumulator) fails { expr.SqlError } {
 }
 
 /// Give the function the values that it has not seen.
-priv fn agg_distinct_seal(mut p: AggDistinct, n: u64) -> Option<expr.SqlError> {
+priv fn agg_distinct_seal(mut p: AggDistinct, t: col.DataType, n: u64) -> Option<expr.SqlError> {
+    if p.done { return .None }
+    if p.pairs is .Some(c) {
+        p.seen = agg_counter_rows(c, t)
+        let counts: Vec<i64> = Vec.filled(n, 0i64)
+        for g in p.seen.groups { counts[g] += 1 }
+        agg_buffer_seal(mut p.seen, n)
+        let old: Accumulator = p.inner.take()
+        p.inner.set(Accumulator { state: .Count(move counts), keep: [0], spec: old.spec.clone(), groups: n })
+        return .None
+    }
     agg_buffer_seal(mut p.seen, n)
     let inner: Accumulator = p.inner.take()
     inner.resize(n)
@@ -986,7 +1013,12 @@ pub fn Accumulator.drop_first(mut a: Accumulator, n: u64) {
         .Digest(p) => { agg_digest_drop(mut p, n); .Digest(move p) }
         .TopK(p) => { agg_top_k_drop(mut p, n); .TopK(move p) }
         .Distinct(p) => {
-            agg_buffer_drop(mut p.seen, n)
+            p.done = p.done && n < a.groups
+            if move std.mem.replace(mut p.pairs, .None) is .Some(c) {
+                agg_counter_drop(mut c, n)
+                p.pairs = .Some(move c)
+                p.seen = AggBuffer { skip_nulls: true }
+            } else { agg_buffer_drop(mut p.seen, n) }
             let inner: Accumulator = p.inner.take()
             inner.drop_first(n)
             p.inner.set(move inner)
@@ -1058,7 +1090,7 @@ pub fn Accumulator.size(a: Accumulator) -> u64 {
         .Hll(p) => agg_hll_size(p)
         .Digest(p) => agg_digest_size(p)
         .TopK(p) => agg_top_k_size(p)
-        .Distinct(p) => agg_buffer_size(p.seen) + p.inner.view().size()
+        .Distinct(p) => agg_buffer_size(p.seen) + p.inner.view().size() + (if p.pairs is .Some(c) { agg_counter_size(c) } else { 0 })
     })
 }
 

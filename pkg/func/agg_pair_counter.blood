@@ -1,0 +1,195 @@
+/// `count(DISTINCT x)` for whole numbers: the pairs of a group and a value, without the rows that they came from.
+///
+/// A table larger than the cache makes the processor wait for almost every pair. If most pairs come only once, or a few times
+/// far from each other, it is faster to look none of them up: they go into parts by their hash, and at the end each part is
+/// counted in a table that fits into the cache.
+namespace func
+
+/// A table with that many pairs, half full, takes 1 MB.
+priv const PAIRS_IN_CACHE: u64 = 32768
+
+struct AggPairCounter {
+    /// All pairs, unless they are in `parts`.
+    set: AggSet = AggSet {}
+    /// Pairs by the first bits of their hash, some of them more than once. Empty if they are in `set`.
+    parts: Vec<Vec<AggOwned>> = []
+    /// How many pairs are in `parts`, and with how many the ones that occur again are taken out.
+    len: u64 = 0
+    most: u64 = 0
+    /// Pairs that came since `known` different ones were there.
+    looked: u64 = 0
+    known: u64 = 0
+}
+
+priv fn agg_counter_size(c: AggPairCounter) -> u64 {
+    let n: u64 = agg_set_size(c.set)
+    for p in c.parts { n += p.cap() * 16 }
+    n
+}
+
+/// Add the values of `v`, whose row `from` is row 0 of `r`. Nulls do not count. False if it has another type.
+priv fn agg_counter_update(mut c: AggPairCounter, v: col.Column, from: u64, r: AggRows) -> bool {
+    if v.data is .Null { return true }
+    if v.data is .Dict(_) | .Run(_) { return agg_counter_update(mut c, v.flatten(), from, r) }
+    let .Some(values) = agg_bits(v) else { return false }
+    let none = AggOwned { value: 0, owner: 0 }
+    let own: [AggOwned; 128] = [none; 128]
+    let row: [u32; 128] = [0u32; 128]
+    let last: AggOwned = none
+    let done: u64 = 0
+    while done < r.len {
+        let m: u64 = std.num.min(AGG_AHEAD, r.len - done)
+        let used: u64 = agg_pair_block(v, values, from, r, done, m, true, mut last, mut own, mut row)
+        done += m
+        agg_counter_add(mut c, own[0..used])
+    }
+    true
+}
+
+/// Add at most `AGG_AHEAD` pairs.
+priv fn agg_counter_add(mut c: AggPairCounter, pairs: [AggOwned]) {
+    if pairs.len() == 0 { return }
+    c.looked += pairs.len()
+    if c.parts.len() == 0 {
+        let held: u64 = c.set.held
+        if (held + pairs.len()) * 2 <= c.set.pairs.len() {
+            agg_pairs_put(mut c.set, pairs, { _ => })
+            return
+        }
+        // The table is full. It grows if it then fits into the cache, or most pairs since it last grew were in it already.
+        if held + pairs.len() <= PAIRS_IN_CACHE || (held - c.known) * 2 < c.looked {
+            c.known = held
+            c.looked = 0
+            agg_pairs_put(mut c.set, pairs, { _ => })
+            return
+        }
+        agg_counter_divide(mut c)
+    }
+    agg_counter_append(mut c, pairs)
+    if c.len >= c.most { agg_counter_tidy(mut c) }
+}
+
+/// From the table into parts.
+priv fn agg_counter_divide(mut c: AggPairCounter) {
+    let old = std.mem.replace(mut c.set, AggSet {})
+    c.parts = agg_parts(old.held * 4)
+    c.known = old.held
+    c.looked = 0
+    c.most = std.num.max(old.held * 4, PAIRS_IN_CACHE * 8)
+    agg_counter_append(mut c, old.pairs)
+}
+
+/// Append these pairs to their parts. Free slots of a table are left out.
+@overflow(wrap)
+priv fn agg_counter_append(mut c: AggPairCounter, pairs: [AggOwned]) {
+    for p in pairs {
+        if p.owner == 0 { continue }
+        c.parts[agg_pair_hash(p) >> (64 - SHARE_BITS)].push(p)
+        c.len += 1
+    }
+}
+
+/// Take out pairs that occur more than once, and go back to a table if that were most of them.
+priv fn agg_counter_tidy(mut c: AggPairCounter) {
+    let left: u64 = 0
+    for q in 0..c.parts.len() {
+        let old = std.mem.replace(mut c.parts[q], [])
+        let kept: Vec<AggOwned> = []
+        agg_different_pairs([old.view_of()], { p => kept.push(p) })
+        left += kept.len()
+        c.parts[q] = move kept
+    }
+    let more: u64 = left - std.num.min(c.known, left)
+    let again: bool = more * 4 < c.looked
+    c.len = left
+    c.known = left
+    c.looked = 0
+    c.most = left * 2 + PAIRS_IN_CACHE
+    if !again { return }
+    let parts = std.mem.replace(mut c.parts, [])
+    agg_pairs_reserve(mut c.set, left)
+    for p in parts {
+        let at: u64 = 0
+        while at < p.len() {
+            let m: u64 = std.num.min(AGG_AHEAD, p.len() - at)
+            agg_pairs_put(mut c.set, p[at..at + m], { _ => })
+            at += m
+        }
+    }
+    c.len = 0
+}
+
+/// Call `f` once with each different pair.
+priv fn agg_counter_each(c: AggPairCounter, f: (AggOwned) -> ()) {
+    if c.parts.len() == 0 {
+        for p in c.set.pairs { if p.owner != 0 { f(p) } }
+        return
+    }
+    for q in 0..c.parts.len() { agg_different_pairs([c.parts[q].view_of()], { p => f(p) }) }
+}
+
+/// How many different values each of `n` groups has.
+@overflow(wrap)
+priv fn agg_counter_counts(c: AggPairCounter, n: u64) -> Vec<i64> {
+    let counts: Vec<i64> = Vec.filled(n, 0i64)
+    agg_counter_each(c, { p => counts[p.owner - 1] += 1 })
+    counts
+}
+
+/// The different values and their groups, as rows of the type `t`.
+priv fn agg_counter_rows(c: AggPairCounter, t: col.DataType) -> AggBuffer {
+    let words: Vec<u64> = []
+    let groups: Vec<u32> = []
+    agg_counter_each(c, { p =>
+        words.push(p.value)
+        groups.push((p.owner - 1).to_u32())
+    })
+    let b = AggBuffer { skip_nulls: true }
+    let columns: Vec<col.Column> = [agg_of_words(t, words)]
+    b.bytes = agg_columns_size(columns)
+    b.chunks = [move columns]
+    b.groups = move groups
+    b
+}
+
+/// Forget the first `n` groups.
+priv fn agg_counter_drop(mut c: AggPairCounter, n: u64) {
+    let old = std.mem.replace(mut c, AggPairCounter {})
+    let block: Vec<AggOwned> = Vec.with_capacity(AGG_AHEAD)
+    agg_counter_each(old, { p =>
+        if p.owner > n {
+            block.push(AggOwned { value: p.value, owner: p.owner - n })
+            if block.len() == AGG_AHEAD {
+                agg_counter_add(mut c, block)
+                block.clear()
+            }
+        }
+    })
+    agg_counter_add(mut c, block)
+}
+
+/// All pairs by part, with the group numbers `ids`. Some may be there more than once.
+@overflow(wrap)
+priv fn agg_counter_share(c: AggPairCounter, ids: [u32]) -> Vec<Vec<AggOwned>> {
+    let out: Vec<Vec<AggOwned>> = agg_parts(if c.parts.len() == 0 { c.set.held } else { c.len })
+    for k in 0..std.num.max(c.parts.len(), 1) {
+        let some: [AggOwned] = if c.parts.len() == 0 { c.set.pairs } else { c.parts[k] }
+        for e in some {
+            if e.owner == 0 { continue }
+            let p = AggOwned { value: e.value, owner: ids[e.owner - 1].to_u64() + 1 }
+            out[agg_pair_hash(p) >> (64 - SHARE_BITS)].push(p)
+        }
+    }
+    out
+}
+
+/// The groups of some of the pairs, for `agg_large_group`.
+priv fn agg_counter_sample(c: AggPairCounter) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in 0..std.num.max(c.parts.len(), 1) {
+        let some: [AggOwned] = if c.parts.len() == 0 { c.set.pairs } else { c.parts[k] }
+        let step: u64 = some.len() / 1024 + 1
+        for i in 0..some.len() / step { if some[i * step].owner != 0 { out.push((some[i * step].owner - 1).to_u32()) } }
+    }
+    out
+}

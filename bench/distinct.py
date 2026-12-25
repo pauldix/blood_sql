@@ -35,7 +35,7 @@ def values(r, g, n, lo, hi):
 
     def kind():
         few = max(1, n // r.choice([1, 1, 2, 7, 100, 5000]))
-        way = r.choice(["close", "far", "turns", "down", "far_turns", "sorted", "steps"])
+        way = r.choice(["close", "far", "turns", "down", "far_turns", "sorted", "steps", "runs", "far_apart"])
         base = r.choice([0, 0, lo, hi - min(few, span - 1), r.randrange(lo, hi + 1)])
         if way == "close":
             return base, g.integers(0, few * 2, n, dtype=np.uint64)
@@ -47,6 +47,13 @@ def values(r, g, n, lo, hi):
             return hi, np.uint64(0) - np.arange(n, dtype=np.uint64)
         if way == "far_turns":
             return lo, g.integers(0, span - 1, few, dtype=np.uint64, endpoint=True)[np.arange(n) % few]
+        if way == "runs":
+            # Each value several times in a row, and perhaps again later.
+            each = r.choice([2, 5, 300])
+            return lo, np.repeat(g.integers(0, span - 1, n // each + 1, dtype=np.uint64, endpoint=True), each)[:n]
+        if way == "far_apart":
+            # All different at first, and then all of them again.
+            return lo, g.integers(0, span - 1, n // 2 + 1, dtype=np.uint64, endpoint=True)[np.arange(n) % (n // 2 + 1)]
         if way == "sorted":
             return lo, np.sort(g.integers(0, span - 1, n, dtype=np.uint64, endpoint=True))
         return base, np.arange(n, dtype=np.uint64) * np.uint64(r.choice([3, 64, 1000, 1000003]))
@@ -86,16 +93,20 @@ def table(r, g, n, group):
         column = pa.Array.from_buffers(kind[0], n, [valid, pa.py_buffer(wide.tobytes())])
     else:
         column = pa.array(x, type=pa.from_numpy_dtype(ints), mask=nulls).view(kind[0])
-    other = pa.array(g.integers(-300, 300, n), type=pa.int64())
+    # Sometimes groups in a row, as values are.
+    other = pa.array(np.repeat(g.integers(-300, 300, n), r.choice([1, 1, 40]))[:n], type=pa.int64())
     return kind[0], pa.table({"id": pa.array(np.arange(n)), "x": column, "y": other})
 
 
 def queries(r, n):
     where = r.choice(["", "", "", " WHERE id %% 3 <> 1", " WHERE id > %d" % (n // 2), " WHERE y > 0", " WHERE id < 0", " WHERE x IS NOT NULL"]).replace("%%", "%")
+    by = r.choice(["y % 5", "y", "y * 1000 + id % 1000"])
     return ["SELECT count(DISTINCT x) AS a FROM t" + where, "SELECT count(DISTINCT x) AS a FROM t",
             "SELECT count(*) AS a, count(x) AS b FROM (SELECT x FROM t%s GROUP BY x) s" % where,
             "SELECT count(DISTINCT x) AS a, count(DISTINCT y) AS b, count(DISTINCT id) FILTER (WHERE y < 7) AS c, count(x) AS d FROM t" + where,
-            "SELECT sum(a) AS a, max(a) AS b FROM (SELECT y %% 5 AS k, count(DISTINCT x) AS a FROM t%s GROUP BY y %% 5) s" % where]
+            "SELECT sum(a) AS a, max(a) AS b FROM (SELECT y %% 5 AS k, count(DISTINCT x) AS a FROM t%s GROUP BY y %% 5) s" % where,
+            # Beside another function the values of each group are counted by the function itself.
+            "SELECT sum(a) AS a, max(a) AS b, sum(c) AS c FROM (SELECT %s AS k, count(DISTINCT x) AS a, count(*) AS c FROM t%s GROUP BY %s) s" % (by, where, by)]
 
 
 def ours(o, path, sqls, threads, little):
@@ -146,7 +157,7 @@ def main():
         bad += wrong
         if not wrong:
             os.remove(path)
-    print("%d files, %d runs of 5 queries, %d refused with little memory, %d files with differences" % (cases, runs, refused, bad))
+    print("%d files, %d runs of 6 queries, %d refused with little memory, %d files with differences" % (cases, runs, refused, bad))
     sys.exit(1 if bad else 0)
 
 
