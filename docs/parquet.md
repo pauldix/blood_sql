@@ -194,12 +194,28 @@ PLAIN texts of which only some rows are wanted are copied without a jump for eac
 
 There are two snappy decoders: the library's, and one of our own (`unsnap.blood`) that hardly has branches.
 Which one is faster depends on the data.
-Ours takes 13 to 25 % less time for comments, titles and search phrases, but up to 45 % more where elements repeat in
-regular ways, as in many numbers and in generated text.
+Ours takes 20 to 35 % less time for URLs, titles, search phrases and comments, but up to 20 % more where elements repeat in
+regular ways, as in some number columns.
 Neither the ratio of a page's sizes nor the lengths, distances and order of its first elements tell which one it will be.
 A scan therefore times both on pages of each column (`snap_race.blood`).
 Plain text goes to ours and everything else to the library, unless the other one took at least a tenth less time.
 Both refuse the same damaged data, so the choice never changes a result.
+
+Unpacked MB per second on one core of a Graviton 3, for pages of real files.
+"C++" is Google's Snappy 1.3.1 for this processor, whose decoding loop ours follows:
+
+| Pages | C++, clang 22 | C++, gcc 11 | Blood's library | `unsnap` |
+|---|--:|--:|--:|--:|
+| ClickBench `URL` | 2973 | 1866 | 1927 | 2879 |
+| ClickBench `Title` | 2291 | 1597 | 1412 | 2247 |
+| ClickBench `SearchPhrase` | 1841 | 1352 | 1089 | 1786 |
+| TPC-H `l_comment` | 1763 | 1395 | 1128 | 1759 |
+| TPC-H `o_comment` | 1980 | 1609 | 1266 | 1975 |
+| TPC-H `l_extendedprice` | 1197 | 1113 | 1264 | 1190 |
+| TPC-H `l_orderkey` | 2496 | 2357 | 2713 | 2272 |
+
+A copy that needs no branch between literals and earlier output is what makes the difference.
+Two elements for each check of the ends, and taking the tag after a copy from bytes that are already loaded, were slower.
 
 Nullable and nested columns (2,000,000 rows, uncompressed, one thread):
 

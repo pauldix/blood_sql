@@ -1,42 +1,52 @@
 /// Snappy decompression.
 ///
-/// The elements of a page are 4 to 12 bytes long on average, so the time goes into finding the next one. That is a chain
-/// of steps that cannot overlap, and a wrong guess of a branch costs as much as an element. A literal or a copy is a
-/// branch, because in numbers the two take turns. Which of the two short kinds of copy it is looks random, so that comes
-/// from a table. And 8 bytes of input hold a copy and the tag after it, so each load serves two elements.
+/// The elements of a page are 4 to 12 bytes long on average, so the time goes into finding the next one, and a wrong guess
+/// of a branch costs more than an element. So a literal and a copy take the same way: where the bytes come from is chosen
+/// without a branch, and 32 bytes are copied whatever the length is. Only copies that overlap themselves, and lengths above
+/// 32, leave that way. The next tag is found first, because each element waits for the tag before it.
 ///
-/// It takes 15 to 25 % less time than the library for most pages of plain text. Where elements repeat in regular ways, the
-/// library guesses its branches right and is as fast or faster: see `snap_race.blood`.
+/// For text that is as fast as the C++ library, built by clang, and 1.2 to 1.5 times as fast as a loop with a branch for
+/// literals. Two elements for each check of the ends, or taking the tag after a copy from the bytes that are already
+/// loaded, made it slower. Where elements repeat in regular ways, Blood's library guesses its branches right and can be
+/// faster: see `snap_race.blood`.
+///
+/// The structure of the loop, and the table with the length and the offset of each tag, follow `DecompressBranchless` in
+/// Google's Snappy library (BSD license, see NOTICE).
 ///
 /// The input is not trusted: every place is checked, and wrong data gives `false`.
 namespace parquet_io
 
-/// For each tag byte the length of its element, and from bit 16 on the part of the offset that is in the tag. A short
-/// literal has an offset of 64, which is never less than its length; what the fast path cannot do has the offset 0.
-priv const TAGS: [u32; 256] = tag_table()
+/// For each tag byte the length of its element (bits 0 to 6), the part of the offset that is in the tag (16 to 31), and
+/// which bits of the two bytes after it belong to the offset (32 to 47). A literal has the offset 256, which is never less
+/// than its length; what the fast path cannot do has the offset 0.
+priv const TAGS: [u64; 256] = tag_table()
 
-priv fn tag_table() -> [u32; 256] {
-    let t: [u32; 256] = [0u32; 256]
+priv fn tag_table() -> [u64; 256] {
+    let t: [u64; 256] = [0u64; 256]
     for tag: u64 in 0..256 {
-        let kind: u64 = tag & 3
         let len: u64 = (tag >> 2) + 1
         let off: u64 = 0
-        if kind == 0 {
-            len = 0
-        } else if kind == 1 {
-            len = ((tag >> 2) & 7) + 4
-            off = (tag >> 5) << 8
+        let mask: u64 = 0
+        match tag & 3 {
+            0 => if len > 60 { len = 127 } else { off = LITERAL }
+            1 => {
+                len = ((tag >> 2) & 7) + 4
+                off = (tag >> 5) << 8
+                mask = 0xff
+            }
+            2 => mask = 0xffff
+            _ => len = 127
         }
-        t[tag] = (len | (off << 16)).to_u32()
+        t[tag] = len | (off << 16) | (mask << 32)
     }
     t
 }
 
-/// For each kind of tag the bits of the two bytes after it that belong to the offset, 16 for each kind.
-priv const OFFSET_BITS: u64 = 0x0000_ffff_00ff_0000
+/// The offset that literals have in `TAGS`. The fast path starts when that much output is there, so that it is in range.
+priv const LITERAL: u64 = 256
 
-/// Room that the fast path needs in front of the ends of input and output. For the output 128 bytes would do, but the
-/// compiler only knows that a length is below 128, and with 192 it can leave out the checks of the second element.
+/// Room that the fast path needs in front of the ends of input and output. For the output 64 bytes would do, but the
+/// compiler only knows that a length is below 128, and with 192 it can leave out the checks.
 priv const FAST_IN: u64 = 80
 priv const FAST_OUT: u64 = 192
 
@@ -70,60 +80,63 @@ priv fn stated_length(src: [u8]) -> Option<(u64, u64)> {
 }
 
 /// Decompresses `src`, which has to give exactly `dst.len()` bytes. False if it does not. `dst` may have any bytes then.
-@overflow(wrap)
+///
+/// Its sums cannot overflow, and are not marked as wrapping: that way the compiler can leave out all checks of the loop.
 fn unsnap(src: [u8], mut dst: [u8]) -> bool {
     let .Some(start) = stated_length(src) else { return false }
     let p: u64 = start.1
     let op: u64 = 0
     let n: u64 = src.len()
     let size: u64 = dst.len()
-    if n > FAST_IN && size > FAST_OUT {
+    while p < n && op < LITERAL {
+        let .Some(next) = unusual(src, mut dst, p, op) else { return false }
+        p = next.0
+        op = next.1
+    }
+    if n > FAST_IN && size > FAST_OUT && p < n {
         let p_end: u64 = n - FAST_IN
         let op_end: u64 = size - FAST_OUT
-        // The next bytes of the input. At the start of each round at least 5 of them are there.
-        let w: u64 = std.bytes.load_u64_le(src, p)
-        while p < p_end && op < op_end {
-            if w & 3 == 0 {
-                let len: u64 = ((w >> 2) & 63) + 1
-                if len > 60 {
-                    let .Some(next) = unusual(src, mut dst, p, op) else { return false }
-                    p = next.0
+        let tag: u64 = src[p].to_u64()
+        // The place after the tag.
+        let q: u64 = p + 1
+        while q < p_end && op < op_end {
+            let input: [u8] = src[q..q + 65]
+            let e: u64 = TAGS[tag & 255]
+            let kind: u64 = tag & 3
+            // This has to stay in front of the branches: the compiler then takes one step less from tag to tag.
+            let step: u64 = if kind == 0 { (tag >> 2) + 1 } else { kind }
+            let next_tag: u64 = input[step].to_u64()
+            let len: u64 = e & 127
+            let off: u64 = ((e >> 16) & 0xffff) + (std.bytes.load_u64_le(input, 0) & (e >> 32))
+            if off < len {
+                if off == 0 || off > op {
+                    let .Some(next) = unusual(src, mut dst, q - 1, op) else { return false }
+                    q = next.0 + 1
                     op = next.1
-                    if p >= p_end { break }
-                    w = std.bytes.load_u64_le(src, p)
+                    if q >= p_end { break }
+                    tag = src[q - 1].to_u64()
                     continue
                 }
-                copy_literal(src[p + 1..p + 65], mut dst[op..op + 64], len)
-                p += 1 + len
-                op += len
+                copy_overlapping(mut dst[op - off..op + 64], off, len)
             } else {
-                let len: u64 = copy_back(mut dst, op, w)
-                if len == 0 {
-                    let .Some(next) = unusual(src, mut dst, p, op) else { return false }
-                    p = next.0
-                    op = next.1
-                    if p >= p_end { break }
-                    w = std.bytes.load_u64_le(src, p)
-                    continue
+                if off > op { return false }
+                let from: u64 = op - off
+                // Windows of a fixed length need one check each instead of one for each vector.
+                let at: [u8] = if kind == 0 { input[0..64] } else { dst[from..from + 64] }
+                let a: simd<u8, 16> = std.simd.u8x16.load(at, 0)
+                let b: simd<u8, 16> = std.simd.u8x16.load(at, 16)
+                if len > 32 {
+                    let c: simd<u8, 16> = std.simd.u8x16.load(at, 32)
+                    let d: simd<u8, 16> = std.simd.u8x16.load(at, 48)
+                    store_two(mut dst[op + 32..op + 64], c, d)
                 }
-                p += 1 + (w & 3)
-                op += len
+                store_two(mut dst[op..op + 32], a, b)
             }
-            w = std.bytes.load_u64_le(src, p)
-            if w & 3 == 0 { continue }
-            let len: u64 = copy_back(mut dst, op, w)
-            if len == 0 {
-                let .Some(next) = unusual(src, mut dst, p, op) else { return false }
-                p = next.0
-                op = next.1
-                if p >= p_end { break }
-                w = std.bytes.load_u64_le(src, p)
-                continue
-            }
-            p += 1 + (w & 3)
+            tag = next_tag
+            q += step + 1
             op += len
-            w = if w & 1 == 1 { w >> 16 } else { w >> 24 }
         }
+        p = q - 1
     }
     while p < n {
         let .Some(next) = unusual(src, mut dst, p, op) else { return false }
@@ -169,50 +182,16 @@ priv fn unusual(src: [u8], mut dst: [u8], p: u64, op: u64) -> Option<(u64, u64)>
     .Some((at + k, op + len))
 }
 
-/// Copies a literal of `len` bytes, at most 60, between two windows of 64 bytes.
+/// Copies `len` bytes, at most 64, from the start of the window to `off`, which is 1 to 63 and less than `len`. Up to 64
+/// bytes from `off` on may change.
 @inline(always)
-priv fn copy_literal(src: [u8], mut dst: [u8], len: u64) {
-    std.simd.u8x16.store(std.simd.u8x16.load(src, 0), mut dst, 0)
-    if len > 16 {
-        std.simd.u8x16.store(std.simd.u8x16.load(src, 16), mut dst, 16)
-        if len > 32 {
-            std.simd.u8x16.store(std.simd.u8x16.load(src, 32), mut dst, 32)
-            std.simd.u8x16.store(std.simd.u8x16.load(src, 48), mut dst, 48)
-        }
+priv fn copy_overlapping(mut d: [u8], off: u64, len: u64) {
+    if off < 16 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(d, 0)
+        repeat(mut d[off..off + 64], v, off, len)
+    } else {
+        copy_near(mut d, off, len)
     }
-}
-
-/// Does the copy that starts with the bytes `w`, and returns its length; 0 if it takes the slow path or is wrong. Up to
-/// 64 bytes of the output may change.
-@inline(always)
-@overflow(wrap)
-priv fn copy_back(mut dst: [u8], op: u64, w: u64) -> u64 {
-    let e: u64 = TAGS[w & 255].to_u64()
-    let len: u64 = e & 127
-    let off: u64 = (e >> 16) + ((w >> 8) & (OFFSET_BITS >> ((w & 3) * 16)) & 0xffff)
-    if off > op { return 0 }
-    let from: u64 = op - off
-    if off < 32 {
-        if off == 0 { return 0 }
-        if off < 16 {
-            let v: simd<u8, 16> = std.simd.u8x16.load(dst[from..from + 16], 0)
-            repeat(mut dst[op..op + 64], v, off, len)
-            return len
-        }
-        return copy_near(mut dst[from..op + 64], off, len)
-    }
-    // Windows of a fixed length need one check each instead of one for each vector.
-    let near: [u8] = dst[from..from + 32]
-    let a: simd<u8, 16> = std.simd.u8x16.load(near, 0)
-    let b: simd<u8, 16> = std.simd.u8x16.load(near, 16)
-    store_two(mut dst[op..op + 32], a, b)
-    if len > 32 {
-        let more: [u8] = dst[from + 32..from + 64]
-        let c: simd<u8, 16> = std.simd.u8x16.load(more, 0)
-        let d: simd<u8, 16> = std.simd.u8x16.load(more, 16)
-        store_two(mut dst[op + 32..op + 64], c, d)
-    }
-    len
 }
 
 @inline(always)
@@ -237,13 +216,12 @@ priv fn repeat(mut to: [u8], v: simd<u8, 16>, off: u64, len: u64) {
     }
 }
 
-/// Copies `len` bytes, at most 64, from the start of the window to `off`, which is 16 to 31, and returns `len`.
+/// The same for an `off` of at least 16.
 @inline(never)
-priv fn copy_near(mut d: [u8], off: u64, len: u64) -> u64 {
+priv fn copy_near(mut d: [u8], off: u64, len: u64) {
     let i: u64 = 0
     while i < len {
         std.simd.u8x16.store(std.simd.u8x16.load(d, i), mut d, off + i)
         i += 16
     }
-    len
 }
