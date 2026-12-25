@@ -121,8 +121,9 @@ def main():
         missing.append("the first run of each query, and whole processes")
     meta["pending"] = "Still being measured: %s." % "; ".join(missing) if missing else ""
     if "first run" in meta["pending"]:
-        meta["pending"] += (" All times here are the best of several runs. In the version measured before this one, the lead was smaller in the first run of a query, "
-                            "above all on ClickBench with 8 threads and in the joins, and with one thread DataFusion was ahead in the first run of the joins.")
+        meta["pending"] += (" All times here are the best of several runs. In an earlier version, the lead was smaller in the first run of a query, "
+                            "above all on ClickBench with 8 threads and in the joins, and with one thread DataFusion was ahead in the first run of the joins. "
+                            "The first run of window functions with 8 threads got about a quarter slower since then, because of a setting that makes repeated joins faster.")
     for key in re.findall(r"\{\{(\w+)\}\}", page):
         if key != "DATA":
             page = page.replace("{{%s}}" % key, html.escape(str(meta[key])))

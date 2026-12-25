@@ -188,27 +188,29 @@ Then there is another text with the same meaning in `SUITE/duckdb` or `SUITE/cli
 The results of all engines are compared with ours.
 Averages of decimals are floats in DuckDB and ClickHouse, and count as equal if they agree to the last digit of ours.
 
-### Results of b31fd57
+### Results of df48a68
 
 2026-12-25, AWS m7g.4xlarge (Graviton3, 16 cores, 64 GB), Ubuntu 22.04, nothing else running.
 Each cell has the geometric mean of our time divided by the rival's, the same for CPU time in brackets, and the number of
 queries in which we are slower.
 DataFusion counts with the options in `clickbench` and `h2o_groupby`, and with its defaults in the others.
-Whole processes, first runs, `h2o_window` and the larger data are still being measured.
+Whole processes, first runs and `h2o_window` are still being measured.
 
 <!-- results -->
 | Suite | Threads | DataFusion | DuckDB | ClickHouse |
 |---|---:|---:|---:|---:|
 | `tpch` | 1 | 0.57 (0.57), 0 | 0.66 (0.66), 0 | 0.52 (0.50), 0 |
-|  | 8 | 0.53 (0.52), 0 | 0.62 (0.63), 0 | 0.48 (0.49), 0 |
-| `clickbench` | 1 | 0.76 (0.79), 6 | 0.53 (0.59), 0 | 0.78 (0.80), 15 |
-|  | 8 | 0.36 (0.84), 0 | 0.28 (0.55), 0 | 0.51 (0.83), 4 |
-| `h2o_groupby` | 1 | 0.63 (0.62), 3 | 0.55 (0.56), 0 | 0.48 (0.46), 2 |
-|  | 8 | 0.62 (0.63), 2 | 0.55 (0.55), 0 | 0.54 (0.50), 3 |
-| `h2o_join` | 1 | 0.77 (0.99), 0 | 0.60 (0.78), 0 | 0.52 (0.67), 0 |
-|  | 8 | 0.60 (0.82), 0 of 4 | 0.52 (0.62), 0 | 0.44 (0.58), 0 |
-| `micro` | 1 | 0.60 (0.58), 0 | 0.54 (0.57), 0 | 0.49 (0.55), 1 |
-|  | 8 | 0.53 (0.55), 0 | 0.49 (0.55), 0 | 0.47 (0.54), 0 |
+|  | 8 | 0.53 (0.52), 0 | 0.62 (0.63), 0 | 0.47 (0.48), 0 |
+| `clickbench` | 1 | 0.74 (0.77), 6 | 0.51 (0.58), 0 | 0.76 (0.77), 16 |
+|  | 8 | 0.34 (0.78), 0 | 0.26 (0.51), 0 | 0.47 (0.76), 1 |
+| `h2o_groupby` | 1 | 0.62 (0.61), 3 | 0.55 (0.55), 0 | 0.48 (0.45), 2 |
+|  | 8 | 0.61 (0.61), 2 | 0.55 (0.54), 0 | 0.52 (0.49), 2 |
+| `h2o_join` | 1 | 0.70 (0.70), 0 | 0.56 (0.57), 0 | 0.49 (0.48), 0 |
+|  | 8 | 0.55 (0.72), 0 of 3 | 0.50 (0.54), 0 | 0.43 (0.50), 0 |
+| `h2o_window` | 1 | 0.86 (0.77), 0 of 1 | 0.36 (0.36), 0 of 1 | 0.33 (0.32), 0 of 1 |
+|  | 8 | 0.58 (0.75), 0 of 1 | 0.08 (0.34), 0 of 1 | 0.11 (0.34), 0 of 1 |
+| `micro` | 1 | 0.59 (0.57), 0 | 0.53 (0.57), 0 | 0.49 (0.54), 1 |
+|  | 8 | 0.52 (0.53), 0 | 0.48 (0.53), 0 | 0.46 (0.53), 0 |
 <!-- end of results -->
 
 All results agree, and we failed in no query.
@@ -218,17 +220,19 @@ Rivals are ahead mostly here, with our time divided by theirs on one and on eigh
 
 | What | Queries | Against | 1 thread | 8 threads |
 |---|---|---|---:|---:|
-| the 10 most frequent of many groups | `clickbench` q33, q34 | ClickHouse | 1.4 | 1.1 |
-| | `clickbench` q15, q18, q32, q35 | ClickHouse | 1.3 to 1.4 | 1.15 in q18 |
-| | `clickbench` q16 | ClickHouse | 1.17 | |
-| `count(DISTINCT)` | `clickbench` q04, q05, q08, q09 | ClickHouse | 1.4 to 1.5 | |
-| | `clickbench` q05 | DataFusion | 1.11 | |
-| 100,000 groups by a text | `h2o_groupby` q03, q07 | ClickHouse | 1.05 | 1.15, 1.06 |
-| | `h2o_groupby` q07 | DataFusion | 1.08 | 1.04 |
+| the 10 most frequent of many groups | `clickbench` q18, q32, q33, q34 | ClickHouse | 1.3 | 1.06 in q18 |
+| | `clickbench` q15, q16, q35 | ClickHouse | 1.1 to 1.2 | |
+| | `clickbench` q18, q33 | DataFusion | 1.06, 1.03 | |
+| `count(DISTINCT)` | `clickbench` q04, q05, q09 | ClickHouse | 1.5 | |
+| | `clickbench` q05 | DataFusion | 1.08 | |
+| 100,000 groups by a text | `h2o_groupby` q03, q07 | ClickHouse | 1.06, 1.03 | 1.14, 1.05 |
+| | `h2o_groupby` q07 | DataFusion | 1.09 | 1.03 |
+| `median` in groups | `h2o_groupby` q06 | DataFusion | 1.06 | |
 | `LIKE` on long texts | `clickbench` q27, q20 | ClickHouse | 1.1 | |
+| grouping by five keys | `clickbench` q39 | DataFusion | 1.06 | |
 
-Without an entry we are ahead or level.
-In these three rows about frequent groups ClickHouse computes only the groups that can be among the first ten.
+Left out are losses of 5 % or less that are not in a row with a larger one; without an entry we are ahead or level.
+In the rows about frequent groups against ClickHouse, that engine computes only the groups that can be among the first ten.
 With `query_plan_aggregation_bucket_top_k` and `enable_adaptive_aggregator` off it is slower than we are in these queries,
 except in q15 and q35 with only the first of them off (q34 was not tried).
 
@@ -239,17 +243,19 @@ For texts, as in q05, its `count(DISTINCT)` keeps a SipHash of 128 bits and not 
 We compare the texts themselves whenever their hashes are equal.
 How much of the difference that makes was not measured.
 
-The same machine measured 40f38c8 some hours earlier, with the same versions of the rivals.
-Our time went down to these shares of that:
+The same machine measured b31fd57 some hours earlier, with the same versions of the rivals.
+Our time went down to these shares of that, and our peak memory to those in brackets:
 
 | Threads | `tpch` | `clickbench` | `h2o_groupby` | `h2o_join` | `micro` |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 0.86 | 0.91 | 0.97 | 0.81 | 0.93 |
-| 8 | 0.82 | 0.66 | 0.92 | 0.79 | 0.83 |
+| 1 | 1.00 (1.00) | 0.98 (1.01) | 1.00 (0.86) | 0.94 (0.53) | 0.99 (0.93) |
+| 8 | 1.00 (0.98) | 0.93 (0.81) | 0.98 (0.90) | 0.97 (0.52) | 0.98 (0.95) |
 
-Our peak memory in `clickbench` on eight threads went down to 0.70.
-In `tpch` it went up, by 1.39 on one thread and 1.14 on eight, because pages that two scans of a query read are kept.
-q15 on one thread takes 59 MB instead of 5; DuckDB takes 63 there.
+Most of the fall in memory in `h2o_join` is the result that the shell held too long, and no progress of the engine.
+The largest loss is `tpch` q18 on one thread, from 127 to 132 ms.
+DataFusion's times in `h2o_join` went up by 1.03 on one thread and 1.07 on eight, because its clock now covers freeing the
+result.
+All other means of the rivals moved by less than 1 %.
 
 ## Comparing speed and results with one engine
 
