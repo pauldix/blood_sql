@@ -16,7 +16,7 @@ priv fn window_offset(l: expr.Literal, message: str) -> Option<u64> fails { expr
     }
 }
 
-/// The frames of all rows.
+/// The frames of all rows, or of the rows `w.from..w.to` if the layout is for those: then the first item is for `w.from`.
 fn window_frames(f: expr.WindowFrame, w: WindowLayout) -> WindowFrames fails { expr.SqlError } {
     if f.start is .Following(l) { if l.value.value is .Null {
         fail expr.SqlError.Internal("Frame start cannot be UNBOUNDED FOLLOWING '$f'")
@@ -32,7 +32,7 @@ fn window_frames(f: expr.WindowFrame, w: WindowLayout) -> WindowFrames fails { e
             ends: window_range_bound(f.end, false, w)?
         }
     }
-    for i in 0..w.rows { if out.ends[i] < out.starts[i] { out.ends[i] = out.starts[i] } }
+    for i in 0..out.ends.len() { if out.ends[i] < out.starts[i] { out.ends[i] = out.starts[i] } }
     out
 }
 
@@ -55,14 +55,15 @@ priv fn window_shift(b: expr.FrameBound, message: str) -> Option<i64> fails { ex
 priv fn window_frames_rows(f: expr.WindowFrame, w: WindowLayout) -> WindowFrames fails { expr.SqlError } {
     let from: Option<i64> = window_shift(f.start, "Rows should be UInt64")?
     let to: Option<i64> = window_shift(f.end, "Rows should be UInt64")?
-    let starts: Vec<u32> = Vec.filled(w.rows, 0)
-    let ends: Vec<u32> = Vec.filled(w.rows, 0)
+    let base: u64 = w.from
+    let starts: Vec<u32> = Vec.filled(w.to - base, 0)
+    let ends: Vec<u32> = Vec.filled(w.to - base, 0)
     for p in 0..w.partitions.len() - 1 {
         let lo: i64 = w.partitions[p].to_i64()
         let hi: i64 = w.partitions[p + 1].to_i64()
-        for i in lo..hi {
-            starts[i.to_u64()] = (if from is .Some(d) { std.num.min(std.num.max(i + d, lo), hi) } else { lo }).to_u32()
-            ends[i.to_u64()] = (if to is .Some(d) { std.num.min(std.num.max(i + d + 1, lo), hi) } else { hi }).to_u32()
+        for i in std.num.max(lo, base.to_i64())..std.num.min(hi, w.to.to_i64()) {
+            starts[i.to_u64() - base] = (if from is .Some(d) { std.num.min(std.num.max(i + d, lo), hi) } else { lo }).to_u32()
+            ends[i.to_u64() - base] = (if to is .Some(d) { std.num.min(std.num.max(i + d + 1, lo), hi) } else { hi }).to_u32()
         }
     }
     WindowFrames { starts, ends }
@@ -107,31 +108,46 @@ priv fn window_frames_groups(f: expr.WindowFrame, w: WindowLayout) -> WindowFram
 priv fn window_range_bound(b: expr.FrameBound, start: bool, w: WindowLayout) -> Vec<u32> fails { expr.SqlError } {
     let preceding: bool = b is .Preceding(_)
     let l: expr.Literal = match b {
-        .CurrentRow => { return window_edges(w.peers, start, w.rows) }
+        .CurrentRow => { return if w.is_part() { window_part_edges(start, w) } else { window_edges(w.peers, start, w.rows) } }
         .Preceding(l) => l.clone()
         .Following(l) => l.clone()
     }
-    if l.value.value is .Null { return window_edges(w.partitions, start, w.rows) }
+    if l.value.value is .Null {
+        if w.is_part() { return Vec.filled(w.to - w.from, (if start { 0 } else { w.rows }).to_u32()) }
+        return window_edges(w.partitions, start, w.rows)
+    }
     if w.order.len() == 0 {
         fail expr.SqlError.Internal("Sort options unexpectedly absent in a window frame")
     }
     let c: view col.Column = w.order_columns[0]
     let o: col.SortOptions = w.order[0]
     let plus: bool = preceding == o.descending
-    let (target, edge): (col.Column, Vec<bool>) = window_targets(c, l.value, plus)?
+    let (target, edge): (col.Column, Vec<bool>) = if w.is_part() { window_targets(c.slice(w.from, w.to - w.from), l.value, plus)? } else { window_targets(c, l.value, plus)? }
     if edge.len() == 0 && c.nulls.is_none() && target.nulls.is_none() {
         if window_plain_bound(c.data, target.data, start, o.descending, w) is .Some(x) { return x }
     }
-    let out: Vec<u32> = Vec.filled(w.rows, 0)
+    let out: Vec<u32> = Vec.filled(w.to - w.from, 0)
     for p in 0..w.partitions.len() - 1 {
         let lo: u64 = w.partitions[p]
         let hi: u64 = w.partitions[p + 1]
         let at: u64 = lo
-        for i in lo..hi {
+        let search: bool = w.is_part()
+        for r in std.num.max(lo, w.from)..std.num.min(hi, w.to) {
+            let i: u64 = r - w.from
             if edge.len() > 0 && edge[i] {
                 // The bound is beyond what the type can hold.
                 if !preceding { at = hi }
             } else {
+                if search {
+                    // The rows before are not there to have moved the bound.
+                    let end: u64 = hi
+                    while at < end {
+                        let mid: u64 = at + (end - at) / 2
+                        let x: Ordering = c.cmp_rows(mid, target, i, o)
+                        if x is .Less || (!start && x is .Equal) { at = mid + 1 } else { end = mid }
+                    }
+                    search = false
+                }
                 while at < hi {
                     let x: Ordering = c.cmp_rows(at, target, i, o)
                     if x is .Less || (!start && x is .Equal) { at += 1 } else { break }
@@ -160,23 +176,65 @@ priv fn window_plain_bound(c: col.ColumnData, target: col.ColumnData, start: boo
 }
 
 /// Where the first row is that does not come before row i's target (`start`), or that comes after it. `value` and
-/// `target` give numbers that order as the rows do; `down` if the rows are sorted from the largest to the smallest.
+/// `target` give numbers that order as the rows do, `target` from row `w.from` on; `down` if the rows are sorted from the largest to the smallest.
 @inline(always)
 priv fn window_walk(start: bool, down: bool, w: WindowLayout, value: u64 -> i64, target: u64 -> i64) -> Vec<u32> {
-    let out: Vec<u32> = Vec.filled(w.rows, 0)
+    let base: u64 = w.from
+    let out: Vec<u32> = Vec.filled(w.to - base, 0)
     // Turning all bits around reverses the order.
     let turn: i64 = if down { -1 } else { 0 }
     for p in 0..w.partitions.len() - 1 {
         let hi: u64 = w.partitions[p + 1]
         let at: u64 = w.partitions[p]
-        for i in w.partitions[p]..hi {
+        // The rows before the first one are not there to have moved the bound, so it is found by halving what is left.
+        let end: u64 = if w.is_part() { hi } else { at }
+        for i in std.num.max(w.partitions[p], base) - base..std.num.min(hi, w.to) - base {
             let t: i64 = target(i) ^ turn
             while at < hi {
-                let x: i64 = value(at) ^ turn
-                if x < t || (!start && x == t) { at += 1 } else { break }
+                let halving: bool = at < end
+                let k: u64 = if halving { at + (end - at) / 2 } else { at }
+                let x: i64 = value(k) ^ turn
+                if x < t || (!start && x == t) { at = k + 1 } else if halving { end = k } else { break }
             }
+            end = at
             out[i] = at.to_u32()
         }
+    }
+    out
+}
+
+/// Whether only some rows are asked for.
+priv fn WindowLayout.is_part(w: WindowLayout) -> bool { w.from > 0 || w.to < w.rows || w.peers.len() == 0 }
+
+/// For the rows `w.from..w.to` of the only partition, where their peers start or end.
+priv fn window_part_edges(start: bool, w: WindowLayout) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(w.to - w.from, 0)
+    if w.from == w.to { return out }
+    if start {
+        // The first peer of the first row: the rows from there up to it are all peers.
+        let at: u64 = 0
+        let end: u64 = w.from
+        while at < end {
+            let mid: u64 = at + (end - at) / 2
+            if w.are_peers(mid, w.from) { end = mid } else { at = mid + 1 }
+        }
+        for i in w.from..w.to {
+            if i > w.from && !w.are_peers(i - 1, i) { at = i }
+            out[i - w.from] = at.to_u32()
+        }
+        return out
+    }
+    // Behind the last peer of the last row.
+    let at: u64 = w.to
+    let end: u64 = w.rows
+    while at < end {
+        let mid: u64 = at + (end - at) / 2
+        if w.are_peers(w.to - 1, mid) { at = mid + 1 } else { end = mid }
+    }
+    for k in 0..w.to - w.from {
+        let i: u64 = w.to - 1 - k
+        if i + 1 < w.to && !w.are_peers(i, i + 1) { at = i + 1 }
+        out[i - w.from] = at.to_u32()
     }
     out
 }

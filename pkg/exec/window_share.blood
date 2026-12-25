@@ -1,0 +1,402 @@
+/// Window calls over one partition, evaluated by all workers.
+///
+/// That needs calls whose results in one range of the rows follow from that range and little else, see `Share`.
+namespace exec
+
+/// How a call over one partition is evaluated for a range of it.
+@derive(Copy)
+enum Share {
+    /// Not at all: the whole partition must be seen at once.
+    Whole
+    /// From the range and so many rows before and after it.
+    Near { before: u64, after: u64 }
+    /// Every row has the result of the first one.
+    First
+    /// As if the range were everything, and then the number of rows before it is added.
+    Added
+    /// The same, but the last result of the range before is added.
+    Running
+    /// From the arguments in all rows, as `func.eval_window_rows` does it. `share_of` does not find that out.
+    Rolling
+}
+
+/// How a call without `PARTITION BY` can be evaluated, and whether a range must not divide rows with equal sort keys.
+fn share_of(x: phys.WindowExpr) -> (Share, bool) {
+    let from_start = is_unbounded(x.frame.start)
+    let to_row = x.frame.end is .CurrentRow
+    let by_rows = x.frame.units is .Rows
+    match x.call {
+        .Function { func: f, args, ignore_nulls, reversed, .. } => {
+            if f.name == "row_number" { return (.Added, false) }
+            if f.name == "rank" { return (.Added, true) }
+            if f.name == "dense_rank" { return (.Running, true) }
+            if f.name == "first_value" && from_start && !ignore_nulls && to_row { return (.First, false) }
+            if (f.name == "lag" || f.name == "lead") && !ignore_nulls && !reversed && shift_of(args) is .Some(k) {
+                return (.Near { before: if f.name == "lag" { k } else { 0 }, after: if f.name == "lag" { 0 } else { k } }, false)
+            }
+        }
+        .Aggregate(a) => if from_start && to_row && !a.distinct {
+            let whole = a.args.len() == 1 && a.args[0].data_type.layout() is .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64
+            if a.func.name == "count" || (a.func.name == "sum" && whole) { return (.Running, !by_rows) }
+        }
+    }
+    if !by_rows || !only_frame(x.call) { return (.Whole, false) }
+    let before: Option<u64> = if x.frame.start is .Preceding(l) { near_rows(l) } else { .Some(0) }
+    let after: Option<u64> = if x.frame.end is .Following(l) { near_rows(l) } else { .Some(0) }
+    if before is .Some(b) && after is .Some(a) { return (.Near { before: b, after: a }, false) }
+    (.Whole, false)
+}
+
+priv fn is_unbounded(b: expr.FrameBound) -> bool { b is .Preceding(l) && l.value.value is .Null }
+
+/// Whether a result depends on nothing but the rows of the frame. A sum of floats that slides along a partition carries its
+/// rounding errors from row to row, and so do averages and what is made of them. Ranks need the whole partition.
+priv fn only_frame(call: phys.WindowCall) -> bool {
+    match call {
+        .Function { func: f, .. } => f.name == "first_value" || f.name == "last_value" || f.name == "nth_value"
+        .Aggregate(a) => {
+            let name: str = a.func.name
+            if name == "count" || name == "min" || name == "max" { return true }
+            if name != "sum" || a.args.len() != 1 { return false }
+            match a.args[0].data_type.layout() {
+                .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 | .I128 | .I256 => true
+                _ => false
+            }
+        }
+    }
+}
+
+/// How far `lag` or `lead` looks in its own direction, if that is known and not far, and the default is a constant.
+priv fn shift_of(args: [phys.PhysExpr]) -> Option<u64> {
+    if args.len() > 2 && args[2].as_literal() is .None { return .None }
+    if args.len() < 2 { return .Some(1) }
+    let .Some(l) = args[1].as_literal() else { return .None }
+    near_value(l)
+}
+
+/// A frame offset, unless it is unbounded or so large that ranges would overlap too much.
+priv fn near_rows(l: expr.Literal) -> Option<u64> { near_value(l.value) }
+
+priv fn near_value(l: col.Scalar) -> Option<u64> {
+    let n: u64 = match l.value {
+        .Int(x) => if x >= 0 { x.to_u64() } else { return .None }
+        .UInt(x) => x
+        _ => { return .None }
+    }
+    if n <= 4096 { .Some(n) } else { .None }
+}
+
+/// Whether it helps to share a large partition.
+fn can_share(exprs: [phys.WindowExpr], specs: [func.WindowSpec]) -> bool {
+    for i in 0..exprs.len() { if !(share_of(exprs[i]).0 is .Whole) || rolls(exprs[i], specs[i]) { return true } }
+    false
+}
+
+/// Whether the call is a sum or an average that can be `Rolling`.
+priv fn rolls(x: phys.WindowExpr, spec: func.WindowSpec) -> bool {
+    if x.call is .Aggregate(a) { a.args.len() == 1 && a.args[0].as_literal().is_none() && spec.rolls(x.order_by.len() > 0) } else { false }
+}
+
+/// A call that is `Rolling`: its arguments for all rows, and what each worker has to know of the others' rows.
+struct RollingCall { number: u64, vals: Vec<col.Datum>, filter: Option<col.Bits>, sums: func.WindowSums }
+
+/// The rows of a range and the results of the calls that are not `Whole`.
+struct SharedRange { rows: col.Batch, made: Vec<func.WindowRows>, error: Option<expr.SqlError> = .None }
+
+/// Evaluate calls over one partition with all workers, for the rows `start..end` of `all`, or of `all` in this order.
+///
+/// `all` can be a part of the partition if no call has to see it whole. It then begins with as many rows before `start` as
+/// the calls look back, `first` is the first row of the partition, and `totals` has what the rows before `start` add to
+/// each call, to which this adds its own rows.
+fn one_partition(
+    exprs: [phys.WindowExpr], specs: [func.WindowSpec], all: view col.Batch, order: Option<[u32]>, start: u64, end: u64,
+    first: view col.Batch, mut totals: Vec<Option<u64>>, cx: EvalCx, env: Env,
+) -> Vec<col.Batch> needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let rows: u64 = if order is .Some(o) { o.len() } else { all.len }
+    let shares: Vec<Share> = []
+    let aligned = false
+    for i in 0..exprs.len() {
+        let (s, a) = share_of(exprs[i])
+        shares.push(if s is .Whole && start == 0 && end == rows && rolls(exprs[i], specs[i]) { .Rolling } else { s })
+        aligned = aligned || a
+    }
+    // What some calls read of all rows.
+    let sorted: Option<col.Batch> = .None
+    if order is .Some(o) && shares.any({ s => s is .Whole | .Rolling }) { sorted = .Some(read_in_order(exprs, shares, all, o)?) }
+    let seen: view col.Batch = first_of(sorted, all)
+    let rolling: Vec<RollingCall> = []
+    for i in 0..exprs.len() {
+        if !(shares[i] is .Rolling) { continue }
+        let r = rolling_call(exprs, specs[i], i, seen, cx)?
+        if r.sums.is_safe() { rolling.push(r) } else { shares[i] = .Whole }
+    }
+    let n: u64 = end - start
+    let parts: u64 = range_count(n, env)
+    // The rows of a range are whole pieces of sums.
+    let pieces: u64 = (n + func.PIECE_ROWS - 1) / func.PIECE_ROWS
+    let even: Vec<WindowRange> = []
+    let count: u64 = if rolling.len() > 0 { std.num.min(parts, pieces) } else { parts }
+    for k in 0..count {
+        let (a, b): (u64, u64) = if rolling.len() > 0 {
+            (pieces * k / count * func.PIECE_ROWS, std.num.min(pieces * (k + 1) / count * func.PIECE_ROWS, n))
+        } else { (n * k / count, n * (k + 1) / count) }
+        even.push(WindowRange { from: start + a, to: start + b })
+    }
+    // The results of calls for all rows. What takes longest goes first.
+    let alone: Vec<u64> = []
+    for i in 0..exprs.len() { if shares[i] is .Whole { alone.push(i) } }
+    let whole: Vec<Option<col.Column>> = [.None for _ in exprs]
+    if aligned {
+        for r in rolling { whole[r.number] = .Some(roll_all(exprs, specs[r.number], r, seen, even, cx)?) }
+        rolling = []
+    }
+    let ranges: Vec<WindowRange> = even
+    if aligned {
+        let keys: Vec<view phys.PhysExpr> = []
+        for i in 0..exprs[0].order_by.len() { let e: view phys.PhysExpr = exprs[0].order_by[i].expr; keys.push(e) }
+        ranges = ranges_between(keys, all, order, start, end, std.u64.MAX, env)?
+    }
+    let made: Vec<Result<col.Column, expr.SqlError>> = std.tasks.par_map_dynamic(alone, 1, { i => whole_call(exprs, specs, i, seen, cx) })
+    let next: u64 = 0
+    for m in move made {
+        match move m { .Ok(c) => { whole[alone[next]] = .Some(c) }, .Err(e) => { fail e } }
+        next += 1
+    }
+    let before: Vec<Option<u64>> = totals.clone()
+    let done: Vec<Result<SharedRange, expr.SqlError>> = std.tasks.par_map_dynamic(ranges, 1, { r =>
+        try shared_range(exprs, specs, shares, rolling, whole, before, all, order, seen, start, r, first, cx)
+    })
+    let out: Vec<SharedRange> = []
+    for d in move done { match move d { .Ok(x) => out.push(x), .Err(e) => { fail e } } }
+    // What each range adds to its results.
+    let carried: Vec<Vec<Option<u64>>> = []
+    let starts: Vec<Vec<func.WindowStart>> = []
+    let now: Vec<func.WindowStart> = [func.WindowStart {} for _ in exprs]
+    for k in 0..out.len() {
+        carried.push(totals.clone())
+        starts.push(now.clone())
+        for i in 0..exprs.len() {
+            match out[k].made[i] {
+                .Ready(c) => {
+                    if shares[i] is .Running { totals[i] = plus_last(totals[i], c) }
+                    if shares[i] is .Added { totals[i] = .Some((totals[i] ?? 0) + ranges[k].to - ranges[k].from) }
+                }
+                .Open(o) => { now[i] = o.after(now[i]) }
+            }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut out, 1, { k, mut some => for x in mut some { x.finish(specs, shares, carried[k], starts[k]) } })
+    let batches: Vec<col.Batch> = []
+    for x in move out {
+        let SharedRange { rows: b, error, .. } = move x
+        if move error is .Some(e) { fail e }
+        batches.push(b)
+    }
+    batches
+}
+
+/// The columns that the calls which are `Whole` or `Rolling` read, in this order. The others have nothing in them.
+priv fn read_in_order(exprs: [phys.WindowExpr], shares: [Share], all: view col.Batch, order: [u32]) -> col.Batch
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let read: Vec<u64> = []
+    for i in 0..exprs.len() {
+        if !(shares[i] is .Whole | .Rolling) { continue }
+        match exprs[i].call {
+            .Aggregate(a) => {
+                for e in a.args { e.push_columns(mut read) }
+                for k in a.order_by { k.expr.push_columns(mut read) }
+                if a.filter is .Some(f) { f.push_columns(mut read) }
+            }
+            .Function { args, .. } => for e in args { e.push_columns(mut read) }
+        }
+        if needs_peers(exprs[i]) { for k in exprs[0].order_by { k.expr.push_columns(mut read) } }
+    }
+    let columns: Vec<col.Column> = []
+    for i in 0..all.columns.len() {
+        columns.push(if read.contains(i) { take_shared(all.columns[i], order) } else { col.Column.new_null(.Null, order.len()) })
+    }
+    col.Batch { columns, len: order.len() }
+}
+
+/// Evaluate the arguments of a call, and find out what workers have to know of each other's rows.
+priv fn rolling_call(exprs: [phys.WindowExpr], spec: func.WindowSpec, i: u64, seen: view col.Batch, cx: EvalCx) -> RollingCall
+    needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let c = Chunk.borrow(seen)
+    let st = EvalState.new()
+    let vals: Vec<col.Datum> = []
+    let filter = call_values(exprs[i], c, cx, mut st, mut vals)?
+    for v in mut vals { if v is .Scalar(s) { v = .Column(repeated(s, seen.len)?) } }
+    let sums = {
+        let args: Vec<col.Arg> = [c.arg(v) for v in vals]
+        func.WindowSums.new(spec, func.WindowInput { args, filter: bits_of(filter) })
+    }
+    let starts: Vec<u64> = [q * func.PIECE_ROWS * 4 for q in 0..(seen.len + func.PIECE_ROWS * 4 - 1) / (func.PIECE_ROWS * 4)]
+    let parts: Vec<func.WindowSums> = std.tasks.par_map_dynamic(starts, 1, { from =>
+        let c = Chunk.borrow(seen)
+        let args: Vec<col.Arg> = [c.arg(v) for v in vals]
+        sums.part(spec, func.WindowInput { args, filter: .None }, from, std.num.min(from + func.PIECE_ROWS * 4, seen.len))
+    })
+    for p in parts { sums.append(p) }
+    RollingCall { number: i, vals, filter, sums }
+}
+
+priv fn first_of(a: Option<col.Batch>, b: view col.Batch) -> view col.Batch from { a, b } {
+    match a {
+        .Some(x) => x
+        .None => b
+    }
+}
+
+priv fn bits_of(b: Option<col.Bits>) -> Option<view col.Bits> from { b } {
+    match b {
+        .Some(x) => .Some(x)
+        .None => .None
+    }
+}
+
+/// The results of a `Rolling` call for a range that begins with a piece.
+priv fn roll_range(exprs: [phys.WindowExpr], spec: func.WindowSpec, r: RollingCall, seen: view col.Batch, x: WindowRange, cx: EvalCx)
+    -> func.WindowRows fails { expr.SqlError } {
+    let c = Chunk.borrow(seen)
+    let st = EvalState.new()
+    let order: Vec<col.Datum> = []
+    let options: Vec<col.SortOptions> = []
+    if needs_peers(exprs[r.number]) {
+        for k in exprs[0].order_by {
+            order.push(eval_plain(k.expr, c, cx, mut st)?)
+            options.push(sort_options(k.options))
+        }
+    }
+    let args: Vec<col.Arg> = [c.arg(v) for v in r.vals]
+    func.eval_window_rows(spec, datum_views(c, order), options, seen.len, x.from, x.to, func.WindowInput { args, filter: .None }, r.sums)?
+}
+
+/// All results of a `Rolling` call.
+priv fn roll_all(exprs: [phys.WindowExpr], spec: func.WindowSpec, r: RollingCall, seen: view col.Batch, ranges: [WindowRange], cx: EvalCx)
+    -> col.Column needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let done: Vec<Result<func.WindowRows, expr.SqlError>> = std.tasks.par_map_dynamic(ranges, 1, { x => try roll_range(exprs, spec, r, seen, x, cx) })
+    let parts: Vec<col.Column> = []
+    let now = func.WindowStart {}
+    for d in move done {
+        match move d {
+            .Ok(.Ready(c)) => parts.push(c)
+            .Ok(.Open(o)) => {
+                let start = now
+                now = o.after(start)
+                parts.push(o.close(spec, start)?)
+            }
+            .Err(e) => { fail e }
+        }
+    }
+    let views: Vec<view col.Column> = []
+    for i in 0..parts.len() { let v: view col.Column = parts[i]; views.push(v) }
+    col.concat(spec.return_field.data_type, views) catch { e => fail col_error(e) }
+}
+
+/// All results of a call that has to see all rows.
+priv fn whole_call(exprs: [phys.WindowExpr], specs: [func.WindowSpec], i: u64, seen: view col.Batch, cx: EvalCx) -> Result<col.Column, expr.SqlError> {
+    try {
+        let made = window_columns(exprs, specs, [i], seen, true, cx)?
+        if made.try_pop() is .Some(c) { return .Ok(c) }
+        .Err(expr.SqlError.Internal("no column for ${specs[i].name}"))
+    } catch { e => .Err(e) }
+}
+
+/// The rows of a range, and the results of all calls as far as they follow from it.
+priv fn shared_range(
+    exprs: [phys.WindowExpr], specs: [func.WindowSpec], shares: [Share], rolling: [RollingCall], whole: [Option<col.Column>], totals: [Option<u64>],
+    all: view col.Batch, order: Option<[u32]>, seen: view col.Batch, start: u64, r: WindowRange, first: view col.Batch, cx: EvalCx,
+) -> SharedRange fails { expr.SqlError } {
+    let near: Vec<u64> = []
+    let own: Vec<u64> = []
+    let (before, after): (u64, u64) = (0, 0)
+    for i in 0..shares.len() {
+        match shares[i] {
+            .Near { before: b, after: a } => {
+                near.push(i)
+                before = std.num.max(before, b)
+                after = std.num.max(after, a)
+            }
+            .Added | .Running => own.push(i)
+            _ => {}
+        }
+    }
+    let rows = rows_at(all, order, r.from, r.to)
+    let made: Vec<Option<func.WindowRows>> = []
+    for w in whole { made.push(if w is .Some(c) { .Some(.Ready(c.slice(r.from - start, r.to - r.from))) } else { .None }) }
+    if near.len() > 0 && before == 0 && after == 0 {
+        for i in near { own.push(i) }
+        near = []
+    }
+    if near.len() > 0 {
+        let count: u64 = if order is .Some(o) { o.len() } else { all.len }
+        let low: u64 = r.from - std.num.min(r.from, before)
+        let high: u64 = std.num.min(r.to + after, count)
+        let next: u64 = 0
+        for m in window_columns(exprs, specs, near, rows_at(all, order, low, high), true, cx)? {
+            made[near[next]] = .Some(.Ready(m.slice(r.from - low, r.to - r.from)))
+            next += 1
+        }
+    }
+    if own.len() > 0 {
+        let next: u64 = 0
+        for m in move window_columns(exprs, specs, own, rows, true, cx)? {
+            made[own[next]] = .Some(.Ready(m))
+            next += 1
+        }
+    }
+    for i in 0..shares.len() {
+        if !(shares[i] is .First) { continue }
+        let zeros: Vec<u32> = Vec.filled(r.to - r.from, 0)
+        let one = window_columns(exprs, specs, [i], first, true, cx)?
+        made[i] = .Some(.Ready(one[0].take(zeros)))
+    }
+    for x in rolling { made[x.number] = .Some(roll_range(exprs, specs[x.number], x, seen, r, cx)?) }
+    let out: Vec<func.WindowRows> = []
+    for m in move made { if move m is .Some(x) { out.push(x) } }
+    SharedRange { rows, made: out }
+}
+
+/// Add what the ranges before have, and put the results behind the rows.
+priv fn SharedRange.finish(mut x: SharedRange, specs: [func.WindowSpec], shares: [Share], carried: [Option<u64>], starts: [func.WindowStart]) {
+    let made = std.mem.replace(mut x.made, [])
+    let i: u64 = 0
+    for m in move made {
+        match move m {
+            .Ready(c) => x.rows.columns.push(if shares[i] is .Added | .Running && carried[i].is_some() { raised(c, carried[i]) } else { c })
+            .Open(o) => match move try o.close(specs[i], starts[i]) {
+                .Ok(c) => x.rows.columns.push(c)
+                .Err(e) => { x.error = .Some(e) }
+            }
+        }
+        i += 1
+    }
+}
+
+/// A running total after a range: `before` and the range's last result. Nulls do not count.
+@overflow(wrap)
+priv fn plus_last(before: Option<u64>, c: col.Column) -> Option<u64> {
+    if c.len == 0 || c.is_null(c.len - 1) { return before }
+    let last: u64 = match c.data {
+        .I64(v) => v[c.len - 1].to_u64()
+        .U64(v) => v[c.len - 1]
+        _ => 0
+    }
+    .Some((before ?? 0) + last)
+}
+
+/// Add `by` to whole numbers. Where there is none yet, `by` is the result.
+@overflow(wrap)
+priv fn raised(c: col.Column, by: Option<u64>) -> col.Column {
+    let .Some(k) = by else { return c.clone() }
+    let data: col.ColumnData = match c.data {
+        .I64(v) => {
+            let d: i64 = k.to_i64()
+            .I64([(if c.is_null(i) { 0 } else { v[i] }) + d for i in 0..c.len])
+        }
+        .U64(v) => .U64([(if c.is_null(i) { 0 } else { v[i] }) + k for i in 0..c.len])
+        _ => { return c.clone() }
+    }
+    col.Column.new(c.data_type.clone(), .None, data)
+}
+

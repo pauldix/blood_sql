@@ -77,6 +77,15 @@ threads: that of the rows for each worker, one worker after the other.
 SQL promises no order, and neither does DataFusion with several partitions.
 An `ORDER BY` in the call fixes it, and so does a single thread.
 
+## The last digits of sums of floats
+
+A sum of floats depends on the order in which they are added.
+In window calls, `sum` and `avg` of floats can differ from DataFusion in the last digits if a partition has more than 32,768
+rows, because they are added up in pieces of that many rows.
+Over the 10 million rows of the h2o window benchmark, the largest difference from adding them one by one was 2 parts in
+10^13.
+The result is the same for any number of threads, and with or without a memory limit.
+
 ## Files that are read and not mapped
 
 With `SET blood_sql.map_files = false`, or `--set blood_sql.map_files=false` in the shell, files are read into buffers.

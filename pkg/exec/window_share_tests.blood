@@ -1,0 +1,115 @@
+/// The results of window calls do not depend on workers, batches or files.
+namespace exec
+
+test "window results are the same for any workers, batches and memory" { provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_shared_windows()? } }
+
+/// Keys for partitions of these sizes, one after the other and then mixed up.
+priv fn partition_keys(sizes: [u64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for p in 0..sizes.len() { for _ in 0..sizes[p] { out.push(p.to_i64()) } }
+    let n: u64 = out.len()
+    let state: u64 = 12345
+    for i in 0..n {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let j: u64 = i + (state >> 33) % (n - i)
+        let x: i64 = out[i]
+        out[i] = out[j]
+        out[j] = x
+    }
+    out
+}
+
+/// Floats that differ much in size. `kind` 1 has some infinite and NaN, 2 has long runs of NULLs, 3 is never negative.
+priv fn window_floats(n: u64, kind: u64) -> col.Column {
+    let v: Vec<f64> = []
+    let some: Vec<bool> = []
+    for i in 0..n {
+        let k: u64 = i.wrapping_mul(2654435761) % 1000003
+        let x: f64 = (k.to_f64() - (if kind == 3 { 0.0 } else { 500000.0 })) / 7.0 * (if k % 97 == 0 { 1e9 } else { 1.0 })
+        if kind == 1 && k % 20011 == 0 { x = if k % 2 == 0 { std.f64.INFINITY } else { std.f64.NAN } }
+        if k % 501 == 0 { x = -0.0 }
+        v.push(x)
+        some.push(if kind == 2 { (i / 40000) % 2 == 0 } else { k % 13 != 0 })
+    }
+    col.Column.new(.Float64, .Some(col.Bits.from_bools(some)), .F64(v))
+}
+
+priv fn shared_calls(schema: col.Schema, by: [phys.PhysExpr], ordered: bool) -> Vec<phys.WindowExpr> {
+    let registry = func.registry()
+    let start = expr.FrameBound.Preceding(rows_away(.None))
+    let frames: Vec<expr.WindowFrame> = [
+        frame_of(.Rows, start.clone(), .CurrentRow), frame_of(.Rows, .Preceding(rows_away(.Some(100))), .CurrentRow)
+        frame_of(.Rows, start.clone(), .Following(rows_away(.None)))
+        frame_of(.Rows, .Preceding(rows_away(.Some(50000))), .Following(rows_away(.Some(3))))
+    ]
+    if ordered { frames.push(frame_of(.Range, start.clone(), .CurrentRow)) }
+    let out: Vec<phys.WindowExpr> = []
+    for (name, c) in [("sum", 2u64), ("avg", 2), ("sum", 1), ("count", 2), ("max", 2)] {
+        for f in frames {
+            let arg = phys.PhysExpr.col(schema, c)
+            let t: col.DataType = match name { "count" => .Int64, "avg" => .Float64, _ => schema.fields[c].data_type.clone() }
+            let order: Vec<phys.SortKey> = if ordered { [phys.SortKey { expr: phys.PhysExpr.col(schema, 1), options: phys.SortOptions {} }] } else { [] }
+            out.push(phys.WindowExpr {
+                call: .Aggregate(phys.AggExpr {
+                    func: registry.aggregate(name) ?? expr.FuncRef { id: 0, name: "" }
+                    arg_fields: [phys.arg_field(arg)], args: [arg], return_field: col.Field.new(name, t.clone(), true), name: name.clone()
+                })
+                name: name.clone(), field: col.Field.new(name, t, true), partition_by: by.to_vec(), order_by: order, frame: f.clone()
+            })
+        }
+    }
+    out
+}
+
+priv fn check_shared_windows() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let schema = col.Schema.new([col.Field.new("k", .Int64, false), col.Field.new("i", .Int64, false), col.Field.new("x", .Float64, true)])
+    let registry = func.registry()
+    let config = expr.PlanConfig {}
+    let options = phys.PhysOptions {}
+    let cx = ExecContext { registry, config, options, tables: [] }
+    let tiny: Vec<u64> = [1 + p % 9 for p in 0..3000]
+    let mixed: Vec<u64> = [1 + p % 9 for p in 0..1000]
+    mixed[500] = 66001
+    let shapes: Vec<Vec<u64>> = [[66003], tiny, mixed, [32768, 9, 32769]]
+    for s in 0..shapes.len() { for kind in 0u64..4 {
+        // Each kind with each shape would take long.
+        if s != 0 && kind != s % 4 && kind != 0 { continue }
+        let keys = partition_keys(shapes[s])
+        let n: u64 = keys.len()
+        // Many ties, so that RANGE differs from ROWS. Among them the order is that of the input.
+        let order: Vec<i64> = [(i.wrapping_mul(7919) % (n / 3 + 1)).to_i64() for i in 0..n]
+        let all = col.Batch { columns: [col.Column.new(.Int64, .None, .I64(keys)), col.Column.new(.Int64, .None, .I64(order)), window_floats(n, kind)], len: n }
+        let batches: Vec<col.Batch> = []
+        let from: u64 = 0
+        while from < n {
+            let len: u64 = std.num.min(n - from, 1 + from % 7001)
+            batches.push(all.slice(from, len))
+            from += len
+        }
+        for by in [true, false] {
+            let part: Vec<phys.PhysExpr> = if by { [phys.PhysExpr.col(schema, 0)] } else { [] }
+            let exprs = shared_calls(schema, part, true)
+            let sort: Vec<phys.SortKey> = [phys.SortKey { expr: e.clone(), options: phys.SortOptions {} } for e in part]
+            sort.push(phys.SortKey { expr: phys.PhysExpr.col(schema, 1), options: phys.SortOptions {} })
+            let plan = scan_of(MemTable { schema: schema.clone(), partitions: [[]] })
+            // One worker and one batch, already sorted: no ranges.
+            let one = Env { cx, workers: 1, subqueries: [] }
+            let want = concat_all(window_rows(plan, exprs, sort_batches([all.clone()], sort, .None, one)?, one)?)?
+            for (workers, many) in [(1u64, true), (3, false), (16, true)] {
+                let env = Env { cx, workers, subqueries: [] }
+                let rows: Vec<col.Batch> = if many { batches.clone() } else { [all.clone()] }
+                let got = concat_all(window_sorting(plan, exprs, move rows, sort, env)?)?
+                assert got.len == n
+                for c in 0..got.columns.len() {
+                    if !got.columns[c].same_rows(want.columns[c]) {
+                        fail expr.SqlError.Internal("shape $s kind $kind by $by workers $workers many $many column $c")
+                    }
+                }
+            }
+            // A running sum of what is not negative does not fall.
+            if kind == 3 && !by {
+                if want.columns[3].data is .F64(v) { for i in 1..n { assert v[i] >= v[i - 1] || want.columns[3].is_null(i - 1) } } else { assert false }
+            }
+        }
+    } }
+}

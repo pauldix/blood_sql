@@ -24,6 +24,7 @@ one. Exit status 1 if there were any.
   --spill          only joins with less memory than they want, so that most write their rows to files. DataFusion has no limit
   --groups         only groupings with many different keys over 270,000 rows and more, on 4 or 8 threads, see fuzz_groups.py
   --orders         only unions, groupings, windows, joins and limits over inputs that come sorted, see fuzz_orders.py
+  --windows        only windows, most with frames that are odd or empty, see fuzz_windows.py
   --scans          only scans with filters, the kind of query that loses rows if a file is pruned wrongly
 """
 import argparse
@@ -52,6 +53,7 @@ import fuzz_groups  # noqa: E402
 import fuzz_joins  # noqa: E402
 import fuzz_nested as nest  # noqa: E402
 import fuzz_orders  # noqa: E402
+import fuzz_windows  # noqa: E402
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 import results_cmp  # noqa: E402
@@ -511,6 +513,11 @@ def random_case(opts, seed):
         layout["split"] = split
         g = fuzz_orders.Gen(r, tables)
         return tables, layout, [g.ordered_query() for _ in range(opts.queries)]
+    if opts.windows:
+        tables, layout = fuzz_windows.random_tables(r), fuzz_windows.random_layout(r)
+        layout["split"] = split
+        g = fuzz_windows.Gen(r, tables)
+        return tables, layout, [g.window_query() for _ in range(opts.queries)]
     if opts.spill:
         tables, layout = fuzz_joins.large_tables(r), fuzz_joins.spill_layout(r)
         layout["split"] = split
@@ -545,6 +552,7 @@ def main():
     ap.add_argument("--spill", action="store_true", help="only joins with less memory than they want")
     ap.add_argument("--groups", action="store_true", help="only groupings of many rows with many different keys")
     ap.add_argument("--orders", action="store_true", help="only queries whose plans rely on the order of rows")
+    ap.add_argument("--windows", action="store_true", help="only windows, with odd frames")
     ap.add_argument("--show", action="store_true", help="only print the queries of the seed")
     opts = ap.parse_args()
     if opts.show:

@@ -1,0 +1,367 @@
+/// Sums over frames that move along a partition.
+///
+/// A frame's sum is that of the row before, with the new rows added and then the old ones taken out, each time as one sum.
+/// With floats that depends on the order of adding. A partition of more than `PIECE_ROWS` rows is therefore cut into
+/// pieces, by nothing but the position of the rows, so that workers can share it and the result is the same for any number
+/// of them:
+///
+/// - If all frames begin with the partition, a piece adds up its own rows, and what the pieces before have comes on top. The
+///   start of a piece is the start of the one before plus that one's sum, which is also how its last row came about. So a
+///   running sum of numbers that are not negative never goes down.
+/// - Otherwise the first sum of a piece is made from the sums of whole blocks of rows and the few rows that are left.
+///
+/// If the numbers are so large that a sum could leave the range of floats, or some are infinite or NaN, there is one piece.
+namespace func
+
+/// Rows of a piece.
+pub const PIECE_ROWS: u64 = 32768
+/// Rows of a block. `PIECE_ROWS` is a multiple.
+const BLOCK_ROWS: u64 = 4096
+/// The absolute values of a partition in pieces add up to less.
+const SAFE_SUM: f64 = 1e307
+
+/// Add the rows `from..to` that count.
+@inline(always) @overflow(wrap)
+priv fn sum_rows<S: AggNum + std.Copy + std.Storable>(xs: [S], mask: Option<[u64]>, from: u64, to: u64) -> AggSumCount<S> {
+    let sum: S = AggNum.fold_zero()
+    let count: u64 = to - from
+    match mask {
+        .None => for x in xs[from..to] { sum = AggNum.fold_add(sum, x) }
+        .Some(_) => {
+            count = 0
+            for k in from..to { if window_counts(mask, k) {
+                sum = AggNum.fold_add(sum, xs[k])
+                count += 1
+            } }
+        }
+    }
+    AggSumCount { sum, count }
+}
+
+/// The sums of the whole blocks among the rows `from..to`, where a block starts at `from`.
+priv fn block_sums<S: AggNum + std.Copy + std.Storable>(xs: [S], mask: Option<[u64]>, from: u64, to: u64) -> Vec<AggSumCount<S>> {
+    [sum_rows(xs, mask, from + b * BLOCK_ROWS, from + (b + 1) * BLOCK_ROWS) for b in 0..(to - from) / BLOCK_ROWS]
+}
+
+/// For each piece of the rows `from..to`, the first of which begins with `from`, the absolute values that count, added up.
+priv fn piece_sizes(xs: [f64], mask: Option<[u64]>, from: u64, to: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let at: u64 = from
+    while at < to {
+        let end: u64 = std.num.min(at + PIECE_ROWS, to)
+        let size: f64 = 0.0
+        for k in at..end { if window_counts(mask, k) { size += xs[k].abs() } }
+        out.push(size)
+        at = end
+    }
+    out
+}
+
+/// Whether no sum of a partition whose pieces have these sizes can leave the range of floats.
+priv fn are_safe(sizes: [f64]) -> bool {
+    let all: f64 = 0.0
+    for x in sizes { all += x }
+    all < SAFE_SUM
+}
+
+/// The sum of the rows `start..end` of a partition that begins at row `lo` and has these blocks.
+@overflow(wrap)
+priv fn frame_sum<S: AggNum + std.Copy + std.Storable>(xs: [S], mask: Option<[u64]>, lo: u64, blocks: [AggSumCount<S>], start: u64, end: u64) -> AggSumCount<S> {
+    let a: u64 = (start - lo + BLOCK_ROWS - 1) / BLOCK_ROWS
+    let b: u64 = (end - lo) / BLOCK_ROWS
+    if a >= b { return sum_rows(xs, mask, start, end) }
+    let first: AggSumCount<S> = sum_rows(xs, mask, start, lo + a * BLOCK_ROWS)
+    let last: AggSumCount<S> = sum_rows(xs, mask, lo + b * BLOCK_ROWS, end)
+    let sum: S = first.sum.clone()
+    let count: u64 = first.count + last.count
+    for x in blocks[a..b] {
+        sum = AggNum.fold_add(sum, x.sum)
+        count += x.count
+    }
+    AggSumCount { sum: AggNum.fold_add(sum, last.sum), count }
+}
+
+/// The frames of the rows `from..to`, where `f` and `out` begin with row `base`. Before row `from`, the rows `low..high`
+/// were added up to `sum` and `count`.
+@inline(always) @overflow(wrap)
+priv fn roll_rows<S: AggNum + std.Copy + std.Storable>(
+    xs: [S], mask: Option<[u64]>, f: WindowFrames, base: u64, from: u64, to: u64, low: u64, high: u64, before: AggSumCount<S>, mut out: [AggSumCount<S>],
+) {
+    let lo: u64 = low
+    let hi: u64 = high
+    let sum: S = before.sum.clone()
+    let count: u64 = before.count
+    for i in from..to {
+        let start: u64 = f.starts[i - base].to_u64()
+        let end: u64 = f.ends[i - base].to_u64()
+        if end > hi {
+            let part: S = AggNum.fold_zero()
+            for k in hi..end { if window_counts(mask, k) {
+                part = AggNum.fold_add(part, xs[k])
+                count += 1
+            } }
+            sum = AggNum.fold_add(sum, part)
+            hi = end
+        }
+        if start > lo {
+            let part: S = AggNum.fold_zero()
+            for k in lo..start { if window_counts(mask, k) {
+                part = AggNum.fold_add(part, xs[k])
+                count -= 1
+            } }
+            sum = AggNum.fold_sub(sum, part)
+            lo = start
+        }
+        out[i - from] = AggSumCount { sum: sum.clone(), count: if start < end { count } else { 0 } }
+    }
+}
+
+/// `roll_rows` for the rows `from..to` of a piece that begins with `from`, in a partition that begins with `lo`, if frames
+/// do not all begin there.
+priv fn roll_moving<S: AggNum + std.Copy + std.Storable>(
+    xs: [S], mask: Option<[u64]>, blocks: [AggSumCount<S>], f: WindowFrames, base: u64, lo: u64, from: u64, to: u64, mut out: [AggSumCount<S>],
+) {
+    let (low, high): (u64, u64) = (lo, lo)
+    let before: AggSumCount<S> = AggSumCount { sum: AggNum.fold_zero(), count: 0 }
+    if from > lo && from < to {
+        low = f.starts[from - base].to_u64()
+        high = f.ends[from - base].to_u64()
+        before = frame_sum(xs, mask, lo, blocks, low, high)
+    }
+    if mask.is_none() { roll_rows(xs, .None, f, base, from, to, low, high, before, mut out) }
+    else { roll_rows(xs, mask, f, base, from, to, low, high, before, mut out) }
+}
+
+/// The same if all frames begin at `lo`. The sums are those of the piece alone. Its first row has number `from - base` in
+/// `f`, which has the row before, too, if there is one.
+priv fn roll_growing(
+    xs: [f64], mask: Option<[u64]>, f: WindowFrames, base: u64, lo: u64, from: u64, to: u64, mut out: [AggSumCount<f64>],
+) {
+    let high: u64 = if from > lo { f.ends[from - 1 - base].to_u64() } else { lo }
+    let none: AggSumCount<f64> = AggSumCount { sum: 0.0, count: 0 }
+    if mask.is_none() { roll_rows(xs, .None, f, base, from, to, lo, high, none, mut out) }
+    else { roll_rows(xs, mask, f, base, from, to, lo, high, none, mut out) }
+}
+
+/// Put what the pieces before have on top of a piece, and return what the next one starts with.
+priv fn raise_piece(mut some: [AggSumCount<f64>], start: AggSumCount<f64>) -> AggSumCount<f64> {
+    if start.count > 0 { for x in mut some { x = AggSumCount { sum: start.sum + x.sum, count: start.count + x.count } } }
+    if some.len() == 0 { start } else { some[some.len() - 1] }
+}
+
+/// The sum and the number of the values in every frame, for numbers that can be added in any order.
+fn window_roll<S: AggNum + std.Copy + std.Storable>(xs: [S], mask: Option<[u64]>, f: WindowFrames, w: WindowLayout) -> Vec<AggSumCount<S>> {
+    let zero: AggSumCount<S> = AggSumCount { sum: AggNum.fold_zero(), count: 0 }
+    let out: Vec<AggSumCount<S>> = Vec.filled(w.rows, zero)
+    for p in 0..w.partitions.len() - 1 {
+        let (from, to): (u64, u64) = (w.partitions[p], w.partitions[p + 1])
+        roll_moving(xs, mask, [], f, 0, from, from, to, mut out[from..to])
+    }
+    out
+}
+
+/// `window_roll` for floats. `grows`: all frames begin with their partition.
+fn window_roll_floats(xs: [f64], mask: Option<[u64]>, grows: bool, f: WindowFrames, w: WindowLayout) -> Vec<AggSumCount<f64>> {
+    let out: Vec<AggSumCount<f64>> = Vec.filled(w.rows, AggSumCount { sum: 0.0f64, count: 0 })
+    for p in 0..w.partitions.len() - 1 {
+        let (lo, hi): (u64, u64) = (w.partitions[p], w.partitions[p + 1])
+        if hi - lo <= PIECE_ROWS || !are_safe(piece_sizes(xs, mask, lo, hi)) {
+            roll_moving(xs, mask, [], f, 0, lo, lo, hi, mut out[lo..hi])
+            continue
+        }
+        let blocks: Vec<AggSumCount<f64>> = if grows { [] } else { block_sums(xs, mask, lo, hi) }
+        let start: AggSumCount<f64> = AggSumCount { sum: 0.0, count: 0 }
+        let from: u64 = lo
+        while from < hi {
+            let to: u64 = std.num.min(from + PIECE_ROWS, hi)
+            if grows {
+                roll_growing(xs, mask, f, 0, lo, from, to, mut out[from..to])
+                start = raise_piece(mut out[from..to], start)
+            } else { roll_moving(xs, mask, blocks, f, 0, lo, from, to, mut out[from..to]) }
+            from = to
+        }
+    }
+    out
+}
+
+// ---- One partition for many workers
+
+/// Whether the call is a sum or an average that workers can share if all rows are one partition, with `WindowSums`. The
+/// argument has to be a column. A frame that is always the whole partition does not count: `eval_window` adds it up at once
+/// and not in pieces, and the result must not depend on who evaluates it.
+pub fn WindowSpec.rolls(s: WindowSpec, ordered: bool) -> bool {
+    let .Aggregate(a) = s.call else { return false }
+    if s.sees_partition(ordered) { return false }
+    if a.distinct || a.arg_fields.len() != 1 || s.frame.units is .Groups { return false }
+    let t: view col.DataType = a.arg_fields[0].data_type
+    match a.code {
+        AGG_SUM => t is .Float64 | .Int64 && a.return_field.data_type == t
+        AGG_AVG => t is .Float64 | .Int64 | .UInt64 | .Int32 && a.return_field.data_type is .Float64
+        _ => false
+    }
+}
+
+/// What workers need to evaluate such a call for some rows of the only partition.
+pub struct WindowSums {
+    /// The argument as floats, if it is something else and has to be.
+    floats: Option<Vec<f64>> = .None
+    /// The rows that count, if not all.
+    mask: Option<Vec<u64>> = .None
+    /// The blocks of the partition.
+    f64s: Vec<AggSumCount<f64>> = []
+    i64s: Vec<AggSumCount<i64>> = []
+    /// The absolute values of floats, added up for each piece.
+    sizes: Vec<f64> = []
+}
+
+/// Look at the argument of a call for which `rolls` holds. The blocks are still missing.
+pub fn WindowSums.new(s: WindowSpec, b: WindowInput) -> WindowSums {
+    let .Aggregate(a) = s.call else { return WindowSums {} }
+    let .Column(c) = b.args[0] else { return WindowSums {} }
+    let cols: Vec<view col.Column> = agg_all_columns(b.args, [])
+    let m: AggMask = agg_mask(cols, b.filter, 0, c.len, false)
+    let mask: Option<Vec<u64>> = match agg_mask_words(m) {
+        .None => .None
+        .Some(ws) => .Some(ws.to_vec())
+    }
+    let floats: Option<Vec<f64>> = if a.code != AGG_AVG { .None } else {
+        match c.data {
+            .I64(v) => .Some(agg_map(v, 0.0f64, { x => x.to_f64() }))
+            .U64(v) => .Some(agg_map(v, 0.0f64, { x => x.to_f64() }))
+            .I32(v) => .Some(agg_map(v, 0.0f64, { x => x.to_f64() }))
+            _ => .None
+        }
+    }
+    WindowSums { floats, mask }
+}
+
+/// What the rows `from..to` add. `from` is a multiple of `PIECE_ROWS`, and so is `to` unless it is the end.
+pub fn WindowSums.part(t: WindowSums, s: WindowSpec, b: WindowInput, from: u64, to: u64) -> WindowSums {
+    let mask: Option<[u64]> = words_of(t.mask)
+    let grows: bool = window_unbounded(s.frame.start)
+    let out: WindowSums = WindowSums {}
+    match (t.floats, b.args[0]) {
+        (.Some(v), _) => {
+            out.sizes = piece_sizes(v, mask, from, to)
+            if !grows { out.f64s = block_sums(v, mask, from, to) }
+        }
+        (_, .Column(c)) => match c.data {
+            .F64(v) => {
+                out.sizes = piece_sizes(v, mask, from, to)
+                if !grows { out.f64s = block_sums(v, mask, from, to) }
+            }
+            .I64(v) => { out.i64s = block_sums(v, mask, from, to) }
+            _ => {}
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Add what the next rows gave.
+pub fn WindowSums.append(mut t: WindowSums, x: WindowSums) {
+    for y in x.f64s { t.f64s.push(y) }
+    for y in x.i64s { t.i64s.push(y) }
+    for y in x.sizes { t.sizes.push(y) }
+}
+
+/// Whether the partition can be cut into pieces. Otherwise `eval_window` has to see all of it.
+pub fn WindowSums.is_safe(t: WindowSums) -> bool { are_safe(t.sizes) }
+
+priv fn words_of(m: Option<Vec<u64>>) -> Option<[u64]> from { m } {
+    match m {
+        .Some(v) => .Some(v)
+        .None => .None
+    }
+}
+
+/// The results for some rows of the only partition.
+pub enum WindowRows {
+    Ready(col.Column)
+    /// Sums that still lack what the pieces before have.
+    Open(OpenSums)
+}
+
+pub struct OpenSums { sums: Vec<AggSumCount<f64>> }
+
+/// What the pieces before some rows have.
+@derive(Copy)
+pub struct WindowStart { sum: f64 = 0.0, count: u64 = 0 }
+
+/// `eval_window` for the rows `from..to` of the only partition of `rows` rows. `from` is a multiple of `PIECE_ROWS`.
+pub fn eval_window_rows(
+    s: WindowSpec, order_by: [view col.Column], order: [col.SortOptions], rows: u64, from: u64, to: u64, b: WindowInput, t: WindowSums,
+) -> WindowRows fails { expr.SqlError } {
+    let .Column(c) = b.args[0] else { fail expr.SqlError.Internal("no column to add up in ${s.name}") }
+    let base: u64 = if from > 0 { from - 1 } else { 0 }
+    let f: WindowFrames = window_frames(s.frame, WindowLayout.part(order_by, order, rows, base, to))?
+    let mask: Option<[u64]> = words_of(t.mask)
+    match (t.floats, c.data) {
+        (.Some(v), _) => roll_floats(s, v, mask, t, f, base, from, to)?
+        (_, .F64(v)) => roll_floats(s, v, mask, t, f, base, from, to)?
+        (_, .I64(v)) => {
+            let sums: Vec<AggSumCount<i64>> = Vec.filled(to - from, AggSumCount { sum: 0i64, count: 0 })
+            let at: u64 = from
+            while at < to {
+                let end: u64 = std.num.min(at + PIECE_ROWS, to)
+                roll_moving(v, mask, t.i64s, f, base, 0, at, end, mut sums[at - from..end - from])
+                at = end
+            }
+            let valid: col.Bits = col.pack(to - from) { i => sums[i].count > 0 }
+            .Ready(col.Column.new(s.return_field.data_type.clone(), valid.into_nulls(), .I64(agg_map(sums, 0i64, { x => x.sum }))))
+        }
+        _ => { fail expr.SqlError.Internal("no sum of ${c.data_type} for a part of the rows") }
+    }
+}
+
+priv fn roll_floats(
+    s: WindowSpec, xs: [f64], mask: Option<[u64]>, t: WindowSums, f: WindowFrames, base: u64, from: u64, to: u64,
+) -> WindowRows fails { expr.SqlError } {
+    let sums: Vec<AggSumCount<f64>> = Vec.filled(to - from, AggSumCount { sum: 0.0f64, count: 0 })
+    let grows: bool = window_unbounded(s.frame.start)
+    let at: u64 = from
+    while at < to {
+        let end: u64 = std.num.min(at + PIECE_ROWS, to)
+        if grows { roll_growing(xs, mask, f, base, 0, at, end, mut sums[at - from..end - from]) }
+        else { roll_moving(xs, mask, t.f64s, f, base, 0, at, end, mut sums[at - from..end - from]) }
+        at = end
+    }
+    if grows { .Open(OpenSums { sums }) } else { .Ready(float_results(s, move sums)?) }
+}
+
+/// What the rows after these start with. `start` is what these start with.
+pub fn OpenSums.after(o: OpenSums, start: WindowStart) -> WindowStart {
+    let out: WindowStart = start
+    let end: u64 = 0
+    while end < o.sums.len() {
+        end = std.num.min(end + PIECE_ROWS, o.sums.len())
+        let last: AggSumCount<f64> = o.sums[end - 1]
+        if out.count == 0 { out = WindowStart { sum: last.sum, count: last.count } }
+        else { out = WindowStart { sum: out.sum + last.sum, count: out.count + last.count } }
+    }
+    out
+}
+
+/// The results, now that it is known what the pieces before have.
+pub fn OpenSums.close(move o: OpenSums, s: WindowSpec, start: WindowStart) -> col.Column fails { expr.SqlError } {
+    let OpenSums { sums } = move o
+    let next: AggSumCount<f64> = AggSumCount { sum: start.sum, count: start.count }
+    let at: u64 = 0
+    while at < sums.len() {
+        let end: u64 = std.num.min(at + PIECE_ROWS, sums.len())
+        next = raise_piece(mut sums[at..end], next)
+        at = end
+    }
+    float_results(s, move sums)?
+}
+
+priv fn float_results(s: WindowSpec, move sums: Vec<AggSumCount<f64>>) -> col.Column fails { expr.SqlError } {
+    let .Aggregate(a) = s.call else { fail expr.SqlError.Internal("not an aggregate: ${s.name}") }
+    let n: u64 = sums.len()
+    if a.code == AGG_AVG {
+        let acc: Accumulator = Accumulator { spec: a.clone(), state: .AvgF64(move sums), groups: n }
+        return acc.evaluate(0, n)?
+    }
+    let valid: col.Bits = col.pack(n) { i => sums[i].count > 0 }
+    col.Column.new(a.return_field.data_type.clone(), valid.into_nulls(), .F64(agg_map(sums, 0.0f64, { x => x.sum })))
+}

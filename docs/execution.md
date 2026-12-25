@@ -657,21 +657,38 @@ With a memory limit that is left out, as the texts could not be written to disk.
 
 ### Windows
 
-The input of a window node is sorted by `PARTITION BY` and `ORDER BY`.
-It is cut between partitions into ranges, which the workers evaluate on their own (`windows.blood`).
+The input of a window node is sorted by `PARTITION BY` and `ORDER BY` (`windows.blood`).
+If the sort is right below, only the order of the rows is made.
+It is cut between partitions into ranges, and each worker puts the rows of its ranges together and evaluates them, so that
+the rows are copied once.
+
 If there is no `PARTITION BY` and every call is an aggregate over all rows, as in `sum(x) OVER ()`, the rows stay in their
 batches, and each batch gets a column with the one value.
 Only the columns that the calls read are put together, so that a sum of floats is rounded as it is for one batch.
-Otherwise the workers share a call without `PARTITION BY` only if its results in one range follow from little else:
+
+Workers share a partition that is a large part of the rows, as the only one without `PARTITION BY` always is
+(`window_share.blood`).
+How depends on the call:
 
 - Frames of some rows before and after their own, up to 4096: each range comes with those rows around it.
 - `row_number`, `rank`, `dense_rank`, `count` and sums of whole numbers from the first row on: what came before a range is
   added at the end.
   Ranges do not divide rows with equal sort keys.
 - `first_value` from the first row on is the same everywhere.
+- Sums and averages of floats and of 64-bit whole numbers, with any other frame of `ROWS` or `RANGE`: see below.
+- Every other call is evaluated by one worker, several calls by several.
 
-Every other call is evaluated by one worker, several calls by several.
-Among them are sums and averages of floats, which carry rounding errors along the whole partition.
+A sum of floats depends on the order of adding, and with a frame that moves, rounding errors go from row to row.
+It must not depend on the number of workers, on batches, or on whether the rows went to a file.
+So a partition is cut into pieces of 32,768 rows, counted from its first row, by one worker as well as by many
+(`pkg/func/window_roll.blood`):
+
+- If all frames begin with the partition, each piece is added up by itself, and what the pieces before have comes on top.
+  A piece starts with exactly the value of the row before it, so a running sum of numbers that are not negative never falls.
+- If the start of the frame moves, the first sum of a piece is made anew, from the sums of blocks of 4096 rows.
+- If a partition has infinite values or NaN, or sums that could become infinite, it is one piece.
+
+Aggregates over whole partitions are added up in one of two ways, and the size of the partition decides which.
 
 ### Not done yet
 

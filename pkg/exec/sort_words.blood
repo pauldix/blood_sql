@@ -1,0 +1,177 @@
+/// Several sort keys in one number.
+///
+/// A key that is a number becomes a 64-bit word that orders like it. Less the least word of all rows, it takes only as
+/// many bits as the values are apart, so that often all keys of a sort fit into the 64 bits that rows are sorted by. Of
+/// a key that does not fit, the upper bits go in.
+namespace exec
+
+/// Rows whose words are made at a time.
+const WORD_ROWS: u64 = 1024
+
+/// Where the bits of a key are.
+@derive(Copy)
+priv struct WordBits {
+    /// The least word of all rows that are not null.
+    least: u64
+    /// What is added to a word less the least one: 1 if nulls come first.
+    lift: u64
+    /// Stands for null.
+    null: u64
+    /// Bits left out at the low end.
+    dropped: u64
+    /// Where the lowest bit goes.
+    at: u64
+}
+
+/// The number that the rows are sorted by, and what they can still differ in if it is equal: the keys from number `key` on,
+/// without the first `known` bytes of that one.
+struct SortWords { prefix: Vec<u64>, key: u64, known: u64 }
+
+/// The words of the rows from `from` on, or false if the type has none that say everything.
+@overflow(wrap)
+priv fn words_into(c: col.Column, descending: bool, from: u64, mut out: [u64]) -> bool {
+    let n: u64 = out.len()
+    match c.data {
+        .Bool(b) => for i in 0..n { out[i] = if b.get(from + i) { 1 } else { 0 } }
+        .I8(v) => prefix_each(v, from, mut out) { x => x.to_i64().to_u64() ^ SIGN }
+        .I16(v) => prefix_each(v, from, mut out) { x => x.to_i64().to_u64() ^ SIGN }
+        .I32(v) => prefix_each(v, from, mut out) { x => x.to_i64().to_u64() ^ SIGN }
+        .I64(v) => prefix_each(v, from, mut out) { x => x.to_u64() ^ SIGN }
+        .U8(v) => prefix_each(v, from, mut out) { x => x.to_u64() }
+        .U16(v) => prefix_each(v, from, mut out) { x => x.to_u64() }
+        .U32(v) => prefix_each(v, from, mut out) { x => x.to_u64() }
+        .U64(v) => prefix_each(v, from, mut out) { x => x }
+        .F32(v) => prefix_each(v, from, mut out) { x => col.f32_sort_key(x).to_i64().to_u64() ^ SIGN }
+        .F64(v) => prefix_each(v, from, mut out) { x => col.f64_sort_key(x).to_u64() ^ SIGN }
+        _ => { return false }
+    }
+    if descending { for x in mut out { x = ~x } }
+    true
+}
+
+/// The least and the greatest word of the rows `from..to`, and how many of them are null. The least is above the greatest
+/// if all are.
+priv fn range_of_words(c: col.Column, descending: bool, from: u64, to: u64) -> (u64, u64, u64) {
+    let words: [u64; 1024] = [0u64; 1024]
+    let least: u64 = std.u64.MAX
+    let most: u64 = 0
+    let nulls: u64 = 0
+    let at: u64 = from
+    while at < to {
+        let n: u64 = std.num.min(WORD_ROWS, to - at)
+        let _ = words_into(c, descending, at, mut words[0..n])
+        match c.nulls {
+            .None => for x in words[0..n] {
+                least = std.num.min(least, x)
+                most = std.num.max(most, x)
+            }
+            .Some(ok) => for i in 0..n {
+                if ok.get(at + i) {
+                    least = std.num.min(least, words[i])
+                    most = std.num.max(most, words[i])
+                } else { nulls += 1 }
+            }
+        }
+        at += n
+    }
+    (least, most, nulls)
+}
+
+/// Whether the type has words.
+priv fn has_words(c: col.Column) -> bool {
+    match c.data {
+        .Bool(_) | .I8(_) | .I16(_) | .I32(_) | .I64(_) | .U8(_) | .U16(_) | .U32(_) | .U64(_) | .F32(_) | .F64(_) => true
+        _ => false
+    }
+}
+
+/// How many bits a number takes.
+priv fn bit_length(x: u64) -> u64 { 64 - x.leading_zeros() }
+
+/// The keys that go into the number.
+struct WordLayout {
+    bits: Vec<WordBits> = []
+    /// How many keys are there with all their bits.
+    whole: u64 = 0
+    /// Bits that are not taken yet.
+    free: u64 = 64
+}
+
+/// Add the next key of `n` rows, whose range is as `range_of_words` gives it. False if no more keys can follow.
+@overflow(wrap)
+priv fn WordLayout.add(mut l: WordLayout, range: (u64, u64, u64), nulls_first: bool, n: u64) -> bool {
+    let (least, most, nulls) = range
+    // The greatest code, 0 if all rows are the same.
+    let top: u64 = if least > most { 0 } else { most - least }
+    let nulls_too = nulls > 0 && nulls < n
+    // No number is left for null.
+    if nulls_too && top == std.u64.MAX { return false }
+    if nulls_too { top += 1 }
+    let bits: u64 = bit_length(top)
+    let dropped: u64 = if bits > l.free { bits - l.free } else { 0 }
+    l.free -= bits - dropped
+    l.bits.push(WordBits { least, lift: if nulls_too && nulls_first { 1 } else { 0 }, null: if nulls_too && !nulls_first { top } else { 0 }, dropped, at: l.free })
+    if dropped > 0 { return false }
+    l.whole += 1
+    l.free > 0
+}
+
+/// The numbers of the rows from `from` on.
+@overflow(wrap)
+priv fn pack_words(k: SortKeys, bits: [WordBits], from: u64, mut out: [u64]) {
+    let words: [u64; 1024] = [0u64; 1024]
+    let done: u64 = 0
+    while done < out.len() {
+        let n: u64 = std.num.min(WORD_ROWS, out.len() - done)
+        for i in 0..bits.len() {
+            let b: WordBits = bits[i]
+            // All rows are the same in this key.
+            if b.at == 64 { continue }
+            let c: view col.Column = k.columns[i]
+            let _ = words_into(c, k.options[i].descending, from + done, mut words[0..n])
+            for r in 0..n { words[r] = words[r] - b.least + b.lift }
+            if c.nulls is .Some(ok) { for r in 0..n { if !ok.get(from + done + r) { words[r] = b.null } } }
+            for r in 0..n { out[done + r] = out[done + r] | ((words[r] >> b.dropped) << b.at) }
+        }
+        done += n
+    }
+}
+
+/// What to sort `n` rows by. All workers find it out.
+fn SortKeys.words(k: SortKeys, n: u64, env: Env) -> SortWords needs { std.tasks.Tasks } {
+    if env.workers == 1 || n <= PARALLEL_SORT_ROWS { return k.words_alone(n) }
+    if !has_words(k.columns[0]) {
+        let (key, known) = k.after_prefix()
+        return SortWords { prefix: k.prefixes_shared(env), key, known }
+    }
+    let l = WordLayout {}
+    let starts: Vec<u64> = [q * PARALLEL_SORT_ROWS for q in 0..(n + PARALLEL_SORT_ROWS - 1) / PARALLEL_SORT_ROWS]
+    for i in 0..k.columns.len() {
+        let c: view col.Column = k.columns[i]
+        if !has_words(c) { break }
+        let desc: bool = k.options[i].descending
+        let found: Vec<(u64, u64, u64)> = std.tasks.par_map_dynamic(starts, 1, { from => range_of_words(c, desc, from, std.num.min(from + PARALLEL_SORT_ROWS, n)) })
+        let all: (u64, u64, u64) = (std.u64.MAX, 0, 0)
+        for f in found { all = (std.num.min(all.0, f.0), std.num.max(all.1, f.1), all.2 + f.2) }
+        if !l.add(all, k.options[i].nulls_first, n) { break }
+    }
+    let prefix: Vec<u64> = Vec.filled(n, 0u64)
+    std.tasks.par_for_chunks_mut(mut prefix, PARALLEL_SORT_ROWS) { i, mut part => pack_words(k, l.bits, i * PARALLEL_SORT_ROWS, mut part) }
+    SortWords { prefix, key: l.whole, known: 0 }
+}
+
+/// `words` for one worker.
+fn SortKeys.words_alone(k: SortKeys, n: u64) -> SortWords {
+    if !has_words(k.columns[0]) {
+        let (key, known) = k.after_prefix()
+        return SortWords { prefix: k.prefixes(), key, known }
+    }
+    let l = WordLayout {}
+    for i in 0..k.columns.len() {
+        if !has_words(k.columns[i]) { break }
+        if !l.add(range_of_words(k.columns[i], k.options[i].descending, 0, n), k.options[i].nulls_first, n) { break }
+    }
+    let prefix: Vec<u64> = Vec.filled(n, 0u64)
+    pack_words(k, l.bits, 0, mut prefix)
+    SortWords { prefix, key: l.whole, known: 0 }
+}

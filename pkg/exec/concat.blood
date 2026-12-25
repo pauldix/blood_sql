@@ -1,0 +1,167 @@
+/// Putting the rows of many batches together.
+///
+/// Workers share the rows, not the columns, as there are often fewer columns than workers.
+namespace exec
+
+/// Rows that a worker copies at a time.
+const CONCAT_ROWS: u64 = 65536
+
+/// The items of all parts.
+fn join_shared(parts: [Vec<u32>]) -> Vec<u32> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = [0]
+    for p in parts { starts.push(starts[starts.len() - 1] + p.len()) }
+    let out: Vec<u32> = Vec.filled(starts[parts.len()], 0u32)
+    std.tasks.par_for_chunks_mut(mut out, CONCAT_ROWS) { i, mut some =>
+        for (p, from, to, n) in pieces_of(starts, i * CONCAT_ROWS, some.len()) { let _ = std.slice.copy_from(mut some[to..to + n], parts[p][from..from + n]) }
+    }
+    out
+}
+
+/// Where the `n` items from number `at` on are, if part `p` has those from `starts[p]` up to `starts[p + 1]`: the part, its
+/// first item, where that is among the `n`, and how many there are.
+priv fn pieces_of(starts: [u64], at: u64, n: u64) -> Vec<(u64, u64, u64, u64)> {
+    // The last part that starts at the item or before it.
+    let p: u64 = 0
+    let high: u64 = starts.len() - 1
+    while high - p > 1 {
+        let mid: u64 = p + (high - p) / 2
+        if starts[mid] <= at { p = mid } else { high = mid }
+    }
+    let out: Vec<(u64, u64, u64, u64)> = []
+    let done: u64 = 0
+    while done < n {
+        let from: u64 = at + done - starts[p]
+        let some: u64 = std.num.min(starts[p + 1] - starts[p] - from, n - done)
+        if some > 0 { out.push((p, from, done, some)) }
+        done += some
+        p += 1
+    }
+    out
+}
+
+/// `Column.take` by all workers.
+fn take_shared(c: col.Column, rows: [u32]) -> col.Column needs { std.tasks.Tasks } {
+    let n: u64 = rows.len()
+    if n <= CONCAT_ROWS || c.nulls.is_some() { return c.take(rows) }
+    let data: col.ColumnData = match c.data {
+        .I32(v) => {
+            let out: Vec<i32> = Vec.filled(n, 0i32)
+            std.tasks.par_for_chunks_mut(mut out, CONCAT_ROWS) { i, mut some => pick_rows(v, rows, i * CONCAT_ROWS, mut some) }
+            .I32(out)
+        }
+        .I64(v) => {
+            let out: Vec<i64> = Vec.filled(n, 0i64)
+            std.tasks.par_for_chunks_mut(mut out, CONCAT_ROWS) { i, mut some => pick_rows(v, rows, i * CONCAT_ROWS, mut some) }
+            .I64(out)
+        }
+        .F64(v) => {
+            let out: Vec<f64> = Vec.filled(n, 0.0f64)
+            std.tasks.par_for_chunks_mut(mut out, CONCAT_ROWS) { i, mut some => pick_rows(v, rows, i * CONCAT_ROWS, mut some) }
+            .F64(out)
+        }
+        _ => { return c.take(rows) }
+    }
+    col.Column.new(c.data_type.clone(), .None, data)
+}
+
+/// The values of the rows from place `from` on.
+priv fn pick_rows<T: std.Copy + std.Storable>(v: [T], rows: [u32], from: u64, mut out: [T]) {
+    let mine: [u32] = rows[from..from + out.len()]
+    for i in 0..mine.len() { out[i] = v[mine[i].to_u64()] }
+}
+
+/// `concat_all`, but workers copy the rows if there are many.
+fn concat_shared(move bs: Vec<col.Batch>, env: Env) -> col.Batch needs { std.tasks.Tasks } fails { expr.SqlError } {
+    let n: u64 = 0
+    for b in bs { n += b.len }
+    if env.workers == 1 || bs.len() < 2 || n <= CONCAT_ROWS { return concat_all(move bs)? }
+    let columns: Vec<Option<col.Column>> = []
+    let others: Vec<u64> = []
+    for k in 0..bs[0].columns.len() {
+        columns.push(concat_plain(bs, k))
+        if columns[k].is_none() { others.push(k) }
+    }
+    // Texts, nested values, and columns with nulls.
+    let done: Vec<Result<col.Column, expr.SqlError>> = std.tasks.par_map_dynamic(others, 1, { k => concat_column(bs, k) })
+    let next: u64 = 0
+    for d in move done {
+        match move d { .Ok(c) => { columns[others[next]] = .Some(c) }, .Err(e) => { fail e } }
+        next += 1
+    }
+    let out: Vec<col.Column> = []
+    for c in move columns { if move c is .Some(x) { out.push(x) } }
+    col.Batch { columns: out, len: n }
+}
+
+/// Column `k` of all batches, if it has numbers of the usual types and no nulls.
+priv fn concat_plain(bs: [col.Batch], k: u64) -> Option<col.Column> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = [0]
+    for b in bs {
+        if b.columns[k].nulls.is_some() { return .None }
+        starts.push(starts[starts.len() - 1] + b.len)
+    }
+    let n: u64 = starts[bs.len()]
+    let data: col.ColumnData = match bs[0].columns[k].data {
+        .I32(_) => {
+            let out: Vec<i32> = Vec.filled(n, 0i32)
+            std.tasks.par_for_chunks_mut(mut out, CONCAT_ROWS) { i, mut some =>
+                for (p, from, to, n) in pieces_of(starts, i * CONCAT_ROWS, some.len()) {
+                    if bs[p].columns[k].data is .I32(v) { let _ = std.slice.copy_from(mut some[to..to + n], v[from..from + n]) }
+                }
+            }
+            .I32(out)
+        }
+        .I64(_) => {
+            let out: Vec<i64> = Vec.filled(n, 0i64)
+            std.tasks.par_for_chunks_mut(mut out, CONCAT_ROWS) { i, mut some =>
+                for (p, from, to, n) in pieces_of(starts, i * CONCAT_ROWS, some.len()) {
+                    if bs[p].columns[k].data is .I64(v) { let _ = std.slice.copy_from(mut some[to..to + n], v[from..from + n]) }
+                }
+            }
+            .I64(out)
+        }
+        .U64(_) => {
+            let out: Vec<u64> = Vec.filled(n, 0u64)
+            std.tasks.par_for_chunks_mut(mut out, CONCAT_ROWS) { i, mut some =>
+                for (p, from, to, n) in pieces_of(starts, i * CONCAT_ROWS, some.len()) {
+                    if bs[p].columns[k].data is .U64(v) { let _ = std.slice.copy_from(mut some[to..to + n], v[from..from + n]) }
+                }
+            }
+            .U64(out)
+        }
+        .F64(_) => {
+            let out: Vec<f64> = Vec.filled(n, 0.0f64)
+            std.tasks.par_for_chunks_mut(mut out, CONCAT_ROWS) { i, mut some =>
+                for (p, from, to, n) in pieces_of(starts, i * CONCAT_ROWS, some.len()) {
+                    if bs[p].columns[k].data is .F64(v) { let _ = std.slice.copy_from(mut some[to..to + n], v[from..from + n]) }
+                }
+            }
+            .F64(out)
+        }
+        _ => { return .None }
+    }
+    .Some(col.Column.new(bs[0].columns[k].data_type.clone(), .None, data))
+}
+
+/// Column `k` of all batches.
+fn concat_column(bs: [col.Batch], k: u64) -> Result<col.Column, expr.SqlError> {
+    let parts: Vec<view col.Column> = []
+    for i in 0..bs.len() { let c: view col.Column = bs[i].columns[k]; parts.push(c) }
+    let c = col.concat(bs[0].columns[k].data_type, parts) catch { e => { return .Err(col_error(e)) } }
+    .Ok(c)
+}
+
+/// One batch with the rows of all.
+pub fn concat_all(move bs: Vec<col.Batch>) -> col.Batch fails { expr.SqlError } {
+    if bs.len() == 1 { if bs.try_pop() is .Some(b) { return b } }
+    if bs.len() == 0 { return col.Batch { columns: [], len: 0 } }
+    let columns: Vec<col.Column> = []
+    let n: u64 = 0
+    for b in bs { n += b.len }
+    for k in 0..bs[0].columns.len() {
+        let parts: Vec<view col.Column> = []
+        for i in 0..bs.len() { let c: view col.Column = bs[i].columns[k]; parts.push(c) }
+        columns.push(col.concat(bs[0].columns[k].data_type, parts) catch { e => fail col_error(e) })
+    }
+    col.Batch { columns, len: n }
+}
