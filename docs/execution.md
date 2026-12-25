@@ -406,6 +406,8 @@ A filter directly above a Parquet scan runs inside it, from the cheapest means t
 Text keys of an aggregation above a scan stay in dictionary codes.
 Each combination of codes in a batch is looked up in the hash table once, so grouping by a few short texts costs about
 as much as grouping by a small number.
+A lone text key keeps its codes even if the dictionary has more values than the batch has rows: the scan gives each
+dictionary a number (`col.DictData.id`), and each worker looks up a value once for all batches with that number.
 If texts are grouped by together with other keys, or there are too many combinations, each worker numbers the texts and
 groups by the numbers (`numbers.blood`).
 They mostly fit into 64 bits with the other keys, and the texts come back when the groups leave the worker.
