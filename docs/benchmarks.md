@@ -1,12 +1,13 @@
 # Measuring blood_sql
 
-`bench/` compares blood_sql with DataFusion on the same machine and files: time, CPU time, memory, and results.
+`bench/` compares blood_sql with DataFusion, DuckDB and ClickHouse on the same machine and files: time, CPU time, memory, and
+results.
 A fast wrong answer counts as a failure, so every query is also checked.
 
 ## Setup
 
 ```sh
-bench/setup.sh                                  # DataFusion, pyarrow, numpy (Python wheels) and DuckDB, pinned
+bench/setup.sh                                  # DataFusion, pyarrow, numpy (Python wheels) DuckDB, ClickHouse, pinned
 bench/data.sh                                   # 1.8 GB of data, outside the repo
 scripts/heavy.sh blood build pkg/cli --release -o target/bench_cli
 ```
@@ -14,7 +15,75 @@ scripts/heavy.sh blood build pkg/cli --release -o target/bench_cli
 The reference is DataFusion 56.0.0, the newest release, through its Python package.
 The `.slt` tests come from a checkout of 57.0.0-dev, so a difference in behaviour between the two is possible.
 
-## Comparing speed and results
+## Against DataFusion, DuckDB and ClickHouse
+
+```sh
+bench/versus.py run NAME tpch clickbench        # repeat until it says "complete"
+bench/versus.py report NAME --queries           # tables; --publish writes bench/results/published
+bench/ab.py SHELL_A SHELL_B clickbench/q18      # two builds of ours, optionally with --rival duckdb
+```
+
+Run these on a machine that does nothing else.
+`bench/results/published/` has one table per suite and `meta.json` with versions, settings, commit and hardware.
+
+### How it is measured
+
+- A **round** is one process of each engine for one query and number of threads, right after each other.
+  The order changes from round to round.
+  A query gets 3 rounds, and up to 7 while a ratio is unclear: rounds more than 15 % apart, or on both sides of 1.
+  Those of `h2o_window` get 3 in any case.
+- A process runs the query 3 to 10 times (twice if we need more than 2 s), and all engines equally often.
+  The time of a round is its best run, the CPU time the mean of all runs but the first.
+  So files are in the page cache, and engines that compile or remember something may do so.
+- A ratio is the median over the rounds of our time divided by the time of the rival: **below 1 we are faster**.
+- A process that needs more than 4000 MB (without mapped files) or 300 s is stopped, and counts as failed.
+
+| | blood_sql | DataFusion | DuckDB | ClickHouse |
+|---|---|---|---|---|
+| Version | the commit of the results | 56.0.0, Python package | 2.0.1, command line | 26.12.6.9, `clickhouse local` |
+| Files | external tables | external tables | views on `read_parquet` | tables with the engine `File` |
+| Threads | `BLOOD_THREADS` | `target_partitions`, runtime threads | `threads` | `max_threads` |
+| Memory it knows of | none | none | 3200 MB, 80 % as by default | 3600 MB, 90 % as by default |
+| Other settings | none | none, or the options below | none | `join_use_nulls = 1`, as SQL has it |
+| Time is taken | by the shell, from parsing to the last row | around `ctx.sql(..).collect()` | by `.timer` | by `--time` |
+| Result goes | nowhere, after it is complete | into Arrow batches | nowhere (`.mode trash`) | nowhere (`FORMAT Null`) |
+
+- No time includes the start of a process.
+  DuckDB and ClickHouse print whole milliseconds, so ratios of queries of a few milliseconds are coarse.
+- DataFusion is measured with its defaults and with three options: `enable_window_topn`, `pushdown_filters` and
+  `reorder_filters`.
+  Each suite counts from the configuration in which **DataFusion does better**.
+- DuckDB and ClickHouse see neither the limit nor the size of another machine, so they are told the share of 4000 MB that
+  they would take of a machine's memory by default.
+- **Every process is pinned to as many cores as it has threads.**
+  With `max_threads = 1` and all 16 cores, ClickHouse uses several of them, because it reads and decodes files in threads that
+  the setting does not count.
+  TPC-H q08 then takes 58 ms with 294 ms of CPU time; pinned to one core it takes 275 ms with 283 ms.
+  With 8 threads it uses about ten cores in q01: 41 ms, and 55 ms when pinned.
+  The times of the other three are the same with and without pinning.
+  Pinning can cost an engine that starts more threads than it has cores, since they then take turns.
+  That is why the larger data is also measured with `all`: 16 cores, not pinned, and no setting for threads or memory.
+
+### Where the texts differ
+
+All engines get the queries of `bench/queries`, unless a rival cannot run one, or understands it differently.
+Then there is another text with the same meaning in `SUITE/duckdb` or `SUITE/clickhouse`, whose first line says why.
+
+| Query | Engine | Difference |
+|---|---|---|
+| `clickbench`, the view `hits` | both | the day number becomes a date by another expression |
+| `clickbench` q18, q42 | both | other names for `to_timestamp_seconds` |
+| `clickbench` q27, q28 | DuckDB | `strlen` counts the bytes of a text |
+| `clickbench` q28 | ClickHouse | `.` in a regular expression matches line breaks by default there |
+| `clickbench` q03 | ClickHouse | `avg` of BIGINT overflows, so it averages floats |
+| `tpch` q06 | ClickHouse | `0.06 + 0.01` is a float below 0.07 there |
+| `tpch` q08 | ClickHouse | a decimal divided by a decimal has only four digits, so it divides floats |
+| `h2o_groupby` q06 | ClickHouse | `median` is an estimate for groups of more than 8192 rows; the exact one is used |
+
+The results of all engines are compared with ours.
+Averages of decimals are floats in DuckDB and ClickHouse, and count as equal if they agree to the last digit of ours.
+
+## Comparing speed and results with one engine
 
 ```sh
 bench/run.py tpch --save tpch                   # a suite: both engines, 1 and 8 threads

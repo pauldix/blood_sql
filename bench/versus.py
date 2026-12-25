@@ -2,21 +2,22 @@
 """Measures blood_sql against DataFusion, DuckDB and ClickHouse, and sums up what was measured.
 
   bench/versus.py run NAME SUITE[/QUERY]... [--threads 1,8] [--seconds N] [--limit MB] [--rivals A,B]
+  bench/versus.py check NAME SUITE/QUERY...     compares results once more, and measures nothing
   bench/versus.py report NAME [--queries] [--publish]
 
-`report --publish` writes each suite without open rounds to bench/results/published/SUITE.tsv, and what is needed to read the
+`report --publish` writes each suite with 3 rounds of every query to bench/results/published/SUITE.tsv, and what is needed to read the
 files to meta.json there.
 
 `run` adds to bench/results/NAME.json and stops after --seconds (default 800); repeat it until it says "complete".
 
 - A round is one process of each engine for one query and number of threads, right after each other. The order changes from
   round to round: each engine takes each place.
-- A process runs the query 3 to 10 times, the short ones more often, and all engines equally often. The time of a round is
+- A process runs the query 3 to 10 times (twice if we need more than 2 s), and all engines equally often. The time of a round is
   the best run, and its CPU time the mean of all runs but the first. The start of the process does not count.
 - A process gets as many cores as threads (see `pin` in engines.py), so that the numbers of threads mean the same.
 - The number of threads `all` stands for each engine as it comes: all cores, not pinned, no setting for threads or memory.
 - A query gets 3 rounds, and up to 7 while the ratio against some rival is unclear: the rounds lie more than 15 % apart, or
-  on both sides of 1. A ratio is the median of the ratios of the rounds, our time divided by the rival's.
+  on both sides of 1. Those of h2o_window get 3 in any case. A ratio is the median of the ratios of the rounds, our time divided by the rival's.
 - `datafusion` runs with its defaults, `datafusion+` with the options below. Each suite counts from the better of the two.
 - Every rival gets the text of the query in bench/queries. Where its dialect or its meaning differs, there is another text
   in SUITE/duckdb or SUITE/clickhouse, whose first line says why. The results are compared with ours before the first round.
@@ -96,7 +97,7 @@ class Saved:
     def open(self, q, t, rivals):
         """Whether the query needs another round."""
         n = len(self.rounds.get((q, t), []))
-        if n < ROUNDS or n >= MORE_ROUNDS:
+        if n < ROUNDS or n >= MORE_ROUNDS or q.startswith("h2o_window/"):
             return n < ROUNDS
         for e in rivals:
             rs = self.ratios(q, t, e)
@@ -148,6 +149,12 @@ def run(o):
         if not found:
             sys.exit("no query " + w)
         todo += [q for q in found if q not in todo]
+    if o.do == "check":
+        for q in todo:
+            for e, state, why in check(q, o.rivals, max(o.threads), o.limit):
+                print("/".join(q), e, state, why[:200])
+                s.write({"query": "/".join(q), "engine": e, "check": state, "why": why[:1500]})
+        return 0
     rev = os.environ.get("BLOOD_SQL_REV") or subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     s.write({"when": time.strftime("%Y-%m-%d %H:%M", time.gmtime()), "commit": rev, "cores": os.cpu_count(), "limit_mb": o.limit, "threads": o.threads,
              "versions": {e: engines.version(e) for e in dict.fromkeys(e.rstrip("+") for e in o.rivals)}})
@@ -162,7 +169,7 @@ def run(o):
             for e, state, why in check(q, [e for e in o.rivals if (name, e) not in s.checks], max(o.threads), o.limit):
                 s.write({"query": name, "engine": e, "check": state, "why": why[:1500]})
         first = execute("blood", q, t, 2, None, o.limit)
-        repeat = 3 if first.error else max(3, min(10, math.ceil(1000 / max(min(first.ms), 0.1))))
+        repeat = 3 if first.error else 2 if min(first.ms) > 2000 else max(3, min(10, math.ceil(1000 / max(min(first.ms), 0.1))))
         # The options do not belong to DataFusion as it comes.
         who = ["blood"] + [e for e in o.rivals if t or e != "datafusion+"]
         k = len(s.rounds.get((name, t), []))
@@ -232,7 +239,7 @@ def publish(s, suite, names, threads, who, counts):
     meta["columns"] = {
         "threads": "the setting of each engine, and the number of cores that its process gets; all: 16 cores, not pinned, no setting for threads or memory",
         "rounds": "a round is one process of each engine, right after each other, in an order that changes",
-        "ms": "median over the rounds; the time of a round is the best of its 3 to 10 runs, without the start of the process",
+        "ms": "median over the rounds; the time of a round is the best of its 2 to 10 runs, without the start of the process",
         "least ms, largest ms": "the same for the best and the worst round", "cpu_ms": "CPU time of a run, all threads, without the first run",
         "mb": "largest memory of the process without mapped files", "ratio": "median over the rounds of the time of blood divided by the time of the engine; below 1 blood is faster",
         "check": "whether the result is that of blood", "rewritten for": "engines that got another text with the same meaning, bench/queries/SUITE/ENGINE",
@@ -283,7 +290,7 @@ def report(o):
                       sum(r > 1 for r in rs.values()), sum(r > 1.1 for r in rs.values()), ", ".join(" ".join(f) or "none" for f in failed)))
                 losses += [(q, t, label[e], r, s.median(q, t, "blood") - s.median(q, t, e), statistics.median(s.ratios(q, t, e, "cpu_ms"))) for q, r in rs.items() if r > 1]
         done = {t for q, t in s.rounds if q in names}
-        if o.publish and not any(s.open(q, t, rivals) for q in names for t in done):
+        if o.publish and not any(len(s.rounds.get((q, t), [])) < ROUNDS for q in names for t in done):
             publish(s, suite, names, [t for t in threads if t in done], ["blood"] + rivals, counts)
     for suite, (e, a, b) in better.items():
         print("\n%s: DataFusion counts with %s; the ratio is %.2f with its defaults and %.2f with the options." % (suite, "the options" if e[-1] == "+" else "its defaults", a, b), end="")
@@ -309,7 +316,7 @@ def report(o):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("do", choices=["run", "report"])
+    ap.add_argument("do", choices=["run", "check", "report"])
     ap.add_argument("name")
     ap.add_argument("what", nargs="*")
     ap.add_argument("--threads", type=lambda s: [0 if x == "all" else int(x) for x in s.split(",")], default=[1, 8])
@@ -319,7 +326,7 @@ def main():
     ap.add_argument("--queries", action="store_true")
     ap.add_argument("--publish", action="store_true")
     o = ap.parse_args()
-    return run(o) if o.do == "run" else report(o)
+    return report(o) if o.do == "report" else run(o)
 
 
 sys.exit(main())
