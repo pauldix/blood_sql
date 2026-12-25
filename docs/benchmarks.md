@@ -36,6 +36,7 @@ Run these on a machine that does nothing else.
   The time of a round is its best run, the CPU time the mean of all runs but the first.
   So files are in the page cache, and engines that compile or remember something may do so.
 - A ratio is the median over the rounds of our time divided by the time of the rival: **below 1 we are faster**.
+- Results are compared apart from the measurement, with `bench/versus.py check`, which may run on any machine.
 - A process that needs more than 4000 MB (without mapped files) or 300 s is stopped, and counts as failed.
 
 | | blood_sql | DataFusion | DuckDB | ClickHouse |
@@ -82,6 +83,54 @@ Then there is another text with the same meaning in `SUITE/duckdb` or `SUITE/cli
 
 The results of all engines are compared with ours.
 Averages of decimals are floats in DuckDB and ClickHouse, and count as equal if they agree to the last digit of ours.
+
+### Results of 9f2fade
+
+2026-12-25, AWS m7g.4xlarge (Graviton3, 16 cores, 64 GB), Ubuntu 22.04, nothing else running.
+Each cell has the geometric mean of our time divided by the rival's, the same for CPU time in brackets, and the number of
+queries in which we are slower.
+DataFusion counts with the options in `clickbench` and `h2o_groupby`, and with its defaults in the others.
+`h2o_window` is still being measured.
+
+<!-- results -->
+| Suite | Threads | DataFusion | DuckDB | ClickHouse |
+|---|---:|---:|---:|---:|
+| `tpch` | 1 | 0.73 (0.72), 0 | 0.84 (0.85), 3 | 0.67 (0.64), 1 |
+|  | 8 | 0.76 (0.65), 2 | 0.88 (0.79), 5 | 0.68 (0.61), 1 |
+| `clickbench` | 1 | 0.91 (0.97), 20 | 0.63 (0.72), 4 | 0.93 (0.98), 24 |
+|  | 8 | 0.61 (0.95), 0 | 0.48 (0.61), 3 | 0.85 (0.93), 20 |
+| `h2o_groupby` | 1 | 0.67 (0.68), 3 | 0.60 (0.61), 0 | 0.52 (0.50), 2 |
+|  | 8 | 0.79 (0.74), 3 | 0.70 (0.65), 1 | 0.67 (0.59), 4 |
+| `h2o_join` | 1 | 1.19 (1.40), 4 | 0.93 (1.10), 2 | 0.80 (0.94), 1 |
+|  | 8 | 0.93 (1.20), 1 of 4 | 0.85 (0.92), 1 | 0.73 (0.85), 2 |
+| `micro` | 1 | 0.72 (0.71), 5 | 0.64 (0.70), 5 | 0.59 (0.66), 8 |
+|  | 8 | 0.74 (0.68), 2 | 0.68 (0.68), 6 | 0.65 (0.67), 7 |
+<!-- end of results -->
+
+All results agree, and we failed in no query.
+DataFusion with its defaults needs more than 4000 MB in `h2o_join` q05 on eight threads, and in one round on one thread.
+With the options it runs there and is faster than we are (480 ms against 688).
+
+Rivals are ahead mostly here, with our time divided by theirs on one and on eight threads:
+
+| What | Queries | Against | 1 thread | 8 threads |
+|---|---|---|---:|---:|
+| many groups, or long keys | `h2o_groupby` q10 | DataFusion | 0.93 | 1.90 |
+| | `micro` group_text_1m | ClickHouse | 1.20 | 1.84 |
+| | `clickbench` q33, q34 | ClickHouse | 1.6 | 1.9 |
+| | `clickbench` q32 | ClickHouse | 1.94 | 1.43 |
+| `GROUP BY` with `LIMIT` and no order | `clickbench` q17 | ClickHouse | 3.13 | 2.59 |
+| `count(DISTINCT)` | `clickbench` q05, q09 | ClickHouse | 1.7, 1.6 | 1.4, 1.8 |
+| | `micro` distinct_1m | ClickHouse | 1.41 | 1.96 |
+| `CASE` over a float | `micro` case | ClickHouse | 3.26 | 2.16 |
+| | | DuckDB | 1.75 | 1.52 |
+| joins with large results | `h2o_join` q04 | DataFusion | 1.43 | 1.18 |
+| | `h2o_join` q05 | DuckDB | 1.17 | 1.56 |
+| scan with many aggregates | `tpch` q01 | DuckDB | 1.39 | 1.34 |
+| correlated average | `tpch` q17 | DuckDB | 1.34 | 1.22 |
+
+Earlier results against DataFusion alone came from a machine that other work shared.
+Some leads there were larger: `h2o_groupby` q10 on eight threads was at 0.65.
 
 ## Comparing speed and results with one engine
 
@@ -153,74 +202,17 @@ Until 2026-12-24 the runner gave DataFusion a memory pool of 2000 MB, while bloo
 In all suites that made two queries write to disk, `h2o_groupby` q10 and `h2o_window` q03, both on eight threads.
 Without the pool, our ratio for q10 is 0.65 and not 0.25.
 
-### Results of 61bbf44
-
-Measured without the setting described in [The shell keeps freed memory](#the-shell-keeps-freed-memory).
-
-2026-12-24, 16 cores (AArch64), a machine shared with other work.
-Ratios are ours divided by DataFusion's: below 1 we are faster.
-Each suite counts from the configuration in which **DataFusion does better**, over both numbers of threads and for the
-whole suite, not for single queries.
-
-| Suite | DataFusion's options | Threads | Queries | Time | CPU time | We are slower in |
-|---|---|---:|---:|---:|---:|---:|
-| `tpch` | pushdown | 1 | 22 of 22 | 0.65 | 0.64 | 1 |
-| | | 8 | 22 of 22 | 0.59 | 0.56 | 0 |
-| `clickbench` | pushdown | 1 | 43 of 43 | 0.90 | 1.00 | 18 |
-| | | 8 | 43 of 43 | 0.69 | 1.04 | 4 |
-| `h2o_groupby` | window top-n | 1 | 10 of 10 | 0.62 | 0.63 | 1 |
-| | | 8 | 10 of 10 | 0.54 | 0.53 | 0 |
-| `h2o_join` | pushdown | 1 | 5 of 5 | 0.92 | 0.90 | 2 |
-| | | 8 | 5 of 5 | 0.58 | 0.76 | 0 |
-| `h2o_window` | window top-n, pushdown | 1 | 28 of 29 | 0.27 | 0.27 | 1 |
-| | | 8 | 29 of 29 | 0.34 | 0.27 | 0 |
-| `micro` | defaults | 1 | 39 of 39 | 0.65 | 0.69 | 5 |
-| | | 8 | 39 of 39 | 0.50 | 0.48 | 1 |
-
-- 1004 pairs, 3 to 7 for each query and number of threads.
-  The load average at their start was 11 to 55, with a median of 26.
-- **On a machine that is not busy, our lead in time on eight threads is probably smaller.**
-  The 17 window queries q13 to q29 were measured at a load of about 37 without pushdown and of about 13 with it.
-  In time their ratio went from 0.31 to 0.43, but in CPU time it stayed the same, 0.27 and 0.26.
-  The CPU ratios depend less on the load.
-- "pushdown" is `pushdown_filters` and `reorder_filters`, "window top-n" is `enable_window_topn`.
-  With DataFusion's defaults, `h2o_window` would be 0.09 and 0.12, and ClickBench 0.83 and 0.67.
-- `h2o_window` q03 is missing on one thread, where DataFusion needs more than 4000 MB.
-- `h2o_window` q13 to q29 filter their scan, so they were measured with top-n alone and with pushdown as well, and
-  DataFusion does better with both.
-  Of the others in `h2o_window` and `h2o_groupby` only `h2o_groupby` q08 has a filter; it has no run with pushdown.
-- The two queries that wrote to disk were measured without the pool, the others before it was removed; they did not
-  reach it.
-- All results agree.
-- Slower on one thread, time and CPU ratio: `tpch` q01 1.05/0.98; `clickbench` q04 1.06/0.87, q10 1.01/0.70,
-  q13 1.15/1.09, q14 1.11/1.14, q17 1.11/1.12, q18 1.10/1.28, q23 1.59/1.61, q24 1.32/1.16, q25 1.13/1.07,
-  q26 1.05/0.90, q30 1.02/1.10, q31 1.14/1.22, q32 1.51/1.58, q33 1.33/1.31, q34 1.34/1.29, q36 1.07/1.09,
-  q37 1.23/1.20, q39 1.61/1.57; `h2o_groupby` q06 1.52/1.58; `h2o_join` q04 1.14/1.15, q05 1.15/0.96;
-  `h2o_window` q01 1.19/1.31; `micro` topk_number 2.01/2.11, filter_and 1.49/1.51, filter_0900 1.24/1.21,
-  join_semi 1.12/0.79, filter_0500 1.05/1.04.
-- Slower on eight threads: `clickbench` q09 1.28/1.35, q14 1.38/1.47, q30 1.02/1.43, q32 1.34/1.89; `micro`
-  filter_and 1.05/1.15.
-
-These replace all ratios that were given for earlier commits, among them those of 74ed164.
-Those came from the best run of each engine, with DataFusion always first, its default options and the pool of 2000 MB.
-
-The table comes from five files of `bench/run.py`:
-
-```sh
-bench/report.py r61bbf44 --replace r61bbf44-topn,r61bbf44-nopool,r61bbf44-topn-pushdown --or r61bbf44-pushdown
-```
-
 ### The shell keeps freed memory
 
 `pkg/cli` tells glibc to keep up to 1 GB of freed memory (`mallopt`, `M_TRIM_THRESHOLD` and `M_MMAP_THRESHOLD`), or a
 sixteenth of the memory limit if there is one.
 Otherwise large buffers go back to the kernel after each query, which clears their pages again for the next one.
 
-**The table of 61bbf44 above was measured without this setting, although we believed otherwise.**
+**Results that were published for 61bbf44 and before were measured without this setting, although we believed otherwise.**
 Blood's runtime sets limits of its own, 64 MB and 32 MB, at the first large buffer of the process.
 In 61bbf44 and later builds that came after ours and replaced it.
 Since then the shell lets the runtime go first, and `bench/memory.py --check` fails if a repeated query needs new pages.
-Our times on one thread in that table are therefore too high for queries that build large tables.
+Our times on one thread were therefore too high for queries that build large tables.
 
 CPU time in ms of a run, a build of a304c4d without the setting in force and one of the commit after 8db009d with it, at
 a load of about 20:
