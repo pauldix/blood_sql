@@ -277,6 +277,111 @@ priv fn check_text() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError
     }
 }
 
+test "ranges of a file share what its bounds and bloom filters say" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_shared_bounds()? }
+}
+
+/// A part of a file whose rows have `p` in the partition column.
+priv fn part_of(path: str, range: Option<phys.ByteRange>, p: i64) -> phys.FilePart {
+    phys.FilePart { location: path.clone(), path: path.clone(), size: 0, range, partition_values: [col.Scalar.new(.Int64, .Int(p))] }
+}
+
+/// The file in `n` ranges of one size, of which some have no row group and some have several.
+priv fn ranges_of(path: str, n: u64, p: i64) -> Vec<phys.FilePart> needs { std.sys.Fs } fails { expr.SqlError } {
+    let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { e => fail expr.SqlError.Io("$e") }
+    let size: u64 = m.view_of().len()
+    let _ = try m.close()
+    [part_of(path, .Some(phys.ByteRange { start: size * k / n, end: size * (k + 1) / n }), p) for k in 0..n]
+}
+
+/// Columns `v` and `p` of the rows that the scan leaves, in its order. Without `exact` it only leaves out row groups and pages.
+priv fn rows_left(groups: [Vec<phys.FilePart>], e: phys.PhysExpr, exact: bool, limit: Option<u64>) -> Vec<(i64, i64)>
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    let f = files_of([], [2, 4])
+    f.groups = [[x.clone() for x in g] for g in groups]
+    f.predicate = .Some(e.clone())
+    f.filter_exact = exact
+    f.limit = limit
+    let t = file_table()
+    let schema = col.Schema { fields: [t.fields[2].clone(), t.fields[4].clone()] }
+    let b = run_test(phys.PhysicalPlan.new(.Scan(.Files(f)), [], schema), MemTable { schema: schema_of([], .Int64), partitions: [] })?
+    let v = values_of(b.columns[0])
+    let p = values_of(b.columns[1])
+    [(v[i] ?? -1, p[i] ?? -1) for i in 0..b.len]
+}
+
+priv fn with_v(op: expr.Operator, n: i64) -> phys.PhysExpr { phys.PhysExpr.predicate(phys.PhysExpr.col(file_table(), 2), op, int(n)) }
+
+priv fn is_p(n: i64) -> phys.PhysExpr { phys.PhysExpr.predicate(phys.PhysExpr.col(file_table(), 4), .Eq, int(n)) }
+
+/// Scans whose parts are of the same files give what the parts give one by one, when none can take over anything.
+priv fn check_shared_bounds() needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    for d in ["/shared/p=1", "/shared/p=2"] { std.sys.Fs.make_dir_all(d) catch { e => fail expr.SqlError.Io("$e") } }
+    // Three row groups each; the second file has the name of the first.
+    let one: str = "/shared/p=1/a.parquet"
+    let two: str = "/shared/p=2/a.parquet"
+    write_file(one, 0, 90000)?
+    write_file(two, 60000, 150000)?
+    // Each row group has values from the whole of 0..90000, so only bloom filters can rule one out.
+    let mixed: str = "/shared/mixed.parquet"
+    let t = col.Schema { fields: [col.Field.new("v", .Int64, false)] }
+    let w = parquet_io.ParquetWriter.new(t, parquet_io.WriteOptions { row_group_rows: 30000, bloom_filter: true }) catch { e => fail parquet_error(e) }
+    let v: Vec<i64> = [((i % 30000) * 3 + i / 30000).to_i64() for i in 0..90000u64]
+    w.write(col.Batch { columns: [col.Column.new(.Int64, .None, .I64(v))], len: 90000 }) catch { e => fail parquet_error(e) }
+    w.finish() catch { e => fail parquet_error(e) }
+    std.sys.Fs.write_os(std.path.OsPath.from_str(mixed), w.take_bytes()) catch { e => fail expr.SqlError.Io("$e") }
+
+    let conditions: Vec<phys.PhysExpr> = [
+        // All rows of a row group, some of the next, none of the last.
+        with_v(.Lt, 45000), phys.PhysExpr.join_and([with_v(.GtEq, 30000), with_v(.Lt, 60000)]), with_v(.GtEq, 200000), with_v(.GtEq, 0), is_p(1), is_p(2)
+        phys.PhysExpr.predicate(phys.PhysExpr.join_and([is_p(1), with_v(.Lt, 30000)]), .Or, phys.PhysExpr.join_and([is_p(2), with_v(.GtEq, 120000)]))
+        phys.PhysExpr.predicate(phys.PhysExpr.col(file_table(), 1), .Eq, phys.PhysExpr.lit(col.Scalar.new(.Int32, .Int(5))))
+        with_v(.Eq, 45001)
+    ]
+    let both: Vec<phys.FilePart> = []
+    let a = ranges_of(one, 5, 1)?
+    let b = ranges_of(two, 5, 2)?
+    for i in 0..5 {
+        both.push(a[i].clone())
+        both.push(b[i].clone())
+    }
+    let turned: Vec<phys.FilePart> = [both[9 - i].clone() for i in 0..10u64]
+    let cases: Vec<Vec<Vec<phys.FilePart>>> = [
+        [ranges_of(one, 16, 1)?], [both.clone()], [turned.clone()]
+        [[turned[i].clone() for i in 0..3u64], [turned[i].clone() for i in 3..10u64]]
+        // Twice the same file, whole, and with another value for the same path, which no listing of a folder gives.
+        [[part_of(one, .None, 1), part_of(one, .None, 1)]]
+        [[part_of(one, .None, 1), part_of(one, .None, 2), part_of(one, .None, 1)]]
+        [ranges_of(mixed, 4, 1)?, ranges_of(mixed, 3, 2)?]
+    ]
+    for c in 0..cases.len() {
+        for x in 0..conditions.len() {
+            for exact in [false, true] {
+                let apart: Vec<(i64, i64)> = []
+                for g in cases[c] { for q in g { for r in rows_left([[q.clone()]], conditions[x], exact, .None)? { apart.push(r) } } }
+                let together = rows_left(cases[c], conditions[x], exact, .None)?
+                assert "$c $x $exact ${together == apart}" == "$c $x $exact true"
+                if exact {
+                    // Any rows that pass will do for a limit, which each group of files has for itself.
+                    let few = rows_left(cases[c], conditions[x], true, .Some(40000))?
+                    let all: std.Set<(i64, i64)> = std.Set.new()
+                    for r in apart { let _ = all.insert(r) }
+                    let least: u64 = std.num.min(40000, apart.len())
+                    assert few.len() >= least && (few.len() == least || cases[c].len() > 1 && few.len() <= apart.len()) && few.all({ r => all.contains(r) })
+                }
+            }
+        }
+    }
+
+    // What is left out, so that the cases above are not all the same: whole row groups.
+    assert rows_left([a.clone()], conditions[2], false, .None)?.len() == 0
+    assert rows_left([both], is_p(2), false, .None)?.len() == 90000
+    assert rows_left([a.clone()], conditions[1], true, .None)?.len() == 30000
+    let left = 0u64
+    for n in 0..20i64 { left += rows_left([ranges_of(mixed, 4, 1)?], with_v(.Eq, 3000 + n), false, .None)?.len() }
+    assert left < 20 * 45000
+}
+
 test "Arrow scans, byte ranges, compressed text and types that differ" {
     provide { std.tasks.PoolTasks, std.sys.MemFs() } { check_formats()? }
 }
