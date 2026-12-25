@@ -231,7 +231,7 @@ priv fn drive_other(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mu
         .Scan(s) => scan(plan, s, env, ops, sink, mut run)?
         .Filter { predicate, projection, fetch, .. } => {
             if fetch is .Some(_) && plan.partitions() == 1 {
-                send(limited_filter(plan.inputs[0], .Filter { predicate, projection }, fetch, env)?, env, ops, sink, mut run)?
+                give(limited_filter(plan.inputs[0], .Filter { predicate, projection }, fetch, env)?, env, ops, sink, mut run)?
                 return
             }
             // Nobody could tell in a measured run how many rows the scan itself gives.
@@ -241,13 +241,13 @@ priv fn drive_other(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mu
             let .Some(m) = env.pool else { return }
             sort_onward(plan, s.keys, m, env, ops, sink, mut run)?
         }
-        .Sort(_) | .Aggregate(_) | .GlobalLimit { .. } => send(rows_of(plan, env, passed_need(ops, sink, env))?, env, ops, sink, mut run)?
-        .SortPreservingMerge { keys, fetch } => send(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
+        .Sort(_) | .Aggregate(_) | .GlobalLimit { .. } => give(rows_of(plan, env, passed_need(ops, sink, env))?, env, ops, sink, mut run)?
+        .SortPreservingMerge { keys, fetch } => give(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
         .CoalescePartitions { fetch } | .OutputRequirement { fetch, .. } =>
-            send(rows_of(plan.inputs[0], env, fetch)?, env, ops, sink, mut run)?
-        .LocalLimit { fetch } => send(rows_of(plan.inputs[0], env, .Some(fetch))?, env, ops, sink, mut run)?
+            give(rows_of(plan.inputs[0], env, fetch)?, env, ops, sink, mut run)?
+        .LocalLimit { fetch } => give(rows_of(plan.inputs[0], env, .Some(fetch))?, env, ops, sink, mut run)?
         // With a limit.
-        .HashJoin(j) => send(limited_join(plan, j, env)?, env, ops, sink, mut run)?
+        .HashJoin(j) => give(limited_join(plan, j, env)?, env, ops, sink, mut run)?
         .Union | .Interleave => {
             for i in 0..plan.inputs.len() {
                 // The next input may need the memory more than the rows of the ones before.
@@ -258,13 +258,13 @@ priv fn drive_other(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mu
         .WindowAgg { exprs, .. } | .BoundedWindowAgg { exprs, .. } =>
             match env.pool {
                 .Some(m) => window_limited(plan, exprs, m, env, ops, sink, mut run)?
-                .None => send(window_node(plan, exprs, env)?, env, ops, sink, mut run)?
+                .None => give(window_node(plan, exprs, env)?, env, ops, sink, mut run)?
             }
         .PlaceholderRow { partitions } => {
             let columns: Vec<col.Column> = [col.Column.new_null(f.data_type.clone(), partitions) for f in plan.schema.fields]
             send([col.Batch { columns, len: partitions }], env, ops, sink, mut run)?
         }
-        .PartialSort { keys, fetch, .. } => send(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
+        .PartialSort { keys, fetch, .. } => give(sort_node(plan, keys, fetch, env)?, env, ops, sink, mut run)?
         .SortMergeJoin(j) => sort_merge_join(plan, j, env, ops, sink, mut run)?
         .SymmetricHashJoin { .. } => symmetric_join(plan, env, ops, sink, mut run)?
         .PiecewiseMergeJoin { .. } => piecewise_join(plan, env, ops, sink, mut run)?
@@ -295,7 +295,7 @@ priv fn drive_other(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mu
             drive(plan.inputs[0], env, with_op(ops, .Project { exprs: all, times: [] }), sink, mut run)?
         }
         .Explain { rows } => send([explain_rows(rows)?], env, ops, sink, mut run)?
-        .PartitionedTopK(t) => send(partitioned_topk(plan, t, env)?, env, ops, sink, mut run)?
+        .PartitionedTopK(t) => give(partitioned_topk(plan, t, env)?, env, ops, sink, mut run)?
         .AsOfJoin { .. } => as_of_join(plan, env, ops, sink, mut run)?
         .DataSink { .. } | .MemDelete { .. } | .MemUpdate { .. } | .Analyze { .. } =>
             { fail expr.SqlError.Internal("the engine runs this statement itself") }
@@ -318,7 +318,7 @@ priv fn aggregate_onward(plan: phys.PhysicalPlan, a: phys.Aggregate, env: Env, o
         let _ = env.turn_to(before)
         if a.mode is .Partial && a.group.exprs.len() == 0 { for b in made { env.learn(plan.id, b.clone()) } }
     }
-    send(env.counted(plan, move made), env, ops, sink, mut run)?
+    give(env.counted(plan, move made), env, ops, sink, mut run)?
 }
 
 priv fn loop_join(plan: phys.PhysicalPlan, env: Env, ops: [Op], sink: Sink, mut run: Run)
@@ -474,6 +474,23 @@ fn send(batches: [col.Batch], env: Env, ops: [Op], sink: Sink, mut run: Run)
     run_source(.Batches { batches, columns: .None }, ops, sink, env, mut run)?
 }
 
+/// `send` for batches that nobody else needs: if they only go on into a list, their columns are not copied.
+fn give(move batches: Vec<col.Batch>, env: Env, ops: [Op], sink: Sink, mut run: Run)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { expr.SqlError } {
+    if env.meter.is_some() || run.finished || run.fixed || !only_moves(ops, sink) {
+        send(batches, env, ops, sink, mut run)?
+        return
+    }
+    collect_batches(move batches, ops, sink, env, mut run)?
+}
+
+/// Whether rows only have to be put into a list, perhaps with other columns or in another order of them.
+priv fn only_moves(ops: [Op], sink: Sink) -> bool {
+    if !collects_all(ops, sink) { return false }
+    for o in ops { if o is .Project { exprs, .. } && !exprs.all({ e => e.expr.kind is .Column { .. } }) { return false } }
+    true
+}
+
 fn types_of(p: phys.PhysicalPlan) -> Vec<col.DataType> { [f.data_type.clone() for f in p.schema.fields] }
 
 // ---- sources
@@ -532,7 +549,7 @@ priv fn scan(plan: phys.PhysicalPlan, s: phys.ScanSource, env: Env, ops: [Op], s
         }
         .Function { args, fetch, func: f, batch_size, .. } => {
             let made = series(env.cx.registry.tables[f.id.to_u64()].code, args, plan.schema, fetch, batch_size)?
-            send(made, env, ops, sink, mut run)?
+            give(move made, env, ops, sink, mut run)?
         }
         .Files(f) => {
             if f.limit is .Some(_) {
@@ -542,7 +559,7 @@ priv fn scan(plan: phys.PhysicalPlan, s: phys.ScanSource, env: Env, ops: [Op], s
                     let inner: Sink = .Collect { need: f.limit }
                     let own = Run.new(env, inner)?
                     file_scan(f, plan.id, .Some(g), .None, .None, env, [], inner, mut own)?
-                    send(limit_batches(own.into_batches(), 0, f.limit), env, ops, sink, mut run)?
+                    give(limit_batches(own.into_batches(), 0, f.limit), env, ops, sink, mut run)?
                 }
                 return
             }
@@ -560,7 +577,7 @@ priv fn memory_scan(
         let inner: Sink = .Collect { need: fetch }
         let own = Run.new(env, inner)?
         run_source(source, [], inner, env, mut own)?
-        send(limit_batches(own.into_batches(), 0, fetch), env, ops, sink, mut run)?
+        give(limit_batches(own.into_batches(), 0, fetch), env, ops, sink, mut run)?
         return
     }
     run_source(source, ops, sink, env, mut run)?
@@ -760,7 +777,7 @@ priv fn send_groups(
             run.give_back(sink, env)?
             g.merge_some(q, p, m, env)?
         } else { tried? }
-        send(env.counted(plan, move some), env, ops, sink, mut run)?
+        give(env.counted(plan, move some), env, ops, sink, mut run)?
         q += env.workers
     }
 }

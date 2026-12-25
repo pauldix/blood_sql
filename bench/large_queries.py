@@ -11,6 +11,8 @@ class Q:
 
 
 MERGE = ["SET datafusion.optimizer.prefer_hash_join = false"]
+# `AS MATERIALIZED` is only known in this dialect.
+POSTGRES = ["SET datafusion.sql_parser.dialect = 'PostgreSQL'"]
 KINDS = {"inner": "JOIN", "left": "LEFT JOIN", "right": "RIGHT JOIN", "full": "FULL JOIN"}
 HALVES = {"semi": "LEFT SEMI JOIN", "anti": "LEFT ANTI JOIN", "right_semi": "RIGHT SEMI JOIN", "right_anti": "RIGHT ANTI JOIN"}
 
@@ -94,6 +96,16 @@ def groups():
     out.append(Q("having", "SELECT near, %s FROM b GROUP BY near HAVING count(*) > 1" % STATES))
     out.append(Q("of_groups", "SELECT n, count(*), sum(s), min(t) FROM (SELECT t, %s FROM big GROUP BY t) GROUP BY n" % STATES))
     out.append(Q("of_join", "SELECT a.t, count(*) AS n, max(b.id) AS hi, sum(a.v) AS s FROM a JOIN b ON a.near = b.near GROUP BY a.t"))
+    # Finished rows are moved into the result, so nobody else may still need them.
+    grouped = "SELECT t, w1, %s FROM b GROUP BY t, w1" % STATES
+    out.append(Q("twice_the_column", "SELECT t, n, t AS again, s, n AS n2, t AS third FROM (%s)" % grouped))
+    for name, sql in (("cte_twice", "SELECT t, n, s FROM g UNION ALL SELECT t, hi, s FROM g"),
+                      ("cte_and_join", "SELECT x.t, x.n, y.s, y.t AS t2 FROM g x JOIN g y ON x.t = y.t AND x.lo = y.hi")):
+        # The reference does not know the word, which only says that `g` is computed once.
+        out.append(Q(name, "WITH g AS MATERIALIZED (%s) %s" % (grouped, sql), settings=POSTGRES, ref="WITH g AS (%s) %s" % (grouped, sql)))
+    out.append(Q("then_sorted", "SELECT t, s, t AS again, lo FROM (%s) ORDER BY s, lo" % grouped, ordered=True))
+    out.append(Q("then_window", "SELECT t, lo, s, sum(s) OVER (PARTITION BY t ORDER BY lo) AS r, t AS again FROM (%s)" % grouped))
+    out.append(Q("both_halves", "%s UNION ALL %s" % (grouped, grouped.replace("FROM b", "FROM a"))))
     return out
 
 
