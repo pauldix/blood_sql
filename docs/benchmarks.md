@@ -129,7 +129,27 @@ Eight threads, Graviton3, nothing else running, the new value divided by the old
   In `h2o_join` q01 freeing the own result takes 4.0 ms of 65.5, and the padding saves 6.5.
 - For DataFusion both clocks took the time of the same runs.
   Its q05 of `h2o_join` and q03 of `h2o_window` need more than 4000 MB here.
-- On one thread only `h2o_join` q01 was measured in this way, in one round: 428 ms before and 426 after.
+- 8c75414 itself is slower on one thread in two queries of `h2o_join`, q02 (474 to 773 ms) and q05 (1697 to 2047).
+  We saw it only after measuring more than q01, and repaired it in df48a68 ([below](#the-shell-keeps-freed-memory)).
+
+All changes together, b8e0dd9 against df48a68, on the same machine.
+They contain two changes of the engine: windows and sorts free their input earlier (16fd93b), and `approx_distinct` merges
+faster (07f9b5d).
+
+| | Threads | Rounds | Best run | First run | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| `h2o_join` | 1 | 2 | 1.00 | 1.01 | 0.52 |
+| `h2o_join` | 8 | 2 | 0.97 | 1.01 | 0.52 |
+| `h2o_window` q01 to q10 | 1 | 2 | 0.96 | 0.92 | 0.53 |
+| `h2o_window` q01 to q10 | 8 | 2 | 0.95 | 1.24 | 0.61 |
+| `tpch` | 1 | 1 | 1.00 | 0.99 | |
+| `tpch` | 8 | 1 | 1.00 | 1.00 | |
+| `clickbench` | 1 | 1 | 1.00 | 0.96 | |
+| `clickbench` | 8 | 1 | 1.00 | 0.97 | |
+
+No single query has a best run that is more than 0.2 ms slower.
+Besides the windows, the first runs of `tpch` q09 (54 to 63 ms) and q21 (43 to 50) took longer on eight threads, in one round.
+Peak memory is left out where most queries need too little of it for a ratio.
 
 `bench/versus.py process` measures without any clock of an engine: the time of a process with 21 runs, minus that of a
 process with 11, divided by 10.
@@ -278,7 +298,7 @@ slower, which queries are missing or still doubtful, and at which load the pairs
 | Threads (N is 1 or 8) | N workers | N partitions, N runtime threads |
 | Limit of the process | 4000 MB | 4000 MB |
 | Limit of the operators | none | none; `--pool MB` sets one |
-| Allocator | glibc; since the commit after 8db009d it keeps up to 1 GB of freed memory (below) | mimalloc, as built into the package |
+| Allocator | glibc; since the commit after 8db009d it keeps up to 1 GB of freed memory, and 2 GB since df48a68 (below) | mimalloc, as built into the package |
 | Options | defaults | defaults, and the runs below with `--set` |
 
 Both read the same files, and both see the text columns of `hits` as text (`binary_as_string`).
@@ -302,9 +322,17 @@ Without the pool, our ratio for q10 is 0.65 and not 0.25.
 
 ### The shell keeps freed memory
 
-`pkg/cli` tells glibc to keep up to 1 GB of freed memory (`mallopt`, `M_TRIM_THRESHOLD` and `M_MMAP_THRESHOLD`), or a
+`pkg/cli` tells glibc to keep up to 2 GB of freed memory (`mallopt`, `M_TRIM_THRESHOLD` and `M_MMAP_THRESHOLD`), or a
 sixteenth of the memory limit if there is one.
 Otherwise large buffers go back to the kernel after each query, which clears their pages again for the next one.
+
+**It was 1 GB until df48a68, and we raised it after seeing two queries of our own benchmark.**
+`h2o_join` q02 and q05 free more than 1 GB at the end of a run on one thread.
+Then all of it went back, and every run paid for new pages.
+Before ed5de09 the result that was kept too long happened to prevent that.
+With 2 GB, q02 takes 473 ms instead of 773, and q05 1705 instead of 2047.
+2 GB is the most that `mallopt` takes.
+A query that frees more than that at once should lose its pages after every run again; we have not measured one.
 
 Since 366d8aa it also sets `M_TOP_PAD` to 128 MB, or a sixteenth of the memory limit if that is less.
 Without it, the heaps of the threads (64 MB each) go back whenever they are empty.
